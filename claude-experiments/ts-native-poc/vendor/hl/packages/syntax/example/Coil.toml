@@ -1,0 +1,14 @@
+# The grammar language alone: a grammar read as a parser and a printer, used from Coil.
+[package]
+name = "syntax-example"
+entry = "main.coil"
+source-roots = ["."]
+
+[dependencies]
+hl-syntax = { path = ".." }
+
+[readers]
+".syntax" = "hl.syntax"
+
+[modules]
+"let.grammar" = "let.syntax"

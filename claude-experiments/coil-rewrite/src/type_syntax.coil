@@ -1,0 +1,83 @@
+(module rewrite.type_syntax)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.arraylist" :use [ArrayList])
+
+(defn boolean? [(tree syntax/Tree) (src (slice u8)) (site u32)] (-> bool)
+  (let [text (s/symbol-name tree src site)]
+    (or (= text "true") (= text "false"))))
+
+; Syntactic call-vector disambiguation, matching the source parser. Constants
+; alone form a value array; symbols/compound type forms make type arguments.
+; Boolean symbols are constants too; mixed type/constant vectors stay types.
+; Walk flat syntax iteratively; never recursively parse or intern a type.
+(defn arguments? [(tree syntax/Tree) (src (slice u8)) (vector u32)] (-> bool)
+  (let [(mut work) (ArrayList::new [u32] (.alc (.nodes tree)))
+        (mut child) (.first (s/at tree vector))
+        (mut valid) true
+        (mut has-type) false]
+    (loop (when (= child 0) (break))
+      (let [node (s/at tree child)
+            tag (.tag node)]
+        (cond (or (= tag 8)
+                  (= tag 10)
+                  (boolean? tree src child))
+                0
+              (syntax/symbol? node) (set! has-type true)
+              (or (= tag 5) (= tag 6))
+                (do (set! has-type true) (push! (mut work) child))
+              :else (do (set! valid false) (break))))
+      (set! child (s/next tree child)))
+    (when (not has-type) (set! valid false))
+    (loop (when (or (not valid) (= (len work) 0)) (break))
+      (let [id (get work (- (len work) 1))
+            node (s/at tree id)]
+        (pop! (mut work))
+        (cond (syntax/symbol? node)
+                (when (boolean? tree src id) (set! valid false))
+              (= (.tag node) 6)
+                (let [(mut item) (.first node)]
+                  (loop (when (= item 0) (break))
+                    (when (or (not (syntax/symbol? (s/at tree item)))
+                              (boolean? tree src item))
+                      (push! (mut work) item))
+                    (set! item (s/next tree item))))
+              (= (.tag node) 5)
+                (let [head (.first node)
+                      second (s/next tree head)
+                      third (s/next tree second)
+                      text (s/symbol-name tree src head)]
+                  (cond (or (not (syntax/symbol? (s/at tree head)))
+                            (= text "quote")
+                            (= text "quasiquote")
+                            (= text "unquote")
+                            (= text "unquote-splicing"))
+                          (set! valid false)
+                        (and (or (= text "const") (= text "mask"))
+                             (!= second 0)
+                             (= third 0))
+                          (let [node (s/at tree second)]
+                            (when (not (or (syntax/symbol? node)
+                                           (= (.tag node) 8)
+                                           (and (= text "const")
+                                                (= (.tag node) 10))))
+                              (set! valid false)))
+                        (and (or (= text "array") (= text "vec"))
+                             (!= second 0)
+                             (!= third 0)
+                             (= (s/next tree third) 0))
+                          (do
+                            (push! (mut work) second)
+                            (when (not (or (syntax/symbol? (s/at tree third))
+                                           (= (.tag (s/at tree third)) 8)))
+                              (set! valid false)))
+                        :else
+                          (let [(mut item) second]
+                            (loop (when (= item 0) (break))
+                              (when (or (not (syntax/symbol? (s/at tree item)))
+                                        (boolean? tree src item))
+                                (push! (mut work) item))
+                              (set! item (s/next tree item))))))
+              :else (set! valid false))))
+    (free! (mut work))
+    valid))

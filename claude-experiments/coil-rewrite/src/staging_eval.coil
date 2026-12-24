@@ -1,0 +1,1185 @@
+(module rewrite.staging_eval)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.scalar_ops" :as scalar)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.code_names" :as names)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.code_runtime" :as runtime)
+(import "coil.slice" :use [subslice])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; Plans own checked IR. Source text views and canonical types borrow the engine.
+; Quote templates are bound by the same compiler boundary as native images.
+(defstruct Plan
+  [(root u32) (functions (HashMap u32 ir/Body)) (file u32) (node u32)])
+
+(defn free-bodies! [(functions (mut (HashMap u32 ir/Body)))] (-> void)
+  (for id (load functions)
+    (match (get (load functions) id)
+      (Some [body] (let [(mut owned) body] (ir/free-body! (mut owned))))
+      (_ 0)))
+  (free! (mut functions)))
+
+(defn free-plan! [(plan (mut Plan))] (-> void)
+  (free-bodies! (mut (.functions plan))))
+
+(defn value-type? [(model types/Table) (id u32)] (-> bool)
+  (and (> id 0)
+       (< (cast i64 id) (len (.nodes model)))
+       (let [shape (get (.nodes model) (cast i64 id))
+             tag (.kind shape)]
+         (or (ir/text-type? model id false)
+             (and (= (.count shape) 0)
+                  (if (= tag k/SIGNED)
+                      (= (.identity shape) 64)
+                      (and (or (= tag k/CODE)
+                               (= tag k/CODE-BUILDER)
+                               (= tag k/BOOL)
+                               (= tag k/VOID)
+                               (= tag k/NEVER))
+                           (= (.identity shape) 0))))))))
+
+(defn local-type? [(model types/Table) (id u32)] (-> bool)
+  (or (value-type? model id)
+      (and (ir/reference? model id) (value-type? model (ir/pointee model id)))))
+
+(defn child [(body ir/Body) (node ir/Node) (position u32)] (-> u32)
+  (get (.operands body) (+ (cast i64 (.start node)) (cast i64 position))))
+
+; Scalar queries use one Code pointer followed by up to two words. Text
+; results use the callback's length word; tagged answers stay native.
+(defn query-supported? [(model types/Table) (body ir/Body) (node ir/Node)]
+  (-> bool)
+  (block :check
+    (let [op (.payload node)
+          class (ops/result op)
+          type (.type node)
+          result (.kind (get (.nodes model) (cast i64 type)))]
+      (when (ops/names? op)
+        (when (if (= op 12)
+                  (!= result k/CODE)
+                  (not (ir/text-type? model type false)))
+          (break :check false))
+        (for position (range 0 (cast i64 (.count node)))
+          (let [part
+                  (.type (get (.nodes body)
+                              (cast i64 (child body node (cast u32 position)))))
+                kind (.kind (get (.nodes model) (cast i64 part)))]
+            (when (not (or (= kind k/NEVER)
+                           (= kind k/CODE)
+                           (= kind k/SIGNED)
+                           (ir/text-type? model part false)))
+              (break :check false))))
+        (break :check true))
+      (when (or (!= (.count node) (ops/arity op)) (> (.count node) 3))
+        (break :check false))
+      (when (ops/diagnostic? op)
+        (break
+          :check
+            (and (= result k/CODE)
+                 (let [first
+                         (.kind (get (.nodes model)
+                                     (cast i64
+                                           (.type (get (.nodes body)
+                                                       (cast i64
+                                                             (child body node 0)))))))
+                       second
+                         (.type (get (.nodes body)
+                                     (cast i64 (child body node 1))))]
+                   (and (or (= first k/CODE) (= first k/NEVER))
+                        (or (= (.kind (get (.nodes model) (cast i64 second)))
+                               k/CODE)
+                            (= (.kind (get (.nodes model) (cast i64 second)))
+                               k/NEVER)
+                            (ir/text-type? model second false)))))))
+      (when (or (= op 66) (= op 67))
+        (let [name
+                (.type (get (.nodes body)
+                            (cast i64 (child body node (if (= op 67) 1 0)))))]
+          (break
+            :check
+              (and (= result k/CODE)
+                   (or (= (.kind (get (.nodes model) (cast i64 name))) k/NEVER)
+                       (= (.kind (get (.nodes model) (cast i64 name))) k/CODE)
+                       (ir/text-type? model name false))
+                   (or (= op 66)
+                       (let [context
+                               (.kind (get (.nodes model)
+                                           (cast i64
+                                                 (.type (get (.nodes body)
+                                                             (cast i64
+                                                                   (child body
+                                                                          node
+                                                                          0)))))))]
+                         (or (= context k/CODE) (= context k/NEVER))))))))
+      (when (or (= op 9) (= op 28))
+        (break
+          :check
+            (and (= (.count node) 1)
+                 (= result (if (= op 9) k/NEVER k/CODE))
+                 (let [input
+                         (.type (get (.nodes body)
+                                     (cast i64 (child body node 0))))]
+                   (or (= (.kind (get (.nodes model) (cast i64 input))) k/NEVER)
+                       (ir/text-type? model input false)
+                       (and (= op 28)
+                            (= (.kind (get (.nodes model) (cast i64 input)))
+                               k/CODE)))))))
+      (when (or (> class 4)
+                (ops/names? op)
+                (if (= class 3)
+                    (not (ir/text-type? model type false))
+                    (!= result
+                        (cond (= class 0) k/BOOL
+                              (= class 1) k/SIGNED
+                              (= class 4) k/CODE-BUILDER
+                              :else k/CODE))))
+        (break :check false))
+      (for position (range 0 (cast i64 (.count node)))
+        (let [expected (ops/argument op (cast u32 position))
+              actual
+                (.kind (get (.nodes model)
+                            (cast i64
+                                  (.type (get (.nodes body)
+                                              (cast i64
+                                                    (child body
+                                                           node
+                                                           (cast u32 position))))))))]
+          (when (and (!= actual k/NEVER)
+                     (if (= position 0)
+                         (not (and (or (= expected k/CODE)
+                                       (= expected k/CODE-BUILDER))
+                                   (= actual expected)))
+                         (not (or (and (= expected k/CODE) (= actual k/CODE))
+                                  (and (or (= expected k/SIGNED)
+                                           (= expected ops/INTEGER))
+                                       (= actual k/SIGNED))))))
+            (break :check false)))))
+    true))
+
+(defn compatible? [(model types/Table) (actual u32) (expected u32)] (-> bool)
+  (or (= actual expected)
+      (= (.kind (get (.nodes model) (cast i64 actual))) k/NEVER)))
+
+; Reject the complete body before execution. Unsupported operations, including
+; FFI, stay on the native path; execution never requests a retry.
+(defn accepts? [(model types/Table)
+                (sigs signatures/Table)
+                (sig signatures/Signature)
+                (body ir/Body)] (-> bool)
+  (block :accept
+    (when (or (not (signatures/physical-call? model sigs sig))
+              (signatures/foreign? sig)
+              (not (value-type? model (.result sig)))
+              (> (+ (cast i64 (.start sig)) (cast i64 (.count sig)))
+                 (len (.parameters sigs)))
+              (match (signatures/native-cc model sig)
+                (Some [cc] (!= cc 0))
+                (_ true))
+              (= (.root body) 0)
+              (>= (cast i64 (.root body)) (len (.nodes body))))
+      (break :accept false))
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (not (value-type? model
+                              (.type (get (.parameters sigs)
+                                          (+ (cast i64 (.start sig)) i)))))
+        (break :accept false)))
+    (let [a (.alc (.nodes body))
+          (mut uses) (ArrayList::new [u8] a)
+          result
+            (block :validate
+              (for _ (.nodes body) (push! (mut uses) (: 0 u8)))
+              (for id (range 1 (len (.nodes body)))
+                (let [node (get (.nodes body) id)
+                      kind (.kind node)
+                      type (.type node)]
+                  (when (or (= type 0)
+                            (>= (cast i64 type) (len (.nodes model)))
+                            (> (+ (cast i64 (.start node))
+                                  (cast i64 (.count node)))
+                               (len (.operands body))))
+                    (break :validate false))
+                  (let [shape (get (.nodes model) (cast i64 type))
+                        tag (.kind shape)]
+                    (when (not (local-type? model type))
+                      (break :validate false))
+                    (for position (range 0 (cast i64 (.count node)))
+                      (let [operand (child body node (cast u32 position))]
+                        (when (or (= operand 0)
+                                  (>= (cast i64 operand) id)
+                                  (!= (get uses (cast i64 operand)) 0))
+                          (break :validate false))
+                        (set! (mut uses) (cast i64 operand) (: 1 u8))))
+                    (cond (= kind ir/STRING)
+                            (when (or (!= (.count node) 0)
+                                      (not (ir/text-type? model type false))
+                                      (>= (cast i64 (.payload node))
+                                          (len (.texts body)))
+                                      (let [range
+                                              (get (.texts body)
+                                                   (cast i64 (.payload node)))]
+                                        (> (+ (cast i64 (.offset range))
+                                              (cast i64 (.size range)))
+                                           (len (.bytes body)))))
+                              (break :validate false))
+                          (= kind ir/BORROW)
+                            (when (or (!= (.count node) 1)
+                                      (not (ir/reference? model type))
+                                      (> (.payload node) 3)
+                                      (let [source
+                                              (.type (get (.nodes body)
+                                                          (cast i64
+                                                                (child body
+                                                                       node
+                                                                       0))))
+                                            inner (ir/pointee model type)]
+                                        (or (not (value-type? model inner))
+                                            (if (or (= (.payload node) 1)
+                                                    (= (.payload node) 3))
+                                                (or (!= source inner)
+                                                    (!= tag
+                                                        (if (= (.payload node)
+                                                               1)
+                                                            k/REFERENCE
+                                                            k/MUTABLE-REFERENCE)))
+                                                (or (not (ir/reference? model
+                                                                        source))
+                                                    (!= (ir/pointee model
+                                                                    source)
+                                                        inner)
+                                                    (and (= tag
+                                                            k/MUTABLE-REFERENCE)
+                                                         (!= (.kind (get (.nodes model)
+                                                                         (cast i64
+                                                                               source)))
+                                                             k/MUTABLE-REFERENCE))
+                                                    (and (= (.payload node) 2)
+                                                         (!= tag
+                                                             k/MUTABLE-REFERENCE)))))))
+                              (break :validate false))
+                          (= kind ir/LOAD)
+                            (when (or (!= (.count node) 1)
+                                      (let [source
+                                              (.type (get (.nodes body)
+                                                          (cast i64
+                                                                (child body
+                                                                       node
+                                                                       0))))]
+                                        (or (not (ir/reference? model source))
+                                            (!= type (ir/pointee model source)))))
+                              (break :validate false))
+                          (= kind ir/STORE)
+                            (when (or (!= (.count node) 2)
+                                      (!= tag k/SIGNED)
+                                      (let [place
+                                              (.type (get (.nodes body)
+                                                          (cast i64
+                                                                (child body
+                                                                       node
+                                                                       0))))
+                                            value
+                                              (.type (get (.nodes body)
+                                                          (cast i64
+                                                                (child body
+                                                                       node
+                                                                       1))))]
+                                        (or (!= (.kind (get (.nodes model)
+                                                            (cast i64 place)))
+                                                k/MUTABLE-REFERENCE)
+                                            (not (compatible? model
+                                                              value
+                                                              (ir/pointee model
+                                                                          place))))))
+                              (break :validate false))
+                          (or (= kind ir/LOOP)
+                              (= kind ir/BREAK)
+                              (= kind ir/CONTINUE))
+                            (when (or (= (.payload node) 0)
+                                      (>= (cast i64 (.payload node))
+                                          (len (.targets body)))
+                                      (let [target
+                                              (get (.targets body)
+                                                   (cast i64 (.payload node)))]
+                                        (or (= target 0)
+                                            (>= (cast i64 target)
+                                                (len (.nodes body)))
+                                            (let [loop
+                                                    (get (.nodes body)
+                                                         (cast i64 target))
+                                                  result (.type loop)]
+                                              (or (!= (.kind loop) ir/LOOP)
+                                                  (not (local-type? model
+                                                                    result))
+                                                  (cond (= kind ir/LOOP)
+                                                          (or (!= target
+                                                                  (cast u32 id))
+                                                              (= (.count node)
+                                                                 0)
+                                                              (block :children
+                                                                (for i (range 0
+                                                                              (cast i64
+                                                                                    (.count node)))
+                                                                  (let [type
+                                                                          (.type (get (.nodes body)
+                                                                                      (cast i64
+                                                                                            (child body
+                                                                                                   node
+                                                                                                   (cast u32
+                                                                                                         i)))))
+                                                                        kind
+                                                                          (.kind (get (.nodes model)
+                                                                                      (cast i64
+                                                                                            type)))]
+                                                                    (when (not (or (= kind
+                                                                                      k/VOID)
+                                                                                   (= kind
+                                                                                      k/NEVER)))
+                                                                      (break
+                                                                        :children
+                                                                          true))))
+                                                                false))
+                                                        (= kind ir/CONTINUE)
+                                                          (or (!= tag k/NEVER)
+                                                              (!= (.count node)
+                                                                  0))
+                                                        :else
+                                                          (or (!= tag k/NEVER)
+                                                              (> (.count node)
+                                                                 1)
+                                                              (if (= (.count node)
+                                                                     0)
+                                                                  (let [kind
+                                                                          (.kind (get (.nodes model)
+                                                                                      (cast i64
+                                                                                            result)))]
+                                                                    (not (or (= kind
+                                                                                k/VOID)
+                                                                             (= kind
+                                                                                k/SIGNED))))
+                                                                  (let [source
+                                                                          (.type (get (.nodes body)
+                                                                                      (cast i64
+                                                                                            (child body
+                                                                                                   node
+                                                                                                   0))))]
+                                                                    (not (or (compatible? model
+                                                                                          source
+                                                                                          result)
+                                                                             (and (ir/reference? model
+                                                                                                 source)
+                                                                                  (= (ir/pointee model
+                                                                                                 source)
+                                                                                     result)))))))))))))
+                              (break :validate false))
+                          (= kind ir/CALL)
+                            (match (get (.functions sigs) (.payload node))
+                              (None [] (break :validate false))
+                              (Some [callee]
+                                    (when (or (not (signatures/physical-call? model
+                                                                              sigs
+                                                                              callee))
+                                              (signatures/foreign? callee)
+                                              (!= (.count node) (.count callee))
+                                              (!= type (.result callee)))
+                                      (break :validate false))
+                                    (for position (range 0
+                                                         (cast i64
+                                                               (.count node)))
+                                      (when (!= (.type (get (.nodes body)
+                                                            (cast i64
+                                                                  (child body
+                                                                         node
+                                                                         (cast u32
+                                                                               position)))))
+                                                (.type (get (.parameters sigs)
+                                                            (+ (cast i64
+                                                                     (.start callee))
+                                                               position))))
+                                        (break :validate false)))))
+                          (= kind ir/BINARY)
+                            (let [op (.payload node)]
+                              (when (or (!= (.count node) 2)
+                                        (not (or (scalar/comparison? op)
+                                                 (<= op 2)
+                                                 (and (>= op 7) (<= op 11))
+                                                 (and (or (= op 5) (= op 6))
+                                                      (let [divisor
+                                                              (get (.nodes body)
+                                                                   (cast i64
+                                                                         (child body
+                                                                                node
+                                                                                1)))]
+                                                        (and (= (.kind divisor)
+                                                                ir/INTEGER)
+                                                             (< (cast i64
+                                                                      (.payload divisor))
+                                                                (len (.nodes model)))
+                                                             (!= (.identity (get (.nodes model)
+                                                                                 (cast i64
+                                                                                       (.payload divisor))))
+                                                                 0))))))
+                                        (!= tag
+                                            (if (scalar/comparison? op)
+                                                k/BOOL
+                                                k/SIGNED))
+                                        (!= (.type (get (.nodes body)
+                                                        (cast i64
+                                                              (child body
+                                                                     node
+                                                                     0))))
+                                            (.type (get (.nodes body)
+                                                        (cast i64
+                                                              (child body
+                                                                     node
+                                                                     1)))))
+                                        (!= (.kind (get (.nodes model)
+                                                        (cast i64
+                                                              (.type (get (.nodes body)
+                                                                          (cast i64
+                                                                                (child body
+                                                                                       node
+                                                                                       0)))))))
+                                            k/SIGNED))
+                                (break :validate false)))
+                          (= kind ir/CODE-OP)
+                            (when (not (query-supported? model body node))
+                              (break :validate false))
+                          (= kind ir/QUOTE)
+                            (when (or (!= tag k/CODE) (!= (.count node) 0))
+                              (break :validate false))
+                          (= kind ir/PARAMETER)
+                            (when (or (!= (.count node) 0)
+                                      (>= (.payload node) (.count sig))
+                                      (!= type
+                                          (.type (get (.parameters sigs)
+                                                      (+ (cast i64 (.start sig))
+                                                         (cast i64
+                                                               (.payload node)))))))
+                              (break :validate false))
+                          (= kind ir/INTEGER)
+                            (when (or (!= tag k/SIGNED)
+                                      (!= (.count node) 0)
+                                      (>= (cast i64 (.payload node))
+                                          (len (.nodes model)))
+                                      (!= (.kind (get (.nodes model)
+                                                      (cast i64 (.payload node))))
+                                          k/INTEGER-CONSTANT))
+                              (break :validate false))
+                          (meta/quasi-kind? kind)
+                            (when (not (meta/quasi-valid? model body node))
+                              (break :validate false))
+                          (= kind ir/UNQUOTE)
+                            (when (not (meta/unquote-valid? model node))
+                              (break :validate false))
+                          (= kind ir/BOOLEAN)
+                            (when (or (!= tag k/BOOL)
+                                      (!= (.count node) 0)
+                                      (> (.payload node) 1))
+                              (break :validate false))
+                          (= kind ir/LOCAL)
+                            (when (or (!= (.count node) 0)
+                                      (= (.payload node) 0)
+                                      (>= (cast i64 (.payload node)) id)
+                                      (!= type
+                                          (.type (get (.nodes body)
+                                                      (cast i64 (.payload node))))))
+                              (break :validate false))
+                          (or (= kind ir/SEQUENCE) (= kind ir/LET))
+                            (when (or (and (= kind ir/LET) (= (.count node) 0))
+                                      (if (= (.count node) 0)
+                                          (!= tag k/VOID)
+                                          (!= type
+                                              (.type (get (.nodes body)
+                                                          (cast i64
+                                                                (child body
+                                                                       node
+                                                                       (- (.count node)
+                                                                          1))))))))
+                              (break :validate false))
+                          (= kind ir/ASCRIPTION)
+                            (when (or (!= (.count node) 1)
+                                      (!= type
+                                          (.type (get (.nodes body)
+                                                      (cast i64
+                                                            (child body node 0))))))
+                              (break :validate false))
+                          (= kind ir/DISCARD)
+                            (when (or (!= tag k/VOID) (!= (.count node) 1))
+                              (break :validate false))
+                          (= kind ir/CONDITIONAL)
+                            (when (or (!= (.count node) 3)
+                                      (!= (.kind (get (.nodes model)
+                                                      (cast i64
+                                                            (.type (get (.nodes body)
+                                                                        (cast i64
+                                                                              (child body
+                                                                                     node
+                                                                                     0)))))))
+                                          k/BOOL)
+                                      (not (compatible? model
+                                                        (.type (get (.nodes body)
+                                                                    (cast i64
+                                                                          (child body
+                                                                                 node
+                                                                                 1))))
+                                                        type))
+                                      (not (compatible? model
+                                                        (.type (get (.nodes body)
+                                                                    (cast i64
+                                                                          (child body
+                                                                                 node
+                                                                                 2))))
+                                                        type)))
+                              (break :validate false))
+                          :else (break :validate false)))))
+              (when (not (compatible? model
+                                      (.type (get (.nodes body)
+                                                  (cast i64 (.root body))))
+                                      (.result sig)))
+                (break :validate false))
+              (match (emit/scopes-valid! body (mut uses))
+                (Ok [_] true)
+                (Err [error] (emit/free-error! a error) false)))]
+      (free! (mut uses))
+      result)))
+
+; Every direct edge must have an owned, preflighted body. This permits cycles
+; without recursive validation, and rejects reused native or foreign callees.
+(defn closed? [(functions (HashMap u32 ir/Body)) (root u32)] (-> bool)
+  (block :closed
+    (when (not (contains? functions root)) (break :closed false))
+    (for id functions
+      (match (get functions id)
+        (Some [body]
+              (for node (.nodes body)
+                (when (and (= (.kind node) ir/CALL)
+                           (not (contains? functions (.payload node))))
+                  (break :closed false))))
+        (_ 0)))
+    true))
+
+(defstruct Value [(low u64) (high u64)])
+
+(defn word [(value u64)] (-> Value)
+  (Value :low value :high 0))
+
+(defn unquote-value! [(model types/Table)
+                      (body ir/Body)
+                      (node ir/Node)
+                      (values (ArrayList Value))
+                      (base i64)
+                      (state (ptr runtime/Invocation))] (-> Value)
+  (let [id (child body node 0)
+        value (get values (+ base (cast i64 id)))
+        kind
+          (.kind (get (.nodes model)
+                      (cast i64 (.type (get (.nodes body) (cast i64 id))))))
+        code (or (= kind k/CODE) (= kind k/CODE-BUILDER))
+        op
+          (cond (and (= (.kind node) ir/QUASI-SPLICE) (not code))
+                  ops/QQ-SPLICE-FAIL
+                code ops/UNQUOTE-CODE
+                (= kind k/SIGNED) ops/UNQUOTE-INT
+                (= kind k/BOOL) ops/UNQUOTE-BOOL
+                (ir/text-type? model
+                               (.type (get (.nodes body) (cast i64 id)))
+                               false)
+                  ops/UNQUOTE-TEXT
+                :else ops/UNQUOTE-FAIL)]
+    (word (runtime/query state
+                         op
+                         (if code
+                             (p/cast (ptr i8) (.low value))
+                             (p/cast (ptr i8) 0))
+                         (if (or (= op ops/UNQUOTE-INT)
+                                 (= op ops/UNQUOTE-BOOL)
+                                 (= op ops/UNQUOTE-TEXT))
+                             (p/cast i64 (.low value))
+                             0)
+                         (if (= op ops/UNQUOTE-TEXT)
+                             (p/cast i64 (.high value))
+                             0)
+                         (.site node)
+                         (.owner body)))))
+
+; Part storage is reused only after the synchronous callback returns. Output
+; bytes belong to the Code context, never to this temporary transport buffer.
+(defn names-value! [(model types/Table)
+                    (body ir/Body)
+                    (node ir/Node)
+                    (values (ArrayList Value))
+                    (base i64)
+                    (state (ptr runtime/Invocation))
+                    (parts (mut (ArrayList names/Part)))] (-> Value)
+  (clear! (mut parts))
+  (for i (range 0 (cast i64 (.count node)))
+    (let [id (child body node (cast u32 i))
+          value (get values (+ base (cast i64 id)))
+          type (.type (get (.nodes body) (cast i64 id)))
+          kind (.kind (get (.nodes model) (cast i64 type)))
+          text (ir/text-type? model type false)]
+      (push! (mut parts)
+             (names/Part
+               :value (.low value)
+               :length (if text (p/cast i64 (.high value)) 0)
+               :kind (if text 2 (if (= kind k/CODE) 0 1))))))
+  (let [value
+          (runtime/query state
+                         (.payload node)
+                         (p/cast (ptr i8) (.data parts))
+                         (len (load parts))
+                         0
+                         (.site node)
+                         (.owner body))]
+    (Value
+      :low value
+      :high (if (= (ops/result (.payload node)) 3) (.length state) 0))))
+
+(defn query-value! [(model types/Table)
+                    (body ir/Body)
+                    (node ir/Node)
+                    (values (ArrayList Value))
+                    (base i64)
+                    (state (ptr runtime/Invocation))] (-> Value)
+  (let [op (.payload node)
+        named (or (= op 66) (= op 67))
+        text-input (or (ops/diagnostic? op) (= op 9) (= op 28) named)
+        name-id
+          (if text-input
+              (child body node (if (or (= op 67) (ops/diagnostic? op)) 1 0))
+              0)
+        name (if text-input (get values (+ base (cast i64 name-id))) (word 0))
+        name-code
+          (and (or (ops/diagnostic? op) named (= op 28))
+               (= (.kind (get (.nodes model)
+                              (cast i64
+                                    (.type (get (.nodes body)
+                                                (cast i64 name-id))))))
+                  k/CODE))
+        first
+          (if (> (.count node) 0)
+              (get values (+ base (cast i64 (child body node 0))))
+              (word 0))
+        ; `suggest`'s replacement is its fourth word: it travels first
+        _replacement
+          (if (ops/third-operand? op)
+              (runtime/query state
+                             ops/SUGGEST-REPLACEMENT
+                             (p/cast (ptr i8)
+                                     (.low (get values
+                                                (+ base
+                                                   (cast i64
+                                                         (child body node 2))))))
+                             0
+                             0
+                             (.site node)
+                             (.owner body))
+              0)
+        answer
+          (runtime/query state
+                         op
+                         (if (and text-input
+                                  (!= op 67)
+                                  (not (ops/diagnostic? op)))
+                             (p/cast (ptr i8) 0)
+                             (p/cast (ptr i8) (.low first)))
+                         (if text-input
+                             (p/cast i64 (.low name))
+                             (if (> (.count node) 1)
+                                 (p/cast i64
+                                         (.low (get values
+                                                    (+ base
+                                                       (cast i64
+                                                             (child body node 1))))))
+                                 0))
+                         (if text-input
+                             (if name-code -1 (p/cast i64 (.high name)))
+                             (if (> (.count node) 2)
+                                 (p/cast i64
+                                         (.low (get values
+                                                    (+ base
+                                                       (cast i64
+                                                             (child body node 2))))))
+                                 0))
+                         (.site node)
+                         (.owner body))]
+    (Value
+      :low (if (= (ops/result op) 0) (if (!= answer 0) 1 0) answer)
+      :high (if (= (ops/result op) 3) (.length state) 0))))
+
+(defn binary-value [(op u32) (left u64) (right u64)] (-> u64)
+  (cond (= op 0) (p/iadd left right)
+        (= op 1) (p/isub left right)
+        (= op 2) (p/imul left right)
+        (= op 5) (p/udiv left right)
+        (= op 6) (p/urem left right)
+        ; LLVM yields poison outside the 64-bit shift domain; choosing zero is
+        ; a valid refinement and avoids introducing poison into the compiler.
+        (= op 10) (if (< right 64) (p/ishl left right) 0)
+        (= op 11)
+          (if (< right 64)
+              (p/cast u64 (p/ishr (p/cast i64 left) (p/cast i64 right)))
+              0)
+        (= op 7) (p/iand left right)
+        (= op 8) (p/ior left right)
+        (= op 9) (p/ixor left right)
+        :else
+          (let [a (p/cast i64 left)
+                b (p/cast i64 right)
+                answer
+                  (cond (= op 16) (< a b)
+                        (= op 17) (<= a b)
+                        (= op 18) (> a b)
+                        (= op 19) (>= a b)
+                        (= op 20) (= a b)
+                        :else (!= a b))]
+            (if answer 1 0))))
+
+(defn reset-loop! [(body ir/Body)
+                   (node ir/Node)
+                   (base i64)
+                   (ready (mut (ArrayList bool)))
+                   (scratch (mut (ArrayList u32)))] (-> void)
+  (clear! (mut scratch))
+  (for i (range 0 (cast i64 (.count node)))
+    (push! (mut scratch) (child body node (cast u32 i))))
+  (loop (when (= (len (load scratch)) 0) (break))
+    (let [id (match (pop! (mut scratch)) (Some [id] id) (_ (: 0 u32)))
+          node (get (.nodes body) (cast i64 id))]
+      (set! (mut ready) (+ base (cast i64 id)) false)
+      (for i (range 0 (cast i64 (.count node)))
+        (push! (mut scratch) (child body node (cast u32 i)))))))
+
+(defstruct Frame [(id u32) (next u32)])
+
+(defstruct Activation
+  [(function u32) (base i64) (work-base i64) (argument-base i64)])
+
+; IR operands are a postorder tree; LOCAL reads a dominating LET initializer.
+; Branches execute only their selected arm. Fresh scratch keeps calls reentrant.
+(defn evaluate! [(plan (ref Plan))
+                 (model types/Table)
+                 (state (ptr runtime/Invocation))
+                 (arguments (slice (ptr i8)))] (-> (ptr i8))
+  (let [root
+          (match (get (.functions plan) (.root plan))
+            (Some [body] body)
+            (_ (do (assert false) (zeroed ir/Body))))
+        a (.alc (.nodes root))
+        (mut result) (word 0)
+        (mut values) (ArrayList::new [Value] a)
+        (mut ready) (ArrayList::new [bool] a)
+        (mut parts) (ArrayList::new [names/Part] a)
+        (mut reset) (ArrayList::new [u32] a)
+        (mut work) (ArrayList::new [Frame] a)
+        (mut calls) (ArrayList::new [Activation] a)
+        (mut parameters) (ArrayList::new [Value] a)]
+    (for argument arguments
+      (push! (mut parameters) (word (p/cast u64 argument))))
+    (for _ (.nodes root)
+      (push! (mut values) (word 0))
+      (push! (mut ready) false))
+    (push! (mut calls)
+           (Activation
+             :function (.root plan)
+             :base 0
+             :work-base 0
+             :argument-base 0))
+    (push! (mut work) (Frame :id (.root root) :next 0))
+    (loop (when (or (= (len calls) 0) (!= (.failed state) 0)) (break))
+      (let [activation (get calls (- (len calls) 1))
+            base (.base activation)
+            body
+              (match (get (.functions plan) (.function activation))
+                (Some [body] body)
+                (_ (do (assert false) root)))]
+        (when (= (len work) (.work-base activation))
+          (set! result (get values (+ base (cast i64 (.root body)))))
+          (set! (.len values) base)
+          (set! (.len ready) base)
+          (set! (.len parameters) (.argument-base activation))
+          (pop! (mut calls))
+          (when (> (len calls) 0)
+            (let [parent (get calls (- (len calls) 1))
+                  frame (get work (- (len work) 1))
+                  slot (+ (.base parent) (cast i64 (.id frame)))]
+              (set! (mut values) slot result)
+              (set! (mut ready) slot true)
+              (pop! (mut work))))
+          (continue))
+        (let [position (- (len work) 1)
+              frame (get work position)
+              id (.id frame)
+              node (get (.nodes body) (cast i64 id))
+              kind (.kind node)]
+          (when (get ready (+ base (cast i64 id))) (pop! (mut work)) (continue))
+          (if (= kind ir/QUASI-CONTAINER)
+              (cond (= (.next frame) 0)
+                      (do
+                        (set! (mut values)
+                              (+ base (cast i64 id))
+                              (word (runtime/query state
+                                                   ops/QQ-NEW
+                                                   (p/cast (ptr i8) 0)
+                                                   0
+                                                   0
+                                                   (.site node)
+                                                   (.owner body))))
+                        (set! (.next (elem (mut work) position)) 1))
+                    (<= (.next frame) (.count node))
+                      (let [operand (child body node (- (.next frame) 1))
+                            source (get (.nodes body) (cast i64 operand))]
+                        (if (not (get ready (+ base (cast i64 operand))))
+                            (push! (mut work) (Frame :id operand :next 0))
+                            (do
+                              (word (runtime/query state
+                                                   (if (= (.kind source)
+                                                          ir/QUASI-SPLICE)
+                                                       ops/QQ-SPLICE
+                                                       ops/QQ-PUSH)
+                                                   (p/cast (ptr i8)
+                                                           (.low (get values
+                                                                      (+ base
+                                                                         (cast i64
+                                                                               id)))))
+                                                   (p/cast i64
+                                                           (.low (get values
+                                                                      (+ base
+                                                                         (cast i64
+                                                                               operand)))))
+                                                   0
+                                                   (.site source)
+                                                   (.owner body)))
+                              (set! (.next (elem (mut work) position))
+                                    (+ (.next frame) 1)))))
+                    :else
+                      (do
+                        (set! (mut values)
+                              (+ base (cast i64 id))
+                              (word (runtime/query state
+                                                   (if (= (.payload node) 1)
+                                                       ops/QQ-VECTOR
+                                                       ops/QQ-LIST)
+                                                   (p/cast (ptr i8)
+                                                           (.low (get values
+                                                                      (+ base
+                                                                         (cast i64
+                                                                               id)))))
+                                                   0
+                                                   0
+                                                   (.site node)
+                                                   (.owner body))))
+                        (set! (mut ready) (+ base (cast i64 id)) true)
+                        (pop! (mut work))))
+              (if (= kind ir/CONDITIONAL)
+                  (if (= (.next frame) 0)
+                      (do
+                        (set! (.next (elem (mut work) position)) 1)
+                        (push! (mut work)
+                               (Frame :id (child body node 0) :next 0)))
+                      (let [selected
+                              (child body
+                                     node
+                                     (if (!= (.low (get values
+                                                        (+ base
+                                                           (cast i64
+                                                                 (child body
+                                                                        node
+                                                                        0)))))
+                                             0)
+                                         1
+                                         2))]
+                        (if (not (get ready (+ base (cast i64 selected))))
+                            (push! (mut work) (Frame :id selected :next 0))
+                            (do
+                              (set! (mut values)
+                                    (+ base (cast i64 id))
+                                    (get values (+ base (cast i64 selected))))
+                              (set! (mut ready) (+ base (cast i64 id)) true)
+                              (pop! (mut work))))))
+                  (if (< (.next frame) (.count node))
+                      (do
+                        (set! (.next (elem (mut work) position))
+                              (+ (.next frame) 1))
+                        (push! (mut work)
+                               (Frame
+                                 :id (child body node (.next frame))
+                                 :next 0)))
+                      (if (or (= kind ir/LOOP)
+                              (= kind ir/BREAK)
+                              (= kind ir/CONTINUE))
+                          (if (= kind ir/LOOP)
+                              (do
+                                (reset-loop! body
+                                             node
+                                             base
+                                             (mut ready)
+                                             (mut reset))
+                                (set! (.next (elem (mut work) position)) 0))
+                              (let [target
+                                      (get (.targets body)
+                                           (cast i64 (.payload node)))
+                                    (mut at) position]
+                                (loop (when (or (= (.id (get work at)) target)
+                                                (= at (.work-base activation)))
+                                        (break))
+                                  (set! at (- at 1)))
+                                (assert-eq (.id (get work at)) target)
+                                (set! (.len work) (+ at 1))
+                                (if (= kind ir/CONTINUE)
+                                    (do
+                                      (reset-loop! body
+                                                   (get (.nodes body)
+                                                        (cast i64 target))
+                                                   base
+                                                   (mut ready)
+                                                   (mut reset))
+                                      (set! (.next (elem (mut work) at)) 0))
+                                    (do
+                                      (set! (mut values)
+                                            (+ base (cast i64 target))
+                                            (if (= (.count node) 0)
+                                                (word 0)
+                                                (let [source-node
+                                                        (get (.nodes body)
+                                                             (cast i64
+                                                                   (child body
+                                                                          node
+                                                                          0)))
+                                                      value
+                                                        (get values
+                                                             (+ base
+                                                                (cast i64
+                                                                      (child body
+                                                                             node
+                                                                             0))))]
+                                                  (if (and (ir/reference? model
+                                                                          (.type source-node))
+                                                           (not (ir/reference? model
+                                                                               (.type (get (.nodes body)
+                                                                                           (cast i64
+                                                                                                 target))))))
+                                                      (get values
+                                                           (cast i64
+                                                                 (.low value)))
+                                                      value))))
+                                      (set! (mut ready)
+                                            (+ base (cast i64 target))
+                                            true)
+                                      (pop! (mut work))))))
+                          (if (= kind ir/CALL)
+                              (let [callee
+                                      (match (get (.functions plan)
+                                                  (.payload node))
+                                        (Some [body] body)
+                                        (_ (do (assert false) root)))
+                                    argument-base (len parameters)
+                                    next-base (len values)]
+                                (for i (range 0 (cast i64 (.count node)))
+                                  (push! (mut parameters)
+                                         (get values
+                                              (+ base
+                                                 (cast i64
+                                                       (child body
+                                                              node
+                                                              (cast u32 i)))))))
+                                (for _ (.nodes callee)
+                                  (push! (mut values) (word 0))
+                                  (push! (mut ready) false))
+                                (push! (mut calls)
+                                       (Activation
+                                         :function (.payload node)
+                                         :base next-base
+                                         :work-base (len work)
+                                         :argument-base argument-base))
+                                (push! (mut work)
+                                       (Frame :id (.root callee) :next 0)))
+                              (let [value
+                                      (cond (= kind ir/BORROW)
+                                              (if (or (= (.payload node) 1)
+                                                      (= (.payload node) 3))
+                                                  (word (cast u64
+                                                              (+ base
+                                                                 (cast i64
+                                                                       (child body
+                                                                              node
+                                                                              0)))))
+                                                  (get values
+                                                       (+ base
+                                                          (cast i64
+                                                                (child body
+                                                                       node
+                                                                       0)))))
+                                            (= kind ir/LOAD)
+                                              (get values
+                                                   (cast i64
+                                                         (.low (get values
+                                                                    (+ base
+                                                                       (cast i64
+                                                                             (child body
+                                                                                    node
+                                                                                    0)))))))
+                                            (= kind ir/STORE)
+                                              (do
+                                                (set! (mut values)
+                                                      (cast i64
+                                                            (.low (get values
+                                                                       (+ base
+                                                                          (cast i64
+                                                                                (child body
+                                                                                       node
+                                                                                       0))))))
+                                                      (get values
+                                                           (+ base
+                                                              (cast i64
+                                                                    (child body
+                                                                           node
+                                                                           1)))))
+                                                (word 0))
+                                            (= kind ir/BINARY)
+                                              (word (binary-value (.payload node)
+                                                                  (.low (get values
+                                                                             (+ base
+                                                                                (cast i64
+                                                                                      (child body
+                                                                                             node
+                                                                                             0)))))
+                                                                  (.low (get values
+                                                                             (+ base
+                                                                                (cast i64
+                                                                                      (child body
+                                                                                             node
+                                                                                             1)))))))
+                                            (= kind ir/STRING)
+                                              (let [range
+                                                      (get (.texts body)
+                                                           (cast i64
+                                                                 (.payload node)))
+                                                    text
+                                                      (subslice (.bytes body)
+                                                                (cast i64
+                                                                      (.offset range))
+                                                                (+ (cast i64
+                                                                         (.offset range))
+                                                                   (cast i64
+                                                                         (.size range))))]
+                                                (Value
+                                                  :low (p/cast u64 (data text))
+                                                  :high (cast u64 (len text))))
+                                            (= kind ir/CODE-OP)
+                                              (if (ops/names? (.payload node))
+                                                  (names-value! model
+                                                                body
+                                                                node
+                                                                values
+                                                                base
+                                                                state
+                                                                (mut parts))
+                                                  (query-value! model
+                                                                body
+                                                                node
+                                                                values
+                                                                base
+                                                                state))
+                                            (= kind ir/QUOTE)
+                                              (word (runtime/query state
+                                                                   runtime/QUOTE
+                                                                   (p/cast (ptr i8)
+                                                                           0)
+                                                                   (cast i64
+                                                                         (.payload node))
+                                                                   0
+                                                                   (.site node)
+                                                                   (.owner body)))
+                                            (= kind ir/QUASI-SCOPE)
+                                              (word (runtime/query state
+                                                                   ops/QQ-SCOPE
+                                                                   (p/cast (ptr i8)
+                                                                           0)
+                                                                   0
+                                                                   0
+                                                                   (.site node)
+                                                                   (.owner body)))
+                                            (= kind ir/QUASI-LITERAL)
+                                              (word (runtime/query state
+                                                                   ops/QQ-LITERAL
+                                                                   (p/cast (ptr i8)
+                                                                           0)
+                                                                   (cast i64
+                                                                         (.payload node))
+                                                                   (p/cast i64
+                                                                           (.low (get values
+                                                                                      (+ base
+                                                                                         (cast i64
+                                                                                               (child body
+                                                                                                      node
+                                                                                                      0))))))
+                                                                   (.site node)
+                                                                   (.owner body)))
+                                            (= kind ir/QUASI-TOP-SPLICE)
+                                              (word (runtime/query state
+                                                                   ops/QQ-TOP-FAIL
+                                                                   (p/cast (ptr i8)
+                                                                           0)
+                                                                   0
+                                                                   0
+                                                                   (.site node)
+                                                                   (.owner body)))
+                                            (or (= kind ir/UNQUOTE)
+                                                (= kind ir/QUASI-SPLICE))
+                                              (unquote-value! model
+                                                              body
+                                                              node
+                                                              values
+                                                              base
+                                                              state)
+                                            (= kind ir/INTEGER)
+                                              (word (.identity (get (.nodes model)
+                                                                    (cast i64
+                                                                          (.payload node)))))
+                                            (= kind ir/PARAMETER)
+                                              (get parameters
+                                                   (+ (.argument-base activation)
+                                                      (cast i64 (.payload node))))
+                                            (= kind ir/BOOLEAN)
+                                              (word (cast u64 (.payload node)))
+                                            (= kind ir/LOCAL)
+                                              (do
+                                                (assert (get ready
+                                                             (+ base
+                                                                (cast i64
+                                                                      (.payload node)))))
+                                                (get values
+                                                     (+ base
+                                                        (cast i64
+                                                              (.payload node)))))
+                                            (or (= kind ir/DISCARD)
+                                                (= (.count node) 0))
+                                              (word 0)
+                                            :else
+                                              (get values
+                                                   (+ base
+                                                      (cast i64
+                                                            (child body
+                                                                   node
+                                                                   (- (.count node)
+                                                                      1))))))]
+                                (set! (mut values) (+ base (cast i64 id)) value)
+                                (set! (mut ready) (+ base (cast i64 id)) true)
+                                (pop! (mut work)))))))))))
+    (free! (mut parts))
+    (free! (mut reset))
+    (free! (mut calls))
+    (free! (mut parameters))
+    (free! (mut work))
+    (free! (mut ready))
+    (free! (mut values))
+    (if (= (.failed state) 0)
+        (p/cast (ptr i8) (.low result))
+        (p/cast (ptr i8) 0))))

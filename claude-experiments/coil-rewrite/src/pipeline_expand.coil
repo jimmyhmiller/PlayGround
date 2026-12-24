@@ -1,0 +1,2139 @@
+(module rewrite.pipeline_expand)
+(import "rewrite.checked_execution" :as checked)
+(import "rewrite.code_field_types" :as fieldtypes)
+(import "rewrite.code_traits" :as checked-traits)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.implementations" :as implementations)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.target_phases" :as phases)
+(import "rewrite.pipeline_registration" :as registrations)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.program_projection" :as projection)
+(import "rewrite.session_snapshot" :as snapshot)
+(import "rewrite.macro_prepare" :as prepare)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.code" :as code)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.code_quote" :as quote)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.source_view" :as view)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.imports" :as s)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.type_resolver" :as resolver)
+(import "coil.reader" :as r)
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf])
+
+(defstruct Handler
+  [(source (ptr loader/Session))
+   (origin (ptr loader/Session))
+   (checked (ptr checked/Scope))
+   (model types/Table)
+   (signatures signatures/Table)
+   (context code/Context)
+   (invocation runtime/Invocation)
+   (prepared prepare/Prepared)
+   (state expand/State)
+   ; the authored-source view the program's checkers query
+   (view view/View)
+   (ready bool)])
+
+(defstruct Failure [(error expand/Error) (frozen bool)])
+
+(defn needed? [(source loader/Session)] (-> bool)
+  (block :needed
+    (for form (.forms (.graph source))
+      (let [file (get (.files (.store source)) (cast i64 (.file form)))]
+        (match (.tree file)
+          (Some [tree]
+                (when (registrations/recognized? tree
+                                                 (slice (.bytes file))
+                                                 (.node form))
+                  (break :needed true)))
+          (_ 0))))
+    false))
+
+(defn collect! [(source (mut loader/Session)) (program-machine target/Machine)]
+  (-> (Result (ArrayList registrations/Resolved) expand/Error))
+  (let [machine (target/host program-machine)
+        a (.alc (.files (.store source)))
+        (mut model) (types/new a)
+        (mut entries) (ArrayList::new [registrations/Resolved] a)
+        result
+          (match (signatures/build-mode! (mut model)
+                                         (mut (.symbols source))
+                                         (compiler/environment source)
+                                         (target/word-bits machine)
+                                         true)
+            (Err [error]
+                 (Err [bool expand/Error]
+                      (expand/Build (compiler/Signatures error))))
+            (Ok [table]
+                (let [(mut table) table
+                      result
+                        (match (registrations/collect! (mut entries)
+                                                       (compiler/environment source)
+                                                       model
+                                                       table)
+                          (Ok [_] (Ok [bool expand/Error] true))
+                          (Err [(registrations/Invalid [site message])]
+                               (Err [bool expand/Error]
+                                    (expand/At site message)))
+                          (Err [(registrations/Unlocated [message])]
+                               (Err [bool expand/Error]
+                                    (expand/Build (compiler/Entry message)))))]
+                  (signatures/free-table! (mut table))
+                  result)))]
+    (types/free-table! (mut model))
+    (match result
+      (Ok [_]
+          ; Registered callbacks belong to their scheduled phase. Their symbols
+          ; are not seeds of the ordinary expansion closure, but remain ordinary
+          ; dependencies whenever another selected helper actually calls them.
+          (for entry entries
+            (let [decl
+                    (get (.declarations (.index source))
+                         (cast i64 (.owner entry)))]
+              (set! (mut (.phase-owned source))
+                    (declarations/key (.module decl) (.name decl))
+                    true)))
+          (Ok entries))
+      (Err [error] (free! (mut entries)) (Err error)))))
+
+(defn create! [(source (mut loader/Session))] (-> (Result Handler expand/Error))
+  (let [a (.alc (.files (.store source)))]
+    (if (match (loader/diagnostics! (mut source)) (None [] true) (_ false))
+        (Err (expand/Build (compiler/State)))
+        (match (snapshot/fork! (mut source))
+          (Err [_] (Err (expand/Build (compiler/State))))
+          (Ok [fork]
+              (match (alloc/create [loader/Session] a)
+                (None []
+                      (let [(mut fork) fork] (loader/free-session! (mut fork)))
+                      (Err (expand/Build (compiler/State))))
+                (Some [owned]
+                      (store! owned fork)
+                      (Ok (Handler
+                            :source owned
+                            :origin (p/cast (ptr loader/Session) (mut source))
+                            :checked (p/cast (ptr checked/Scope) 0)
+                            :model (types/new a)
+                            :signatures (signatures/new a)
+                            :context (code/new (p/cast (ptr sources/Store) 0) a)
+                            :invocation
+                              (runtime/new (p/cast (ptr code/Context) 0))
+                            :prepared (zeroed prepare/Prepared)
+                            :state (zeroed expand/State)
+                            :view (view/new a)
+                            :ready false)))))))))
+
+; Bind interior pointers only after the Handler occupies its final address.
+(defn open! [(handler (mut Handler))
+             (program-machine target/Machine)
+             (limit u32)
+             (retained (ptr retained/State))]
+  (-> (Result bool expand/Error))
+  ; Expansion runs code inside the compiler, so it is compiled for the host.
+  (let [machine (target/host program-machine)
+        source (.source handler)
+        a (.alc (.files (.store source)))]
+    (set! (.store (.context handler))
+          (p/cast (ptr sources/Store) (mut (.store source))))
+    (set! (.context (.invocation handler))
+          (p/cast (ptr code/Context) (mut (.context handler))))
+    (set! (.retained (.invocation handler)) retained)
+    (set! (.reports (.invocation handler)) (.diagnostics source))
+    (match (signatures/build-mode! (mut (.model handler))
+                                   (mut (.symbols source))
+                                   (compiler/environment (load source))
+                                   (target/word-bits machine)
+                                   true)
+      (Err [error] (Err (expand/Build (compiler/Signatures error))))
+      (Ok [table]
+          (signatures/free-table! (mut (.signatures handler)))
+          (set! (.signatures handler) table)
+          (set! (.prepared handler) (prepare/new (load source) table a))
+          (set! (.state handler)
+                (expand/State
+                  :engine
+                    (engine/new-index source
+                                      (.index (.prepared handler))
+                                      (p/cast (ptr types/Table)
+                                              (mut (.model handler)))
+                                      table
+                                      machine
+                                      (p/cast (ptr runtime/Invocation)
+                                              (mut (.invocation handler)))
+                                      a)
+                  :context (p/cast (ptr code/Context) (mut (.context handler)))
+                  :prepared
+                    (p/cast (ptr prepare/Prepared) (mut (.prepared handler)))
+                  :module 0
+                  :calls 0
+                  :limit limit
+                  :expansions 0
+                  :trace (expand/trace-request)
+                  :authored
+                    (p/cast (ptr signatures/Table) (mut (.signatures handler)))
+                  :locals (ArrayList::new [(ptr i8)] a)
+                  :arguments (ArrayList::new [(ptr i8)] a)
+                  :owners (HashMap::new-scalar [u64 u32] a)
+                  :dependencies (HashMap::new-scalar [u32 bool] a)
+                  :phases (p/cast (ptr phases/Phases) 0)
+                  :program-roots (p/cast (ptr (HashMap u32 (ptr i8))) 0)))
+          (set! (.ready handler) true)
+          (block :admit
+            (for file (range 0 (len (.files (.store source))))
+              (when (match (.tree (get (.files (.store source)) file))
+                      (None [] true)
+                      (_ false))
+                (continue))
+              (match (code/admit! (mut (.context handler)) (cast u32 file))
+                (Err [error]
+                     (break
+                       :admit
+                         (Err [bool expand/Error]
+                              (expand/failure (sources/Site
+                                                :file (cast u32 file)
+                                                :node 0)
+                                              error))))
+                (_ 0)))
+            (Ok [bool expand/Error] true))))))
+
+; Direct entry execution follows an authoritative check of this same source.
+; The fork supplies Code inputs while the original owner supplies checked bodies,
+; types and constant snapshots through the complete command lifetime.
+(defn bind-checked! [(handler (mut Handler))
+                     (source (mut loader/Session))
+                     (prepared (mut compiler/Prepared))
+                     (machine target/Machine)] (-> (Result bool expand/Error))
+  (block :bind
+    (when (or (not (.ready handler))
+              (!= (p/cast u64 (.checked handler)) 0)
+              (!= (.origin handler) (p/cast (ptr loader/Session) (mut source)))
+              (not (compiler/checked-current? (mut prepared)
+                                              (mut source)
+                                              machine)))
+      (break :bind (Err (expand/Build (compiler/State)))))
+    (let [a (.alc (.files (.store source)))
+          scope
+            (match (alloc/create [checked/Scope] a)
+              (Some [scope] scope)
+              (_ (break :bind (Err (expand/Build (compiler/State))))))]
+      (store! scope
+              (checked/new (p/cast (ptr compiler/Prepared) (mut prepared))
+                           (p/cast (ptr loader/Session) (mut source))
+                           (.source handler)
+                           machine
+                           (p/cast (ptr runtime/Invocation)
+                                   (mut (.invocation handler)))
+                           a))
+      (when (not (checked/fork? (load scope)))
+        (match (checked/close! (mut scope))
+          (Err [error] (compiler/free-error! a error))
+          (_ 0))
+        (alloc/destroy [checked/Scope] a scope)
+        (break :bind (Err (expand/Build (compiler/State)))))
+      (set! (.checked handler) scope)
+      (Ok true))))
+
+(defn close! [(handler (mut Handler))] (-> (Option expand/Error))
+  (let [(mut error) (None [expand/Error])]
+    (when (!= (p/cast u64 (.checked handler)) 0)
+      (let [scope (.checked handler)
+            a (.alc (.files (.store (.source handler))))]
+        (match (checked/close! (mut scope))
+          (Err [failure] (set! error (Some (expand/Build failure))))
+          (_ 0))
+        (alloc/destroy [checked/Scope] a scope)
+        (set! (.checked handler) (p/cast (ptr checked/Scope) 0))))
+    (when (.ready handler)
+      (match (engine/close! (mut (.engine (.state handler))))
+        (Err [problem]
+             (match error
+               (None [] (set! error (Some (expand/Build problem))))
+               (_ (compiler/free-error! (.alc (.files (.store (.source handler))))
+                                        problem))))
+        (_ 0))
+      (prepare/close! (mut (.prepared handler)))
+      (free! (mut (.locals (.state handler))))
+      (free! (mut (.arguments (.state handler))))
+      (free! (mut (.owners (.state handler))))
+      (free! (mut (.dependencies (.state handler)))))
+    (runtime/close! (mut (.invocation handler)))
+    (view/free-view! (mut (.view handler)))
+    (code/close! (mut (.context handler)))
+    (signatures/free-table! (mut (.signatures handler)))
+    (types/free-table! (mut (.model handler)))
+    error))
+
+(defn release-source! [(handler Handler)] (-> void)
+  (let [source (.source handler)
+        a (.alc (.files (.store source)))]
+    (loader/free-session! (mut source))
+    (alloc/destroy [loader/Session] a source)))
+
+(defn remove-directives! [(source (mut loader/Session))] (-> void)
+  (let [(mut kept) 0]
+    (for form (.forms (.graph source))
+      (let [file (get (.files (.store source)) (cast i64 (.file form)))]
+        (when (match (.tree file)
+                (Some [tree]
+                      (registrations/recognized? tree
+                                                 (slice (.bytes file))
+                                                 (.node form)))
+                (_ false))
+          (continue))
+        (set! (mut (.forms (.graph source))) kept form)
+        (set! kept (+ kept 1))))
+    (while (> (len (.forms (.graph source))) kept)
+      (pop! (mut (.forms (.graph source)))))))
+
+(defn at-phase? [(phase registrations/Phase) (before bool)] (-> bool)
+  (match phase
+    (registrations/BeforeExpand [] before)
+    (registrations/AfterExpand [] (not before))
+    (_ false)))
+
+; All non-call-site Code entry points share preparation, fuel accounting and
+; the ordinary engine invocation boundary. Returned handles belong to Handler's
+; context and must be promoted before closing it. Query environments stay borrowed.
+(defn prepare-entry! [(handler (mut Handler)) (owner u32) (site sources/Site)]
+  (-> (Result bool expand/Error))
+  (block :prepare
+    (when (not (.ready handler))
+      (break :prepare (Err (expand/Build (compiler/State)))))
+    (let [state (p/cast (ptr expand/State) (mut (.state handler)))]
+      (when (>= (.calls state) (.limit state))
+        (break
+          :prepare (Err (expand/At site "macro expansion limit exhausted"))))
+      (when (!= (p/cast u64 (.checked handler)) 0)
+        (break
+          :prepare
+            (match (let [scope (.checked handler)]
+                     (checked/prepare! (mut scope) owner))
+              (Ok [_] (Ok true))
+              (Err [error] (Err (expand/Invocation site error))))))
+      (match (prepare/closure! (mut (.prepared handler))
+                               (mut (.engine state))
+                               (mut (.context handler))
+                               (- (.limit state) (.calls state))
+                               owner)
+        (Ok [calls] (set! (.calls state) (+ (.calls state) calls)))
+        (Err [error] (break :prepare (Err (expand/preparation-error error)))))
+      (match (expand/prepare-address! (mut state) owner site 0)
+        (Err [error] (break :prepare (Err error)))
+        (_ 0)))
+    (Ok true)))
+
+;; A provider artifact's build: OWNER's image as an object, with the
+;; dependencies its preparation expanded, in order, and the context's quote
+;; templates once it compiled. The caller owns the buffer.
+(defn object-entry! [(handler (mut Handler))
+                     (owner u32)
+                     (site sources/Site)
+                     (dependencies (mut (ArrayList u32)))
+                     (templates (mut (ArrayList quote/Recorded)))]
+  (-> (Result (ptr i8) expand/Error))
+  (block :object
+    (when (not (.ready handler))
+      (break :object (Err (expand/Build (compiler/State)))))
+    (let [state (p/cast (ptr expand/State) (mut (.state handler)))]
+      (match (prepare/closure! (mut (.prepared handler))
+                               (mut (.engine state))
+                               (mut (.context handler))
+                               (- (.limit state) (.calls state))
+                               owner)
+        (Ok [calls] (set! (.calls state) (+ (.calls state) calls)))
+        (Err [error] (break :object (Err (expand/preparation-error error)))))
+      (let [buffer
+              (match (expand/prepare-object! (mut state)
+                                             owner
+                                             site
+                                             (mut dependencies))
+                (Ok [buffer] buffer)
+                (Err [error] (break :object (Err error))))]
+        (match (quote/recorded! (.context handler) (mut templates))
+          (Err [error]
+               (target/LLVMDisposeMemoryBuffer buffer)
+               (Err (expand/failure site error)))
+          (_ (Ok buffer)))))))
+
+;; A provider artifact's load: prepare OWNER as its build did, without
+;; compiling it, register the build's quote templates under their IDs, and
+;; run OWNER from ADDRESS, the artifact image's entry.
+(defn adopt-entry! [(handler (mut Handler))
+                    (owner u32)
+                    (site sources/Site)
+                    (dependencies (slice u32))
+                    (templates (slice quote/Recorded))
+                    (address u64)]
+  (-> (Result bool expand/Error))
+  (block :adopt
+    (when (not (.ready handler))
+      (break :adopt (Err (expand/Build (compiler/State)))))
+    (let [state (p/cast (ptr expand/State) (mut (.state handler)))
+          store (.store (.source handler))]
+      (match (prepare/closure! (mut (.prepared handler))
+                               (mut (.engine state))
+                               (mut (.context handler))
+                               (- (.limit state) (.calls state))
+                               owner)
+        (Ok [calls] (set! (.calls state) (+ (.calls state) calls)))
+        (Err [error] (break :adopt (Err (expand/preparation-error error)))))
+      (clear! (mut (.dependencies state)))
+      (for dependency dependencies
+        (set! (mut (.dependencies state)) dependency true)
+        (match (expand/replay! (mut state) dependency site)
+          (Err [error] (break :adopt (Err error)))
+          (_ 0)))
+      ; Images compiled while preparing registered templates of their own;
+      ; the artifact's IDs are the build's, so those images are dropped.
+      (match (engine/close-images! (mut (.engine state)))
+        (Err [error] (break :adopt (Err (expand/Build error))))
+        (_ 0))
+      (quote/reset! (mut (.context handler)))
+      (for template templates
+        (when (or (>= (cast i64 (.file (.site template))) (len (.files store)))
+                  (match (sources/node store (.site template))
+                    (Some [_] false)
+                    (_ true)))
+          (break
+            :adopt
+              (Err (expand/Unlocated (stage-own (.alc (.files store))
+                                                "stale provider artifact: its setup no longer reproduces the build's syntax; rebuild the provider")))))
+        (match (quote/register! (mut (.context handler))
+                                (code/pointer (.context handler)
+                                              (.site template))
+                                (.module template))
+          (Err [error] (break :adopt (Err (expand/failure site error))))
+          (_ 0)))
+      (engine/adopt! (mut (.engine state)) owner address)
+      (Ok true))))
+
+(defn call-entry! [(handler (mut Handler))
+                   (owner u32)
+                   (site sources/Site)
+                   (arguments (slice (ptr i8)))
+                   (environment (ptr runtime/Environment))]
+  (-> (Result (ptr i8) expand/Error))
+  (block :invoke
+    (when (not (.ready handler))
+      (break :invoke (Err (expand/Build (compiler/State)))))
+    (let [state (p/cast (ptr expand/State) (mut (.state handler)))
+          previous (.environment (.engine state))]
+      (when (>= (.calls state) (.limit state))
+        (break :invoke (Err (expand/At site "macro expansion limit exhausted"))))
+      (set! (.environment (.engine state)) environment)
+      (set! (.calls state) (+ (.calls state) 1))
+      (let [answer
+              (if (!= (p/cast u64 (.checked handler)) 0)
+                  (let [scope (.checked handler)]
+                    (checked/invoke! (mut scope) owner arguments environment))
+                  (engine/invoke! (mut (.engine state)) owner arguments))]
+        (set! (.environment (.engine state)) previous)
+        (match answer
+          (Ok [value] (Ok value))
+          (Err [error] (Err (expand/Invocation site error))))))))
+
+(defn invoke-entry! [(handler (mut Handler))
+                     (owner u32)
+                     (site sources/Site)
+                     (arguments (slice (ptr i8)))
+                     (environment (ptr runtime/Environment))]
+  (-> (Result (ptr i8) expand/Error))
+  (match (prepare-entry! (mut handler) owner site)
+    (Err [error] (Err error))
+    (Ok [_] (call-entry! (mut handler) owner site arguments environment))))
+
+(defn pass! [(handler (mut Handler))
+             (source (mut loader/Session))
+             (entry registrations/Resolved)]
+  (-> (Result bool Failure))
+  (let [a (.alc (.files (.store source)))
+        site (.site (.registration entry))
+        owner (.owner entry)
+        result
+          (block :pass
+            (match (prepare-entry! (mut handler) owner site)
+              (Err [error]
+                   (break
+                     :pass
+                       (Err [bool Failure] (Failure :error error :frozen true))))
+              (_ 0))
+            (when (match (.kind (.registration entry))
+                    (registrations/Checker [] true)
+                    (_ false))
+              (match (runtime/begin-group! (mut (.invocation handler)))
+                (Err [error]
+                     (break
+                       :pass
+                         (Err [bool Failure]
+                              (Failure
+                                :error (expand/failure site error)
+                                :frozen true))))
+                (_ 0)))
+            (let [program
+                    (match (program/encode! (mut (.context handler))
+                                            (mut source))
+                      (Ok [root] root)
+                      (Err [error]
+                           (break
+                             :pass
+                               (Err [bool Failure]
+                                    (Failure
+                                      :error
+                                        (match error
+                                          (program/Syntax [error]
+                                                          (expand/failure site
+                                                                          error))
+                                          (program/Invalid [message]
+                                                           (expand/At site
+                                                                      message)))
+                                      :frozen true)))))
+                  argument program
+                  ; A syntax-pass kernel has no checked-program query view. Never
+                  ; expose the retained helper definitions as the queried program.
+                  ; Declaration queries (code-type-shape) read the program itself,
+                  ; as the reference's syntax passes resolve against its declarations.
+                  (mut environment) (zeroed runtime/Environment)
+                  _program
+                    (set! (.source environment)
+                          (p/cast (ptr loader/Session) (mut source)))]
+              (let [answer
+                      (call-entry! (mut handler)
+                                   owner
+                                   site
+                                   [argument]
+                                   (p/cast (ptr runtime/Environment)
+                                           (mut environment)))]
+                (match answer
+                  (Err [error]
+                       (Err [bool Failure]
+                            (Failure
+                              :error error
+                              :frozen true)))
+                  (Ok [value]
+                      (if (match (.kind (.registration entry))
+                            (registrations/Checker [] true)
+                            (_ false))
+                          (Ok [bool Failure] true)
+                          (match (project! (mut source)
+                                           (mut (.context handler))
+                                           value
+                                           site
+                                           (at-phase? (.phase (.registration entry))
+                                                      true))
+                            (Ok [candidate]
+                                (projection/commit! (mut source) candidate)
+                                (Ok [bool Failure] true))
+                            (Err [failure] (Err [bool Failure] failure)))))))))]
+    result))
+
+;; The candidate a transform's returned program projects. A before-expand
+;; transform's program may import a namespace nothing has loaded: it is loaded
+;; as if the import had been written by hand, and kept whole beside the
+;; returned modules, so the expansion that follows runs its (meta …) forms and
+;; its macros. Later phases have expanded the program already and cannot.
+(defn project! [(source (mut loader/Session))
+                (context (mut code/Context))
+                (value (ptr i8))
+                (site sources/Site)
+                (load-imports bool)] (-> (Result projection/Candidate Failure))
+  (let [(mut retained)
+          (HashMap::new-scalar [u32 bool] (.alc (.files (.store source))))
+        result
+          (loop (match (projection/prepare-retaining! (mut source)
+                                                      (mut context)
+                                                      value
+                                                      retained)
+                  (Ok [candidate]
+                      (break (Ok [projection/Candidate Failure] candidate)))
+                  (Err [(projection/Unloaded [namespace])]
+                       (when (not load-imports)
+                         (break (Err (projection-failure site
+                                                         (projection/Unloaded namespace)))))
+                       (let [first (len (.modules (.graph source)))]
+                         (match (loader/require! (mut source) namespace site)
+                           (Err [error]
+                                (break (Err (Failure
+                                              :error (expand/Load error)
+                                              :frozen true))))
+                           (Ok [_] 0))
+                         (when (= (len (.modules (.graph source))) first)
+                           (break (Err (Failure
+                                         :error
+                                           (expand/At site
+                                                      "transform: the returned program imports a module it removed")
+                                         :frozen true))))
+                         (for module (range first
+                                            (len (.modules (.graph source))))
+                           (set! (mut retained) (cast u32 module) true))))
+                  (Err [error] (break (Err (projection-failure site error))))))]
+    (free! (mut retained))
+    result))
+
+(defn round! [(handler (mut Handler))
+              (source (mut loader/Session))
+              (entries (slice registrations/Resolved))
+              (before bool)]
+  (-> (Result bool Failure))
+  (block :phase
+    (for entry entries
+      (when (at-phase? (.phase (.registration entry)) before)
+        (match (pass! (mut handler) (mut source) entry)
+          (Err [error] (break :phase (Err error)))
+          (_ 0))))
+    (Ok true)))
+
+(defn phase! [(handler (mut Handler))
+              (source (mut loader/Session))
+              (entries (slice registrations/Resolved))
+              (before bool)
+              (machine target/Machine)
+              (limit u32)]
+  (-> (Result bool Failure))
+  (if (not before)
+      (round! (mut handler) (mut source) entries false)
+      (let [(mut stage) (staging (.alc (.files (.store source))))
+            result
+              (before-phase! (mut handler)
+                             (mut source)
+                             entries
+                             (mut stage)
+                             machine
+                             limit)
+            cleanup (staging-close! (mut stage))]
+        (match cleanup
+          (Some [problem]
+                (match result
+                  (Err [_]
+                       (expand/free-error! (.alc (.files (.store source)))
+                                           problem)
+                       result)
+                  (_ (Err [bool Failure] (Failure :error problem :frozen false)))))
+          (_ result)))))
+
+(defn before-phase! [(handler (mut Handler))
+                     (source (mut loader/Session))
+                     (entries (slice registrations/Resolved))
+                     (stage (mut Staging))
+                     (machine target/Machine)
+                     (limit u32)]
+  (-> (Result bool Failure))
+  (block
+    :phase
+      (let [(mut found) false
+            (mut site) (sources/Site :file 0 :node 0)
+            (mut round) 0
+            (mut progress) false]
+        (for entry entries
+          (when (at-phase? (.phase (.registration entry)) true)
+            (set! found true)
+            (set! site (.site (.registration entry)))
+            (break)))
+        (when (not found) (break :phase (Ok [bool Failure] true)))
+        (loop (let [(mut context)
+                      (code/new (p/cast (ptr sources/Store)
+                                        (mut (.store source)))
+                                (.alc (.files (.store source))))
+                    result
+                      (block
+                        :round
+                          (let [previous
+                                  (match (program/flat! (mut context)
+                                                        (mut source))
+                                    (Ok [value] value)
+                                    (Err [error]
+                                         (break
+                                           :round
+                                             (Err [bool Failure]
+                                                  (Failure
+                                                    :error
+                                                      (match error
+                                                        (program/Syntax [error]
+                                                                        (expand/failure site
+                                                                                        error))
+                                                        (program/Invalid [message]
+                                                                         (expand/At site
+                                                                                    message)))
+                                                    :frozen true)))))]
+                            (match (round! (mut handler)
+                                           (mut source)
+                                           entries
+                                           true)
+                              (Err [error]
+                                   (break :round (Err [bool Failure] error)))
+                              (_ 0))
+                            ; Staging: split this round's declarations out,
+                            ; compile the cumulative phase program they
+                            ; extend, and run the requests.
+                            (match (stage-split! (mut stage) (mut source))
+                              (Err [error]
+                                   (break :round (Err [bool Failure] error)))
+                              (Ok [declared] (set! progress declared)))
+                            (when progress
+                              (match (stage-compile! (mut stage)
+                                                     (mut source)
+                                                     machine
+                                                     (- limit
+                                                        (.calls (.state handler))))
+                                (Err [error]
+                                     (break :round (Err [bool Failure] error)))
+                                (_ 0)))
+                            (match (stage-requests! (mut stage)
+                                                    (mut source)
+                                                    site)
+                              (Err [error]
+                                   (break :round (Err [bool Failure] error)))
+                              (_ 0))
+                            (let [next
+                                    (match (program/flat! (mut context)
+                                                          (mut source))
+                                      (Ok [value] value)
+                                      (Err [error]
+                                           (break
+                                             :round
+                                               (Err [bool Failure]
+                                                    (Failure
+                                                      :error
+                                                        (match error
+                                                          (program/Syntax [error]
+                                                                          (expand/failure site
+                                                                                          error))
+                                                          (program/Invalid [message]
+                                                                           (expand/At site
+                                                                                      message)))
+                                                      :frozen true)))))]
+                              (match (code/equal? (mut context)
+                                                  previous
+                                                  next)
+                                (Ok [equal] (Ok [bool Failure] equal))
+                                (Err [error]
+                                     (Err [bool Failure]
+                                          (Failure
+                                            :error (expand/failure site error)
+                                            :frozen true)))))))]
+                (code/close! (mut context))
+                (match result
+                  (Err [error] (break :phase (Err [bool Failure] error)))
+                  (Ok [true] (break :phase (Ok [bool Failure] true)))
+                  (_ (when (and (>= round 16) (not progress))
+                       (break
+                         :phase
+                           (Err [bool Failure]
+                                (Failure
+                                  :error
+                                    (expand/At site
+                                               "before-expand transform: did not reach a fixpoint after 16 rounds")
+                                  :frozen true))))
+                     ; A round that declared a stage may need further
+                     ; rounds, one per layer of staged definitions.
+                     (when (>= round 64)
+                       (break
+                         :phase
+                           (Err [bool Failure]
+                                (Failure
+                                  :error
+                                    (expand/At site
+                                               "before-expand staging: did not reach a fixpoint after 64 rounds")
+                                  :frozen true))))
+                     (set! round (+ round 1)))))))))
+
+; All calls in a semantic round borrow the same checked input generation. New
+; syntax feeds subsequent passes, but cannot change that borrowed query model.
+(defn call-checked! [(handler (mut Handler))
+                     (source (mut loader/Session))
+                     (prepared (mut compiler/Prepared))
+                     (entry registrations/Resolved)
+                     (input (ptr i8))]
+  (-> (Result (ptr i8) expand/Error))
+  (if (or (= (p/cast u64 (.semantic prepared)) 0)
+          (not (.available (.semantic prepared))))
+      (let [(mut environment) (zeroed runtime/Environment)]
+        (set! (.source environment) (p/cast (ptr loader/Session) (mut source)))
+        (invoke-entry! (mut handler)
+                       (.owner entry)
+                       (.site (.registration entry))
+                       [input]
+                       (p/cast (ptr runtime/Environment) (mut environment))))
+      (let [facts (.semantic prepared)
+            (mut reflection)
+              (fieldtypes/View
+                :model (.model facts)
+                :fields (p/cast (ptr fields/Table) (mut (.fields facts)))
+                :parameters (p/cast (ptr kinds/Table) (mut (.parameters facts)))
+                :instances (p/cast (ptr fields/Instances) (mut (.bound facts)))
+                :index (p/cast (ptr declarations/Index) (mut (.index source)))
+                :bits (.bits facts))
+            (mut checked) (zeroed checked-traits/View)
+            (mut traits)
+              (match (.traits facts)
+                (Some [context] context)
+                (_ (zeroed traits/Context)))
+            (mut exports)
+              (match (.table source)
+                (Some [table] (.exports table))
+                (_ (zeroed (HashMap u64 bool))))
+            (mut environment) (zeroed runtime/Environment)]
+        (set! (.source environment) (p/cast (ptr loader/Session) (mut source)))
+        (set! (.semantic environment) facts)
+        (set! (.exports environment)
+              (p/cast (ptr (HashMap u64 bool)) (mut exports)))
+        (set! (.reflection environment)
+              (p/cast (ptr fieldtypes/View) (mut reflection)))
+        ; a checker's source view: the program as the loader read it, then checked
+        (when (match (.kind (.registration entry))
+                (registrations/Checker [] true)
+                (_ false))
+          (set! (.view environment)
+                (p/cast (ptr view/View) (mut (.view handler))))
+          (set! (.authored environment) (.source handler)))
+        (when (match (.traits facts) (Some [_] true) (_ false))
+          (set! checked
+                (checked-traits/View
+                  :model (.model facts)
+                  :impls
+                    (p/cast (ptr implementations/Table) (mut (.impls traits)))
+                  :bounds (p/cast (ptr bounds/Table) (mut (.bounds traits)))
+                  :index (p/cast (ptr declarations/Index) (mut (.index source)))
+                  :bits (.bits facts)))
+          (set! (.checked environment)
+                (p/cast (ptr checked-traits/View) (mut checked))))
+        (invoke-entry! (mut handler)
+                       (.owner entry)
+                       (.site (.registration entry))
+                       [input]
+                       (p/cast (ptr runtime/Environment) (mut environment))))))
+
+(defn semantic-kind? [(entry registrations/Resolved) (kind u32)] (-> bool)
+  (and (match (.phase (.registration entry))
+         (registrations/Ownership [] true)
+         (_ false))
+       (match (.kind (.registration entry))
+         (registrations/TransformOnce [] (= kind 0))
+         (registrations/Transform [] (= kind 1))
+         (registrations/Checker [] (= kind 2)))))
+
+(defn program-failure [(site sources/Site) (error program/Error)] (-> Failure)
+  (Failure
+    :error
+      (match error
+        (program/Syntax [error] (expand/failure site error))
+        (program/Invalid [message] (expand/At site message)))
+    :frozen true))
+
+(defn projection-failure [(site sources/Site) (error projection/Error)]
+  (-> Failure)
+  (match error
+    (projection/Source [diag]
+                       (Failure
+                         :error
+                           (expand/Build (compiler/Body (bodies/Source diag)))
+                         :frozen false))
+    (projection/Limit [message]
+                      (Failure :error (expand/At site message) :frozen true))
+    (projection/Unloaded [_]
+                         (Failure
+                           :error
+                             (expand/At site
+                                        "transform: an import added after expansion names a namespace nothing loaded; only a before-expand transform's imports are loaded")
+                           :frozen true))
+    (projection/Program [error] (program-failure site error))))
+
+(defn checked-round! [(handler (mut Handler))
+                      (source (mut loader/Session))
+                      (prepared (mut compiler/Prepared))
+                      (machine target/Machine)
+                      (entries (slice registrations/Resolved))
+                      (kind u32)
+                      (allow-change bool)
+                      (model-error (mut (Option compiler/Error)))]
+  (-> (Result bool Failure))
+  (let [(mut pending) (None [projection/Candidate])
+        result
+          (block
+            :round
+              (let [(mut found) false
+                    (mut site) (sources/Site :file 0 :node 0)]
+                (for entry entries
+                  (when (semantic-kind? entry kind)
+                    (set! found true)
+                    (set! site (.site (.registration entry)))
+                    (break)))
+                (when (not found) (break :round (Ok [bool Failure] false)))
+                (when (match (load model-error) (None [] true) (_ false))
+                  (match (if (= kind 2)
+                             (compiler/check-retained! (mut prepared)
+                                                       (mut source)
+                                                       0
+                                                       machine)
+                             (compiler/provisional-retained! (mut prepared)
+                                                             (mut source)
+                                                             0
+                                                             machine))
+                    (Err [error] (set! model-error (Some error)))
+                    (_ 0)))
+                (let [before
+                        (match (program/flat! (mut (.context handler))
+                                              (mut source))
+                          (Ok [value] value)
+                          (Err [error]
+                               (break
+                                 :round
+                                   (Err [bool Failure]
+                                        (program-failure site error)))))
+                      initial
+                        (match (program/encode! (mut (.context handler))
+                                                (mut source))
+                          (Ok [value] value)
+                          (Err [error]
+                               (break
+                                 :round
+                                   (Err [bool Failure]
+                                        (program-failure site error)))))
+                      (mut input) initial]
+                  (for entry entries
+                    (when (not (semantic-kind? entry kind)) (continue))
+                    (set! site (.site (.registration entry)))
+                    (when (= kind 2)
+                      (match (runtime/begin-group! (mut (.invocation handler)))
+                        (Err [error]
+                             (break
+                               :round
+                                 (Err [bool Failure]
+                                      (Failure
+                                        :error (expand/failure site error)
+                                        :frozen true))))
+                        (_ 0)))
+                    (let [value
+                            (match (call-checked! (mut handler)
+                                                  (mut source)
+                                                  (mut prepared)
+                                                  entry
+                                                  input)
+                              (Ok [value] value)
+                              (Err [error]
+                                   (break
+                                     :round
+                                       (Err [bool Failure]
+                                            (Failure :error error :frozen true)))))]
+                      (when (= kind 2) (continue))
+                      (let [(mut candidate)
+                              (match (projection/prepare! (mut source)
+                                                          (mut (.context handler))
+                                                          value)
+                                (Ok [value] value)
+                                (Err [error]
+                                     (break
+                                       :round
+                                         (Err [bool Failure]
+                                              (projection-failure site error)))))
+                            next
+                              (program/encode-generation! (mut (.context handler))
+                                                          (.graph candidate)
+                                                          (.symbols source)
+                                                          (mut (.store candidate)))]
+                        (match next
+                          (Err [error]
+                               (projection/free! (mut candidate))
+                               (break
+                                 :round
+                                   (Err [bool Failure]
+                                        (program-failure site error))))
+                          (Ok [value] (set! input value)))
+                        (match pending
+                          (Some [old]
+                                (let [(mut old) old]
+                                  (projection/free! (mut old))))
+                          (_ 0))
+                        (set! pending (Some candidate)))))
+                  (when (= kind 2) (break :round (Ok [bool Failure] false)))
+                  (let [after
+                          (match pending
+                            (Some [candidate]
+                                  (let [(mut candidate) candidate]
+                                    (match (program/flat-generation! (mut (.context handler))
+                                                                     (.graph candidate)
+                                                                     (mut (.store candidate)))
+                                      (Ok [value] value)
+                                      (Err [error]
+                                           (break
+                                             :round
+                                               (Err [bool Failure]
+                                                    (program-failure site error)))))))
+                            (_ before))
+                        equal
+                          (match (code/equal? (mut (.context handler))
+                                              before
+                                              after)
+                            (Ok [equal] equal)
+                            (Err [error]
+                                 (break
+                                   :round
+                                     (Err [bool Failure]
+                                          (Failure
+                                            :error (expand/failure site error)
+                                            :frozen true)))))]
+                    (when equal (break :round (Ok [bool Failure] false))))
+                  (when (not allow-change)
+                    (break
+                      :round
+                        (Err [bool Failure]
+                             (Failure
+                               :error
+                                 (expand/At site
+                                            "transform: did not reach a fixpoint after 16 rounds")
+                               :frozen true))))
+                  ; Nothing can fail between ending the old model's lifetime and
+                  ; transferring the fully validated structural candidate.
+                  (match pending
+                    (Some [candidate]
+                          (let [(mut candidate) candidate]
+                            (if (projection/same-syntax? (load source)
+                                                         candidate)
+                                (do
+                                  (projection/reorder! (mut source)
+                                                       (mut candidate))
+                                  (projection/free! (mut candidate)))
+                                (let [keep (.retain-checked prepared)]
+                                  (match (load model-error)
+                                    (Some [error]
+                                          (compiler/free-error! (.alc (.files (.store source)))
+                                                                error))
+                                    (_ 0))
+                                  (set! model-error (None [compiler/Error]))
+                                  (if (and (compiler/current? (load prepared)
+                                                              (mut source)
+                                                              machine)
+                                           (projection/extends-index? (mut source)
+                                                                      candidate))
+                                      (do
+                                        (match (compiler/suspend-extension! (mut prepared)
+                                                                            (mut source)
+                                                                            machine)
+                                          (Err [error]
+                                               (projection/free! (mut candidate))
+                                               (set! pending
+                                                     (None [projection/Candidate]))
+                                               (break
+                                                 :round
+                                                   (Err [bool Failure]
+                                                        (Failure
+                                                          :error
+                                                            (expand/Build error)
+                                                          :frozen false))))
+                                          (_ 0))
+                                        (projection/commit! (mut source)
+                                                            candidate))
+                                      (do
+                                        (compiler/close-prepared! (mut prepared))
+                                        (projection/commit! (mut source)
+                                                            candidate)
+                                        (set! prepared
+                                              (compiler/new-prepared (load source)))
+                                        (set! (.retain-checked prepared) keep)))))
+                            (set! pending (None [projection/Candidate]))))
+                    (_ (assert false)))
+                  (Ok [bool Failure] true))))]
+    (match pending
+      (Some [candidate]
+            (let [(mut candidate) candidate] (projection/free! (mut candidate))))
+      (_ 0))
+    result))
+
+(defn checked-phase! [(handler (mut Handler))
+                      (source (mut loader/Session))
+                      (prepared (mut compiler/Prepared))
+                      (machine target/Machine)
+                      (entries (slice registrations/Resolved))]
+  (-> (Result bool Failure))
+  (let [(mut model-error) (None [compiler/Error])
+        result
+          (block :phase
+            (let [(mut found) false]
+              (for entry entries
+                (when (match (.phase (.registration entry))
+                        (registrations/Ownership [] true)
+                        (_ false))
+                  (set! found true)
+                  (break)))
+              (when (not found) (break :phase (Ok [bool Failure] true))))
+            (match (checked-round! (mut handler)
+                                   (mut source)
+                                   (mut prepared)
+                                   machine
+                                   entries
+                                   0
+                                   true
+                                   (mut model-error))
+              (Err [error] (break :phase (Err [bool Failure] error)))
+              (_ 0))
+            (let [(mut round) (: 0 u32)]
+              (loop (match (checked-round! (mut handler)
+                                           (mut source)
+                                           (mut prepared)
+                                           machine
+                                           entries
+                                           1
+                                           (< round 16)
+                                           (mut model-error))
+                      (Err [error] (break :phase (Err [bool Failure] error)))
+                      (Ok [false] (break))
+                      (_ (set! round (+ round 1))))))
+            (match model-error
+              (Some [error]
+                    (set! model-error (None [compiler/Error]))
+                    (break
+                      :phase
+                        (Err [bool Failure]
+                             (Failure :error (expand/Build error) :frozen false))))
+              (_ 0))
+            (match (compiler/check-retained! (mut prepared)
+                                             (mut source)
+                                             0
+                                             machine)
+              (Err [error]
+                   (break
+                     :phase
+                       (Err [bool Failure]
+                            (Failure :error (expand/Build error) :frozen false))))
+              (_ 0))
+            (match (checked-round! (mut handler)
+                                   (mut source)
+                                   (mut prepared)
+                                   machine
+                                   entries
+                                   2
+                                   true
+                                   (mut model-error))
+              (Err [error] (Err [bool Failure] error))
+              (_ (Ok [bool Failure] true))))]
+    (match model-error
+      (Some [error]
+            (compiler/free-error! (.alc (.files (.store source))) error))
+      (_ 0))
+    result))
+
+; ---- staged metacompilation ------------------------------------------------
+; A before-expand transform may return, among its forms:
+;   (stage MARKER FORM…)   an increment of the phase program: FORM… compile
+;                          apart from the program, with every earlier increment,
+;                          and never reach it;
+;   (MARKER ENTRY ARG…)    a request: ENTRY, a Code-signed function an increment
+;                          declared, runs on ARG… during this expansion, and its
+;                          result replaces the request and re-enters the
+;                          transform fixpoint (language resumption).
+; MARKER is a symbol the transform minted (a gensym); requests are recognized
+; by a declared marker's spelling, never by name inference, and quoted syntax
+; stays data. Stage state is cumulative and compilation-scoped: markers route
+; across modules, and redefining a name an earlier increment declared is an
+; error. A stage body is a separate compilation unit, read as its spelling —
+; the context `syntax->datum` strips — in the module that declared it.
+(defstruct StageForm [(module (slice u8)) (text (slice u8))])
+
+(defstruct StageEntry [(name (slice u8)) (owner u32)])
+
+(defstruct Staging
+  [(a (dyn Allocator))
+   (markers (ArrayList (slice u8)))
+   (defined (ArrayList (slice u8)))
+   (forms (ArrayList StageForm))
+   (entries (ArrayList StageEntry))
+   (handler (ptr Handler))
+   (depth u64)])
+
+(defn staging [(a (dyn Allocator))] (-> Staging)
+  (Staging
+    :a a
+    :markers (ArrayList::new [(slice u8)] a)
+    :defined (ArrayList::new [(slice u8)] a)
+    :forms (ArrayList::new [StageForm] a)
+    :entries (ArrayList::new [StageEntry] a)
+    :handler (p/cast (ptr Handler) 0)
+    :depth 0))
+
+(defn stage-own [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (match (alloc/alloc [u8] a (len text))
+    (Some [bytes]
+          (for i (range 0 (len text))
+            (store! (p/index (data bytes) i) (get text i)))
+          bytes)
+    (_ (do (assert false) ""))))
+
+(defn stage-unlocated [(a (dyn Allocator)) (parts (slice (slice u8)))]
+  (-> Failure)
+  (let [(mut text) (StrBuf::new a)]
+    (for part parts (push-str! (mut text) part))
+    (let [message (stage-own a (str text))]
+      (free! (mut text))
+      (Failure :error (expand/Unlocated message) :frozen false))))
+
+(defn stage-close-handler! [(stage (mut Staging))] (-> (Option expand/Error))
+  (if (= (p/cast u64 (.handler stage)) 0)
+      (None)
+      (let [handler (.handler stage)
+            cleanup (close! (mut handler))]
+        (release-source! (load handler))
+        (alloc/destroy [Handler] (.a stage) handler)
+        (set! (.handler stage) (p/cast (ptr Handler) 0))
+        (for entry (.entries stage) (alloc/free [u8] (.a stage) (.name entry)))
+        (clear! (mut (.entries stage)))
+        cleanup)))
+
+(defn staging-close! [(stage (mut Staging))] (-> (Option expand/Error))
+  (let [cleanup (stage-close-handler! (mut stage))
+        a (.a stage)]
+    (for marker (.markers stage) (alloc/free [u8] a marker))
+    (for name (.defined stage) (alloc/free [u8] a name))
+    (for form (.forms stage)
+      (alloc/free [u8] a (.module form))
+      (alloc/free [u8] a (.text form)))
+    (free! (mut (.markers stage)))
+    (free! (mut (.defined stage)))
+    (free! (mut (.forms stage)))
+    (free! (mut (.entries stage)))
+    cleanup))
+
+(defn stage-defined? [(stage Staging) (name (slice u8))] (-> bool)
+  (block :found
+    (for known (.defined stage) (when (= known name) (break :found true)))
+    false))
+
+(defn stage-marker? [(stage Staging) (name (slice u8))] (-> bool)
+  (block :found
+    (for known (.markers stage) (when (= known name) (break :found true)))
+    false))
+
+;; The name a `(defn NAME …)` or `(defn* NAME …)` FORM introduces, or "".
+(defn stage-defined-name [(tree syntax/Tree) (text (slice u8)) (form u32)]
+  (-> (slice u8))
+  (let [node (s/at tree form)]
+    (if (!= (.tag node) 5)
+        ""
+        (let [head (.first node)]
+          (if (or (= head 0) (not (syntax/symbol? (s/at tree head))))
+              ""
+              (let [spelled (s/symbol-name tree text head)
+                    name (s/next tree head)]
+                (if (and (or (= spelled "defn") (= spelled "defn*"))
+                         (!= name 0)
+                         (syntax/symbol? (s/at tree name)))
+                    (s/symbol-name tree text name)
+                    "")))))))
+
+;; Split the program's `(stage …)` declarations out of it, recording their
+;; markers and forms. Whether any were declared.
+(defn stage-split! [(stage (mut Staging)) (source (mut loader/Session))]
+  (-> (Result bool Failure))
+  (let [a (.alc (.files (.store source)))
+        (mut names) (ArrayList::new [(slice u8)] a)
+        result
+          (block
+            :split
+              (let [(mut found) false]
+                (for form (.forms (.graph source))
+                  (let [file
+                          (get (.files (.store source)) (cast i64 (.file form)))
+                        tree
+                          (match (.tree file) (Some [tree] tree) (_ (continue)))
+                        text (slice (.bytes file))
+                        head (.first (s/at tree (.node form)))]
+                    (when (or (= head 0)
+                              (not (syntax/symbol? (s/at tree head)))
+                              (!= (s/symbol-name tree text head) "stage"))
+                      (continue))
+                    (let [marker (s/next tree head)]
+                      (when (or (= marker 0)
+                                (not (syntax/symbol? (s/at tree marker))))
+                        (break
+                          :split
+                            (Err [bool Failure]
+                                 (Failure
+                                   :error
+                                     (expand/At (sources/Site
+                                                  :file (.file form)
+                                                  :node (.node form))
+                                                "stage: expected (stage MARKER FORM...), with a symbol marker")
+                                   :frozen false))))
+                      (let [spelled (s/symbol-name tree text marker)]
+                        (when (not (stage-marker? (load stage) spelled))
+                          (push! (mut (.markers stage))
+                                 (stage-own (.a stage) spelled))))
+                      (let [module
+                              (modules/definition-name (.graph source)
+                                                       (.symbols source)
+                                                       (.store source)
+                                                       (.module form)
+                                                       (.file form))
+                            (mut child) (s/next tree marker)]
+                        (loop (when (= child 0) (break))
+                          (let [defined (stage-defined-name tree text child)]
+                            (when (> (len defined) 0)
+                              (let [qualified
+                                      (if (= (len module) 0)
+                                          (stage-own a defined)
+                                          (let [(mut q) (StrBuf::new a)]
+                                            (push-str! (mut q) module)
+                                            (push-str! (mut q) ".")
+                                            (push-str! (mut q) defined)
+                                            (let [owned (stage-own a (str q))]
+                                              (free! (mut q))
+                                              owned)))]
+                                (when (stage-defined? (load stage) qualified)
+                                  (break
+                                    :split
+                                      (Err [bool Failure]
+                                           (stage-unlocated a
+                                                            ["stage: definition '"
+                                                             qualified
+                                                             "' was introduced more than once"]))))
+                                (push! (mut names) qualified))))
+                          (let [node (s/at tree child)]
+                            (push! (mut (.forms stage))
+                                   (StageForm
+                                     :module (stage-own (.a stage) module)
+                                     :text
+                                       (stage-own (.a stage)
+                                                  (subslice text
+                                                            (cast i64
+                                                                  (.lo node))
+                                                            (cast i64
+                                                                  (.hi node)))))))
+                          (set! child (s/next tree child))))
+                      (set! found true))))
+                (Ok [bool Failure] found)))]
+    (match result
+      (Ok [found]
+          (for name names
+            (push! (mut (.defined stage)) (stage-own (.a stage) name)))
+          (when found
+            (let [(mut kept) 0]
+              (for form (.forms (.graph source))
+                (let [file
+                        (get (.files (.store source)) (cast i64 (.file form)))
+                      stage-form
+                        (match (.tree file)
+                          (Some [tree]
+                                (let [head (.first (s/at tree (.node form)))]
+                                  (and (!= head 0)
+                                       (syntax/symbol? (s/at tree head))
+                                       (= (s/symbol-name tree
+                                                         (slice (.bytes file))
+                                                         head)
+                                          "stage"))))
+                          (_ false))]
+                  (when stage-form (continue))
+                  (set! (mut (.forms (.graph source))) kept form)
+                  (set! kept (+ kept 1))))
+              (while (> (len (.forms (.graph source))) kept)
+                (pop! (mut (.forms (.graph source))))))))
+      (_ 0))
+    (for name names (alloc/free [u8] a name))
+    (free! (mut names))
+    result))
+
+;; The declaration a stage's qualified NAME denotes in SESSION.
+(defn stage-lookup [(session loader/Session) (name (slice u8))]
+  (-> bindings/Resolution)
+  (let [(mut dot) -1]
+    (for i (range 0 (len name)) (when (= (get name i) (: 46 u8)) (set! dot i)))
+    (if (< dot 1)
+        (bindings/Resolution :first 0 :second 0)
+        (let [module
+                (modules/import-target (.graph session)
+                                       (names/find (.symbols session)
+                                                   (subslice name 0 dot)))]
+          (if (= module 0)
+              (bindings/Resolution :first 0 :second 0)
+              (resolver/lookup-text (compiler/environment session)
+                                    module
+                                    (subslice name (+ dot 1) (len name))
+                                    2))))))
+
+;; Give up the stage program, keeping its session for ERROR's report.
+(defn stage-abandon! [(stage (mut Staging)) (error expand/Error)] (-> Failure)
+  (let [handler (.handler stage)
+        a (.a stage)
+        cleanup (close! (mut handler))
+        owned (.source handler)]
+    (match cleanup (Some [problem] (expand/free-error! a problem)) (_ 0))
+    (alloc/destroy [Handler] a handler)
+    (set! (.handler stage) (p/cast (ptr Handler) 0))
+    (for entry (.entries stage) (alloc/free [u8] a (.name entry)))
+    (clear! (mut (.entries stage)))
+    (stage-in-session a owned error)))
+
+;; A failure in the stage program's own session, reported against it.
+(defn stage-in-session [(a (dyn Allocator))
+                        (session (ptr loader/Session))
+                        (error expand/Error)] (-> Failure)
+  (match (alloc/create [expand/Error] a)
+    (Some [owned]
+          (store! owned error)
+          (Failure :error (expand/InSession session owned) :frozen false))
+    (_ (expand/free-error! a error)
+       (loader/free-session! (mut session))
+       (alloc/destroy [loader/Session] a session)
+       (Failure :error (expand/Build (compiler/State)) :frozen false))))
+
+;; Compile the cumulative phase program, every increment declared so far, and
+;; open its entries in place of the previous increment's.
+(defn stage-compile! [(stage (mut Staging))
+                      (source (mut loader/Session))
+                      (machine target/Machine)
+                      (limit u32)]
+  (-> (Result bool Failure))
+  (block :compile
+    (match (stage-close-handler! (mut stage))
+      (Some [error] (break :compile (Err (Failure :error error :frozen false))))
+      (_ 0))
+    (let [a (.alc (.files (.store source)))
+          (mut text) (StrBuf::new a)
+          (mut modules) (ArrayList::new [(slice u8)] a)]
+      ; One file: each declaring module's forms in order, under its header.
+      (for form (.forms stage)
+        (when (block :seen
+                (for module modules
+                  (when (= module (.module form)) (break :seen false)))
+                true)
+          (push! (mut modules) (.module form))))
+      (for module modules
+        (push-str! (mut text) "(module ")
+        (push-str! (mut text) module)
+        (push-str! (mut text) ")\n")
+        (for form (.forms stage)
+          (when (= (.module form) module)
+            (push-str! (mut text) (.text form))
+            (push-str! (mut text) "\n"))))
+      (free! (mut modules))
+      (let [setup
+              (match (alloc/create [loader/Session] a)
+                (Some [setup] setup)
+                (_ (free! (mut text))
+                   (break
+                     :compile
+                       (Err (Failure
+                              :error (expand/Build (compiler/State))
+                              :frozen false)))))]
+        (match (snapshot/fresh! (mut source))
+          (Ok [fresh] (store! setup fresh))
+          (Err [error]
+               (free! (mut text))
+               (alloc/destroy [loader/Session] a setup)
+               (break
+                 :compile
+                   (Err (Failure :error (expand/Load error) :frozen false)))))
+        (let [added
+                (sources/add! (mut (.store setup))
+                              a
+                              "<stage>"
+                              (str text)
+                              (r/default-reader-config))]
+          (free! (mut text))
+          (let [file
+                  (match added
+                    (Ok [file] file)
+                    (Err [diag]
+                         (break
+                           :compile
+                             (Err (stage-in-session a
+                                                    setup
+                                                    (expand/Load (loader/Diagnostic diag)))))))]
+            (match (loader/run-language-source! (mut setup)
+                                                file
+                                                (.language source))
+              (Err [error]
+                   (break
+                     :compile
+                       (Err (stage-in-session a setup (expand/Load error)))))
+              (_ 0))))
+        ; Entries run only on request; they are not seeds of the stage
+        ; program's own expansion closure.
+        (for name (.defined stage)
+          (let [found (stage-lookup (load setup) name)]
+            (when (and (!= (.first found) 0) (= (.second found) 0))
+              (let [decl
+                      (get (.declarations (.index setup))
+                           (cast i64 (.first found)))]
+                (set! (mut (.phase-owned setup))
+                      (declarations/key (.module decl) (.name decl))
+                      true)))))
+        (match (session! (mut setup)
+                         machine
+                         limit
+                         (p/cast (ptr retained/State) 0))
+          (Err [error] (break :compile (Err (stage-in-session a setup error))))
+          (_ 0))
+        (let [handler
+                (match (alloc/create [Handler] a)
+                  (Some [handler] handler)
+                  (_ (break
+                       :compile
+                         (Err (stage-in-session a
+                                                setup
+                                                (expand/Build (compiler/State)))))))]
+          (match (create! (mut setup))
+            (Ok [value] (store! handler value))
+            (Err [error]
+                 (alloc/destroy [Handler] a handler)
+                 (break :compile (Err (stage-in-session a setup error)))))
+          (loader/free-session! (mut setup))
+          (alloc/destroy [loader/Session] a setup)
+          (set! (.handler stage) handler)
+          (do
+            (match (open! (mut handler)
+                          machine
+                          limit
+                          (p/cast (ptr retained/State) 0))
+              (Err [error]
+                   (break :compile (Err (stage-abandon! (mut stage) error))))
+              (_ 0))
+            (let [owned (.source handler)]
+              (for name (.defined stage)
+                (let [found (stage-lookup (load owned) name)]
+                  (when (and (!= (.first found) 0) (= (.second found) 0))
+                    (match (get (.functions (.signatures handler))
+                                (.first found))
+                      (Some [sig]
+                            (when (signatures/code-macro? (.model handler)
+                                                          (.signatures handler)
+                                                          sig)
+                              (push! (mut (.entries stage))
+                                     (StageEntry
+                                       :name (stage-own (.a stage) name)
+                                       :owner (.first found)))))
+                      (_ 0))))))
+            (when (= (len (.entries stage)) 0)
+              (break
+                :compile
+                  (Err (stage-abandon! (mut stage)
+                                       (expand/Unlocated (stage-own a
+                                                                    "stage: expected a declared [Code ...] -> Code entry; no stage entry resolved"))))))
+            (match (engine/prepare-annotations! (mut (.engine (.state handler))))
+              (Err [error]
+                   (let [decl
+                           (get (.declarations (.index (.source handler)))
+                                (cast i64 (.owner (get (.entries stage) 0))))]
+                     (break
+                       :compile
+                         (Err (stage-abandon! (mut stage)
+                                              (expand/Invocation (sources/Site
+                                                                   :file
+                                                                     (.file decl)
+                                                                   :node
+                                                                     (.node decl))
+                                                                 error))))))
+              (_ 0))
+            (Ok true)))))))
+
+;; Where NODE, a handle into one of STORE's trees, is written.
+(defn stage-site [(store sources/Store) (node (ptr i8))] (-> sources/Site)
+  (let [address (p/cast u64 node)
+        size (cast u64 (sizeof syntax/Node))]
+    (block :found
+      (for file (range 0 (len (.files store)))
+        (match (.tree (get (.files store) file))
+          (Some [tree]
+                (let [base (p/cast u64 (.data (.nodes tree)))
+                      end (+ base (* size (cast u64 (len (.nodes tree)))))]
+                  (when (and (>= address base)
+                             (< address end)
+                             (= (p/urem (- address base) size) 0))
+                    (break
+                      :found
+                        (sources/Site
+                          :file (cast u32 file)
+                          :node (cast u32 (p/udiv (- address base) size)))))))
+          (_ 0)))
+      (sources/Site :file 0 :node 0))))
+
+;; The position a declaration's body begins at: its name, parameters,
+;; convention and result are not expression positions, so a marker spelled
+;; like a parameter's type is never a request there.
+(defn stage-body-start [(context (mut code/Context))
+                        (node (ptr i8))
+                        (count i64)] (-> (Result i64 code/Error))
+  (try (if (= count 0)
+           (Ok 0)
+           (let [head (try! (code/nth! (mut context) node 0))]
+             (if (not (code/symbol? (try! (code/tag context head))))
+                 (Ok 0)
+                 (let [spelled (try! (code/text context head))]
+                   (if (not (or (= spelled "defn")
+                                (= spelled "defn*")
+                                (= spelled "declare")))
+                       (Ok 0)
+                       (if (and (> count 3)
+                                (let [third
+                                        (try! (code/nth! (mut context) node 2))]
+                                  (and (= (try! (code/tag context third)) 10)
+                                       (= (try! (code/text context third)) "cc"))))
+                           (Ok 6)
+                           (Ok 4)))))))))
+
+;; NODE with every request in it run, outermost first, or None when it holds
+;; none. MODULE qualifies an unqualified entry name.
+(defn stage-walk! [(stage (mut Staging))
+                   (source (ref loader/Session))
+                   (node (ptr i8))
+                   (module (slice u8))]
+  (-> (Result (Option (ptr i8)) Failure))
+  (let [handler (.handler stage)
+        context (p/cast (ptr code/Context) (mut (.context handler)))
+        site (stage-site (.store source) node)]
+    (block
+      :walk
+        (let [tag
+                (match (code/tag (load context) node)
+                  (Ok [tag] tag)
+                  (Err [error]
+                       (break
+                         :walk
+                           (Err (Failure
+                                  :error (expand/failure site error)
+                                  :frozen false)))))]
+          (when (not (or (= tag 5) (= tag 6)))
+            (break :walk (Ok (None [(ptr i8)]))))
+          (let [count
+                  (match (code/count! (mut context) node)
+                    (Ok [count] (cast i64 count))
+                    (Err [error]
+                         (break
+                           :walk
+                             (Err (Failure
+                                    :error (expand/failure site error)
+                                    :frozen false)))))
+                head
+                  (if (= count 0)
+                      (p/cast (ptr i8) 0)
+                      (match (code/nth! (mut context) node 0)
+                        (Ok [head] head)
+                        (Err [error]
+                             (break
+                               :walk
+                                 (Err (Failure
+                                        :error (expand/failure site error)
+                                        :frozen false))))))
+                spelled
+                  (if (= count 0)
+                      ""
+                      (match (code/tag (load context) head)
+                        (Ok [kind]
+                            (if (code/symbol? kind)
+                                (match (code/text (load context) head)
+                                  (Ok [text] text)
+                                  (Err [error]
+                                       (break
+                                         :walk
+                                           (Err (Failure
+                                                  :error
+                                                    (expand/failure site error)
+                                                  :frozen false)))))
+                                ""))
+                        (Err [error]
+                             (break
+                               :walk
+                                 (Err (Failure
+                                        :error (expand/failure site error)
+                                        :frozen false))))))]
+            ; Quoted syntax is data, markers in it included.
+            (when (and (= tag 5) (= spelled "quote"))
+              (break :walk (Ok (None [(ptr i8)]))))
+            (when (and (= tag 5)
+                       (> (len spelled) 0)
+                       (stage-marker? (load stage) spelled))
+              (when (< count 2)
+                (break
+                  :walk
+                    (Err (Failure
+                           :error
+                             (expand/At site
+                                        "stage invocation: expected (MARKER ENTRY ARG...)")
+                           :frozen false))))
+              (let [entry-node
+                      (match (code/nth! (mut context) node 1)
+                        (Ok [entry] entry)
+                        (Err [error]
+                             (break
+                               :walk
+                                 (Err (Failure
+                                        :error (expand/failure site error)
+                                        :frozen false)))))
+                    entry-tag
+                      (match (code/tag (load context) entry-node)
+                        (Ok [kind] kind)
+                        (Err [error]
+                             (break
+                               :walk
+                                 (Err (Failure
+                                        :error (expand/failure site error)
+                                        :frozen false)))))]
+                (when (not (or (code/symbol? entry-tag) (= entry-tag 2)))
+                  (break
+                    :walk
+                      (Err (Failure
+                             :error
+                               (expand/At site
+                                          "stage invocation: ENTRY must be a symbol or string")
+                             :frozen false))))
+                (let [raw
+                        (match (code/text (load context) entry-node)
+                          (Ok [text] text)
+                          (Err [error]
+                               (break
+                                 :walk
+                                   (Err (Failure
+                                          :error (expand/failure site error)
+                                          :frozen false)))))
+                      a (.a stage)
+                      (mut qualified) (StrBuf::new a)
+                      _name
+                        (do
+                          (when (and (block :dotted
+                                       (for byte raw
+                                         (when (= byte (: 46 u8))
+                                           (break :dotted false)))
+                                       true)
+                                     (> (len module) 0))
+                            (push-str! (mut qualified) module)
+                            (push-str! (mut qualified) "."))
+                          (push-str! (mut qualified) raw))
+                      owner
+                        (block :entry
+                          (for entry (.entries stage)
+                            (when (= (.name entry) (str qualified))
+                              (break :entry (.owner entry))))
+                          (: 0 u32))]
+                  (free! (mut qualified))
+                  (when (= owner 0)
+                    (let [(mut text) (StrBuf::new a)]
+                      (push-str! (mut text) "stage invocation: entry '")
+                      (push-str! (mut text) raw)
+                      (push-str! (mut text) "' is not available in this phase")
+                      (let [message
+                              (stage-own (.alc (.files (.store source)))
+                                         (str text))]
+                        (free! (mut text))
+                        (break
+                          :walk
+                            (Err (Failure
+                                   :error (expand/At site message)
+                                   :frozen false))))))
+                  (set! (.depth stage) (+ (.depth stage) 1))
+                  (when (> (.depth stage) 100000)
+                    (break
+                      :walk
+                        (Err (Failure
+                               :error
+                                 (expand/At site
+                                            "stage invocation expansion did not terminate")
+                               :frozen false))))
+                  (let [(mut arguments) (ArrayList::new [(ptr i8)] a)]
+                    (for i (range 2 count)
+                      (match (code/nth! (mut context) node i)
+                        (Ok [argument] (push! (mut arguments) argument))
+                        (Err [error]
+                             (free! (mut arguments))
+                             (break
+                               :walk
+                                 (Err (Failure
+                                        :error (expand/failure site error)
+                                        :frozen false))))))
+                    (let [result
+                            (invoke-entry! (mut handler)
+                                           owner
+                                           site
+                                           (slice arguments)
+                                           (p/cast (ptr runtime/Environment) 0))]
+                      (free! (mut arguments))
+                      (match result
+                        (Err [error]
+                             (break
+                               :walk (Err (Failure :error error :frozen false))))
+                        (Ok [value]
+                            ; A result may itself request another staged computation.
+                            (match (stage-walk! (mut stage) source value module)
+                              (Ok [(Some [again])]
+                                  (break :walk (Ok (Some again))))
+                              (Ok [(None)] (break :walk (Ok (Some value))))
+                              (Err [failure] (break :walk (Err failure)))))))))))
+            (let [start
+                    (match (stage-body-start (mut context) node count)
+                      (Ok [start] start)
+                      (Err [error]
+                           (break
+                             :walk
+                               (Err (Failure
+                                      :error (expand/failure site error)
+                                      :frozen false)))))
+                  (mut items) (ArrayList::new [(ptr i8)] (.a stage))
+                  (mut changed) false]
+              (for i (range 0 count)
+                (let [item
+                        (match (code/nth! (mut context) node i)
+                          (Ok [item] item)
+                          (Err [error]
+                               (free! (mut items))
+                               (break
+                                 :walk
+                                   (Err (Failure
+                                          :error (expand/failure site error)
+                                          :frozen false)))))]
+                  (if (< i start)
+                      (push! (mut items) item)
+                      (match (stage-walk! (mut stage) source item module)
+                        (Ok [(Some [replacement])]
+                            (push! (mut items) replacement)
+                            (set! changed true))
+                        (Ok [(None)] (push! (mut items) item))
+                        (Err [failure]
+                             (free! (mut items))
+                             (break :walk (Err failure)))))))
+              (let [result
+                      (if (not changed)
+                          (Ok (None [(ptr i8)]))
+                          (match (code/list! (mut context)
+                                             node
+                                             (slice items)
+                                             (= tag 6))
+                            (Ok [list] (Ok (Some list)))
+                            (Err [error]
+                                 (Err (Failure
+                                        :error (expand/failure site error)
+                                        :frozen false)))))]
+                (free! (mut items))
+                result)))))))
+
+;; Run the program's requests and project the program they produce.
+(defn stage-requests! [(stage (mut Staging))
+                       (source (mut loader/Session))
+                       (site sources/Site)] (-> (Result bool Failure))
+  (block :requests
+    (when (= (len (.entries stage)) 0) (break :requests (Ok false)))
+    (set! (.depth stage) 0)
+    (let [handler (.handler stage)
+          context (p/cast (ptr code/Context) (mut (.context handler)))
+          a (.a stage)
+          root
+            (match (program/encode-generation! (mut context)
+                                               (.graph source)
+                                               (.symbols source)
+                                               (mut (.store source)))
+              (Ok [root] root)
+              (Err [error] (break :requests (Err (program-failure site error)))))
+          (mut records)
+            (match (program/decode! (mut context) root)
+              (Ok [records] records)
+              (Err [error] (break :requests (Err (program-failure site error)))))
+          (mut rebuilt) (ArrayList::new [(ptr i8)] a)
+          (mut items) (ArrayList::new [(ptr i8)] a)
+          (mut changed) false
+          walked
+            (block :records
+              (for record records
+                (clear! (mut items))
+                (push! (mut items) (.name record))
+                (let [module
+                        (match (code/text (load context) (.name record))
+                          (Ok [text] text)
+                          (Err [error]
+                               (break
+                                 :records
+                                   (Err [bool Failure]
+                                        (Failure
+                                          :error (expand/failure site error)
+                                          :frozen false)))))
+                      count
+                        (match (code/count! (mut context) (.forms record))
+                          (Ok [count] (cast i64 count))
+                          (Err [error]
+                               (break
+                                 :records
+                                   (Err [bool Failure]
+                                        (Failure
+                                          :error (expand/failure site error)
+                                          :frozen false)))))]
+                  (for i (range 0 count)
+                    (let [form
+                            (match (code/nth! (mut context) (.forms record) i)
+                              (Ok [form] form)
+                              (Err [error]
+                                   (break
+                                     :records
+                                       (Err [bool Failure]
+                                            (Failure
+                                              :error (expand/failure site error)
+                                              :frozen false)))))]
+                      (match (stage-walk! (mut stage) source form module)
+                        (Ok [(Some [replacement])]
+                            (push! (mut items) replacement)
+                            (set! changed true))
+                        (Ok [(None)] (push! (mut items) form))
+                        (Err [failure]
+                             (break :records (Err [bool Failure] failure)))))))
+                (match (code/arguments! (mut context) (slice items))
+                  (Ok [value] (push! (mut rebuilt) value))
+                  (Err [error]
+                       (break
+                         :records
+                           (Err [bool Failure]
+                                (Failure
+                                  :error (expand/failure site error)
+                                  :frozen false))))))
+              (Ok [bool Failure] true))
+          result
+            (match walked
+              (Err [failure] (Err [bool Failure] failure))
+              (Ok [_]
+                  (if (not changed)
+                      (Ok [bool Failure] false)
+                      (match (code/arguments! (mut context) (slice rebuilt))
+                        (Err [error]
+                             (Err [bool Failure]
+                                  (Failure
+                                    :error (expand/failure site error)
+                                    :frozen false)))
+                        (Ok [program]
+                            (match (project! (mut source)
+                                             (mut context)
+                                             program
+                                             site
+                                             true)
+                              (Ok [candidate]
+                                  (projection/commit! (mut source) candidate)
+                                  (Ok [bool Failure] true))
+                              (Err [failure] (Err [bool Failure] failure))))))))]
+      (free! (mut items))
+      (free! (mut rebuilt))
+      (free! (mut records))
+      result)))
+
+;; The files that supply a registered checker: every file a form of the
+;; checker's module was written in. No fix may rewrite the rules a run is driven
+;; by, whose own templates still carry spans into that text.
+(defn protect-rules! [(handler (mut Handler))
+                      (source loader/Session)
+                      (entries (slice registrations/Resolved))]
+  (-> (Result bool expand/Error))
+  (block :protect
+    (for entry entries
+      (when (match (.kind (.registration entry))
+              (registrations/Checker [] true)
+              (_ false))
+        (let [module
+                (.module (get (.declarations (.index source))
+                              (cast i64 (.owner entry))))]
+          (for form (.forms (.graph source))
+            (when (= (.module form) module)
+              (match (runtime/protect! (mut (.invocation handler))
+                                       (get (.files (.store source))
+                                            (cast i64 (.file form))))
+                (Err [error]
+                     (break
+                       :protect
+                         (Err (expand/failure (.site (.registration entry))
+                                              error))))
+                (_ 0)))))))
+    (Ok true)))
+
+(defn session-prepared! [(source (mut loader/Session))
+                         (machine target/Machine)
+                         (limit u32)
+                         (retained (ptr retained/State))
+                         (prepared (mut compiler/Prepared))]
+  (-> (Result u32 expand/Error))
+  (if (not (needed? source))
+      (expand/raw-session-retained! (mut source) machine limit retained)
+      (let [a (.alc (.files (.store source)))]
+        (match (collect! (mut source) machine)
+          (Err [error] (Err error))
+          (Ok [entries]
+              (let [(mut entries) entries
+                    result
+                      (block :pipeline
+                        ; Checkers read the source view, which needs what
+                        ; expansion learns about the author's macro calls.
+                        (when (and (= (p/cast u64 (.facts source)) 0)
+                                   (block :checker
+                                     (for entry entries
+                                       (when (match (.kind (.registration entry))
+                                               (registrations/Checker [] true)
+                                               (_ false))
+                                         (break :checker true)))
+                                     false))
+                          (match (facts/create! a)
+                            (Some [table] (set! (.facts source) table))
+                            (_ (break
+                                 :pipeline
+                                   (Err [u32 expand/Error]
+                                        (expand/Build (compiler/State)))))))
+                        (let [(mut handler)
+                                (match (create! (mut source))
+                                  (Ok [handler] handler)
+                                  (Err [error]
+                                       (break
+                                         :pipeline
+                                           (Err [u32 expand/Error] error))))
+                              result
+                                (block :execute
+                                  (match (open! (mut handler)
+                                                machine
+                                                limit
+                                                retained)
+                                    (Err [error]
+                                         (break
+                                           :execute
+                                             (Err [u32 Failure]
+                                                  (Failure
+                                                    :error error
+                                                    :frozen true))))
+                                    (_ 0))
+                                  (match (protect-rules! (mut handler)
+                                                         (load source)
+                                                         (slice entries))
+                                    (Err [error]
+                                         (break
+                                           :execute
+                                             (Err [u32 Failure]
+                                                  (Failure
+                                                    :error error
+                                                    :frozen true))))
+                                    (_ 0))
+                                  (match (phase! (mut handler)
+                                                 (mut source)
+                                                 (slice entries)
+                                                 true
+                                                 machine
+                                                 limit)
+                                    (Err [error]
+                                         (break
+                                           :execute (Err [u32 Failure] error)))
+                                    (_ 0))
+                                  (remove-directives! (mut source))
+                                  ; A transform that reported an error ends the
+                                  ; compilation: its program is not expanded or checked.
+                                  (when (reported? (load source))
+                                    (break
+                                      :execute
+                                        (Ok [u32 Failure]
+                                            (.calls (.state handler)))))
+                                  (let [expanded
+                                          (match (expand/raw-session-retained! (mut source)
+                                                                               machine
+                                                                               (- limit
+                                                                                  (.calls (.state handler)))
+                                                                               retained)
+                                            (Ok [count] count)
+                                            (Err [error]
+                                                 (break
+                                                   :execute
+                                                     (Err [u32 Failure]
+                                                          (Failure
+                                                            :error error
+                                                            :frozen false)))))]
+                                    (set! (.calls (.state handler))
+                                          (+ (.calls (.state handler)) expanded))
+                                    (match (phase! (mut handler)
+                                                   (mut source)
+                                                   (slice entries)
+                                                   false
+                                                   machine
+                                                   limit)
+                                      (Err [error] (Err [u32 Failure] error))
+                                      (Ok [_]
+                                          ; the type reader reports what it reads as types in the
+                                          ; checked program, for the source view
+                                          (when (!= (p/cast u64 (.facts source))
+                                                    0)
+                                            (set! (.observing (.facts source))
+                                                  false))
+                                          (let [observer
+                                                  (facts/observe! (.facts source))
+                                                checked
+                                                  (checked-phase! (mut handler)
+                                                                  (mut source)
+                                                                  (mut prepared)
+                                                                  machine
+                                                                  (slice entries))]
+                                            (facts/observe! observer)
+                                            (match checked
+                                              (Err [error]
+                                                   (Err [u32 Failure] error))
+                                              (Ok [_]
+                                                  (Ok [u32 Failure]
+                                                      (.calls (.state handler))))))))))
+                              cleanup (close! (mut handler))
+                              result
+                                (match result
+                                  (Err [error]
+                                       (match cleanup
+                                         (Some [problem]
+                                               (expand/free-error! a problem))
+                                         (_ 0))
+                                       (Err [u32 Failure] error))
+                                  (Ok [count]
+                                      (match cleanup
+                                        (Some [problem]
+                                              (Err [u32 Failure]
+                                                   (Failure
+                                                     :error problem
+                                                     :frozen true)))
+                                        (_ (Ok [u32 Failure] count)))))]
+                          (match result
+                            (Ok [count]
+                                (release-source! handler)
+                                (Ok [u32 expand/Error] count))
+                            (Err [failure]
+                                 (if (.frozen failure)
+                                     (match (alloc/create [expand/Error] a)
+                                       (Some [owned]
+                                             (store! owned (.error failure))
+                                             (Err [u32 expand/Error]
+                                                  (expand/InSession (.source handler)
+                                                                    owned)))
+                                       (_ (expand/free-error! a
+                                                              (.error failure))
+                                          (release-source! handler)
+                                          (Err [u32 expand/Error]
+                                               (expand/Build (compiler/State)))))
+                                     (do
+                                       (release-source! handler)
+                                       (Err [u32 expand/Error] (.error failure))))))))]
+                (free! (mut entries))
+                result))))))
+
+(defn reported? [(source loader/Session)] (-> bool)
+  (and (!= (p/cast u64 (.diagnostics source)) 0)
+       (> (.errors (load (.diagnostics source))) 0)))
+
+(defn session! [(source (mut loader/Session))
+                (machine target/Machine)
+                (limit u32)
+                (retained (ptr retained/State))]
+  (-> (Result u32 expand/Error))
+  (let [(mut prepared) (compiler/new-prepared (load source))
+        result
+          (session-prepared! (mut source) machine limit retained (mut prepared))]
+    (compiler/close-prepared! (mut prepared))
+    result))

@@ -1,0 +1,14 @@
+(defsum Choice (Number [(n i64)]) (Nothing))
+
+(impl Choice
+  (choice-score [(c Choice)] (-> i64)
+    5))
+
+(deftrait Scored [Self] (choice-score [(x Self)] (-> i64)))
+
+(impl Scored Choice
+  (choice-score [(c Choice)] (-> i64)
+    99))
+
+(defn main [] (-> i64)
+  (+ (choice-score (Number 5)) (Scored::choice-score (Number 5))))

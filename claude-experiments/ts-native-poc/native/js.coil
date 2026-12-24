@@ -1,0 +1,164 @@
+(module poc.js)
+(import "coil.alloc" :use [Allocator allocator malloc-allocator box! destroy])
+(import "coil.scratch" :as scratch)
+(import "coil.mem" :use [bits->f64 f64-bits])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "coil.args" :as args)
+
+(extern fmod :cc (cc/C) [f64 f64] (-> f64))
+
+(defsum Value
+  (Number [(value f64)])
+  (Boolean [(value bool)])
+  (Null)
+  (Undefined)
+  (Hole)
+  (Uninitialized)
+  (Array [(address (ptr i8))]))
+
+(defstruct ArrayObject
+  [(packed bool)
+   (numbers (ArrayList f64))
+   (elements (ArrayList Value))])
+
+(defn open-heap [] (-> (ptr scratch/ScratchArena))
+  (let [heap (box! (malloc-allocator) scratch/ScratchArena (zeroed scratch/ScratchArena))]
+    (scratch/ScratchArena::init-with-capacity heap (malloc-allocator) 4096)
+    heap))
+
+(defn close-heap [(heap (ptr scratch/ScratchArena))] (-> void)
+  (close! heap)
+  (destroy (malloc-allocator) heap)
+  0)
+
+(defn new-array [(heap (dyn Allocator))] (-> Value)
+  (Array (cast (ptr i8)
+    (box! heap ArrayObject
+      (ArrayObject :packed true :numbers (ArrayList::new [f64] heap)
+                                  :elements (ArrayList::new [Value] heap))))))
+
+(defn array-object [(value Value)] (-> (ptr ArrayObject))
+  (match value
+    (Array [address] (cast (ptr ArrayObject) address))
+    (_ (panic "array operation requires an array"))))
+
+(defn packed-array? [(value Value)] (-> bool)
+  (match value
+    (Array [address] (.packed (cast (ptr ArrayObject) address)))
+    (_ false)))
+
+(defn array-length [(array (ptr ArrayObject))] (-> i64)
+  (if (.packed array) (len (.numbers array)) (len (.elements array))))
+
+(defn packed-values [(value Value)] (-> (slice f64))
+  (slice (.numbers (array-object value))))
+
+(defn length-value [(value Value)] (-> Value)
+  (Number (cast f64 (array-length (array-object value)))))
+
+(defn array-push [(value Value) (element Value)] (-> Value)
+  (let [array (array-object value)]
+    (when (>= (array-length array) 4294967295)
+      (panic "RangeError: invalid array length"))
+    (match element
+      (Number [number]
+        (if (.packed array)
+            (push! (mut (.numbers array)) number)
+            (push! (mut (.elements array)) element)))
+      (_
+        (when (.packed array)
+          (for number (.numbers array)
+            (push! (mut (.elements array)) (Number number)))
+          (free! (mut (.numbers array)))
+          (set! (.packed array) false))
+        (push! (mut (.elements array)) element)))
+    (Number (cast f64 (array-length array)))))
+
+(defn undefined-if-hole [(value Value)] (-> Value)
+  (match value (Hole [] (Undefined)) (_ value)))
+
+(defn checked-read [(value Value)] (-> Value)
+  (match value
+    (Uninitialized [] (panic "ReferenceError: lexical binding is uninitialized"))
+    (_ value)))
+
+(defn nan [] (-> f64) (bits->f64 0x7ff8000000000000))
+
+(defn to-number [(value Value)] (-> f64)
+  (match value
+    (Number [number] number)
+    (Boolean [truth] (if truth 1.0 0.0))
+    (Null [] 0.0)
+    (Undefined [] (nan))
+    (_ (panic "unsupported value in numeric coercion"))))
+
+(defn array-get [(value Value) (key Value)] (-> Value)
+  (let [array (array-object value)
+        number (match key (Number [number] number) (_ (nan)))
+        length (array-length array)]
+    (if (and (>= number 0.0) (< number (cast f64 length)))
+        (let [index (cast i64 number)]
+          (if (= (cast f64 index) number)
+              (if (.packed array)
+                  (Number (get (.numbers array) index))
+                  (undefined-if-hole (get (.elements array) index)))
+              (Undefined)))
+        (Undefined))))
+
+(defn truthy? [(value Value)] (-> bool)
+  (match value
+    (Number [number] (and (= number number) (!= number 0.0)))
+    (Boolean [truth] truth)
+    (Array [_] true)
+    (_ false)))
+
+(defn add [(a Value) (b Value)] (-> Value)
+  (Number (+ (to-number a) (to-number b))))
+(defn sub [(a Value) (b Value)] (-> Value)
+  (Number (- (to-number a) (to-number b))))
+(defn mul [(a Value) (b Value)] (-> Value)
+  (Number (* (to-number a) (to-number b))))
+(defn div [(a Value) (b Value)] (-> Value)
+  (Number (/ (to-number a) (to-number b))))
+(defn less [(a Value) (b Value)] (-> Value)
+  (Boolean (< (to-number a) (to-number b))))
+
+(defn to-int32 [(value Value)] (-> i32)
+  (let [number (to-number value)]
+    (if (and (>= number -2147483648.0) (< number 2147483648.0))
+        (cast i32 number)
+        (if (= (- number number) 0.0)
+            (cast i32 (cast i64 (fmod number 4294967296.0)))
+            0))))
+
+(defn bit-and [(a Value) (b Value)] (-> Value)
+  (Number (cast f64 (primitive/iand (to-int32 a) (to-int32 b)))))
+
+(defn argc-value [] (-> Value)
+  (Number (cast f64 (+ (args/count) 1))))
+
+(defn print-number [(number f64)] (-> void)
+  (cond
+    (!= number number) (println "NaN")
+    (= number (bits->f64 0x7ff0000000000000)) (println "Infinity")
+    (= number (bits->f64 0xfff0000000000000)) (println "-Infinity")
+    (= (f64-bits number) 0x8000000000000000) (println "-0")
+    (and (> number -1000000000000000000.0)
+         (< number 1000000000000000000.0)
+         (= number (cast f64 (cast i64 number))))
+    (println "{}" (cast i64 number))
+    :else (println "{}" number)))
+
+(defn log-value [(value Value)] (-> Value)
+  (match value
+    (Number [number] (print-number number))
+    (Boolean [truth] (println "{}" truth))
+    (Null [] (println "null"))
+    (Undefined [] (println "undefined"))
+    (_ (panic "unsupported console.log value")))
+  (Undefined))
+
+(defn negate [(value Value)] (-> Value)
+  (Number (- -0.0 (to-number value))))

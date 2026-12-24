@@ -1,0 +1,12 @@
+(defstruct Quantity [(const Unit Keyword)] [(value f64)])
+
+(defstruct Pair [A B] [(first A) (second B)])
+
+(const LANES 4)
+
+(const UNIT :meters)
+
+(defstruct Lanes [(const N i64)] [(xs (array i64 N))])
+
+(defn main [] (-> i64)
+  (cast i64 (.value (Quantity [(const UNIT)] :value 2.5))))

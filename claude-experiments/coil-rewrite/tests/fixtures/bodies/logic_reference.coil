@@ -1,0 +1,21 @@
+(defn diverge [] (-> bool)
+  (diverge))
+
+(defn discard-logic [] (-> void)
+  (and true 42)
+  (or false 42))
+
+(deftest logical-reference-semantics
+  (assert (and))
+  (assert (not (or)))
+  (assert-eq (and 42) 42)
+  (assert-eq (or 1.25) 1.25)
+  (assert (not 0))
+  (assert (not (not -1)))
+  (assert (and 1 2 true))
+  (assert (or 0 false true))
+  (assert (or false true false))
+  (assert (not (and true false true)))
+  (assert (or true (diverge)))
+  (assert (not (and false (diverge))))
+  (discard-logic))

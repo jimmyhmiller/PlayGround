@@ -1,0 +1,129 @@
+(module rewrite.program_graph)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; The semantic declaration graph of one checked program: its nodes are
+; declarations by id, each with the qualified name a query answers with, and
+; its edges the declarations each one uses. Built once per checked model, when
+; a dependency query first asks, and rebuilt when the model changes.
+(defstruct Span [(offset u32) (count u32)])
+
+(defstruct Edge [(to u32) (next u32)])
+
+(defstruct Graph
+  [(built bool)
+   (stamp u64)
+   (names (HashMap u32 Span))
+   (text (ArrayList u8))
+   (forward (HashMap u32 u32))
+   (reverse (HashMap u32 u32))
+   (edges (ArrayList Edge))
+   (seen (HashMap u64 bool))])
+
+(defn new [(a (dyn Allocator))] (-> Graph)
+  (let [(mut edges) (ArrayList::new [Edge] a)]
+    (push! (mut edges) (zeroed Edge))
+    (Graph
+      :built false
+      :stamp 0
+      :names (HashMap::new-scalar [u32 Span] a)
+      :text (ArrayList::new [u8] a)
+      :forward (HashMap::new-scalar [u32 u32] a)
+      :reverse (HashMap::new-scalar [u32 u32] a)
+      :edges edges
+      :seen (HashMap::new-scalar [u64 bool] a))))
+
+(defn free-graph! [(graph (mut Graph))] (-> void)
+  (free! (mut (.names graph)))
+  (free! (mut (.text graph)))
+  (free! (mut (.forward graph)))
+  (free! (mut (.reverse graph)))
+  (free! (mut (.edges graph)))
+  (free! (mut (.seen graph))))
+
+(defn reset! [(graph (mut Graph))] (-> void)
+  (clear! (mut (.names graph)))
+  (clear! (mut (.text graph)))
+  (clear! (mut (.forward graph)))
+  (clear! (mut (.reverse graph)))
+  (clear! (mut (.edges graph)))
+  (push! (mut (.edges graph)) (zeroed Edge))
+  (clear! (mut (.seen graph)))
+  (set! (.built graph) false))
+
+(defn declare! [(graph (mut Graph)) (node u32) (name (slice u8))] (-> void)
+  (when (not (contains? (.names graph) node))
+    (let [offset (cast u32 (len (.text graph)))]
+      (for byte name (push! (mut (.text graph)) byte))
+      (set! (mut (.names graph))
+            node
+            (Span :offset offset :count (cast u32 (len name)))))))
+
+(defn known? [(graph (ref Graph)) (node u32)] (-> bool)
+  (contains? (.names graph) node))
+
+(defn name [(graph (ref Graph)) (node u32)] (-> (slice u8))
+  (match (get (.names graph) node)
+    (Some [span]
+          (subslice (slice (.text graph))
+                    (cast i64 (.offset span))
+                    (+ (cast i64 (.offset span)) (cast i64 (.count span)))))
+    (_ "")))
+
+(defn link! [(heads (mut (HashMap u32 u32)))
+             (edges (mut (ArrayList Edge)))
+             (from u32)
+             (to u32)] (-> void)
+  (let [next (match (get heads from) (Some [head] head) (_ (: 0 u32)))]
+    (push! (mut edges) (Edge :to to :next next))
+    (set! (mut heads) from (cast u32 (- (len (load edges)) 1)))))
+
+; A use of TO by FROM; repeated uses are one edge.
+(defn edge! [(graph (mut Graph)) (from u32) (to u32)] (-> void)
+  (let [key (p/ior (p/ishl (cast u64 from) 32) (cast u64 to))]
+    (when (not (contains? (.seen graph) key))
+      (set! (mut (.seen graph)) key true)
+      (link! (mut (.forward graph)) (mut (.edges graph)) from to)
+      (link! (mut (.reverse graph)) (mut (.edges graph)) to from))))
+
+; The node whose name is NAME, or 0.
+(defn find [(graph (ref Graph)) (text (slice u8))] (-> u32)
+  (block :found
+    (for node (.names graph)
+      (when (= (name graph node) text) (break :found node)))
+    (: 0 u32)))
+
+; What NODE uses (or what uses it, REVERSE), directly or TRANSITIVELY; the
+; queried node itself is never part of a transitive answer.
+(defn query [(graph (ref Graph))
+             (node u32)
+             (reverse bool)
+             (transitive bool)
+             (out (mut (ArrayList u32)))] (-> void)
+  (let [a (.alc (load out))
+        (mut visited) (HashMap::new-scalar [u32 bool] a)
+        (mut queue) (ArrayList::new [u32] a)
+        heads (if reverse (.reverse graph) (.forward graph))]
+    (when transitive (set! (mut visited) node true))
+    (push! (mut queue) node)
+    (let [(mut at) 0]
+      (loop (when (>= at (len queue)) (break))
+        (let [(mut edge)
+                (match (get heads (get queue at))
+                  (Some [head] head)
+                  (_ (: 0 u32)))]
+          (loop (when (= edge 0) (break))
+            (let [e (get (.edges graph) (cast i64 edge))]
+              (when (and (known? graph (.to e))
+                         (not (contains? visited (.to e))))
+                (set! (mut visited) (.to e) true)
+                (push! (mut queue) (.to e))
+                (push! (mut out) (.to e)))
+              (set! edge (.next e)))))
+        (set! at (+ at 1))
+        (when (not transitive) (break))))
+    (free! (mut visited))
+    (free! (mut queue))))

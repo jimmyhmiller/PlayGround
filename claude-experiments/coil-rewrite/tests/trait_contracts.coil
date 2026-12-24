@@ -1,0 +1,148 @@
+(module rewrite.tests.trait_contracts)
+(import "rewrite.trait_contracts" :as contracts)
+(import "rewrite.implementations" :as implementations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "coil.str" :use [StrBuf format!])
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defstruct Fixture
+  [(source loader/Session)
+   (model types/Table)
+   (sigs signatures/Table)
+   (impls implementations/Table)])
+
+(defn fixture [(text (slice u8))] (-> Fixture)
+  (let [(mut source) (from-source text)
+        (mut model) (types/new (malloc-allocator))
+        sigs
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new (malloc-allocator)))))
+        impls
+          (match (implementations/build! (mut model)
+                                         (mut (.symbols source))
+                                         (environment source)
+                                         64)
+            (Ok [table] table)
+            (_ (do (assert false) (implementations/new (malloc-allocator)))))]
+    (Fixture
+      :source source
+      :model model
+      :sigs sigs
+      :impls impls)))
+
+(defn free-fixture! [(f (mut Fixture))] (-> void)
+  (implementations/free-table! (mut (.impls f)))
+  (signatures/free-table! (mut (.sigs f)))
+  (types/free-table! (mut (.model f)))
+  (loader/free-session! (mut (.source f))))
+
+(deftest contract-signatures-accept-concrete-aggregate-borrow-and-call-receivers
+  (for text ["(module app) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read i64 (read [(x i64)] (-> i64) x))"
+             "(module app) (defstruct Box [(item i64)]) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read Box (read [(x (ref Box))] (-> i64) (.item x)))"
+             "(module app) (deftrait Invoke [Self] (call [(x Self)] (-> i64)))
+              (impl Invoke i64 (call [(x (ref i64))] (-> i64) x))"]
+    (let [(mut f) (fixture text)
+          definition (get (.definitions (.impls f)) 1)]
+      (match (contracts/check! (mut (.model f))
+                               (environment (.source f))
+                               (.sigs f)
+                               definition)
+        (Ok [arguments]
+            (let [(mut owned) arguments]
+              (assert-eq (len owned) 1)
+              (assert-eq (get owned 0) (.target definition))
+              (free! (mut owned))))
+        (_ (assert false)))
+      (free-fixture! (mut f)))))
+
+(deftest associated-types-share-one-binding-across-normalized-generic-methods
+  (let [(mut f)
+          (fixture "(module app) (defstruct Box [T] [(item T)])
+           (deftrait Access [Self Out]
+             (get [(x Self)] (-> Out)) (put [(x (mut Self)) (value Out)] (-> void)))
+           (impl [T] Access (Box T)
+             (get [(x (ref (Box T)))] (-> T) (.item x))
+             (put [(x (mut (Box T))) (value T)] (-> void) 0))")
+        definition (get (.definitions (.impls f)) 1)]
+    (match (contracts/check! (mut (.model f))
+                             (environment (.source f))
+                             (.sigs f)
+                             definition)
+      (Ok [arguments]
+          (let [(mut owned) arguments]
+            (assert-eq (len owned) 2)
+            (assert-eq (get owned 0) (.target definition))
+            (let [node (get (.nodes (.model f)) (cast i64 (get owned 1)))]
+              (assert-eq (.kind node) k/PARAMETER)
+              (assert-eq (.identity node)
+                         (declarations/key (.owner definition) 0)))
+            (free! (mut owned))))
+      (_ (assert false)))
+    (free-fixture! (mut f))))
+
+(deftest missing-methods-mismatches-and-inconsistent-associated-types-reject
+  (for text ["(module app) (deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64)"
+             "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [(x i64)] (-> i32) 42))"
+             "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [] (-> i64) 42))"
+             "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [(x (ref i64))] (-> i64) 42))"
+             "(module app) (defstruct Box []) (deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read Box (read [(x (mut Box))] (-> i64) 42))"
+             "(module app) (deftrait Access [Self Out] (get [(x Self)] (-> Out)) (put [(x Self) (value Out)] (-> void)))
+              (impl Access i64 (get [(x i64)] (-> i64) x) (put [(x i64) (value i32)] (-> void) 0))"]
+    (let [(mut f) (fixture text)
+          definition (get (.definitions (.impls f)) 1)]
+      (match (contracts/check! (mut (.model f))
+                               (environment (.source f))
+                               (.sigs f)
+                               definition)
+        (Err [error]
+             (match error
+               (contracts/MissingMethod [_] 0)
+               (contracts/Signature [_] 0)
+               (_ (assert false))))
+        (Ok [arguments]
+            (let [(mut owned) arguments] (free! (mut owned)))
+            (assert false)))
+      (free-fixture! (mut f)))))
+
+(deftest indexed-contracts-ignore-unrelated-declarations-and-preserve-first-diagnostic
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text)
+               "(module app) (deftrait Pair [Self]
+      (first [(x Self)] (-> i64)) (second [(x Self)] (-> bool)))")
+    (for i (range 0 2000)
+      (format! (mut text) " (defn noise{} [] (-> i64) 0)" i))
+    (push-str! (mut text)
+               " (impl Pair i64)
+      (deftrait Other [Self] (different [(x Self)] (-> bool)))
+      (impl Other bool (different [(x bool)] (-> bool) x))")
+    (let [(mut f) (fixture (str text))
+          (mut members) (contracts/index-members (environment (.source f)))]
+      (assert-eq (len (.entries members)) 5)
+      (for i (range 1 (len (.definitions (.impls f))))
+        (match (contracts/check-indexed! members
+                                         (mut (.model f))
+                                         (environment (.source f))
+                                         (.sigs f)
+                                         (get (.definitions (.impls f)) i))
+          (Err [(contracts/MissingMethod [name])]
+               (assert-eq i 1)
+               (assert-eq (names/spelling (.symbols (.source f)) name) "first"))
+          (Ok [arguments]
+              (let [(mut owned) arguments] (assert-eq i 2) (free! (mut owned))))
+          (_ (assert false))))
+      (contracts/free-members! (mut members))
+      (free-fixture! (mut f)))
+    (free! (mut text))))

@@ -1,0 +1,450 @@
+(module gui.assets.pxl)
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use [subslice])
+(import "gui.memory" :use [Arena push-array])
+(import "gui.assert" :use [invalid-code-path])
+
+; The .pxl sprite format: hand-authored, palette-indexed pixel art as text.
+;
+;   # comment
+;   palette hollows          # define a palette; lines are `CHAR RRGGBB[AA]`
+;   a 0f0d16
+;   b 2a2438
+;   end
+;   use hollows              # later sprites index this palette
+;   sprite floor_a 16 16 0 0 # name, width, height, anchor x, anchor y
+;   abbbbbbbbbbbbbba
+;   ...                      # exactly HEIGHT rows of WIDTH chars
+;   end
+;
+; `.` is always transparent. Every sprite is packed into one RGBA8 atlas.
+; Errors carry the line number; nothing is guessed or skipped.
+(const MAX-PALETTES i64 16)
+
+(const ATLAS-PADDING i64 1)
+
+;;; Where a sprite landed in the atlas. `name` borrows the source text, which
+;;; must live as long as the sheet (both go in the same arena).
+(defstruct SpriteDef
+  [(name (slice u8))
+   (x i64)
+   (y i64)
+   (w i64)
+   (h i64)
+   (anchor-x i64)
+   (anchor-y i64)])
+
+(defstruct Palette
+  [(name (slice u8)) (colors (array u32 128)) (defined (array bool 128))])
+
+;;; An atlas under construction: shelf-packed rows of sprites.
+(defstruct SpriteSheet
+  [(pixels (ptr u8))
+   (width i64)
+   (height i64)
+   (shelf-x i64)
+   (shelf-y i64)
+   (shelf-height i64)
+   (sprites (ptr SpriteDef))
+   (count i64)
+   (capacity i64)
+   (palettes (ptr Palette))
+   (palette-count i64)])
+
+(defsum ParseResult
+  (Parsed)
+  (ParseError [(line i64) (message (slice u8))]))
+
+(defn sheet-init [(sheet (mut SpriteSheet))
+                  (arena (mut Arena))
+                  (width i64)
+                  (height i64)
+                  (capacity i64)] (-> i64)
+  (let [pixels (push-array [u8] (mut arena) (* 4 (* width height)))
+        sprites (push-array [SpriteDef] (mut arena) capacity)
+        palettes (push-array [Palette] (mut arena) MAX-PALETTES)]
+    (set! (.pixels sheet) pixels)
+    (set! (.width sheet) width)
+    (set! (.height sheet) height)
+    (set! (.shelf-x sheet) 0)
+    (set! (.shelf-y sheet) 0)
+    (set! (.shelf-height sheet) 0)
+    (set! (.sprites sheet) sprites)
+    (set! (.count sheet) 0)
+    (set! (.capacity sheet) capacity)
+    (set! (.palettes sheet) palettes)
+    (set! (.palette-count sheet) 0)
+    0))
+
+; ---------------------------------------------------------------- lexing
+(defn byte-at [(text (slice u8)) (i i64)] (-> i64)
+  (primitive/cast i64 (get text i)))
+
+(defn space? [(c i64)] (-> bool)
+  (or (= c #\space) (= c #\tab) (= c #\return)))
+
+;;; The line starting at `start` (without its newline) and where the next begins.
+(defstruct Line [(text (slice u8)) (next i64)])
+
+(defn line-at [(text (slice u8)) (start i64)] (-> Line)
+  (let [(mut end) start]
+    (while (and (< (load end) (len text))
+                (!= (byte-at text (load end)) #\newline))
+      (set! end (+ (load end) 1)))
+    (let [(mut trimmed) (load end)]
+      (while (and (> (load trimmed) start)
+                  (space? (byte-at text (- (load trimmed) 1))))
+        (set! trimmed (- (load trimmed) 1)))
+      (Line :text (subslice text start (load trimmed)) :next (+ (load end) 1)))))
+
+;;; The `index`th whitespace-separated word of `line`, or "" if absent.
+(defn word [(line (slice u8)) (index i64)] (-> (slice u8))
+  (let [(mut i) 0
+        (mut n) 0
+        (mut result) ""
+        (mut found) false]
+    (while (and (< (load i) (len line)) (not (load found)))
+      (while (and (< (load i) (len line)) (space? (byte-at line (load i))))
+        (set! i (+ (load i) 1)))
+      (let [start (load i)]
+        (while (and (< (load i) (len line))
+                    (not (space? (byte-at line (load i)))))
+          (set! i (+ (load i) 1)))
+        (if (> (load i) start)
+            (do
+              (if (= (load n) index)
+                  (do
+                    (set! result (subslice line start (load i)))
+                    (set! found true)
+                    0)
+                  0)
+              (set! n (+ (load n) 1))
+              0)
+            0)))
+    (load result)))
+
+(defn hex-digit [(c i64)] (-> i64)
+  (cond (and (>= c #\0) (<= c #\9)) (- c #\0)
+        (and (>= c #\a) (<= c #\f)) (+ 10 (- c #\a))
+        (and (>= c #\A) (<= c #\F)) (+ 10 (- c #\A))
+        :else -1))
+
+;;; Parse a non-negative decimal integer; -1 if malformed.
+(defn parse-count [(text (slice u8))] (-> i64)
+  (if (= (len text) 0)
+      -1
+      (let [(mut value) 0
+            (mut ok) true]
+        (for [i 0 (len text)]
+          (let [c (byte-at text i)]
+            (if (and (>= c #\0) (<= c #\9))
+                (set! value (+ (* (load value) 10) (- c #\0)))
+                (set! ok false))))
+        (if (load ok) (load value) -1))))
+
+;;; RRGGBB or RRGGBBAA -> packed RGBA bytes in memory order (R first), or -1.
+(defn parse-color [(text (slice u8))] (-> i64)
+  (if (and (!= (len text) 6) (!= (len text) 8))
+      -1
+      (let [(mut bytes) (primitive/zeroed (array i64 4))
+            (mut ok) true]
+        (set! (mut bytes) 3 255)
+        (for [k 0 (/ (len text) 2)]
+          (let [hi (hex-digit (byte-at text (* 2 k)))
+                lo (hex-digit (byte-at text (+ 1 (* 2 k))))]
+            (if (or (< hi 0) (< lo 0))
+                (set! ok false)
+                (set! (mut bytes) k (+ (* hi 16) lo)))))
+        (if (load ok)
+            (+ (get bytes 0)
+               (+ (primitive/ishl (get bytes 1) 8)
+                  (+ (primitive/ishl (get bytes 2) 16)
+                     (primitive/ishl (get bytes 3) 24))))
+            -1))))
+
+; ---------------------------------------------------------------- packing
+
+;;; Reserve a w x h cell in the atlas; returns false when it is full.
+(defn place [(sheet (ptr SpriteSheet))
+             (w i64)
+             (h i64)
+             (out-x (ptr i64))
+             (out-y (ptr i64))] (-> bool)
+  (if (> (+ (.shelf-x sheet) w) (.width sheet))
+      (do
+        (set! (.shelf-y sheet)
+              (+ (.shelf-y sheet) (+ (.shelf-height sheet) ATLAS-PADDING)))
+        (set! (.shelf-x sheet) 0)
+        (set! (.shelf-height sheet) 0)
+        0)
+      0)
+  (if (or (> (+ (.shelf-y sheet) h) (.height sheet)) (> w (.width sheet)))
+      false
+      (do
+        (set! out-x (.shelf-x sheet))
+        (set! out-y (.shelf-y sheet))
+        (set! (.shelf-x sheet) (+ (.shelf-x sheet) (+ w ATLAS-PADDING)))
+        (if (> h (.shelf-height sheet)) (set! (.shelf-height sheet) h) 0)
+        true)))
+
+(defn put-pixel [(sheet (ptr SpriteSheet)) (x i64) (y i64) (rgba i64)] (-> i64)
+  (let [p (primitive/index (.pixels sheet) (* 4 (+ x (* y (.width sheet)))))]
+    (set! (primitive/index p 0) (primitive/cast u8 (primitive/iand rgba 255)))
+    (set! (primitive/index p 1)
+          (primitive/cast u8 (primitive/iand (primitive/ishr rgba 8) 255)))
+    (set! (primitive/index p 2)
+          (primitive/cast u8 (primitive/iand (primitive/ishr rgba 16) 255)))
+    (set! (primitive/index p 3)
+          (primitive/cast u8 (primitive/iand (primitive/ishr rgba 24) 255)))
+    0))
+
+(defn find-palette [(sheet (ptr SpriteSheet)) (name (slice u8))] (-> i64)
+  (let [(mut found) -1]
+    (for [i 0 (.palette-count sheet)]
+      (if (= (.name (primitive/index (.palettes sheet) i)) name)
+          (set! found i)
+          0))
+    (load found)))
+
+;;; Index of the sprite called `name`, or -1.
+(defn find-sprite [(sheet (ptr SpriteSheet)) (name (slice u8))] (-> i64)
+  (let [(mut found) -1]
+    (for [i 0 (.count sheet)]
+      (if (= (.name (primitive/index (.sprites sheet) i)) name)
+          (set! found i)
+          0))
+    (load found)))
+
+; ---------------------------------------------------------------- parsing
+(defn error [(line i64) (message (slice u8))] (-> ParseResult)
+  (ParseError :line line :message message))
+
+;;; Parse a palette block whose header is at `start`; returns the next offset
+;;; or a negative value on error (with `result` set).
+(defn parse-palette [(sheet (ptr SpriteSheet))
+                     (text (slice u8))
+                     (name (slice u8))
+                     (start i64)
+                     (line-number (ptr i64))
+                     (result (ptr ParseResult))] (-> i64)
+  (if (>= (.palette-count sheet) MAX-PALETTES)
+      (do (set! result (error (load line-number) "too many palettes")) -1)
+      (let [palette (primitive/index (.palettes sheet) (.palette-count sheet))
+            (mut at) start
+            (mut done) false
+            (mut failed) false]
+        (set! palette (primitive/zeroed Palette))
+        (set! (.name palette) name)
+        (set! (.palette-count sheet) (+ (.palette-count sheet) 1))
+        (while (and (not (load done)) (not (load failed)))
+          (if (>= (load at) (len text))
+              (do
+                (set! result (error (load line-number) "palette without `end`"))
+                (set! failed true)
+                0)
+              (let [line (line-at text (load at))
+                    t (.text line)]
+                (set! line-number (+ (load line-number) 1))
+                (set! at (.next line))
+                (cond (or (= (len t) 0) (= (byte-at t 0) #\#)) 0
+                      (= (word t 0) "end") (do (set! done true) 0)
+                      :else
+                        (let [key (word t 0)
+                              color (parse-color (word t 1))]
+                          (cond (!= (len key) 1)
+                                  (do
+                                    (set! result
+                                          (error (load line-number)
+                                                 "palette key must be one character"))
+                                    (set! failed true)
+                                    0)
+                                (= (byte-at key 0) #\.)
+                                  (do
+                                    (set! result
+                                          (error (load line-number)
+                                                 "`.` is reserved for transparent"))
+                                    (set! failed true)
+                                    0)
+                                (or (< color 0) (>= (byte-at key 0) 128))
+                                  (do
+                                    (set! result
+                                          (error (load line-number)
+                                                 "palette color must be RRGGBB or RRGGBBAA"))
+                                    (set! failed true)
+                                    0)
+                                :else
+                                  (let [k (byte-at key 0)]
+                                    (set! (primitive/index (primitive/cast (ptr u32)
+                                                                           (field palette
+                                                                                  colors))
+                                                           k)
+                                          (primitive/cast u32 color))
+                                    (set! (primitive/index (primitive/cast (ptr bool)
+                                                                           (field palette
+                                                                                  defined))
+                                                           k)
+                                          true)
+                                    0)))))))
+        (if (load failed) -1 (load at)))))
+
+(defn parse-sprite [(sheet (ptr SpriteSheet))
+                    (text (slice u8))
+                    (header (slice u8))
+                    (palette-index i64)
+                    (start i64)
+                    (line-number (ptr i64))
+                    (result (ptr ParseResult))] (-> i64)
+  (let [name (word header 1)
+        w (parse-count (word header 2))
+        h (parse-count (word header 3))
+        ax (parse-count (word header 4))
+        ay (parse-count (word header 5))
+        x (primitive/alloc-stack i64)
+        y (primitive/alloc-stack i64)]
+    (cond (or (= (len name) 0) (< w 1) (< h 1) (< ax 0) (< ay 0))
+            (do
+              (set! result
+                    (error (load line-number)
+                           "expected `sprite NAME W H ANCHOR-X ANCHOR-Y`"))
+              -1)
+          (< palette-index 0)
+            (do
+              (set! result
+                    (error (load line-number) "sprite before any `use PALETTE`"))
+              -1)
+          (>= (find-sprite sheet name) 0)
+            (do
+              (set! result (error (load line-number) "duplicate sprite name"))
+              -1)
+          (>= (.count sheet) (.capacity sheet))
+            (do (set! result (error (load line-number) "too many sprites")) -1)
+          (not (place sheet w h x y))
+            (do (set! result (error (load line-number) "atlas is full")) -1)
+          :else
+            (let [palette (primitive/index (.palettes sheet) palette-index)
+                  colors (primitive/cast (ptr u32) (field palette colors))
+                  defined (primitive/cast (ptr bool) (field palette defined))
+                  (mut at) start
+                  (mut failed) false]
+              (for [row 0 h]
+                (if (load failed)
+                    0
+                    (if (>= (load at) (len text))
+                        (do
+                          (set! result
+                                (error (load line-number)
+                                       "sprite ends before its last row"))
+                          (set! failed true)
+                          0)
+                        (let [line (line-at text (load at))
+                              t (.text line)]
+                          (set! line-number (+ (load line-number) 1))
+                          (set! at (.next line))
+                          (if (!= (len t) w)
+                              (do
+                                (set! result
+                                      (error (load line-number)
+                                             "sprite row width does not match"))
+                                (set! failed true)
+                                0)
+                              (for [col 0 w]
+                                (let [c (byte-at t col)]
+                                  (cond (= c #\.)
+                                          (put-pixel sheet
+                                                     (+ (load x) col)
+                                                     (+ (load y) row)
+                                                     0)
+                                        (and (< c 128)
+                                             (load (primitive/index defined c)))
+                                          (put-pixel sheet
+                                                     (+ (load x) col)
+                                                     (+ (load y) row)
+                                                     (primitive/cast i64
+                                                                     (load (primitive/index colors
+                                                                                            c))))
+                                        :else
+                                          (do
+                                            (set! result
+                                                  (error (load line-number)
+                                                         "character not in the palette"))
+                                            (set! failed true)
+                                            0)))))))))
+              (if (load failed)
+                  -1
+                  (let [after (line-at text (load at))]
+                    (set! line-number (+ (load line-number) 1))
+                    (if (!= (word (.text after) 0) "end")
+                        (do
+                          (set! result
+                                (error (load line-number)
+                                       "expected `end` after sprite rows"))
+                          -1)
+                        (do
+                          (set! (primitive/index (.sprites sheet)
+                                                 (.count sheet))
+                                (SpriteDef
+                                  :name name
+                                  :x (load x)
+                                  :y (load y)
+                                  :w w
+                                  :h h
+                                  :anchor-x ax
+                                  :anchor-y ay))
+                          (set! (.count sheet) (+ (.count sheet) 1))
+                          (.next after)))))))))
+
+;;; Parse every palette and sprite in `text` into `sheet`. `text` must live as
+;;; long as the sheet (sprite names borrow it).
+(defn parse-pxl [(sheet (ptr SpriteSheet)) (text (slice u8))] (-> ParseResult)
+  (let [result (primitive/alloc-stack ParseResult)
+        line-number (primitive/alloc-stack i64)
+        (mut at) 0
+        (mut palette) -1
+        (mut failed) false]
+    (set! result (Parsed))
+    (set! line-number 0)
+    (while (and (< (load at) (len text)) (not (load failed)))
+      (let [line (line-at text (load at))
+            t (.text line)
+            head (word t 0)]
+        (set! line-number (+ (load line-number) 1))
+        (cond (or (= (len t) 0) (= (byte-at t 0) #\#))
+                (do (set! at (.next line)) 0)
+              (= head "palette")
+                (let [next
+                        (parse-palette sheet
+                                       text
+                                       (word t 1)
+                                       (.next line)
+                                       line-number
+                                       result)]
+                  (if (< next 0) (set! failed true) (set! at next))
+                  0)
+              (= head "use")
+                (let [index (find-palette sheet (word t 1))]
+                  (if (< index 0)
+                      (do
+                        (set! result
+                              (error (load line-number) "unknown palette"))
+                        (set! failed true)
+                        0)
+                      (do (set! palette index) (set! at (.next line)) 0)))
+              (= head "sprite")
+                (let [next
+                        (parse-sprite sheet
+                                      text
+                                      t
+                                      (load palette)
+                                      (.next line)
+                                      line-number
+                                      result)]
+                  (if (< next 0) (set! failed true) (set! at next))
+                  0)
+              :else
+                (do
+                  (set! result
+                        (error (load line-number)
+                               "expected `palette`, `use`, `sprite` or a comment"))
+                  (set! failed true)
+                  0))))
+    (load result)))

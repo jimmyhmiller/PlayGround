@@ -1,0 +1,232 @@
+(module rewrite.repl_storage)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.constant_values" :as values)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str"
+        :use
+        [StrBuf format! from-cstr to-cstr free-cstr starts-with])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMGetFirstGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetValueName2 :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(extern LLVMSetValueName2 :cc (cc/C) [(ptr i8) (ptr i8) usize] (-> void))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) i32] (-> void))
+
+; A REPL session runs every submission in an image of its own, and each image
+; is compiled from the whole candidate program. Code may be duplicated between
+; images, but storage may not: a `def`'s cells, an `alloc-static` site and the
+; library's own statics must be the same memory in every image that names
+; them. Each such global gets a name derived from what declared it, identical
+; in every candidate, under this prefix; the session links later images to
+; the first image that defined it.
+(defn prefix [] (-> (slice u8))
+  "coil.repl.storage:")
+
+(defstruct Keys
+  [(env resolver/Environment) (model types/Table) (ordinals (ArrayList u32))])
+
+; Declarations repeat a spelling (hygienic names, impl methods); the n-th in
+; index order of one module, spelling and kind is the same declaration in
+; every candidate, since a candidate lists the accepted program first.
+(defn keys [(a (dyn Allocator)) (env resolver/Environment) (model types/Table)]
+  (-> Keys)
+  (let [index (.index env)
+        (mut ordinals) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u64 u32] a)]
+    (for id (range 0 (len (.declarations index)))
+      (if (= id 0)
+          (push! (mut ordinals) 0)
+          (let [decl (get (.declarations index) id)
+                key
+                  (p/ixor (p/imul (names/hash-name (names/spelling (.symbols env)
+                                                                   (.name decl)))
+                                  (: 1099511628211 u64))
+                          (p/ior (p/ishl (cast u64 (.module decl)) 8)
+                                 (cast u64 (.kind decl))))
+                n (match (get seen key) (Some [n] n) (_ (: 0 u32)))]
+            (set! (mut seen) key (+ n 1))
+            (push! (mut ordinals) n))))
+    (free! (mut seen))
+    (Keys
+      :env env
+      :model model
+      :ordinals ordinals)))
+
+(defn declaration! [(out (mut StrBuf)) (keys (ref Keys)) (id u32)] (-> void)
+  (let [env (.env keys)
+        decl (get (.declarations (.index env)) (cast i64 id))
+        module (get (.modules (.graph env)) (cast i64 (.module decl)))]
+    (format! (mut out)
+             "{}.{}/{}#{}"
+             (if (= module 0) "" (names/spelling (.symbols env) module))
+             (names/spelling (.symbols env) (.name decl))
+             (.kind decl)
+             (get (.ordinals keys) (cast i64 id)))))
+
+(defn instance! [(out (mut StrBuf))
+                 (keys (ref Keys))
+                 (registry instances/Table)
+                 (id u32)] (-> bool)
+  (if (>= (cast i64 id) (len (.instances registry)))
+      false
+      (let [entry (get (.instances registry) (cast i64 id))
+            (mut ok) true]
+        (declaration! (mut out) keys (.owner entry))
+        (let [arguments (instances/arguments registry id)]
+          (when (> (len arguments) 0)
+            (push-str! (mut out) "[")
+            (for i (range 0 (len arguments))
+              (when (> i 0) (push-str! (mut out) " "))
+              (match (type-text/write! (mut out)
+                                       (.model keys)
+                                       (.env keys)
+                                       (get arguments i))
+                (Ok [_] 0)
+                (Err [_] (set! ok false))))
+            (push-str! (mut out) "]")))
+        ok)))
+
+(defn rename! [(global (ptr i8)) (text (slice u8))] (-> void)
+  (LLVMSetValueName2 global
+                     (p/cast (ptr i8) (data text))
+                     (cast usize (len text)))
+  (LLVMSetLinkage global 0))
+
+(defn digits [(text (slice u8))] (-> (Option u32))
+  (if (= (len text) 0)
+      (None [u32])
+      (let [(mut value) (: 0 u64)
+            (mut ok) true]
+        (for byte text
+          (if (or (< byte 48) (> byte 57))
+              (set! ok false)
+              (set! value (+ (* value 10) (cast u64 (- byte 48))))))
+        (if (and ok (<= value 4294967295)) (Some (cast u32 value)) (None [u32])))))
+
+; Objects a value reaches, in a fixed walk order, numbered from the value's
+; declaration.
+(defn walk-item! [(table values/Table)
+                  (item u32)
+                  (found (mut (ArrayList u32)))
+                  (seen (mut (HashMap u32 bool)))] (-> void)
+  (let [entry (values/item table item)]
+    (when (or (= (.kind entry) values/POINTER) (= (.kind entry) values/SLICE))
+      (walk-object! table (cast u32 (.low entry)) (mut found) (mut seen)))
+    (when (or (= (.kind entry) values/ARRAY)
+              (= (.kind entry) values/STRUCT)
+              (= (.kind entry) values/VARIANT))
+      (for i (range 0 (cast i64 (.count entry)))
+        (walk-item! table
+                    (values/item-child table entry (cast u32 i))
+                    (mut found)
+                    (mut seen))))))
+
+(defn walk-object! [(table values/Table)
+                    (object u32)
+                    (found (mut (ArrayList u32)))
+                    (seen (mut (HashMap u32 bool)))] (-> void)
+  (when (and (< (cast i64 object) (len (.objects table)))
+             (not (contains? (load seen) object)))
+    (set! (mut seen) object true)
+    (push! (mut found) object)
+    (walk-item! table
+                (.root (get (.objects table) (cast i64 object)))
+                (mut found)
+                (mut seen))))
+
+; Give the module's writable storage its session names.
+(defn name! [(a (dyn Allocator))
+             (session loader/Session)
+             (env resolver/Environment)
+             (model types/Table)
+             (registry instances/Table)
+             (objects (HashMap u32 (ptr i8)))
+             (module (ptr i8))] (-> (Result bool (slice u8)))
+  (let [keys (keys a env model)
+        (mut text) (StrBuf::new a)
+        (mut failure) (None [(slice u8)])]
+    ; `alloc-static` sites: rewrite.static.<instance>.<node>.
+    (let [(mut global) (LLVMGetFirstGlobal module)
+          (mut renames) (ArrayList::new [(ptr i8)] a)
+          (mut names) (ArrayList::new [(slice u8)] a)]
+      (loop (when (= (p/cast u64 global) 0) (break))
+        (let [(mut size) (: 0 usize)
+              raw (LLVMGetValueName2 global (mut size))
+              name
+                (subslice (slice::new (p/cast (ptr u8) raw) (cast i64 size))
+                          0
+                          (cast i64 size))]
+          (when (starts-with name "rewrite.static.")
+            (let [rest (subslice name 15 (len name))
+                  (mut dot) -1]
+              (for i (range 0 (len rest))
+                (when (and (< dot 0) (= (get rest i) 46)) (set! dot i)))
+              (match (if (< dot 0) (None [u32]) (digits (subslice rest 0 dot)))
+                (Some [instance]
+                      (match (digits (subslice rest (+ dot 1) (len rest)))
+                        (Some [node]
+                              (let [(mut key) (StrBuf::new a)]
+                                (push-str! (mut key) (prefix))
+                                (if (instance! (mut key) keys registry instance)
+                                    (do
+                                      (format! (mut key) "#s{}" node)
+                                      (push! (mut renames) global)
+                                      (push! (mut names) (str key)))
+                                    (set! failure
+                                          (Some "a REPL static belongs to a function the session cannot name")))))
+                        (_ 0)))
+                (_ 0)))))
+        (set! global (LLVMGetNextGlobal global)))
+      (for i (range 0 (len renames)) (rename! (get renames i) (get names i)))
+      (free! (mut renames)))
+    ; Writable objects: the cells a definition's initializer allocated.
+    (when (!= (p/cast u64 (.constants model)) 0)
+      (let [table (load (.constants model))
+            index (.index env)]
+        (for id (range 1 (len (.declarations index)))
+          (let [decl (get (.declarations index) id)]
+            (when (or (= (.kind decl) 8) (= (.kind decl) 9))
+              (match (values/value table (cast u32 id))
+                (Some [value]
+                      (when (values/object-value? value)
+                        (let [(mut found) (ArrayList::new [u32] a)
+                              (mut seen) (HashMap::new-scalar [u32 bool] a)]
+                          (walk-object! table
+                                        (cast u32 (.low value))
+                                        (mut found)
+                                        (mut seen))
+                          (for k (range 0 (len found))
+                            (let [object (get found k)]
+                              (when (.writable (get (.objects table)
+                                                    (cast i64 object)))
+                                (match (get objects object)
+                                  (Some [global]
+                                        (let [(mut key) (StrBuf::new a)]
+                                          (push-str! (mut key) (prefix))
+                                          (declaration! (mut key)
+                                                        keys
+                                                        (cast u32 id))
+                                          (format! (mut key) "#o{}" k)
+                                          (rename! global (str key))))
+                                  (_ 0)))))
+                          (free! (mut found))
+                          (free! (mut seen)))))
+                (_ 0)))))))
+    (let [(mut ordinals) (.ordinals keys)] (free! (mut ordinals)))
+    (free! (mut text))
+    (match failure (Some [message] (Err message)) (_ (Ok true)))))

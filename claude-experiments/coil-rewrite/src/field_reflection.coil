@@ -1,0 +1,136 @@
+(module rewrite.field_reflection)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.type_reflection" :as reflection)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+
+(defsum Error
+  (Type [(error reflection/Error)])
+  (Fields [(error fields/Error)])
+  (Storage [(error bodies/Error)]))
+
+; Display names intentionally omit nominal qualification and generic arguments,
+; matching the reflection interface rather than a source type printer.
+(defn display! [(out (mut StrBuf))
+                (model types/Table)
+                (index declarations/Index)
+                (symbols names/Names)
+                (type u32)]
+  (-> (Result bool reflection/Error))
+  (try
+    (when (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      (break :try (Err (reflection/Invalid type))))
+    (let [node (get (.nodes model) (cast i64 type))
+          kind (.kind node)]
+      (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT))
+              (format! (mut out)
+                       "{}{}"
+                       (cond (= kind k/SIGNED) "i"
+                             (= kind k/UNSIGNED) "u"
+                             :else "f")
+                       (.identity node))
+            (= kind k/BOOL) (push-str! (mut out) "bool")
+            (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+              (do
+                (when (or (= (.identity node) 0)
+                          (>= (.identity node)
+                              (cast u64 (len (.declarations index)))))
+                  (break :try (Err (reflection/Invalid type))))
+                (let [name
+                        (names/spelling symbols
+                                        (.name (get (.declarations index)
+                                                    (cast i64 (.identity node)))))
+                      (mut start) 0]
+                  (for i (range 0 (len name))
+                    (when (= (get name i) 46) (set! start (+ i 1))))
+                  (push-str! (mut out) (subslice name start (len name)))))
+            (or (= kind k/POINTER)
+                (= kind k/REFERENCE)
+                (= kind k/MUTABLE-REFERENCE))
+              (push-str! (mut out) "ptr")
+            (= kind k/ARRAY) (push-str! (mut out) "array")
+            (= kind k/SLICE) (push-str! (mut out) "slice")
+            :else (break :try (Err (reflection/Invalid type))))
+      (Ok true))))
+
+; Stage only the requested metadata in a caller-owned transaction buffer. The
+; header is count followed by scalar kind tags or absolute packed-text offsets.
+; Body operands and nodes remain untouched until all query preparation succeeds.
+(defn prepare! [(words (mut (ArrayList u32)))
+                (base u64)
+                (instances (mut fields/Instances))
+                (source fields/Table)
+                (model (mut types/Table))
+                (parameters kinds/Table)
+                (index declarations/Index)
+                (symbols names/Names)
+                (type u32)
+                (op u32)] (-> (Result u32 Error))
+  (try
+    (when (> op 3) (break :try (Err (Type (reflection/Invalid type)))))
+    (when (> base 4294967295) (break :try (Err (Storage (bodies/Limit)))))
+    (let [count
+            (match (reflection/query model source index parameters 0 type true)
+              (Ok [count] count)
+              (Err [error] (break :try (Err (Type error)))))
+          start (len (load words))]
+      (when (> (+ base (+ (cast u64 start) (+ count 1))) 4294967295)
+        (break :try (Err (Storage (bodies/Limit)))))
+      (push! (mut words) (cast u32 count))
+      (for i (range 0 (cast i64 count)) (push! (mut words) (: 0 u32)))
+      (for i (range 0 (cast i64 count))
+        (let [field
+                (match (fields/at! (mut instances)
+                                   source
+                                   (mut model)
+                                   parameters
+                                   type
+                                   i)
+                  (Err [error] (break :try (Err (Fields error))))
+                  (Ok [(Some [field])] field)
+                  (_ (break :try (Err (Type (reflection/Pending type))))))
+              value
+                (if (= op 1)
+                    (match (reflection/kind-tag model index (.type field))
+                      (Ok [tag] (cast u32 tag))
+                      (Err [error] (break :try (Err (Type error)))))
+                    (let [(mut text) (StrBuf::new (.alc (load words)))
+                          result
+                            (try
+                              (if (= op 2)
+                                  (match (display! (mut text)
+                                                   model
+                                                   index
+                                                   symbols
+                                                   (.type field))
+                                    (Err [error]
+                                         (break
+                                           :try (Err [u32 Error] (Type error))))
+                                    (_ 0))
+                                  (push-str! (mut text)
+                                             (names/spelling symbols
+                                                             (.name field))))
+                              (match (bodies/linker-name! (mut words)
+                                                          (str text))
+                                (Err [error] (Err [u32 Error] (Storage error)))
+                                (Ok [offset]
+                                    (if (> (+ base
+                                              (cast u64 (len (load words))))
+                                           4294967295)
+                                        (Err [u32 Error]
+                                             (Storage (bodies/Limit)))
+                                        (Ok [u32 Error]
+                                            (cast u32
+                                                  (+ base (cast u64 offset))))))))]
+                      (free! (mut text))
+                      (try! result)))]
+          (set! (mut words) (+ start (+ 1 i)) value)))
+      (Ok (cast u32 (+ base (cast u64 start)))))))

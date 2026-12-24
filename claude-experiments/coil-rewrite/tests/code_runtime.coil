@@ -1,0 +1,1127 @@
+(module rewrite.tests.code_runtime)
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code" :as code)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.sources" :as sources)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest invocation-faults-are-first-wins-resettable-and-attach-is-atomic
+  (let [a (malloc-allocator)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))
+        (mut executable) (zeroed jit/Session)
+        token (p/alloc-stack i64)]
+    (assert-eq (runtime/query (p/cast (ptr runtime/Invocation) (mut invocation))
+                              3
+                              (p/cast (ptr i8) 0)
+                              0
+                              0
+                              12
+                              7)
+               (: 0 u64))
+    (match (runtime/finish invocation 42)
+      (Err [fault]
+           (assert-eq (.operation fault) (: 3 u32))
+           (assert-eq (.site fault) (: 12 u32))
+           (match (.cause fault) (code/Closed [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (runtime/query (p/cast (ptr runtime/Invocation) (mut invocation))
+                   4
+                   (p/cast (ptr i8) 0)
+                   20
+                   0
+                   13
+                   8)
+    (match (.fault invocation)
+      (Some [fault] (assert-eq (.site fault) (: 12 u32)))
+      (_ (assert false)))
+    (runtime/begin! (mut invocation))
+    (match (runtime/finish invocation 42)
+      (Ok [n] (assert-eq n 42))
+      (_ (assert false)))
+    (runtime/query (p/cast (ptr runtime/Invocation) (mut invocation))
+                   ops/UNKNOWN
+                   (p/cast (ptr i8) 0)
+                   0
+                   0
+                   14
+                   7)
+    (match (.fault invocation)
+      (Some [fault]
+            (match (.cause fault)
+              (code/InvalidOperation [] 0)
+              (_ (assert false))))
+      (_ (assert false)))
+    (match (jit/open-native! (mut executable) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (jit/bind! executable
+                      a
+                      c"rewrite.meta.query"
+                      (p/cast u64 token)
+                      false)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (runtime/attach! (mut executable)
+                            a
+                            (p/cast (ptr runtime/Invocation) (mut invocation)))
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (assert (not (.meta executable)))
+    (match (jit/lookup! executable a c"rewrite.meta.state")
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+    (match (jit/open-native! (mut executable) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [d
+            [(jit/Definition
+               :name c"same"
+               :address (p/cast u64 token)
+               :callable false)
+             (jit/Definition
+               :name c"same"
+               :address (p/cast u64 token)
+               :callable false)]]
+      (match (jit/bind-all! executable a d)
+        (Ok [_] (assert false))
+        (Err [e] (target/free-error! a e))))
+    (match (jit/lookup! executable a c"same")
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))
+
+(deftest code-primitive-type-arity-context-and-private-symbol-errors-do-not-install-code
+  (let [a (malloc-allocator)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))
+        (mut executable) (zeroed jit/Session)
+        (mut machine) (zeroed target/Machine)]
+    (match (jit/open-native! (mut executable) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut s)
+            (from-source "(defprimitive count :code-count) (defn stage [(c Code)] (-> i64) (count c))")
+          owner
+            (declarations/lookup (.index s) 0 (names/find (.symbols s) "stage"))]
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] (assert false))
+        (Err [e] (compiler/free-error! a e)))
+      (loader/free-session! (mut s)))
+    (match (runtime/attach! (mut executable)
+                            a
+                            (p/cast (ptr runtime/Invocation) (mut invocation)))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defn stage [] (-> Code) (quasiquote))"
+                 "(defn stage [] (-> Code) (quasiquote x y))"
+                 "(defprimitive mint :fresh-identifier) (defn stage [] (-> Code) (mint 42))"
+                 "(defprimitive mint :fresh-identifier) (defn stage [] (-> Code) (mint))"
+                 "(defprimitive derive :datum->syntax) (defn stage [] (-> Code) (derive 42 \"x\"))"
+                 "(defprimitive derive :datum->syntax) (defn stage [(c Code)] (-> Code) (derive c false))"
+                 "(defprimitive strip :syntax->datum) (defn stage [] (-> Code) (strip 42))"
+                 "(defprimitive same :bound-identifier=?) (defn stage [(c Code)] (-> bool) (same c))"
+                 "(defprimitive same :free-identifier=?) (defn stage [(c Code)] (-> bool) (same c 42))"
+                 "(defprimitive replace :code-list-like) (defn stage [(c Code)] (-> Code) (replace c))"
+                 "(defprimitive replace :code-list-like) (defn stage [(c Code)] (-> Code) (replace c 42))"
+                 "(defn stage [] (-> Code) (quote))"
+                 "(defn stage [] (-> Code) (quote x y))"
+                 "(defn stage [] (-> i64) '(x))"
+                 "(defprimitive private :quote) (defn stage [] (-> Code) (private))"
+                 "(defprimitive at :code-nth) (defn stage [(c Code)] (-> Code) (at c))"
+                 "(defprimitive at :code-nth) (defn stage [(c Code)] (-> Code) (at c 0 1))"
+                 "(defprimitive at :code-nth) (defn stage [(c Code)] (-> Code) (at c c))"
+                 "(defprimitive exported :code-exported?) (defn stage [(c Code)] (-> bool) (exported c))"
+                 "(defprimitive exported :code-exported?) (defn stage [(c Code)] (-> bool) (exported c c c))"
+                 "(defprimitive exported :code-exported?) (defn stage [(c Code)] (-> bool) (exported c 0))"
+                 "(defprimitive exported :code-exported?) (defn stage [(c Code)] (-> bool) (exported 0 c))"
+                 "(defprimitive read :code-read) (defn stage [(c Code)] (-> Code) (read c))"
+                 "(defprimitive read :code-read) (defn stage [(c Code)] (-> Code) (read c c c))"
+                 "(defprimitive read :code-read) (defn stage [(c Code)] (-> Code) (read 42 c))"
+                 "(defprimitive read :code-read) (defn stage [(c Code)] (-> Code) (read c 42))"
+                 "(defprimitive make :code-symbol) (defn stage [] (-> Code) (make true))"
+                 "(defprimitive make :code-symbol) (defn stage [] (-> Code) (make 1.25))"
+                 "(defprimitive text :code-str) (defn stage [] (-> (slice u8)) (text false))"
+                 "(defprimitive make :code-symbol) (defn helper [T] [(x T)] (-> Code) (make x)) (defn stage [] (-> Code) (helper true))"
+                 "(defprimitive count :code-field-count) (defn stage [] (-> i64) (count 42))"
+                 "(defprimitive name :code-field-name) (defn stage [(c Code)] (-> Code) (name c))"
+                 "(defprimitive name :code-field-name) (defn stage [(c Code)] (-> Code) (name c c))"
+                 "(defprimitive kind :code-field-kind) (defn stage [(c Code)] (-> i64) (kind c))"
+                 "(defprimitive kind :code-field-kind) (defn stage [(c Code)] (-> i64) (kind c c))"
+                 "(defprimitive field :code-field-type) (defn stage [(c Code)] (-> Code) (field c))"
+                 "(defprimitive field :code-field-qtype) (defn stage [(c Code)] (-> Code) (field c c))"
+                 "(defsum Shape (StructShape) (SumShape) (UnknownShape)) (defprimitive shape [(x Code)] (-> Shape) :code-type-shape) (defn stage [(c Code)] (-> Shape) (shape))"
+                 "(defsum Shape (StructShape) (SumShape) (UnknownShape)) (defprimitive shape [(x Code)] (-> Shape) :code-type-shape) (defn stage [] (-> Shape) (shape 42))"
+                 "(defstruct Shape []) (defprimitive shape [(x Code)] (-> Shape) :code-type-shape) (defn stage [(c Code)] (-> Shape) (shape c))"
+                 "(defprimitive shape [(x Code)] (-> i64) :code-type-shape) (defn stage [(c Code)] (-> i64) (shape c))"
+                 "(defsum Shape (StructShape) (Extra [(value i64)])) (defprimitive shape [(x Code)] (-> Shape) :code-type-shape) (defn stage [(c Code)] (-> Shape) (shape c))"
+                 "(defsum Nested (Value [(value i64)])) (defsum Shape (StructShape) (Extra [(value Nested)])) (defprimitive shape [(x Code)] (-> Shape) :code-type-shape) (defn stage [(c Code)] (-> Shape) (shape c))"
+                 "(defprimitive hold :code-opaque) (defn save [T] [(x T)] (-> i64) (hold x)) (defn stage [] (-> i64) (save 42))"
+                 "(defprimitive fetch :code-from-opaque) (defn restore [T] [(x T)] (-> Code) (fetch x)) (defn stage [(c Code)] (-> Code) (restore c))"
+                 "(defprimitive hold :code-opaque) (defn stage [] (-> i64) (hold 42))"
+                 "(defprimitive fetch :code-from-opaque) (defn stage [(c Code)] (-> Code) (fetch c))"
+                 "(defprimitive fetch :code-from-opaque) (defn stage [] (-> Code) (fetch))"
+                 "(defprimitive clone :code-copy) (defn stage [(c Code)] (-> Code) (clone c c))"
+                 "(defprimitive clone :code-copy) (defn stage [(c Code)] (-> Code) (clone 42))"
+                 "(defprimitive join :code-concat) (defn stage [(c Code)] (-> Code) (join c))"
+                 "(defprimitive join :code-concat) (defn stage [(c Code)] (-> Code) (join c 42))"
+                 "(defprimitive count :code-count) (defn stage [] (-> i64) (count 42))"
+                 "(defprimitive same :code-eq) (defn stage [(c Code)] (-> bool) (same c 0))"
+                 "(defprimitive same :code-eq) (defn stage [(c Code)] (-> bool) (same c))"
+                 "(defprimitive same :code-eq) (defn stage [(c Code)] (-> bool) (same c c c))"
+                 "(defprimitive new :code-list-new) (defn stage [(c Code)] (-> CodeBuilder) (new c))"
+                 "(defprimitive push :code-list-push!) (defn stage [(c Code)] (-> CodeBuilder) (push c c))"
+                 "(defprimitive new :code-list-new) (defprimitive count :code-count) (defn stage [] (-> i64) (count (new)))"
+                 "(defprimitive done :code-list-done) (defn stage [(c Code)] (-> Code) (done c))"
+                 "(defprimitive new :code-list-new) (defn stage [] (-> Code) (new))"
+                 "(defprimitive window :code-slice) (defn stage [(c Code)] (-> Code) (window c 0))"
+                 "(defprimitive window :code-slice) (defn stage [(c Code)] (-> Code) (window c 0 1 2))"
+                 "(defprimitive window :code-slice) (defn stage [(c Code)] (-> Code) (window c 0 c))"
+                 "(defprimitive rest :code-rest) (defn stage [(c Code)] (-> Code) (rest c c))"
+                 "(extern clash :as \"rewrite.meta.query\" [] (-> i64)) (defn stage [] (-> i64) 42)"
+                 "(defprimitive raw :llvm-ir) (defn stage [] (-> i64)
+                    (raw i64 [] \"declare void @rewrite.meta.query() noreturn\\nret i64 42\"))"]
+      (let [(mut s) (from-source source)
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] (assert false))
+          (Err [e] (compiler/free-error! a e)))
+        (loader/free-session! (mut s))))
+    (match (jit/lookup! executable a c"rewrite.entry")
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+    (target/close! (mut machine))))
+
+(import "rewrite.bodies" :as ir)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.tests.type_fixtures" :use [environment])
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetFirstFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(deftest forged-code-primitives-reject-before-module-mutation
+  (for mode (range 0 15)
+    (let [a (malloc-allocator)
+          (mut s)
+            (from-source (if (< mode 6)
+                             "(defprimitive at :code-nth) (defn stage [(c Code)] (-> Code) (at c 0))"
+                             (cond (< mode 8)
+                                     "(defprimitive same :code-eq) (defn stage [(a Code) (b Code)] (-> bool) (same a b))"
+                                   (= mode 8)
+                                     "(defprimitive new :code-list-new) (defn stage [] (-> CodeBuilder) (new))"
+                                   (< mode 11)
+                                     "(defprimitive push :code-list-push!) (defn stage [(b CodeBuilder) (c Code)] (-> CodeBuilder) (push b c))"
+                                   (= mode 11)
+                                     "(defprimitive done :code-list-done) (defn stage [(b CodeBuilder)] (-> Code) (done b))"
+                                   :else
+                                     "(defprimitive window :code-slice) (defn stage [(c Code) (lo i64) (hi i64)] (-> Code) (window c lo hi))")))
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols s))
+                                      (environment s)
+                                      64)
+              (Ok [sigs] sigs)
+              (_ (do (assert false) (zeroed signatures/Table))))
+          owner
+            (declarations/lookup (.index s) 0 (names/find (.symbols s) "stage"))
+          (mut body)
+            (match (ir/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              owner
+                              64)
+              (Ok [body] body)
+              (_ (do (assert false) (zeroed ir/Body))))
+          (mut sig)
+            (match (get (.functions sigs) owner)
+              (Some [sig] sig)
+              (_ (zeroed signatures/Signature)))
+          byte
+            (match (types/intern! (mut model) k/UNSIGNED 8 [])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          raw
+            (match (types/intern! (mut model) k/POINTER 0 [byte])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          uint
+            (match (types/intern! (mut model) k/UNSIGNED 64 [])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          code
+            (match (types/intern! (mut model) k/CODE 0 [])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          builder
+            (match (types/intern! (mut model) k/CODE-BUILDER 0 [])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut op) (: 0 u32)
+          (mut state) (zeroed llvm/Lowerer)]
+      (for i (range 1 (len (.nodes body)))
+        (let [node (get (.nodes body) i)]
+          (when (= (.kind node) ir/CODE-OP) (set! op (cast u32 i)))
+          (when (and (= mode 2) (= (.kind node) ir/PARAMETER))
+            (set! (.type (elem (mut (.nodes body)) i)) raw))
+          (when (and (>= mode 6)
+                     (< mode 8)
+                     (= (.kind node) ir/PARAMETER)
+                     (= (.payload node) 1))
+            (set! (.type (elem (mut (.nodes body)) i)) (if (= mode 6) raw uint)))
+          (when (and (or (= mode 9) (= mode 11))
+                     (= (.kind node) ir/PARAMETER)
+                     (= (.payload node) 0))
+            (set! (.type (elem (mut (.nodes body)) i)) (if (= mode 9) code raw)))
+          (when (and (= mode 10)
+                     (= (.kind node) ir/PARAMETER)
+                     (= (.payload node) 1))
+            (set! (.type (elem (mut (.nodes body)) i)) builder))
+          (when (and (= mode 12)
+                     (= (.kind node) ir/PARAMETER)
+                     (= (.payload node) 2))
+            (set! (.type (elem (mut (.nodes body)) i)) uint))
+          (when (and (= mode 13)
+                     (= (.kind node) ir/PARAMETER)
+                     (= (.payload node) 0))
+            (set! (.type (elem (mut (.nodes body)) i)) raw))
+          (when (and (= mode 4) (= (.kind node) ir/INTEGER))
+            (set! (.type (elem (mut (.nodes body)) i)) uint))))
+      (when (and (>= mode 6) (< mode 8))
+        (set! (.type (elem (mut (.parameters sigs))
+                           (+ (cast i64 (.start sig)) 1)))
+              (if (= mode 6) raw uint)))
+      (when (or (= mode 9) (= mode 11))
+        (set! (.type (elem (mut (.parameters sigs)) (cast i64 (.start sig))))
+              (if (= mode 9) code raw)))
+      (when (= mode 10)
+        (set! (.type (elem (mut (.parameters sigs))
+                           (+ (cast i64 (.start sig)) 1)))
+              builder))
+      (when (= mode 8)
+        (set! (.type (elem (mut (.nodes body)) (cast i64 op))) code)
+        (set! (.type (elem (mut (.nodes body)) (cast i64 (.root body)))) code)
+        (set! (.result sig) code))
+      (when (= mode 12)
+        (set! (.type (elem (mut (.parameters sigs))
+                           (+ (cast i64 (.start sig)) 2)))
+              uint))
+      (when (= mode 13)
+        (set! (.type (elem (mut (.parameters sigs)) (cast i64 (.start sig))))
+              raw))
+      (when (= mode 14)
+        (set! (.count (elem (mut (.nodes body)) (cast i64 op))) 2))
+      (assert (!= op 0))
+      (cond (= mode 0)
+              (set! (.payload (elem (mut (.nodes body)) (cast i64 op)))
+                    ops/UNKNOWN)
+            (= mode 1)
+              (do
+                (set! (.type (elem (mut (.nodes body)) (cast i64 op))) raw)
+                (set! (.type (elem (mut (.nodes body)) (cast i64 (.root body))))
+                      raw)
+                (set! (.result sig) raw))
+            (= mode 2)
+              (set! (.type (elem (mut (.parameters sigs))
+                                 (cast i64 (.start sig))))
+                    raw)
+            (= mode 3)
+              (set! (.count (elem (mut (.nodes body)) (cast i64 op))) 1)
+            :else 0)
+      (match (llvm/init! (mut state) (p/cast (ptr types/Table) (mut model)) a)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"forged-code"
+                                                 (.context state))
+            (mut functions) (emit/new-functions a module)]
+        (set! (.meta functions) (!= mode 5))
+        (match (emit/validate! (mut state) body sigs sig functions)
+          (Ok [_] (assert false))
+          (Err [e] (emit/free-error! a e)))
+        (assert-eq (p/cast u64 (LLVMGetFirstFunction module)) 0)
+        (emit/free-functions! (mut functions))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (ir/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.llvm_helpers" :as helpers)
+
+(deftest parsed-helper-guards-preserve-invoke-callbr-blockaddresses-and-valid-attributes
+  (let [a (malloc-allocator)
+        context (llvm/LLVMContextCreate)
+        text
+          "declare i32 @personality(...)
+define i64 @invoke_case(ptr %callback) personality ptr @personality {
+entry:
+ %v = invoke i64 %callback() to label %done unwind label %unwind
+done:
+ %n = phi i64 [%v, %entry]
+ ret i64 %n
+unwind:
+ %landing = landingpad { ptr, i32 } cleanup
+ resume { ptr, i32 } %landing
+}
+define void @callbr_case() {
+entry:
+ callbr void asm sideeffect \"\", \"!i\"() to label %fall [label %other]
+fall:
+ ret void
+other:
+ ret void
+}
+define void @address_case() {
+entry:
+ indirectbr ptr blockaddress(@address_case, %done), [label %done]
+done:
+ ret void
+}
+define nonnull ptr @attribute_case(ptr returned %original, ptr %callback) memory(none) {
+entry:
+ %v = call nonnull ptr %callback(ptr returned %original) memory(none)
+ ret ptr %v
+}
+"
+        buffer
+          (helpers/LLVMCreateMemoryBufferWithMemoryRangeCopy (p/cast (ptr i8)
+                                                                     (data text))
+                                                             (cast usize
+                                                                   (len text))
+                                                             c"meta CFG test")
+        (mut module) (target/null)
+        (mut message) (target/null)]
+    (assert-eq (helpers/LLVMParseIRInContext context
+                                             buffer
+                                             (mut module)
+                                             (mut message))
+               0)
+    (when (target/present? message) (helpers/LLVMDisposeMessage message))
+    (match (target/verify! a module)
+      (Ok [_] 0)
+      (Err [e]
+           (println "{}" (.message e))
+           (target/free-error! a e)
+           (assert false)))
+    (meta/instrument! context module a)
+    (match (target/verify! a module)
+      (Ok [_] 0)
+      (Err [e]
+           (println "{}" (.message e))
+           (target/free-error! a e)
+           (assert false)))
+    (let [function (meta/LLVMGetNamedFunction module c"attribute_case")
+          nonnull (meta/LLVMGetEnumAttributeKindForName c"nonnull" 7)
+          returned (meta/LLVMGetEnumAttributeKindForName c"returned" 8)
+          memory (meta/LLVMGetEnumAttributeKindForName c"memory" 6)]
+      (assert-eq (p/cast u64
+                         (emit/LLVMGetEnumAttributeAtIndex function 0 nonnull))
+                 0)
+      (assert-eq (p/cast u64
+                         (emit/LLVMGetEnumAttributeAtIndex function 1 returned))
+                 0)
+      (assert-eq (p/cast u64
+                         (emit/LLVMGetEnumAttributeAtIndex function
+                                                           4294967295
+                                                           memory))
+                 0))
+    (LLVMDisposeModule module)
+    (llvm/LLVMContextDispose context)))
+
+(deftest metaprogram-query-validates-seven-arguments-and-final-parameter-attributes
+  (let [context (llvm/LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"query-protocol" context)
+        old (LLVMModuleCreateWithNameInContext c"old-query-protocol" context)
+        integer (llvm/LLVMIntTypeInContext context 64)
+        small (llvm/LLVMIntTypeInContext context 32)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        parameters [pointer small pointer integer small small]
+        legacy
+          (llvm/LLVMFunctionType integer
+                                 (data (: parameters (slice (ptr i8))))
+                                 6
+                                 0)]
+    (meta/LLVMAddFunction old c"rewrite.meta.query" legacy)
+    (assert (not (meta/prepare! context old)))
+    (assert-eq (p/cast u64 (meta/LLVMGetNamedGlobal old c"rewrite.meta.state"))
+               0)
+    (assert (meta/prepare! context module))
+    (let [query (meta/LLVMGetNamedFunction module c"rewrite.meta.query")
+          kind (emit/LLVMGetEnumAttributeKindForName c"noundef" 7)]
+      (emit/LLVMAddAttributeAtIndex query
+                                    7
+                                    (emit/LLVMCreateEnumAttribute context
+                                                                  kind
+                                                                  0))
+      (assert (not (meta/prepare! context module)))
+      (meta/LLVMRemoveEnumAttributeAtIndex query 7 kind)
+      (assert (meta/prepare! context module)))
+    (LLVMDisposeModule old)
+    (LLVMDisposeModule module)
+    (llvm/LLVMContextDispose context)))
+
+(deftest private-quote-query-checks-indices-and-preserves-first-failure
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))]
+    (assert-eq (ops/read "quote") ops/UNKNOWN)
+    (assert-eq (ops/result runtime/QUOTE) ops/UNKNOWN)
+    (assert-eq (runtime/query state runtime/QUOTE (p/cast (ptr i8) 0) -1 0 7 9)
+               (: 0 u64))
+    (match (runtime/finish invocation 42)
+      (Err [fault]
+           (assert-eq (.site fault) (: 7 u32))
+           (assert-eq (.owner fault) (: 9 u32))
+           (match (.cause fault)
+             (code/QuoteIndex [at count]
+                              (assert-eq at -1)
+                              (assert-eq count (: 0 u32)))
+             (_ (assert false))))
+      (_ (assert false)))
+    (runtime/query state runtime/QUOTE (p/cast (ptr i8) 0) 0 0 8 10)
+    (match (.fault invocation)
+      (Some [fault] (assert-eq (.site fault) (: 7 u32)))
+      (_ (assert false)))
+    (runtime/begin! (mut invocation))
+    (runtime/query state runtime/QUOTE (p/cast (ptr i8) 0) 0 0 8 10)
+    (match (.fault invocation)
+      (Some [fault] (assert-eq (.site fault) (: 8 u32)))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest name-query-rejects-invalid-code-and-malformed-text-transport
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "name"
+                               "42"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        number
+          (match (code/nth! (mut context) root 0)
+            (Ok [p] p)
+            (_ (do (assert false) root)))
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))]
+    (runtime/query state 66 (p/cast (ptr i8) 0) (p/cast i64 number) -1 10 1)
+    (match (.fault invocation)
+      (Some [fault]
+            (match (.cause fault) (code/Expected [_] 0) (_ (assert false))))
+      (_ (assert false)))
+    (for size [(: -2 i64) 1 4294967296]
+      (runtime/begin! (mut invocation))
+      (runtime/query state 66 (p/cast (ptr i8) 0) 0 size 11 1)
+      (match (.fault invocation)
+        (Some [fault]
+              (match (.cause fault)
+                (code/InvalidOperation [] 0)
+                (_ (assert false))))
+        (_ (assert false))))
+    (runtime/begin! (mut invocation))
+    (let [empty
+            (p/cast (ptr i8)
+                    (runtime/query state 66 (p/cast (ptr i8) 0) 0 0 12 1))]
+      (match (runtime/finish invocation empty) (Ok [_] 0) (_ (assert false)))
+      (match (code/text context empty)
+        (Ok [name] (assert-eq (len name) 0))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest private-unquote-queries-reject-malformed-input-and-preserve-unlocated-values
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))]
+    (assert-eq (ops/result ops/UNQUOTE-INT) ops/UNKNOWN)
+    (for size [(: -1 i64) 1 4294967296]
+      (runtime/begin! (mut invocation))
+      (runtime/query state ops/UNQUOTE-TEXT (p/cast (ptr i8) 0) 0 size 4 9)
+      (match (.fault invocation)
+        (Some [fault]
+              (match (.cause fault)
+                (code/InvalidOperation [] 0)
+                (_ (assert false))))
+        (_ (assert false))))
+    (runtime/begin! (mut invocation))
+    (runtime/query state ops/UNQUOTE-CODE (p/cast (ptr i8) 1) 0 0 5 9)
+    (match (.fault invocation)
+      (Some [fault]
+            (match (.cause fault) (code/InvalidHandle [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (runtime/begin! (mut invocation))
+    (let [value
+            (p/cast (ptr i8)
+                    (runtime/query state
+                                   ops/UNQUOTE-BOOL
+                                   (p/cast (ptr i8) 0)
+                                   0
+                                   0
+                                   6
+                                   9))]
+      (match (code/text context value)
+        (Ok [text] (assert-eq text "false"))
+        (_ (assert false)))
+      (match (code/identity context value)
+        (Ok [(None [])] 0)
+        (_ (assert false)))
+      (match (code/origin-of context value)
+        (Ok [(None [])] 0)
+        (_ (assert false))))
+    (let [value
+            (p/cast (ptr i8)
+                    (runtime/query state
+                                   ops/UNQUOTE-TEXT
+                                   (p/cast (ptr i8) 0)
+                                   0
+                                   0
+                                   7
+                                   9))]
+      (match (runtime/finish invocation value) (Ok [_] 0) (_ (assert false)))
+      (match (code/text context value)
+        (Ok [text] (assert-eq (len text) 0))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest private-quasi-builder-queries-construct-vectors-and-report-sealed-state
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "quasiquote"
+                               "42"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        scalar
+          (match (code/nth! (mut context) root 0)
+            (Ok [p] p)
+            (_ (do (assert false) root)))
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))
+        builder
+          (p/cast (ptr i8)
+                  (runtime/query state ops/QQ-NEW (p/cast (ptr i8) 0) 0 0 1 2))]
+    (assert-eq (ops/result ops/QQ-NEW) ops/UNKNOWN)
+    (assert-eq (ops/read "qq-new") ops/UNKNOWN)
+    (runtime/query state ops/QQ-PUSH builder (p/cast i64 scalar) 0 2 2)
+    (runtime/query state ops/QQ-SPLICE builder (p/cast i64 root) 0 3 2)
+    (let [value
+            (p/cast (ptr i8)
+                    (runtime/query state ops/QQ-VECTOR builder 0 0 4 2))]
+      (match (runtime/finish invocation value) (Ok [_] 0) (_ (assert false)))
+      (match (code/tag context value)
+        (Ok [tag] (assert-eq tag (: 6 u32)))
+        (_ (assert false)))
+      (match (code/count! (mut context) value)
+        (Ok [n] (assert-eq n 2))
+        (_ (assert false))))
+    (runtime/query state ops/QQ-PUSH builder (p/cast i64 scalar) 0 5 2)
+    (match (.fault invocation)
+      (Some [fault]
+            (assert-eq (.site fault) (: 5 u32))
+            (match (.cause fault) (code/InvalidBuilder [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest field-reflection-callbacks-check-bounds-and-recover-without-owning-text
+  (let [(mut state) (runtime/new (p/cast (ptr code/Context) 0))
+        strings
+          [(runtime/FieldText :bytes (p/cast (ptr u8) c"left") :length 4)
+           (runtime/FieldText :bytes (p/cast (ptr u8) c"right") :length 5)]
+        tags [(: 0 u64) 5]
+        (mut table)
+          (runtime/FieldTable :count 2 :values (p/cast (ptr u8) (data strings)))
+        (mut kinds)
+          (runtime/FieldTable :count 2 :values (p/cast (ptr u8) (data tags)))
+        invocation (p/cast (ptr runtime/Invocation) (mut state))]
+    (assert-eq (runtime/query invocation
+                              ops/FIELD-NAME
+                              (p/cast (ptr i8) (mut table))
+                              1
+                              0
+                              12
+                              7)
+               (p/cast u64 (.bytes (get strings 1))))
+    (assert-eq (.length state) (: 5 u64))
+    (assert-eq (runtime/query invocation
+                              ops/FIELD-KIND
+                              (p/cast (ptr i8) (mut kinds))
+                              1
+                              0
+                              13
+                              7)
+               (: 5 u64))
+    (assert-eq (runtime/query invocation
+                              ops/FIELD-INDEX
+                              (p/cast (ptr i8) (mut table))
+                              (p/cast i64 c"right")
+                              5
+                              14
+                              7)
+               (: 1 u64))
+    (for index [-1 2]
+      (runtime/query invocation
+                     ops/FIELD-NAME
+                     (p/cast (ptr i8) (mut table))
+                     index
+                     0
+                     15
+                     7)
+      (match (.fault state)
+        (Some [fault]
+              (assert-eq (.site fault) (: 15 u32))
+              (match (.cause fault)
+                (code/ReflectionIndex [at count]
+                                      (assert-eq at index)
+                                      (assert-eq count (: 2 u32)))
+                (_ (assert false))))
+        (_ (assert false)))
+      (runtime/begin! (mut state)))
+    (runtime/query invocation
+                   ops/FIELD-INDEX
+                   (p/cast (ptr i8) (mut table))
+                   (p/cast i64 c"missing")
+                   7
+                   16
+                   7)
+    (match (.fault state)
+      (Some [fault]
+            (match (.cause fault) (code/ReflectionName [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (runtime/begin! (mut state))
+    (assert-eq (runtime/query invocation
+                              ops/FIELD-INDEX
+                              (p/cast (ptr i8) (mut table))
+                              (p/cast i64 c"left")
+                              4
+                              17
+                              7)
+               (: 0 u64))
+    (assert-eq (.failed state) (: 0 u64))
+    ; A large source index whose low word is zero must not select field zero.
+    (runtime/query invocation
+                   ops/FIELD-NAME
+                   (p/cast (ptr i8) (mut table))
+                   0
+                   1
+                   18
+                   7)
+    (match (.fault state)
+      (Some [fault]
+            (match (.cause fault)
+              (code/ReflectionIndexWide [] 0)
+              (_ (assert false))))
+      (_ (assert false)))))
+
+(deftest exported-query-distinguishes-explicit-lists-from-accessibility
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module listed) (export visible future)
+          (defn visible [] (-> i64) 1) (defn hidden [] (-> i64) 2)
+          (module implicit) (defn visible [] (-> i64) 3)
+          (module empty) (export) (defn visible [] (-> i64) 4)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        (mut state) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        invocation (p/cast (ptr runtime/Invocation) (mut state))]
+    (set! (.source state) (p/cast (ptr loader/Session) (mut source)))
+    (for item [["listed" "visible" "yes"]
+               ["listed" "future" "yes"]
+               ["listed" "hidden" "no"]
+               ["listed" "absent" "no"]
+               ["implicit" "visible" "no"]
+               ["empty" "visible" "no"]
+               ["unknown" "visible" "no"]]
+      (let [name
+              (match (code/fresh-identifier! (mut context) (get item 1))
+                (Ok [v] v)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            module
+              (match (code/fresh-identifier! (mut context) (get item 0))
+                (Ok [v] v)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))]
+        (assert-eq (runtime/query invocation 57 name (p/cast i64 module) 0 20 7)
+                   (if (= (get item 2) "yes") (: 1 u64) 0))
+        (assert-eq (.failed state) (: 0 u64))))
+    (let [name
+            (match (code/fresh-identifier! (mut context) "visible")
+              (Ok [v] v)
+              (_ (p/cast (ptr i8) 0)))
+          module
+            (match (code/fresh-identifier! (mut context) "listed")
+              (Ok [v] v)
+              (_ (p/cast (ptr i8) 0)))]
+      (set! (.source state) (p/cast (ptr loader/Session) 0))
+      (runtime/query invocation 57 name (p/cast i64 module) 0 21 7)
+      (match (.fault state)
+        (Some [fault]
+              (match (.cause fault)
+                (code/MissingEnvironment [] 0)
+                (_ (assert false))))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(deftest code-read-copies-source-and-retains-configured-prefixes-across-store-growth
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "config"
+                               "(reader-config :unquote #\\? :splice #\\@)"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) (: 0 u32))))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [root] root)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        config
+          (match (code/nth! (mut context) root 0)
+            (Ok [v] v)
+            (_ (do (assert false) root)))
+        (mut input) (sources/copy-bytes a "`(?x ?@xs ,still) 42")
+        (mut state) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        invocation (p/cast (ptr runtime/Invocation) (mut state))
+        result
+          (p/cast (ptr i8)
+                  (runtime/query invocation
+                                 59
+                                 config
+                                 (p/cast i64 (.data input))
+                                 (len input)
+                                 30
+                                 7))]
+    (assert-eq (.failed state) (: 0 u64))
+    (for i (range 0 (len input)) (set! (mut input) i (: 33 u8)))
+    (free! (mut input))
+    (for i (range 0 32)
+      (match (sources/add! (mut store)
+                           a
+                           "growth"
+                           ""
+                           (reader/default-reader-config))
+        (Ok [_] 0)
+        (_ (assert false))))
+    (assert-eq (match (code/count! (mut context) result) (Ok [n] n) (_ -1)) 3)
+    (let [head (match (code/nth! (mut context) result 0) (Ok [v] v) (_ root))
+          quote (match (code/nth! (mut context) result 1) (Ok [v] v) (_ root))
+          body (match (code/nth! (mut context) quote 1) (Ok [v] v) (_ root))
+          integer (match (code/nth! (mut context) result 2) (Ok [v] v) (_ root))]
+      (assert-eq (match (code/text context head) (Ok [s] s) (_ "")) "do")
+      (assert-eq (match (code/integer context integer) (Ok [n] n) (_ -1)) 42)
+      (for i (range 0 3)
+        (let [part (match (code/nth! (mut context) body i) (Ok [v] v) (_ root))
+              symbol
+                (if (= i 2)
+                    part
+                    (match (code/nth! (mut context) part 0) (Ok [v] v) (_ root)))]
+          (assert-eq (match (code/text context symbol) (Ok [s] s) (_ ""))
+                     (cond (= i 0) "unquote"
+                           (= i 1) "unquote-splicing"
+                           :else ",still")))))
+    (let [before (len (.files store))]
+      (runtime/query invocation 59 config (p/cast i64 c"(") 1 31 7)
+      (match (.fault state)
+        (Some [fault]
+              (match (.cause fault)
+                (code/Read [diag]
+                           (assert-eq (.source diag) before)
+                           (assert (> (len (.msg diag)) 0)))
+                (_ (assert false))))
+        (_ (assert false)))
+      (assert-eq (len (.files store)) (+ before 1)))
+    (runtime/begin! (mut state))
+    (assert (!= (runtime/query invocation 59 config (p/cast i64 c"42") 2 32 7)
+                0))
+    (assert-eq (.failed state) (: 0 u64))
+    (let [empty (p/cast (ptr i8) (runtime/query invocation 59 config 0 0 33 7))]
+      (assert-eq (match (code/count! (mut context) empty) (Ok [n] n) (_ -1)) 1))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest opaque-registry-retains-exact-nodes-and-rejects-unissued-indices
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "opaque"
+                               "42"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))]
+    (let [first (runtime/query state 71 root 0 0 1 0)
+          second (runtime/query state 71 root 0 0 2 0)]
+      (assert-eq first (: 1 u64))
+      (assert-eq second (: 2 u64))
+      (assert-eq (runtime/query state
+                                72
+                                (p/cast (ptr i8) 0)
+                                (cast i64 first)
+                                0
+                                3
+                                0)
+                 (p/cast u64 root))
+      (assert-eq (runtime/query state
+                                72
+                                (p/cast (ptr i8) 0)
+                                (cast i64 second)
+                                0
+                                4
+                                0)
+                 (p/cast u64 root)))
+    (for invalid [(: 0 i64) -1 3 9223372036854775807]
+      (runtime/begin! (mut invocation))
+      (runtime/query state 72 (p/cast (ptr i8) 0) invalid 0 5 0)
+      (match (.fault invocation)
+        (Some [fault]
+              (assert-eq (.operation fault) (: 72 u32))
+              (match (.cause fault)
+                (code/InvalidHandle [] 0)
+                (_ (assert false))))
+        (_ (assert false))))
+    (runtime/begin! (mut invocation))
+    (assert-eq (runtime/query state 72 (p/cast (ptr i8) 0) 1 0 6 0)
+               (p/cast u64 root))
+    (for i (range 0 10000)
+      (let [handle (runtime/query state 71 root 0 0 7 0)]
+        (assert-eq handle (cast u64 (+ i 3)))
+        (assert-eq (runtime/query state
+                                  72
+                                  (p/cast (ptr i8) 0)
+                                  (cast i64 handle)
+                                  0
+                                  8
+                                  0)
+                   (p/cast u64 root))))
+    (runtime/query state 71 (p/cast (ptr i8) 1) 0 0 9 0)
+    (match (.fault invocation)
+      (Some [fault]
+            (match (.cause fault) (code/InvalidHandle [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (assert-eq (len (.opaque context)) 10002)
+    (code/close! (mut context))
+    (match (code/from-opaque context 1)
+      (Err [(code/Closed [])] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut store))))
+
+(deftest reported-errors-own-text-and-fault-snapshots-outlive-invocation-reset
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        pointer (p/cast (ptr runtime/Invocation) (mut invocation))
+        (mut bytes) (ArrayList::new [u8] a)]
+    (for byte "owned diagnostic" (push! (mut bytes) byte))
+    (runtime/query pointer
+                   9
+                   (p/cast (ptr i8) 0)
+                   (p/cast i64 (.data bytes))
+                   (len bytes)
+                   1
+                   2)
+    (let [fault
+            (match (runtime/finish invocation 0)
+              (Err [fault] fault)
+              (_ (do (assert false) (zeroed runtime/Fault))))]
+      (for i (range 0 (len bytes)) (set! (mut bytes) i (: 120 u8)))
+      (runtime/begin! (mut invocation))
+      (runtime/close! (mut invocation))
+      (code/close! (mut context))
+      (sources/free-store! (mut store))
+      (free! (mut bytes))
+      (match (.cause fault)
+        (code/Reported [message] (assert-eq (.text message) "owned diagnostic"))
+        (_ (assert false)))
+      (code/free-error! (.cause fault)))))
+
+(deftest call-site-binding-and-source-coordinates-survive-invocation-reset
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "location.coil"
+                               "; heading\r\n  (probe 42)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        call
+          (match (code/nth! (mut context) root 0)
+            (Ok [p] p)
+            (_ (do (assert false) root)))
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))]
+    (runtime/query state 113 root 0 0 1 0)
+    (match (.fault invocation)
+      (Some [fault]
+            (match (.cause fault) (code/NoCallSite [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (set! (.call-site invocation) call)
+    (runtime/begin! (mut invocation))
+    (assert-eq (runtime/query state 113 root 0 0 1 0) (p/cast u64 call))
+    (assert-eq (runtime/query state 40 call 0 0 1 0) (: 2 u64))
+    (assert-eq (runtime/query state 42 call 0 0 1 0) (: 3 u64))
+    (assert-eq (runtime/query state 34 call 0 0 1 0) (: 1 u64))
+    (for op [(: 33 u32) 41]
+      (let [pointer (runtime/query state op call 0 0 1 0)
+            text
+              (slice::new [u8]
+                          (p/cast (ptr u8) pointer)
+                          (cast i64 (.length invocation)))]
+        (assert-eq text (if (= op 33) "location.coil" "(probe 42)"))))
+    (assert-eq (.failed invocation) (: 0 u64))
+    (runtime/close! (mut invocation))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest platform-callbacks-use-the-bound-target-and-own-their-code-symbols
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        state (p/cast (ptr runtime/Invocation) (mut invocation))
+        triples
+          [c"x86_64-pc-linux-gnu"
+           c"wasm32-unknown-unknown"
+           c"arm64-apple-ios18.0-simulator"
+           c"riscv32-unknown-none-elf"]
+        arches ["x86_64" "wasm32" "aarch64" "riscv32"]
+        systems ["linux" "wasm" "darwin" "none"]]
+    (runtime/query state 30 (p/cast (ptr i8) 0) 0 0 1 0)
+    (match (.fault invocation)
+      (Some [fault]
+            (match (.cause fault)
+              (code/MissingEnvironment [] 0)
+              (_ (assert false))))
+      (_ (assert false)))
+    (for i (range 0 4)
+      (set! (.target-triple invocation) (get triples i))
+      (runtime/begin! (mut invocation))
+      (for op [(: 30 u32) 46]
+        (let [value
+                (p/cast (ptr i8)
+                        (runtime/query state op (p/cast (ptr i8) 0) 0 0 2 0))]
+          (assert-eq (match (code/text context value) (Ok [text] text) (_ ""))
+                     (get (if (= op 30) arches systems) i))
+          (assert-eq (.failed invocation) (: 0 u64)))))
+    (runtime/close! (mut invocation))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest user-source-role-survives-leases-and-context-admission
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "/toolchain/library.coil"
+                               "42"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) (: 0 u32))))]
+    (set! (.user (elem (mut (.files store)) (cast i64 file))) false)
+    (let [(mut fork)
+            (match (sources/snapshot! (mut store))
+              (Ok [fork] fork)
+              (_ (do (assert false) (sources/new a))))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut fork)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))]
+      (sources/free-store! (mut store))
+      (for mode (range 0 3)
+        (let [id
+                (if (= mode 0)
+                    file
+                    (match (sources/add! (mut fork)
+                                         a
+                                         (if (= mode 1)
+                                             "project/library.coil"
+                                             "<generated>")
+                                         "42"
+                                         (reader/default-reader-config))
+                      (Ok [file] file)
+                      (_ (do (assert false) file))))
+              root
+                (match (code/admit! (mut context) id)
+                  (Ok [root] root)
+                  (_ (do (assert false) (p/cast (ptr i8) 0))))
+              node
+                (match (code/nth! (mut context) root 0)
+                  (Ok [node] node)
+                  (_ (do (assert false) root)))]
+          (match (runtime/access! (mut invocation) 34 node 0 0)
+            (Ok [value] (assert-eq value (if (= mode 1) (: 1 u64) 0)))
+            (_ (assert false)))))
+      (runtime/close! (mut invocation))
+      (code/close! (mut context))
+      (sources/free-store! (mut fork)))))

@@ -1,0 +1,17 @@
+(defn fact [(n i64)] (-> i64)
+  (if (<= n 0) 1 (* n (fact (- n 1)))))
+
+(defstruct P [(a i64) (b i64)])
+
+(defn mk [] (-> P)
+  (P :a 3 :b 4))
+
+(defn squares [] (-> (array i64 5))
+  (let [(mut t) (zeroed (array i64 5))]
+    (for i (range 0 5) (set! (mut t) i (* i i)))
+    t))
+
+(defn main [] (-> i64)
+  (let [p (comptime (mk))
+        t (comptime (squares))]
+    (+ (comptime (fact 5)) (.b p) (get t 4) (comptime (if (= 7 7) 100 0)))))

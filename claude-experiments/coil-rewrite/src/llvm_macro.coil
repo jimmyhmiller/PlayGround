@@ -1,0 +1,62 @@
+(module rewrite.llvm_macro)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_meta" :as meta)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator])
+(import "coil.cc" :as cc)
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetParam :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetFunctionCallConv :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMSetInstructionCallConv :cc (cc/C) [(ptr i8) u32] (-> void))
+
+; All fixed Code macro arities use the same host entry ABI: Code* argv -> Code.
+; LLVM performs the typed native call; the host never guesses a function type.
+(defn emit! [(context (ptr i8))
+             (module (ptr i8))
+             (count u32)
+             (a (dyn Allocator))] (-> void)
+  (let [pointer (llvm/LLVMPointerTypeInContext context 0)
+        parameters [pointer]
+        type
+          (llvm/LLVMFunctionType pointer
+                                 (data (: parameters (slice (ptr i8))))
+                                 1
+                                 0)
+        wrapper (meta/LLVMAddFunction module c"rewrite.macro" type)
+        block (meta/LLVMAppendBasicBlockInContext context wrapper c"entry")
+        builder (LLVMCreateBuilderInContext context)
+        argument (LLVMGetParam wrapper 0)
+        callee (meta/LLVMGetNamedFunction module c"rewrite.entry")
+        (mut args) (ArrayList::new [(ptr i8)] a)]
+    (meta/LLVMPositionBuilderAtEnd builder block)
+    (for i (range 0 (cast i64 count))
+      (let [offset
+              [(meta/LLVMConstInt (llvm/LLVMIntTypeInContext context 64)
+                                  (cast u64 i)
+                                  0)]
+            slot
+              (meta/LLVMBuildGEP2 builder
+                                  pointer
+                                  argument
+                                  (data (: offset (slice (ptr i8))))
+                                  1
+                                  c"")]
+        (push! (mut args) (meta/LLVMBuildLoad2 builder pointer slot c""))))
+    (let [call
+            (meta/LLVMBuildCall2 builder
+                                 (meta/LLVMGlobalGetValueType callee)
+                                 callee
+                                 (.data args)
+                                 count
+                                 c"")]
+      (LLVMSetInstructionCallConv call (LLVMGetFunctionCallConv callee))
+      (meta/LLVMBuildRet builder call))
+    (free! (mut args))
+    (LLVMDisposeBuilder builder)))

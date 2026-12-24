@@ -1,0 +1,970 @@
+(module rewrite.unresolved_names)
+
+; The reference's diagnostics for a name that resolves to nothing, as its
+; resolver and checker word them (resolve.coil's `missing-msg`, `priv-msg`,
+; `undef-msg` and `unknown-name-hint`; check.coil's `undefined-call-msg` and its
+; unbound-variable error, at c228dd539b4d):
+;
+;   in module 'M': module 'T' has no 'x'          `t/x`, T with an export list
+;   in module 'M': 'x' is private to module 'T' …  T declares x but does not export it
+;   in 'F': call to undefined function 'x'        a call head
+;   in 'F': unbound variable 'x'                  a value
+;
+; Each says what replaced a removed standard-library name (rewrite.api_renames),
+; or else which module defines and exports the name and how to import it; an
+; undefined call with neither gets the nearest callable name ("did you mean").
+; The text is reported where the author wrote the name, through the origins an
+; expanded source keeps (`authored-diagnostic!`).
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.api_renames" :use [api-rename-hint])
+(import "rewrite.bodies" :as bodies)
+(import "coil.compiler.stdlib_manifest" :as manifest)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format! to-cstr])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "coil.io" :use [stderr])
+
+; ---- names and modules ------------------------------------------------------------
+
+(defn module-name [(session loader/Session) (module u32)] (-> (slice u8))
+  (if (or (= module 0) (>= (cast i64 module) (len (.modules (.graph session)))))
+      ""
+      (modules/definition-name (.graph session)
+                               (.symbols session)
+                               (.store session)
+                               module
+                               0)))
+
+;; The module named NAME, or 0.
+(defn module-named [(session loader/Session) (name (slice u8))] (-> u32)
+  (let [id (names/find (.symbols session) name)]
+    (if (= id 0) 0 (modules/lookup (.graph session) id))))
+
+(defn spelling [(session loader/Session) (id u32)] (-> (slice u8))
+  (if (= id 0) "" (names/spelling (.symbols session) id)))
+
+(defn find-slash [(text (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for i (range 0 (len text))
+      (when (and (< at 0) (= (get text i) 47)) (set! at i)))
+    at))
+
+;; Everything before the last `.` of a qualified name, "" for none (check.coil's
+;; `module-prefix`).
+(defn module-prefix [(text (slice u8))] (-> (slice u8))
+  (let [(mut cut) -1]
+    (for i (range 0 (len text)) (when (= (get text i) 46) (set! cut i)))
+    (if (< cut 0) "" (subslice text 0 cut))))
+
+;; Everything after the last `.` (check.coil's `last-component`).
+(defn last-component [(text (slice u8))] (-> (slice u8))
+  (let [(mut start) 0]
+    (for i (range 0 (len text)) (when (= (get text i) 46) (set! start (+ i 1))))
+    (subslice text start (len text))))
+
+;; The import forms module MODULE writes, in source order. Hygiene contexts are
+;; the expander's, not the module's imports.
+(defn imports-of [(session loader/Session) (module u32) (a (dyn Allocator))]
+  (-> (ArrayList s/Import))
+  (let [(mut out) (ArrayList::new [s/Import] a)]
+    (when (!= module 0)
+      (for edge (.edges (.graph session))
+        (when (= (.module edge) module) (push! (mut out) (.import edge)))))
+    out))
+
+(defn import-tree [(session loader/Session) (import s/Import)]
+  (-> (Option syntax/Tree))
+  (if (>= (cast i64 (.file import)) (len (.files (.store session))))
+      (None)
+      (.tree (get (.files (.store session)) (cast i64 (.file import))))))
+
+(defn import-source [(session loader/Session) (import s/Import)] (-> (slice u8))
+  (slice (.bytes (get (.files (.store session)) (cast i64 (.file import))))))
+
+;; `use-refers`: under which of its target's names does IMPORT, through its
+;; `:use`, put the local NAME in scope? An import without `:use` refers nothing.
+(defn use-refers [(session loader/Session) (import s/Import) (name (slice u8))]
+  (-> (Option (slice u8)))
+  (match (import-tree session import)
+    (Some [tree]
+          (s/refers import tree (import-source session import) name false))
+    (_ (None))))
+
+;; The module an alias of these imports stands for (`alias-target`), or, failing
+;; that, the module some import names in full (`imported-module`).
+(defn alias-target [(session loader/Session)
+                    (imports (ArrayList s/Import))
+                    (alias (slice u8))] (-> (Option (slice u8)))
+  (let [(mut found) (None [(slice u8)])]
+    (for import imports
+      (when (and (match found (None [] true) (_ false))
+                 (= (spelling session (.alias import)) alias))
+        (set! found (Some (spelling session (.target import))))))
+    (match found
+      (Some [_] found)
+      (_ (let [(mut whole) (None [(slice u8)])]
+           (for import imports
+             (when (= (spelling session (.target import)) alias)
+               (set! whole (Some alias))))
+           whole)))))
+
+;; The alias the first import of MODULE here gives it (its full name when none).
+(defn import-alias-for [(session loader/Session)
+                        (imports (ArrayList s/Import))
+                        (module (slice u8))] (-> (Option (slice u8)))
+  (let [(mut found) (None [(slice u8)])]
+    (for import imports
+      (when (and (match found (None [] true) (_ false))
+                 (= (spelling session (.target import)) module))
+        (set! found (Some (spelling session (.alias import))))))
+    found))
+
+(defn bindings-table [(session loader/Session)] (-> (Option bindings/Table))
+  (.table session))
+
+;; `exports-check`: may an importer of MODULE name NAME? Every name of a module
+;; without an export list, else the names the list gives.
+(defn exports-check? [(session loader/Session) (module u32) (name (slice u8))]
+  (-> bool)
+  (match (bindings-table session)
+    (Some [table]
+          (if (or (= module 0) (>= (cast i64 module) (len (.restricted table))))
+              true
+              (bindings/allowed? table
+                                 module
+                                 (names/find (.symbols session) name))))
+    (_ true)))
+
+;; `defines-any?`: does MODULE declare NAME as anything, or pass one on through a
+;; `:reexport` import? A module the program does not have answers true.
+(defn defines-any? [(session loader/Session)
+                    (module u32)
+                    (name (slice u8))
+                    (depth i64)] (-> bool)
+  (block :defines
+    (when (= module 0) (break :defines true))
+    (let [id (names/find (.symbols session) name)]
+      (when (and (!= id 0)
+                 (!= (bindings/direct (.index session) module id (: 0 u32)) 0))
+        (break :defines true))
+      (when (>= depth 64) (break :defines false))
+      (for edge (.edges (.graph session))
+        (when (and (= (.module edge) module) (.reexport (.import edge)))
+          (match (import-tree session (.import edge))
+            (Some [tree]
+                  (match (s/refers (.import edge)
+                                   tree
+                                   (import-source session (.import edge))
+                                   name
+                                   true)
+                    (Some [exported]
+                          (when (defines-any? session
+                                              (modules/lookup (.graph session)
+                                                              (.target (.import edge)))
+                                              exported
+                                              (+ depth 1))
+                            (break :defines true)))
+                    (_ 0)))
+            (_ 0))))
+      false)))
+
+; ---- the removed-name hint ------------------------------------------------------------
+
+;; `removed-name-hint`: the note when the API-RENAMES table says a library module
+;; removed NAME, written in a module with IMPORTS (KNOWN false for none). A bare
+;; NAME is looked up through the import that refers it, under the name its module
+;; exports; `alias/old` names the module the alias stands for; failing that, any
+;; module's removed NAME matches, and so does one written fully dotted.
+(defn removed-name-hint [(a (dyn Allocator))
+                         (session loader/Session)
+                         (imports (ArrayList s/Import))
+                         (known bool)
+                         (name (slice u8))] (-> (slice u8))
+  (let [slash (find-slash name)
+        (mut hint) ""]
+    (cond (and (> slash 0) (< slash (- (len name) 1)))
+            (let [q (subslice name 0 slash)
+                  target
+                    (match (if known
+                               (alias-target session imports q)
+                               (None [(slice u8)]))
+                      (Some [m] m)
+                      (_ q))]
+              (set! hint
+                    (api-rename-hint a
+                                     target
+                                     (subslice name (+ slash 1) (len name)))))
+          known
+            (for import imports
+              (when (and (= (len hint) 0)
+                         (!= (.use import) 0)
+                         (!= (spelling session (.target import)) "coil.core"))
+                (match (use-refers session import name)
+                  (Some [exported]
+                        (set! hint
+                              (api-rename-hint a
+                                               (spelling session
+                                                         (.target import))
+                                               exported)))
+                  (_ 0))))
+          :else 0)
+    (if (> (len hint) 0) hint (api-rename-hint a "" name))))
+
+; ---- the import hint --------------------------------------------------------------------
+
+(defn hint-bare-name? [(name (slice u8))] (-> bool)
+  (and (> (len name) 0)
+       (let [(mut bare) true]
+         (for c name (when (or (= c 47) (= c 46)) (set! bare false)))
+         bare)))
+
+;; Could module X be suggested for NAME in module M? Not M, not coil.core, and not
+;; a module an import of M already refers NAME from.
+(defn hint-candidate? [(session loader/Session)
+                       (m (slice u8))
+                       (imports (ArrayList s/Import))
+                       (name (slice u8))
+                       (x (slice u8))] (-> bool)
+  (and (!= x m)
+       (!= x "coil.core")
+       (let [(mut refers) false]
+         (for import imports
+           (when (and (!= (.use import) 0)
+                      (!= (spelling session (.target import)) "coil.core")
+                      (= (spelling session (.target import)) x)
+                      (match (use-refers session import name)
+                        (Some [_] true)
+                        (_ false)))
+             (set! refers true)))
+         (not refers))))
+
+;; Does `coil namespaces` list X?
+(defn public-library-module? [(x (slice u8))] (-> bool)
+  (let [all (manifest/stdlib-namespaces)
+        (mut lo) 0
+        (mut found) false]
+    (for i (range 0 (len all))
+      (when (= (get all i) 10)
+        (when (= (subslice all lo i) x) (set! found true))
+        (set! lo (+ i 1))))
+    found))
+
+;; A module a user would import: not one of the library's internal modules nor a
+;; compiler module.
+(defn suggestible-module? [(x (slice u8))] (-> bool)
+  (and (= (len (manifest/sdk-file-for-namespace x)) 0)
+       (or (= (len (manifest/stdlib-file-for-namespace x)) 0)
+           (public-library-module? x))))
+
+(defn add-unique! [(out (mut (ArrayList (slice u8)))) (x (slice u8))] (-> void)
+  (let [(mut seen) false]
+    (for y out (when (= y x) (set! seen true)))
+    (when (not seen) (push! (mut out) x))))
+
+;; The declaration kinds a checked program's tables name: functions, externs,
+;; structs, sums, traits, constants and variants.
+(defn definer-kind? [(kind u32)] (-> bool)
+  (or (= kind 1)
+      (= kind 2)
+      (= kind 3)
+      (= kind 4)
+      (= kind 5)
+      (= kind 6)
+      (= kind 8)
+      (= kind 9)
+      (= kind 14)))
+
+;; A module the hint can name without its being loaded: its public names.
+(defstruct HintModule [(module (slice u8)) (names (ArrayList (slice u8)))])
+
+(defn hint-catalog-add! [(a (dyn Allocator))
+                         (out (mut (ArrayList HintModule)))
+                         (module (slice u8))
+                         (path (slice u8))] (-> void)
+  (let [text (project/read-file a (to-cstr a path))]
+    (when (> (len text) 0)
+      (push! (mut out)
+             (HintModule :module module :names (lexical-public-names a text))))))
+
+(defn path-of [(session loader/Session) (namespace (slice u8))] (-> (slice u8))
+  (let [id (names/find (.symbols session) namespace)
+        path (if (= id 0) (: 0 u32) (catalog/lookup (.catalog session) id))]
+    (if (= path 0) "" (names/spelling (.symbols session) path))))
+
+;; The public library modules (`coil namespaces`, as the stdlib profile allows),
+;; then the project's indexed namespaces in the order the index found them.
+(defn hint-catalog [(a (dyn Allocator)) (session loader/Session)]
+  (-> (ArrayList HintModule))
+  (let [(mut out) (ArrayList::new [HintModule] a)
+        all (manifest/stdlib-namespaces)
+        (mut lo) 0
+        hermetic (.hermetic (.graph session))]
+    (for i (range 0 (len all))
+      (when (= (get all i) 10)
+        (let [namespace (subslice all lo i)
+              path (path-of session namespace)]
+          (when (and (> (len (manifest/stdlib-file-for-namespace namespace)) 0)
+                     (> (len path) 0)
+                     (not (and hermetic
+                               (not (manifest/stdlib-hermetic-namespace? namespace)))))
+            (hint-catalog-add! a (mut out) namespace path)))
+        (set! lo (+ i 1))))
+    ; The project's namespaces in the order the index found them.
+    (let [(mut project) (ArrayList::new [(slice u8)] a)]
+      (for name (.order (.catalog session))
+        (when (and (contains? (.by-name (.catalog session)) name)
+                   (not (contains? (.providers (.catalog session)) name)))
+          (push! (mut project) (names/spelling (.symbols session) name))))
+      (for namespace project
+        (let [(mut known) false]
+          (for e out (when (= (.module e) namespace) (set! known true)))
+          (when (not known)
+            (hint-catalog-add! a
+                               (mut out)
+                               namespace
+                               (path-of session namespace))))))
+    out))
+
+(defn hint-import-form [(a (dyn Allocator))
+                        (module (slice u8))
+                        (name (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (format! (mut out) "(import \"{}\" :use [{}])" module name)
+    (str out)))
+
+;; 'A', 'B' and 'C', at most three, then how many more.
+(defn hint-module-list [(a (dyn Allocator)) (found (ArrayList (slice u8)))]
+  (-> (slice u8))
+  (let [n (len found)
+        shown (if (> n 3) 3 n)
+        (mut out) (StrBuf::new a)]
+    (for i (range 0 shown)
+      (push-str! (mut out)
+                 (cond (= i 0) ""
+                       (and (= i (- shown 1)) (= shown n)) " and "
+                       :else ", "))
+      (format! (mut out) "'{}'" (get found i)))
+    (when (> n shown) (format! (mut out) " and {} more" (- n shown)))
+    (str out)))
+
+(defn hint-text [(a (dyn Allocator))
+                 (session loader/Session)
+                 (imports (ArrayList s/Import))
+                 (name (slice u8))
+                 (found (ArrayList (slice u8)))] (-> (slice u8))
+  (let [n (len found)
+        (mut out) (StrBuf::new a)]
+    (when (> n 0)
+      (let [first (get found 0)
+            alias
+              (if (= n 1)
+                  (import-alias-for session imports first)
+                  (None [(slice u8)]))]
+        (match alias
+          (Some [al]
+                (format! (mut out)
+                         "'{}' is defined in module '{}', imported here without :use naming it: write '{}/{}' or add it to the import's :use"
+                         name
+                         first
+                         al
+                         name))
+          (_ (if (= n 1)
+                 (format! (mut out)
+                          "'{}' is defined in module '{}': import it with {}"
+                          name
+                          first
+                          (hint-import-form a first name))
+                 (format! (mut out)
+                          "'{}' is defined in modules {}; import the one you mean, e.g. {}"
+                          name
+                          (hint-module-list a found)
+                          (hint-import-form a first name)))))))
+    (str out)))
+
+;; `import-suggestion`: the modules that define and export the bare NAME, the
+;; loaded ones from the program's declarations, then the catalog's.
+(defn import-suggestion [(a (dyn Allocator))
+                         (session loader/Session)
+                         (m (slice u8))
+                         (imports (ArrayList s/Import))
+                         (name (slice u8))] (-> (slice u8))
+  (if (not (hint-bare-name? name))
+      ""
+      (let [(mut found) (ArrayList::new [(slice u8)] a)
+            id (names/find (.symbols session) name)]
+        (when (!= id 0)
+          (for decl (.declarations (.index session))
+            (when (and (= (.name decl) id) (definer-kind? (.kind decl)))
+              (let [x (module-name session (.module decl))]
+                (when (and (> (len x) 0)
+                           (hint-candidate? session m imports name x)
+                           (suggestible-module? x)
+                           (exports-check? session (.module decl) name))
+                  (add-unique! (mut found) x))))))
+        (for e (hint-catalog a session)
+          (when (hint-candidate? session m imports name (.module e))
+            (let [(mut has) false]
+              (for n (.names e) (when (= n name) (set! has true)))
+              (when has (add-unique! (mut found) (.module e))))))
+        (hint-text a session imports name found))))
+
+;; `fn-unknown-hint`: for NAME written in the function FNAME, the removed-name
+;; hint, else the import hint. FNAME's module is what precedes its last `.`; a
+;; bare FNAME (the entry's `main`) is the entry module's.
+(defn unknown-hint [(a (dyn Allocator))
+                    (session loader/Session)
+                    (fname (slice u8))
+                    (name (slice u8))] (-> (slice u8))
+  (let [prefix (module-prefix fname)
+        m
+          (if (> (len prefix) 0)
+              prefix
+              (module-name session (entry-module session)))
+        module (module-named session m)
+        imports (imports-of session module a)
+        removed (removed-name-hint a session imports (!= module 0) name)]
+    (if (> (len removed) 0)
+        removed
+        (import-suggestion a session m imports name))))
+
+;; The module of the program's entry: the root a public command loaded.
+(defn entry-module [(session loader/Session)] (-> u32)
+  (let [(mut module) (: 0 u32)]
+    (for file (.contexts (.graph session))
+      (match (get (.contexts (.graph session)) file)
+        (Some [context]
+              (when (and (= module 0) (.root context))
+                (set! module (.module context))))
+        (_ 0)))
+    module))
+
+; ---- did you mean -----------------------------------------------------------------------
+
+(defn edit-distance [(a (dyn Allocator)) (x (slice u8)) (y (slice u8))] (-> i64)
+  (let [m (len x)
+        n (len y)]
+    (cond (= m 0) n
+          (= n 0) m
+          :else
+            (let [(mut prev) (ArrayList::new [i64] a)
+                  (mut cur) (ArrayList::new [i64] a)]
+              (for j (range 0 (+ n 1)) (push! (mut prev) j) (push! (mut cur) 0))
+              (for i (range 1 (+ m 1))
+                (set! (elem (mut cur) 0) i)
+                (for j (range 1 (+ n 1))
+                  (let [cost (if (= (get x (- i 1)) (get y (- j 1))) 0 1)
+                        del (+ (get prev j) 1)
+                        ins (+ (get cur (- j 1)) 1)
+                        sub (+ (get prev (- j 1)) cost)
+                        low (if (< del ins) del ins)]
+                    (set! (elem (mut cur) j) (if (< low sub) low sub))))
+                (for k (range 0 (+ n 1)) (set! (elem (mut prev) k) (get cur k))))
+              (let [d (get prev n)] (free! (mut prev)) (free! (mut cur)) d)))))
+
+;; `nearest-name`: the closest callable to NAME within a length-scaled budget (a
+;; third of its length, at least one), the first of equals winning.
+(defn nearest-callable [(a (dyn Allocator))
+                        (session loader/Session)
+                        (name (slice u8))] (-> (Option (slice u8)))
+  (let [budget (let [t (/ (len name) 3)] (if (< t 1) 1 t))
+        (mut best) -1
+        (mut best-name) name]
+    (for decl (.declarations (.index session))
+      (when (and (!= (.name decl) 0)
+                 (or (= (.kind decl) 1) (= (.kind decl) 2) (= (.kind decl) 3)))
+        (let [candidate
+                (last-component (names/spelling (.symbols session) (.name decl)))]
+          (when (and (> (len candidate) 0) (!= candidate name))
+            (let [d (edit-distance a name candidate)]
+              (when (or (< best 0) (< d best))
+                (set! best d)
+                (set! best-name candidate)))))))
+    (if (and (>= best 0) (<= best budget)) (Some best-name) (None))))
+
+; ---- the message ------------------------------------------------------------------------
+
+;; `resolve-use`'s ambiguity: the first two modules whose `:use` refers the bare
+;; NAME, in import order, that export different declarations of it, or None.
+(defstruct Ambiguity [(first (slice u8)) (second (slice u8))])
+
+(defn use-ambiguity [(session loader/Session)
+                     (imports (ArrayList s/Import))
+                     (name (slice u8))] (-> (Option Ambiguity))
+  (match (bindings-table session)
+    (None [] (None))
+    (Some [table]
+          (let [a (.alc (.declarations (.index session)))
+                (mut found) (: 0 u32)
+                (mut first) ""
+                (mut answer) (None [Ambiguity])]
+            (for import imports
+              (when (match answer (Some [_] true) (_ false)) (break))
+              (let [target-name (spelling session (.target import))
+                    target (module-named session target-name)]
+                (when (and (!= target 0) (!= target-name "coil.core"))
+                  (match (use-refers session import name)
+                    (Some [exported]
+                          (when (exports-check? session target exported)
+                            (let [id (names/find (.symbols session) exported)
+                                  q
+                                    (if (= id 0)
+                                        (: 0 u32)
+                                        (bindings/exported a
+                                                           table
+                                                           (.graph session)
+                                                           (.store session)
+                                                           (.symbols session)
+                                                           (.index session)
+                                                           target
+                                                           id
+                                                           0))]
+                              (when (!= q 0)
+                                (cond (= found 0)
+                                        (do
+                                          (set! found q)
+                                          (set! first target-name))
+                                      (and (!= first target-name) (!= found q))
+                                        (set! answer
+                                              (Some (Ambiguity
+                                                      :first first
+                                                      :second target-name)))
+                                      :else 0)))))
+                    (_ 0)))))
+            answer))))
+
+;; The reference's text for the unresolved name HEAD at SITE in the body of OWNER,
+;; whose diagnostic name is FUNCTION; SITE is the call when it differs from HEAD.
+(defn message [(a (dyn Allocator))
+               (session loader/Session)
+               (owner u32)
+               (site u32)
+               (head u32)
+               (function (slice u8))] (-> (slice u8))
+  (.text (describe a session owner site head function)))
+
+;; TEXT as resolution writes it: `alias/x` through an import of the module HERE
+;; is the alias's module's x in full, `module.x`. When that module refuses x (an
+;; export list without it), the resolver's module-level diagnostic goes to OUT.
+(defn qualify! [(a (dyn Allocator))
+                (session loader/Session)
+                (imports (ArrayList s/Import))
+                (here (slice u8))
+                (text (slice u8))
+                (out (mut StrBuf))] (-> (slice u8))
+  (let [slash (find-slash text)
+        (mut name) text]
+    (when (and (> slash 0) (< slash (- (len text) 1)))
+      (match (alias-target session imports (subslice text 0 slash))
+        (Some [target-name]
+              (let [target (module-named session target-name)
+                    rest (subslice text (+ slash 1) (len text))]
+                (if (exports-check? session target rest)
+                    (set! name (project/sconcat3 a target-name "." rest))
+                    (if (defines-any? session target rest 0)
+                        (format! (mut out)
+                                 "in module '{}': '{}' is private to module '{}' (add it to that module's (export …))"
+                                 here
+                                 rest
+                                 target-name)
+                        (let [hint (api-rename-hint a target-name rest)]
+                          (format! (mut out)
+                                   "in module '{}': module '{}' has no '{}'"
+                                   here
+                                   target-name
+                                   rest)
+                          (when (> (len hint) 0)
+                            (format! (mut out) "; {}" hint)))))))
+        (_ 0)))
+    name))
+
+;; The hint for a type NAME the reference checks with no function at hand
+;; (validate-struct-name's `fn-unknown-hint` of ""): read through no module's
+;; imports, the removed-name hint, else the modules that define and export it.
+(defn anywhere-hint [(a (dyn Allocator))
+                     (session loader/Session)
+                     (name (slice u8))] (-> (slice u8))
+  (let [none (ArrayList::new [s/Import] a)
+        removed (removed-name-hint a session none false name)]
+    (if (> (len removed) 0) removed (import-suggestion a session "" none name))))
+
+;;; The report of `bodies/Unknown`: the type or function HEAD names nothing, in
+;;; the reference's words for its CONTEXT (see bodies/Unknown).
+(defn describe-unknown [(a (dyn Allocator))
+                        (session loader/Session)
+                        (owner u32)
+                        (head u32)
+                        (context u32)
+                        (function (slice u8))] (-> Described)
+  (let [decl (get (.declarations (.index session)) (cast i64 owner))
+        file (get (.files (.store session)) (cast i64 (.file decl)))
+        tree
+          (match (.tree file)
+            (Some [tree] tree)
+            (_ (panic "rewrite.unresolved_names: an unknown name's file has no syntax tree")))
+        text (syntax/text tree (slice (.bytes file)) (s/at tree head))
+        colon
+          (block :colon
+            (for i (range 1 (len text))
+              (when (and (= (get text i) 58) (= (get text (- i 1)) 58))
+                (break :colon (- i 1))))
+            (len text))
+        written (if (= context bodies/METHOD-CALL) (subslice text 0 colon) text)
+        imports (imports-of session (.module decl) a)
+        (mut out) (StrBuf::new a)
+        name
+          (qualify! a
+                    session
+                    imports
+                    (module-name session (.module decl))
+                    written
+                    (mut out))]
+    (if (> (len (str out)) 0)
+        (Described :text (str out) :resolution true)
+        (let [query
+                (cond (= context bodies/SIZEOF) "sizeof"
+                      (= context bodies/ALIGNOF) "alignof"
+                      (= context bodies/OFFSETOF) "offsetof"
+                      :else "")]
+          (cond (> (len query) 0)
+                  (let [hint (anywhere-hint a session name)]
+                    (format! (mut out)
+                             "in '{}': {}: unknown type '{}'"
+                             function
+                             query
+                             name)
+                    (when (> (len hint) 0) (format! (mut out) "; {}" hint)))
+                (= context bodies/MAKE-DYN)
+                  (let [hint (unknown-hint a session function name)]
+                    (format! (mut out)
+                             "in '{}': make-dyn: unknown trait '{}'"
+                             function
+                             name)
+                    (when (> (len hint) 0) (format! (mut out) "; {}" hint)))
+                (= context bodies/METHOD-CALL)
+                  (let [hint (unknown-hint a session function name)]
+                    (format! (mut out)
+                             "in '{}': unknown type '{}' in '{}{}'; import the module that declares it"
+                             function
+                             name
+                             name
+                             (subslice text colon (len text)))
+                    (when (> (len hint) 0) (format! (mut out) "; {}" hint)))
+                :else
+                  (let [hint (unknown-hint a session function name)]
+                    (format! (mut out)
+                             "in '{}': fnptr-of unknown function '{}'"
+                             function
+                             name)
+                    (when (> (len hint) 0) (format! (mut out) "; {}" hint))))
+          (Described :text (str out) :resolution false)))))
+
+;; That text, and whether the reference's resolver reports it, on its list of
+;; recoverable module-level diagnostics, rather than its checker.
+(defstruct Described [(text (slice u8)) (resolution bool)])
+
+(defn describe [(a (dyn Allocator))
+                (session loader/Session)
+                (owner u32)
+                (site u32)
+                (head u32)
+                (function (slice u8))] (-> Described)
+  (let [decl (get (.declarations (.index session)) (cast i64 owner))
+        file (get (.files (.store session)) (cast i64 (.file decl)))
+        tree
+          (match (.tree file)
+            (Some [tree] tree)
+            (_ (panic "rewrite.unresolved_names: an unresolved name's file has no syntax tree")))
+        text (syntax/text tree (slice (.bytes file)) (s/at tree head))
+        call (!= site head)
+        here (module-name session (.module decl))
+        imports (imports-of session (.module decl) a)
+        (mut name) text
+        (mut out) (StrBuf::new a)
+        (mut resolution) false]
+    (set! name (qualify! a session imports here text (mut out)))
+    (set! resolution (> (len (str out)) 0))
+    ; A bare name two :use'd modules export resolves to neither.
+    (when (and (= (len (str out)) 0) (hint-bare-name? text))
+      (match (use-ambiguity session imports text)
+        (Some [both]
+              (set! resolution true)
+              (format! (mut out)
+                       "in module '{}': '{}' is ambiguous — exported by :use'd modules '{}' and '{}'; :use only one, or reach it qualified via an :as alias"
+                       here
+                       text
+                       (.first both)
+                       (.second both)))
+        (_ 0)))
+    (when (= (len (str out)) 0)
+      (cond call
+              (let [hint (unknown-hint a session function name)]
+                (format! (mut out)
+                         "in '{}': call to undefined function '{}'"
+                         function
+                         name)
+                (if (> (len hint) 0)
+                    (format! (mut out) "; {}" hint)
+                    (match (nearest-callable a session name)
+                      (Some [suggestion]
+                            (format! (mut out)
+                                     "; did you mean '{}'?"
+                                     suggestion))
+                      (_ 0))))
+            (r/looks-numeric name)
+              ; The reader makes a symbol of anything that starts like a number and
+              ; does not parse as one: name the literal, not an unbound variable.
+              (format! (mut out)
+                       "in '{}': malformed or out-of-range number literal '{}'"
+                       function
+                       name)
+            :else
+              (let [hint (unknown-hint a session function name)]
+                (format! (mut out)
+                         "in '{}': unbound variable '{}'"
+                         function
+                         name)
+                (when (> (len hint) 0) (format! (mut out) "; {}" hint)))))
+    (Described :text (str out) :resolution resolution)))
+
+; ---- where the author wrote it ------------------------------------------------------------
+
+;; Report MESSAGE at node SITE of FILE where its author wrote it: an expanded
+;; source keeps, for each node it copied, the authored node it came from.
+(defn authored-diagnostic! [(session loader/Session)
+                            (file u32)
+                            (site u32)
+                            (message (slice u8))] (-> void)
+  (let [source (get (.files (.store session)) (cast i64 file))]
+    (match (.tree source)
+      (None [] (fmt (stderr) "{}: {}\n" (slice (.path source)) message))
+      (Some [tree]
+            (let [context (.context tree)
+                  origin
+                    (if (= (p/cast u64 context) 0)
+                        (None [sources/Site])
+                        (match (get (.origins context) site)
+                          (Some [(Some [at])]
+                                (if (= (p/cast u64 (.origin-store context)) 0)
+                                    (None [sources/Site])
+                                    (Some at)))
+                          (_ (None [sources/Site]))))]
+              (match origin
+                (Some [at]
+                      (let [store (load (.origin-store context))
+                            authored (get (.files store) (cast i64 (.file at)))]
+                        (match (.tree authored)
+                          (Some [original]
+                                (diagnostics/write-error! store
+                                                          (s/diagnostic original
+                                                                        (.file at)
+                                                                        (.node at)
+                                                                        message)))
+                          (_ (diagnostics/write-error! (.store session)
+                                                       (s/diagnostic tree
+                                                                     file
+                                                                     site
+                                                                     message))))))
+                (_ (diagnostics/write-error! (.store session)
+                                             (s/diagnostic tree
+                                                           file
+                                                           site
+                                                           message)))))))))
+
+;;; Report the unresolved name of a body (`bodies/Unresolved`).
+(defn report! [(a (dyn Allocator))
+               (session loader/Session)
+               (owner u32)
+               (site u32)
+               (head u32)
+               (function (slice u8))] (-> void)
+  (let [decl (get (.declarations (.index session)) (cast i64 owner))]
+    (authored-diagnostic! session
+                          (.file decl)
+                          site
+                          (message a session owner site head function))))
+
+; ---- lexical public names (the original's import_hint.coil) ---------------------------------
+
+(defn ih-space? [(c u8)] (-> bool)
+  (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 44)))
+
+(defn ih-open? [(c u8)] (-> bool)
+  (or (= c 40) (= c 91) (= c 123)))
+
+(defn ih-close? [(c u8)] (-> bool)
+  (or (= c 41) (= c 93) (= c 125)))
+
+;; Ends a token: whitespace, a bracket, a string's quote or a comment.
+(defn ih-delimiter? [(c u8)] (-> bool)
+  (or (ih-space? c) (ih-open? c) (ih-close? c) (= c 34) (= c 59)))
+
+;; The first byte at or after I that is not whitespace or inside a `;` comment.
+(defn ih-skip-space [(text (slice u8)) (i i64)] (-> i64)
+  (let [n (len text)
+        (mut j) i]
+    (loop (cond (>= j n) (break)
+                (ih-space? (get text j)) (set! j (+ j 1))
+                (= (get text j) 59)
+                  (loop (if (or (>= j n) (= (get text j) 10))
+                            (break)
+                            (set! j (+ j 1))))
+                :else (break)))
+    j))
+
+;; The end of the string whose opening quote is at I, past its closing quote.
+(defn ih-string-end [(text (slice u8)) (i i64)] (-> i64)
+  (let [n (len text)
+        (mut j) (+ i 1)]
+    (loop (cond (>= j n) (break)
+                (= (get text j) 92) (set! j (+ j 2))
+                (= (get text j) 34) (do (set! j (+ j 1)) (break))
+                :else (set! j (+ j 1))))
+    (if (> j n) n j)))
+
+;; The end of the token at I. A character literal ends where the reader ends it.
+(defn ih-token-end [(text (slice u8)) (i i64)] (-> i64)
+  (let [n (len text)]
+    (cond (= (get text i) 92) (r/char-literal-end text i)
+          (and (= (get text i) 35) (< (+ i 1) n) (= (get text (+ i 1)) 92))
+            (r/char-literal-end text (+ i 1))
+          :else
+            (let [(mut j) i]
+              (loop (if (or (>= j n) (ih-delimiter? (get text j)))
+                        (break)
+                        (set! j (+ j 1))))
+              j))))
+
+;; END, or one past I when the token there is empty (a stray byte).
+(defn ih-past [(i i64) (end i64)] (-> i64)
+  (if (> end i) end (+ i 1)))
+
+;; The end of the datum at I: a whole bracketed form, a string, or a token.
+(defn ih-datum-end [(text (slice u8)) (i i64)] (-> i64)
+  (let [n (len text)
+        c (get text i)]
+    (cond (ih-open? c)
+            (let [(mut depth) 1
+                  (mut j) (+ i 1)]
+              (loop (set! j (ih-skip-space text j))
+                (cond (or (>= j n) (= depth 0)) (break)
+                      (ih-open? (get text j))
+                        (do (set! depth (+ depth 1)) (set! j (+ j 1)))
+                      (ih-close? (get text j))
+                        (do (set! depth (- depth 1)) (set! j (+ j 1)))
+                      (= (get text j) 34) (set! j (ih-string-end text j))
+                      :else (set! j (ih-past j (ih-token-end text j)))))
+              j)
+          (= c 34) (ih-string-end text i)
+          :else (ih-past i (ih-token-end text i)))))
+
+;; The token at I, or "" when I starts a bracket or a string.
+(defn ih-token-at [(text (slice u8)) (i i64)] (-> (slice u8))
+  (if (or (>= i (len text)) (ih-delimiter? (get text i)))
+      ""
+      (subslice text i (ih-token-end text i))))
+
+;; A token that names something: not a keyword, a number or a character.
+(defn ih-name? [(t (slice u8))] (-> bool)
+  (and (> (len t) 0)
+       (let [c (get t 0)]
+         (not (or (= c 58) (= c 92) (= c 35) (and (>= c 48) (<= c 57)))))))
+
+(defn ih-definition-head? [(head (slice u8))] (-> bool)
+  (or (= head "defn")
+      (= head "defn*")
+      (= head "defstruct")
+      (= head "defsum")
+      (= head "deftrait")
+      (= head "const")
+      (= head "def")
+      (= head "extern")
+      (= head "defalias")
+      (= head "defcc")
+      (= head "declare")))
+
+(defn ih-add! [(a (dyn Allocator))
+               (out (mut (ArrayList (slice u8))))
+               (name (slice u8))] (-> void)
+  (when (ih-name? name) (push! (mut out) (project/sconcat a name ""))))
+
+;; The heads of the bracketed elements of the form whose head ends at I: a sum's
+;; variants, a trait's methods.
+(defn ih-element-heads! [(a (dyn Allocator))
+                         (text (slice u8))
+                         (i i64)
+                         (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [n (len text)
+        (mut j) i]
+    (loop (set! j (ih-skip-space text j))
+      (cond (or (>= j n) (ih-close? (get text j))) (break)
+            (= (get text j) 40)
+              (do
+                (ih-add! a
+                         (mut out)
+                         (ih-token-at text (ih-skip-space text (+ j 1))))
+                (set! j (ih-datum-end text j)))
+            :else (set! j (ih-datum-end text j))))))
+
+;; The names of the export list whose head ends at I.
+(defn ih-export-names! [(a (dyn Allocator))
+                        (text (slice u8))
+                        (i i64)
+                        (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [n (len text)
+        (mut j) i]
+    (loop (set! j (ih-skip-space text j))
+      (cond (or (>= j n) (ih-close? (get text j))) (break)
+            (or (ih-open? (get text j)) (= (get text j) 34))
+              (set! j (ih-datum-end text j))
+            :else
+              (do
+                (ih-add! a (mut out) (ih-token-at text j))
+                (set! j (ih-datum-end text j)))))))
+
+;;; The names the module whose source is TEXT makes public, read lexically: its
+;;; export lists when it has one, else each top-level definition's name, a sum's
+;;; variants and a trait's methods.
+(defn lexical-public-names [(a (dyn Allocator)) (text (slice u8))]
+  (-> (ArrayList (slice u8)))
+  (let [n (len text)
+        (mut exported) (ArrayList::new [(slice u8)] a)
+        (mut defined) (ArrayList::new [(slice u8)] a)
+        (mut listed) false
+        (mut i) 0]
+    (loop (set! i (ih-skip-space text i))
+      (when (>= i n) (break))
+      (when (= (get text i) 40)
+        (let [at (ih-skip-space text (+ i 1))
+              head (ih-token-at text at)
+              after (+ at (len head))]
+          (cond (= head "export")
+                  (do
+                    (set! listed true)
+                    (ih-export-names! a text after (mut exported)))
+                (ih-definition-head? head)
+                  (let [name-at (ih-skip-space text after)
+                        name (ih-token-at text name-at)]
+                    (ih-add! a (mut defined) name)
+                    (when (or (= head "defsum") (= head "deftrait"))
+                      (ih-element-heads! a
+                                         text
+                                         (+ name-at (len name))
+                                         (mut defined))))
+                :else 0)))
+      (set! i (ih-datum-end text i)))
+    (if listed
+        (do (free! (mut defined)) exported)
+        (do (free! (mut exported)) defined))))

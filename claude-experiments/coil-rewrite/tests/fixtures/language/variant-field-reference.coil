@@ -1,0 +1,7 @@
+;; A sum variant field cannot hold a mutable reference either.
+(module t.variant-field-reference)
+
+(defsum S (A [(r (mut i64))]) (B))
+
+(defn main [] (-> i64)
+  0)

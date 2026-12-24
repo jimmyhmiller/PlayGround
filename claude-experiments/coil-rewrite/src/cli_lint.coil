@@ -1,0 +1,1049 @@
+; ============================ `coil lint` ===================================
+; Run the registered checkers and, with `--fix`, apply the rewrites they proposed
+; to the source on disk. `--use` already means "load this metaprogram without
+; editing the source", so a rule set is opt-in per invocation:
+;
+;   coil lint app.coil --use myproject.condlint            report + `help: try:` lines
+;   coil lint app.coil --use myproject.condlint --diff     show the patch, write nothing
+;   coil lint app.coil --use myproject.condlint --fix      apply it
+;
+; A plain `coil build` NEVER writes to your source; only this command does. Ported
+; from the reference driver's lint-cmd .. lint-diff-file (`coil verify` is rewrite.cli_project).
+(module rewrite.cli_lint)
+(import "rewrite.lint_edits" :as edits :use [LintEdit LintSaved Transaction])
+(import "rewrite.lint_preflight" :as preflight :use [PrelintOut Tally])
+(import "rewrite.lint_analysis" :as analysis :use [Analysis])
+(import "rewrite.migration_sources" :as namespaces)
+(import "rewrite.diagnostics" :as diagnostics :use [Fix])
+(import "rewrite.command_inputs" :as inputs :use [Inputs])
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_profiles" :as profiles)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [ps wb sconcat sconcat3 i64->str read-file parse-manifest cwd-slice
+         m-workspace?])
+(import "rewrite.cli_format" :as format)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_info" :as cli-info)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.formatter_rules" :as fmtr)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "rewrite.trace" :as trace)
+(import "coil.reader" :as reader)
+(import "coil.alloc" :use [Allocator malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :as scratch :use [ScratchArena])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf from-cstr to-cstr])
+(import "coil.io" :use [stderr stdout])
+(import "coil.primitive" :as p)
+
+(extern system [(ptr i8)] (-> i32))
+
+(extern access [(ptr i8) i32] (-> i32))
+
+(extern exit [i32] (-> void))
+
+(defn argument [(argv (ptr (ptr i8))) (i i64)] (-> (slice u8))
+  (from-cstr (load (index argv i))))
+
+; ---- a run -----------------------------------------------------------------------
+;;; `lint --fix` and `--diff` run one full analysis of the target per round, one per
+;;; trial while salvaging a round, and one more for the report. Each costs what a
+;;; compile does. With `--verbose` (`on`) every analysis is announced as it
+;;; finishes, with what it was for and how long it took.
+(defstruct Progress [(on bool) (count i64) (budget i64)])
+
+;;; What a `--fix` transaction ended with, beyond its exit status: how many fixes
+;;; were rejected because they did not compile (the run fails, though everything
+;;; else was applied), and whether the files as left compile.
+(defstruct Outcome [(rejected i64) (compiles bool)])
+
+;;; The most analyses one `--fix` or `--diff` run spends applying fixes: its rounds
+;;; and the trials that salvage a round (the report that follows is one more).
+;;; Nothing about the program bounds how many there are: deep nesting takes a round
+;;; per level, and a round whose fixes do not compile is bisected one trial at a
+;;; time. `--max-analyses N` sets it.
+(defn default-analysis-budget [] (-> i64)
+  64)
+
+;;; One `coil lint` invocation: its options and the counters its transactions share.
+(defstruct Run
+  [(a (dyn Allocator))
+   (self (slice u8))
+   (fix bool)
+   (diff bool)
+   (progress Progress)
+   (outcome Outcome)
+   (tally Tally)
+   (preflight preflight/Context)
+   ; `--use` namespaces, in the order the program loads them
+   (uses (ArrayList (slice u8)))
+   (params (ArrayList (slice u8)))
+   ; frontend-wide flags handed to each analysis as `coil check` would get them
+   (passthrough (ArrayList (slice u8)))])
+
+(defn budget-spent? [(run (ptr Run))] (-> bool)
+  (>= (.count (.progress run)) (.budget (.progress run))))
+
+;;; Report that the budget ran out, and WHAT that left undone.
+(defn budget-stop! [(run (ptr Run)) (what (slice u8))] (-> void)
+  (let [w (stderr)
+        a (.a run)]
+    (ps w "error: --fix stopped after ")
+    (ps w (i64->str a (.count (.progress run))))
+    (ps w " analyses, its --max-analyses budget; ")
+    (ps w what)
+    (ps w
+        ". Every file holds a state that compiled; run --fix again to continue.\n")))
+
+(defn use-add! [(run (mut Run)) (namespace (slice u8))] (-> void)
+  (unless (block :seen
+            (for u (.uses run) (when (= u namespace) (break :seen true)))
+            false)
+    (push! (mut (.uses run)) namespace)))
+
+; ---- what one transaction analyses -----------------------------------------------------
+;;; An entry file, or a project's module set (every file of its source index).
+(defstruct Target
+  [(path (slice u8))
+   (files (ArrayList (slice u8)))
+   (config Inputs)
+   (scope environment/Scope)])
+
+;;; The argv `coil check` would be given for this analysis.
+(defn check-argv [(run (ptr Run)) (entry (slice u8))] (-> (ArrayList (ptr i8)))
+  (let [a (.a run)
+        (mut args) (ArrayList::new [(ptr i8)] a)]
+    (push! (mut args) (to-cstr a (.self run)))
+    (push! (mut args) c"check")
+    (when (> (len entry) 0) (push! (mut args) (to-cstr a entry)))
+    (for u (.uses run)
+      (push! (mut args) c"--use")
+      (push! (mut args) (to-cstr a u)))
+    (for f (.passthrough run) (push! (mut args) (to-cstr a f)))
+    (push! (mut args) (p/cast (ptr i8) 0))
+    args))
+
+;;; Prepare TARGET's inputs as `coil check ENTRY` would, plus every file of FILES as
+;;; a root of the same program; None (reported) when they cannot be prepared.
+(defn prepare-target [(run (ptr Run))
+                      (entry (slice u8))
+                      (files (ArrayList (slice u8)))] (-> (Option (ptr Target)))
+  (let [a (.a run)
+        args (check-argv run entry)
+        target
+          (box! a
+                Target
+                (Target
+                  :path entry
+                  :files files
+                  :config (zeroed Inputs)
+                  :scope (environment/new a)))]
+    (match (inputs/prepare! a
+                            (cast i32 (- (len args) 1))
+                            (.data args)
+                            (mut (.scope target)))
+      (Err [error]
+           (fmt (stderr) "error: {}\n" (.message error))
+           (environment/close! (mut (.scope target)))
+           (None [(ptr Target)]))
+      (Ok [config]
+          (let [(mut c) config]
+            (for spec (.params run) (push! (mut (.lint-params c)) spec))
+            (for file files
+              (project/m-push-unique! (mut (.extra c)) file)
+              (project/m-push-unique! (mut (.roots c)) file))
+            (set! (.config target) c))
+          (Some target)))))
+
+(defn close-target! [(target (ptr Target))] (-> void)
+  (unless (environment/close! (mut (.scope target)))
+    (fmt (stderr) "error: cannot restore project environment\n")))
+
+;;; One analysis of TARGET for PURPOSE, announced when it finishes (see Progress).
+(defn analyze-for [(run (mut Run))
+                   (target (ptr Target))
+                   (t (mut Transaction))
+                   (purpose (slice u8))
+                   (quiet bool)] (-> Analysis)
+  (let [a (.a run)
+        started (trace/trace-now-ms)
+        result (analysis/analyze! (.config target) (mut (.overlay t)) quiet)]
+    (set! (.count (.progress run)) (+ (.count (.progress run)) 1))
+    (when (.on (.progress run))
+      (let [w (stderr)
+            tenths (/ (* (- (trace/trace-now-ms) started) 10) 1000)]
+        (ps w "lint: analysis ")
+        (ps w (i64->str a (.count (.progress run))))
+        (ps w " (")
+        (ps w purpose)
+        (ps w ") ")
+        (ps w (i64->str a (/ tenths 10)))
+        (ps w ".")
+        (ps w (i64->str a (% tenths 10)))
+        (ps w "s\n")))
+    result))
+
+; ---- one round's edits ------------------------------------------------------------------
+;;; A file one round's edits rewrite: the compilation's own file ID, its path, and
+;;; the text the analysis read there. Owned by the run: the analysis is released.
+(defstruct RoundSource [(source i64) (path (slice u8)) (text (slice u8))])
+
+;;; A fix that was tried and did not compile, recognized in later rounds by its
+;;; file, the text it replaced and the text it wrote.
+(defstruct Rejected [(path (slice u8)) (before (slice u8)) (after (slice u8))])
+
+(defstruct RoundEdits
+  [(edits (ArrayList LintEdit)) (sources (ArrayList RoundSource))])
+
+(defn pool [(sink (ptr diagnostics/Sink)) (start u32) (count u32)]
+  (-> (slice u8))
+  (subslice (slice (.text sink))
+            (cast i64 start)
+            (+ (cast i64 start) (cast i64 count))))
+
+(defn sink-path [(sink (ptr diagnostics/Sink)) (source i64)] (-> (slice u8))
+  (slice (.path (get (.files (.files sink)) source))))
+
+;;; The compilation's own file ID of sink file SOURCE: edits are ordered by it, as
+;;; the reference orders them by its source table, the order files were loaded.
+(defn sink-origin [(sink (ptr diagnostics/Sink)) (source i64)] (-> i64)
+  (when (or (< source 0) (>= source (len (.origins sink))))
+    (panic "lint: a fix names diagnostics file {} that no warning recorded the origin of"
+           source))
+  (cast i64 (get (.origins sink) source)))
+
+(defn sink-text [(sink (ptr diagnostics/Sink)) (source i64)] (-> (slice u8))
+  (slice (.bytes (get (.files (.files sink)) source))))
+
+;;; A fix's group, with each ungrouped fix its own singleton group.
+(defn fix-group [(fix Fix) (index i64)] (-> i64)
+  (if (= (.group fix) 0) (- 0 (+ index 1)) (cast i64 (.group fix))))
+
+;;; Whether fix I's composed rendering preempts another fix: one outside it and
+;;; its absorbed fixes whose span touches one of theirs.
+(defn composition-contested? [(sink (ptr diagnostics/Sink)) (i i64)] (-> bool)
+  (let [fixes (.fixes sink)
+        fix (get fixes i)
+        start (cast i64 (.absorbed-start fix))
+        stop (+ start (cast i64 (.absorbed-count fix)))]
+    (block :contested
+      (for jx (range start stop)
+        (let [inner (get fixes (cast i64 (get (.absorbed sink) jx)))]
+          (for k (range 0 (len fixes))
+            (let [other (get fixes k)]
+              (when (and (!= k i)
+                         (not (block :absorbed
+                                (for x (range start stop)
+                                  (when (= (cast i64 (get (.absorbed sink) x))
+                                           k)
+                                    (break :absorbed true)))
+                                false))
+                         (= (.source other) (.source inner))
+                         (or (and (< (.lo other) (.hi inner))
+                                  (< (.lo inner) (.hi other)))
+                             (and (<= (.lo other) (.lo inner))
+                                  (>= (.hi other) (.hi inner)))
+                             (and (<= (.lo inner) (.lo other))
+                                  (>= (.hi inner) (.hi other)))))
+                (break :contested true))))))
+      false)))
+
+;;; The text a round writes for fix I. Its composed rendering carries its checker's
+;;; rewrites of the nodes inside it, which saves a round per level of nesting; it is
+;;; used unless another fix also touches one of those nodes.
+(defn fix-text [(sink (ptr diagnostics/Sink)) (i i64)] (-> (slice u8))
+  (let [fix (get (.fixes sink) i)]
+    (if (or (= (.composed-count fix) 0) (composition-contested? sink i))
+        (pool sink (.rendered-start fix) (.rendered-count fix))
+        (pool sink (.composed-start fix) (.composed-count fix)))))
+
+(defn rejected? [(rejected (ptr (ArrayList Rejected)))
+                 (path (slice u8))
+                 (before (slice u8))
+                 (after (slice u8))] (-> bool)
+  (block :found
+    (for r (load rejected)
+      (when (and (= (.path r) path) (= (.before r) before) (= (.after r) after))
+        (break :found true)))
+    false))
+
+;;; This round's edits. A group holding a REJECTED fix (one that did not compile in
+;;; an earlier round) is withheld before conflicts are settled, so it cannot win a
+;;; conflict with an edit that would have landed.
+(defn round-edits [(a (dyn Allocator))
+                   (result Analysis)
+                   (verbose bool)
+                   (rejected (ptr (ArrayList Rejected)))] (-> RoundEdits)
+  (let [(mut out) (ArrayList::new [LintEdit] a)
+        (mut groups) (ArrayList::new [i64] a)
+        (mut withheld) (ArrayList::new [i64] a)
+        (mut sources) (ArrayList::new [RoundSource] a)
+        sink (.sink result)]
+    (when (!= (p/cast u64 sink) 0)
+      (for i (range 0 (len (.fixes sink)))
+        (let [fix (get (.fixes sink) i)
+              src (sink-text sink (.source fix))
+              path (sink-path sink (.source fix))
+              deleting (.delete fix)
+              ; a deletion owns the comment block above the form and the line the
+              ; form sat on; every other edit covers exactly its node
+              lo (if deleting (edits/delete-lo src (.lo fix)) (.lo fix))
+              hi
+                (if deleting
+                    (edits/delete-hi src lo (.lo fix) (.hi fix))
+                    (.hi fix))
+              txt (if deleting "" (sconcat a (fix-text sink i) ""))
+              group (fix-group fix i)
+              origin (sink-origin sink (.source fix))]
+          (cond (rejected? rejected path (subslice src lo hi) txt)
+                  (push! (mut withheld) group)
+                ; A fix that would delete one of the author's comments is downgraded
+                ; to advice: the `help: try:` line still stands, but nothing is
+                ; written. A DELETION is exempt: dropping the comment that documents
+                ; the removed form is the point of it.
+                (and (not deleting) (edits/drops-comment? src lo hi txt))
+                  (do
+                    (when verbose
+                      (let [w (stderr)]
+                        (ps w "note: ")
+                        (ps w path)
+                        (ps w ":")
+                        (ps w (i64->str a (edits/line-of src lo)))
+                        (ps w
+                            ": not applying this fix — it would drop a comment; make the change by hand")
+                        (wb w 10)))
+                    ; The rest of its group is withheld with it.
+                    (push! (mut withheld) group))
+                :else
+                  (do
+                    (unless (block :known
+                              (for s sources
+                                (when (= (.source s) origin)
+                                  (break :known true)))
+                              false)
+                      (push! (mut sources)
+                             (RoundSource
+                               :source origin
+                               :path (sconcat a path "")
+                               :text (sconcat a src ""))))
+                    (push! (mut out)
+                           (LintEdit
+                             :source origin
+                             :lo lo
+                             :hi hi
+                             :text txt
+                             :group group))
+                    (push! (mut groups) group))))))
+    (let [kept (edits/group-filter a out groups withheld)
+          ; Nested edits: the OUTER one wins, and the inner ones are dropped for this
+          ; round, settled by containment before sorting rather than by offset order.
+          outer (edits/drop-nested a kept)]
+      (RoundEdits :edits (edits/sort-edits a outer) :sources sources))))
+
+(defn round-source [(round (ptr RoundEdits)) (sid i64)] (-> RoundSource)
+  (block :found
+    (for s (.sources round) (when (= (.source s) sid) (break :found s)))
+    (panic "lint: a round edit names a file its analysis did not read")))
+
+; ---- the fixpoint ---------------------------------------------------------------------------
+;;; One file of a round: its text before the round, the round's edits to it, and the
+;;; text this transaction last proposed for it.
+(defstruct RoundFile
+  [(path (slice u8))
+   (before (slice u8))
+   (edits (ArrayList LintEdit))
+   (current (slice u8))])
+
+(defn has-group? [(groups (ArrayList i64)) (g i64)] (-> bool)
+  (block :found (for x groups (when (= x g) (break :found true))) false))
+
+;;; TEXT as `coil fmt` writes it, allocated in A. The formatter's tree is built in
+;;; an arena of its own.
+(defn format-text [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut work) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut work) (malloc-allocator))
+        out
+          (sconcat a
+                   (fmtr/format-src (allocator arena)
+                                    text
+                                    (fmtr/fmt-default-width))
+                   "")]
+    (ScratchArena::close! arena)
+    out))
+
+;;; RF's text with the edits of the groups in KEEP, formatted as a round writes it.
+(defn round-text [(a (dyn Allocator)) (rf RoundFile) (keep (ArrayList i64))]
+  (-> (slice u8))
+  (let [(mut chosen) (ArrayList::new [LintEdit] a)]
+    (for e (.edits rf)
+      (when (has-group? keep (.group e)) (push! (mut chosen) e)))
+    (if (= (len chosen) 0)
+        (.before rf)
+        (format-text a
+                     (edits/apply-edits a
+                                        (.before rf)
+                                        (mut chosen)
+                                        (.source (get chosen 0)))))))
+
+;;; Propose every round file's text for KEEP.
+(defn propose-round! [(a (dyn Allocator))
+                      (files (mut (ArrayList RoundFile)))
+                      (keep (ArrayList i64))
+                      (t (mut Transaction))] (-> void)
+  (for i (range 0 (len files))
+    (let [rf (get files i)
+          text (round-text a rf keep)]
+      (unless (= text (.current rf))
+        (edits/propose! a (mut t) (.path rf) (.current rf) text)
+        (set! (mut files)
+              i
+              (RoundFile
+                :path (.path rf)
+                :before (.before rf)
+                :edits (.edits rf)
+                :current text))))))
+
+;;; Take back every file of a round that never reached its gate: the files are held
+;;; as the round found them, and the run fails (1).
+(defn revert-round! [(a (dyn Allocator))
+                     (files (mut (ArrayList RoundFile)))
+                     (t (mut Transaction))] (-> i64)
+  (propose-round! a (mut files) (ArrayList::new [i64] a) (mut t))
+  1)
+
+;;; Does the target compile as the files now stand?
+(defn compiles? [(run (mut Run)) (target (ptr Target)) (t (mut Transaction))]
+  (-> bool)
+  (let [result (analyze-for (mut run) target (mut t) "salvaging a round" true)
+        ok (.ok result)]
+    (analysis/release! result)
+    ok))
+
+;;; Report group G of the round as not applied, and remember its fixes.
+(defn reject-group! [(run (mut Run))
+                     (files (ptr (ArrayList RoundFile)))
+                     (g i64)
+                     (rejected (mut (ArrayList Rejected)))] (-> void)
+  (let [a (.a run)
+        w (stderr)]
+    (set! (.rejected (.outcome run)) (+ (.rejected (.outcome run)) 1))
+    (for rf (load files)
+      (for e (.edits rf)
+        (when (= (.group e) g)
+          (let [before (subslice (.before rf) (.lo e) (.hi e))]
+            (push! (mut rejected)
+                   (Rejected
+                     :path (.path rf)
+                     :before before
+                     :after (.text e)))
+            (ps w "warning: ")
+            (ps w (.path rf))
+            (ps w ":")
+            (ps w (i64->str a (edits/line-of (.before rf) (.lo e))))
+            (ps w
+                ": a suggested fix does not compile, so it was not applied\n  replacing: ")
+            (ps w before)
+            (ps w "\n  with:      ")
+            (ps w (.text e))
+            (wb w 10)))))))
+
+;;; Queue the two halves of [LO, HI) so the lower one is tried first.
+(defn push-halves! [(pending (mut (ArrayList i64))) (lo i64) (hi i64)] (-> void)
+  (let [mid (+ lo (/ (- hi lo) 2))]
+    (push! (mut pending) mid)
+    (push! (mut pending) hi)
+    (push! (mut pending) lo)
+    (push! (mut pending) mid)))
+
+;;; A round whose gate failed: keep the most of it that compiles. Its suggestion
+;;; groups, in file order, are halved: a part that compiles together with what is
+;;; already kept is kept, a part that does not is halved again, and a single group
+;;; that does not is rejected. Each trial is a full analysis, paid only when a round
+;;; fails, and the trials stop when the run's analysis budget is spent. Returns 4
+;;; when the budget ran out first, 0 otherwise.
+(defn salvage-round [(run (mut Run))
+                     (target (ptr Target))
+                     (files (mut (ArrayList RoundFile)))
+                     (t (mut Transaction))
+                     (rejected (mut (ArrayList Rejected)))] (-> i64)
+  (let [a (.a run)
+        (mut order) (ArrayList::new [i64] a)
+        (mut keep) (ArrayList::new [i64] a)
+        (mut pending) (ArrayList::new [i64] a)]
+    (for rf files
+      (for e (.edits rf)
+        (unless (has-group? order (.group e)) (push! (mut order) (.group e)))))
+    ; the whole round is already known not to compile
+    (if (= (len order) 1)
+        (reject-group! (mut run) (mut files) (get order 0) (mut rejected))
+        (push-halves! (mut pending) 0 (len order)))
+    (while (and (> (len pending) 0) (not (budget-spent? run)))
+      (let [n (len pending)
+            lo (get pending (- n 2))
+            hi (get pending (- n 1))
+            (mut trial) (ArrayList::new [i64] a)]
+        (pop! (mut pending))
+        (pop! (mut pending))
+        (for g keep (push! (mut trial) g))
+        (for k (range lo hi) (push! (mut trial) (get order k)))
+        (propose-round! a (mut files) trial (mut t))
+        (cond (compiles? (mut run) target (mut t)) (set! keep trial)
+              (= (- hi lo) 1)
+                (reject-group! (mut run)
+                               (mut files)
+                               (get order lo)
+                               (mut rejected))
+              :else (push-halves! (mut pending) lo hi))))
+    (propose-round! a (mut files) keep (mut t))
+    ; Out of budget with parts of the round untried: what was kept compiled, and the
+    ; untried fixes are neither applied nor reported as broken.
+    (if (= (len pending) 0)
+        0
+        (let [(mut untried) 0]
+          (for k (range 0 (/ (len pending) 2))
+            (set! untried
+                  (+ untried
+                     (- (get pending (+ (* k 2) 1)) (get pending (* k 2))))))
+          (budget-stop! run
+                        (sconcat3 a
+                                  "the last round kept only the fixes it had confirmed, and left "
+                                  (i64->str a untried)
+                                  " unchecked and unapplied"))
+          4))))
+
+;;; Analyse the tree the preflight left, with its diagnostics printed: the reason
+;;; its rewrite does not compile.
+(defn report-rewrite! [(run (mut Run))
+                       (target (ptr Target))
+                       (t (mut Transaction))] (-> void)
+  (ps (stderr)
+      "error: the preflight's rewrite does not compile, so it was not applied; the rewritten program reported:\n")
+  (analysis/release! (analyze-for (mut run)
+                                  target
+                                  (mut t)
+                                  "the preflight's rewrite"
+                                  false)))
+
+; Rewrite until nothing changes: a fuel-guarded fixpoint, the same shape as macro
+; expansion. Return 3 only when the completed authoritative pass had no diagnostics
+; and no edits, allowing the caller to skip a duplicate reporting pass. Other
+; outcomes are 0, 1 (including an initial program that did not compile, with any
+; preflight edits taken back at once), or 4: the preflight rewrote the program into
+; one that does not compile, its diagnostics were printed, and its edits were taken
+; back. Every round is proposed in memory (edits/propose!): its analysis reads the
+; proposed text through the overlay, and no file is written until the transaction
+; is over. Each round's analysis is the previous round's gate, and a failed round
+; keeps the part of it that compiles (salvage-round).
+(defn fix-loop [(run (mut Run)) (target (ptr Target)) (t (mut Transaction))]
+  (-> i64)
+  (let [a (.a run)
+        w (stderr)
+        ; every text each file has had, to recognize two rules undoing each other
+        (mut seen) (ArrayList::new [LintSaved] a)
+        ; the files the last round proposed, until its gate passes
+        (mut round) (ArrayList::new [RoundFile] a)
+        (mut rejected) (ArrayList::new [Rejected] a)
+        (mut cycled) false
+        (mut applied) false
+        (mut rounds) 0
+        (mut rc) 0]
+    (loop (let [result
+                  (analyze-for (mut run)
+                               target
+                               (mut t)
+                               (if (= rounds 0)
+                                   "the starting tree"
+                                   (sconcat a "fix round " (i64->str a rounds)))
+                               true)
+                ; The reference also lets an analysis that failed carry compiler
+                ; repairs (migrations meant to make it compile); no compiler error in
+                ; either compiler attaches one, so a failed analysis is a failure.
+                failed (not (.ok result))]
+            ; The program does not compile. Before the first edit that is simply the state
+            ; of the files — the report will say so. After one it means a fix we applied
+            ; is at fault, and the round is salvaged.
+            (when failed
+              (analysis/release! result)
+              (unless applied
+                ; Preflight fixes run before this authoritative analysis. If the input
+                ; was already invalid, those edits were never validated: take them back.
+                ; When the preflight did rewrite something, what is worth reading is why
+                ; the REWRITE does not compile, so report the rewritten tree first.
+                (let [rewrote (edits/rewrote? t)]
+                  (when rewrote (report-rewrite! (mut run) target (mut t)))
+                  (edits/discard! a (mut t))
+                  (set! rc (if rewrote 4 1)))
+                (break))
+              (when (= (salvage-round (mut run)
+                                      target
+                                      (mut round)
+                                      (mut t)
+                                      (mut rejected))
+                       4)
+                (set! rc 1)
+                (break))
+              (set! round (ArrayList::new [RoundFile] a)))
+            (unless failed
+              ; this analysis is the gate the last round's files were waiting for
+              (set! round (ArrayList::new [RoundFile] a))
+              (let [(mut found)
+                      (round-edits a result (= rounds 0) (mut rejected))
+                    nedits (len (.edits found))
+                    clean
+                      (and (= (analysis/errors result) 0)
+                           (= (analysis/warnings result) 0)
+                           (= (len rejected) 0))]
+                (analysis/release! result)
+                (when (= nedits 0)
+                  (when clean (set! rc 3))
+                  (break))
+                (let [(mut wrote) false]
+                  (for sid (edits/edit-sources a (mut (.edits found)))
+                    (let [source (round-source (mut found) sid)
+                          fpath (.path source)
+                          ftext (.text source)
+                          edited
+                            (edits/apply-edits a ftext (mut (.edits found)) sid)
+                          ; `lint --fix` promises that what it writes is already `coil
+                          ; fmt` output; canonical top-level spacing cannot come from a
+                          ; local splice, so the complete edited source is formatted.
+                          out (format-text a edited)]
+                      (unless (edits/state-seen? (mut seen) fpath ftext)
+                        (push! (mut seen)
+                               (LintSaved
+                                 :path fpath
+                                 :key ""
+                                 :text ftext
+                                 :preview "")))
+                      (when (and (> (len fpath) 0)
+                                 (!= out ftext)
+                                 (edits/state-seen? (mut seen) fpath out))
+                        (set! cycled true))
+                      (unless (or (= (len fpath) 0) (= out ftext) cycled)
+                        (let [(mut file-edits) (ArrayList::new [LintEdit] a)]
+                          (edits/propose! a (mut t) fpath ftext out)
+                          (for e (.edits found)
+                            (when (= (.source e) sid)
+                              (push! (mut file-edits) e)))
+                          (push! (mut round)
+                                 (RoundFile
+                                   :path fpath
+                                   :before ftext
+                                   :edits file-edits
+                                   :current out))
+                          (set! wrote true)))))
+                  ; A round that cannot finish never reached its gate. Take it back
+                  ; rather than keep edits nothing has compiled.
+                  (when cycled
+                    (set! rc (revert-round! a (mut round) (mut t)))
+                    (ps w
+                        "error: --fix brought a file back to a text it already had — two rules are undoing each other; that round was reverted")
+                    (wb w 10)
+                    (break))
+                  (unless wrote (break))
+                  (set! applied true)
+                  (set! rounds (+ rounds 1))
+                  ; Fuel exhaustion is a real outcome and is reported, not swallowed. The
+                  ; round just proposed needs one more analysis before it can be kept, so
+                  ; out of budget it is taken back.
+                  (when (budget-spent? run)
+                    (set! rc (revert-round! a (mut round) (mut t)))
+                    (budget-stop! run
+                                  "the round it had just proposed was not applied")
+                    (break)))))))
+    rc))
+
+; The transactional part of `lint --fix` / `--diff`, and the report that follows.
+(defn transaction [(run (mut Run)) (target (ptr Target)) (t (mut Transaction))]
+  (-> i64)
+  (let [a (.a run)
+        w (stderr)
+        apply? (or (.fix run) (.diff run))
+        (mut rc) 0]
+    ; PHASE 1 — apply to a fixpoint, quietly. Each round's analysis is also the
+    ; previous round's gate.
+    (set! (.outcome run) (Outcome :rejected 0 :compiles false))
+    (set! (.count (.progress run)) 0)
+    (when apply? (set! rc (fix-loop (mut run) target (mut t))))
+    ; PHASE 2 — one analysis with output. This is the report: what the checkers say
+    ; about the target as it now stands, with a `help: try:` line under anything
+    ; still fixable. `--diff` renders its patch from the same pass.
+    (cond (= rc 3)
+            ; Phase 1 already completed the full pipeline and established that there
+            ; are no diagnostics or edits; do not analyse it again to prove it.
+            (do
+              (set! rc 0)
+              (set! (.compiles (.outcome run)) true)
+              (when (.diff run)
+                (if (edits/inputs-held? a t)
+                    (edits/print-saved-patches a t)
+                    (set! rc 1)))
+              rc)
+          ; The preflight's rewrite did not compile; its diagnostics are already
+          ; printed and the rewrite taken back.
+          (= rc 4) (do (set! (.compiles (.outcome run)) false) 1)
+          :else
+            (let [result (analyze-for (mut run) target (mut t) "report" false)]
+              (set! (.compiles (.outcome run)) (.ok result))
+              (if (not (.ok result))
+                  (set! rc 1)
+                  ; Collect in every mode, not just --diff: the edits are what say a
+                  ; fix cannot be applied, and a `help: try:` line with no such note
+                  ; would read as "--fix will do this for you" when it will not.
+                  (round-edits a
+                               result
+                               true
+                               (cast (ptr (ArrayList Rejected))
+                                     (box! a
+                                           (ArrayList Rejected)
+                                           (ArrayList::new [Rejected] a)))))
+              (analysis/release! result)
+              ; a fix that does not compile fails the run, even though every other
+              ; fix was applied; each was a warning, so say why it fails
+              (when (> (.rejected (.outcome run)) 0)
+                (ps w
+                    "error: the suggested fixes reported above did not compile and were not applied; every other fix was\n")
+                (set! rc 1))
+              (when (.diff run)
+                (unless (edits/inputs-held? a t) (set! rc 1))
+                (when (= rc 0) (edits/print-saved-patches a t))
+                (when (!= rc 0)
+                  (ps w
+                      "error: lint preview did not produce clean code — no patch emitted\n")))
+              rc))))
+
+;;; The end of a --fix transaction: write what it accepted (edits/commit!) and, when
+;;; ANNOUNCE, name each file it changed. A run without --fix writes nothing.
+(defn transaction-end [(run (ptr Run))
+                       (rc i64)
+                       (announce bool)
+                       (t (ptr Transaction))] (-> i64)
+  (if (not (.fix run))
+      rc
+      (let [committed (edits/commit! (.a run) t)]
+        (when (and announce (= committed 0))
+          (for sp (.saved t)
+            (when (!= (.preview sp) (.text sp))
+              (ps (stderr) "fixed ")
+              (ps (stderr) (.path sp))
+              (wb (stderr) 10))))
+        (if (> committed rc) committed rc))))
+
+; ---- the syntax preflight -----------------------------------------------------------------
+;;; Each step starts from the text the step before it left, never from a fresh read.
+;;; The preflight runs in an arena of its own: it parses the file and every module
+;;; it imports, and keeps none of it. The text it leaves is copied into the run's.
+;;; The namespaces it reads are the ones TARGET's compile would load.
+(defn preflight-run [(run (mut Run))
+                     (target (ptr Target))
+                     (path (slice u8))
+                     (src (slice u8))
+                     (fix bool)
+                     (diff bool)] (-> PrelintOut)
+  (let [(mut work) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut work) (malloc-allocator))
+        wa (allocator arena)
+        config (.config target)
+        sources
+          (match (namespaces/new wa
+                                 (slice (.roots config))
+                                 (slice (.mappings config))
+                                 (slice (.exclusions config))
+                                 (.layout (.preflight run)))
+            (Ok [found] found)
+            (Err [message] (panic "lint preflight: {}" message)))
+        out
+          (preflight/run wa
+                         (.preflight run)
+                         (mut (.tally run))
+                         (namespaces/lookup sources)
+                         path
+                         src
+                         fix
+                         diff)
+        text (if (= (.text out) src) src (sconcat (.a run) (.text out) ""))]
+    (namespaces/free-sources! sources)
+    (ScratchArena::close! arena)
+    (PrelintOut :rc (.rc out) :text text)))
+
+; ---- one file ------------------------------------------------------------------------------
+; The apply loop: analyse, edit, re-analyse — a fixpoint with a fuel guard. After a
+; round the program must still read, resolve and typecheck; a round that does not
+; is salvaged, so the working tree is always at least as valid as it started.
+(defn lint-file [(run (mut Run)) (path (slice u8))] (-> i64)
+  (let [a (.a run)
+        w (stderr)
+        apply? (or (.fix run) (.diff run))
+        (mut t) (edits/new-transaction a)]
+    (block :done
+      (when (!= (access (to-cstr a path) 0) 0)
+        (fmt w "error: no such file: '{}'\n" path)
+        (break :done 1))
+      (let [target
+              (match (prepare-target run path (ArrayList::new [(slice u8)] a))
+                (Some [target] target)
+                (None [] (break :done 1)))
+            original (read-file a (to-cstr a path))
+            status
+              (block :file
+                (set! (.tally run) (preflight/new-tally))
+                (when apply? (edits/save-once! a (mut t) path original))
+                (let [pre
+                        (preflight-run (mut run)
+                                       target
+                                       path
+                                       original
+                                       apply?
+                                       false)
+                      rc (.rc pre)]
+                  (when apply? (edits/note-write! a (mut t) path (.text pre)))
+                  ; An unfixed preflight finding is intentionally terminal: the
+                  ; loader rejects it, and running the pipeline would only add a
+                  ; redundant error after the actionable warning.
+                  (when (!= rc 0)
+                    (preflight/stopped! (.tally run) (.fix run) (.diff run))
+                    (break :file rc)))
+                (let [rc (transaction (mut run) target (mut t))]
+                  ; A single file is its whole program. If it still does not
+                  ; compile after a preflight migration, take back every rewrite
+                  ; so --fix never leaves it half-migrated.
+                  (when (and (.fix run)
+                             (not (.compiles (.outcome run)))
+                             (!= original
+                                 (.preview (get (.saved t)
+                                                (edits/saved-index a
+                                                                   (mut t)
+                                                                   path)))))
+                    (edits/discard! a (mut t))
+                    (ps w
+                        "error: preflight fixes did not produce a compiling file — none were applied\n"))
+                  (transaction-end run rc (.fix run) (mut t))))]
+        (close-target! target)
+        status))))
+
+; ---- a project ---------------------------------------------------------------------------
+(defn usage [] (-> i64)
+  (ps (stderr)
+      "usage: coil lint [file.coil]... [--use <namespace>]... [--target <triple>] [--lint-param KEY=VALUE]... [--fix|--diff]\n")
+  2)
+
+(defn lint-project [(run (mut Run)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (.a run)
+        w (stderr)
+        text (read-file a c"Coil.toml")]
+    (block :project
+      (when (= (len text) 0) (break :project (usage)))
+      (let [m (parse-manifest a text)]
+        (when (m-workspace? m)
+          (ps w
+              "error: `coil lint` over a workspace runs each member's lint, which is not implemented yet in this compiler\n")
+          (break :project 1))
+        (profiles/m-select-profile! a argc argv m)
+        ; The manifest's own lint rules join the standard profile.
+        (for rule (load (.lint-rules m)) (use-add! (mut run) rule))
+        (let [index (format/project-source-index a m)
+              ; the analysis loads every module by its path in the index, as the
+              ; reference's module set does; the preflight names files as written
+              files (load (format/project-source-files a index))
+              here (cwd-slice a)
+              (mut absolute) (ArrayList::new [(slice u8)] a)
+              (mut t) (edits/new-transaction a)
+              (mut rc) 0
+              fix (.fix run)
+              diff (.diff run)]
+          ; No source at all is success, not a failure to report.
+          (when (= (len files) 0) (break :project 0))
+          (for file files
+            (push! (mut absolute)
+                   (if (and (> (len file) 0) (= (get file 0) 47))
+                       file
+                       (project/path-join a here file))))
+          (set! (.tally run) (preflight/new-tally))
+          (let [entry
+                  (if (> (len (.entry m)) 0)
+                      (match (project/m-realpath a (.entry m))
+                        (Some [path] path)
+                        (None [] (.entry m)))
+                      (get absolute 0))
+                target
+                  (match (prepare-target run entry absolute)
+                    (Some [target] target)
+                    (None [] (break :project 1)))
+                status
+                  (block :set
+                    ; Syntax preflight visits each file individually because it must repair
+                    ; legacy imports before the graph can load. A rewrite that no longer reads
+                    ; is taken back and reported; the program as a whole is gated by the
+                    ; analysis that follows, which reads the rewrites in memory.
+                    (for path files
+                      (let [before (read-file a (to-cstr a path))]
+                        (when (or fix diff)
+                          (edits/save-once! a (mut t) path before))
+                        (let [pre
+                                (preflight-run (mut run)
+                                               target
+                                               path
+                                               before
+                                               (or fix diff)
+                                               false)
+                              after (.text pre)]
+                          (when (or fix diff)
+                            (if (and (!= after before)
+                                     (preflight/unreadable? a after))
+                                (do
+                                  (ps w "error: preflight fix left ")
+                                  (ps w path)
+                                  (ps w
+                                      " unreadable — that rewrite was not applied\n")
+                                  (when (< rc 1) (set! rc 1)))
+                                (edits/note-write! a (mut t) path after)))
+                          (when (> (.rc pre) rc) (set! rc (.rc pre))))))
+                    ; Unfixed preflight findings make the module graph unloadable. They were
+                    ; reported at their files; say only why nothing was applied.
+                    (when (!= rc 0)
+                      (preflight/stopped! (.tally run) fix diff)
+                      (break :set rc))
+                    ; Report, --diff and --fix share one typed analysis, so a finding is
+                    ; reported exactly when --fix could act on it.
+                    (transaction-end run
+                                     (transaction (mut run) target (mut t))
+                                     fix
+                                     (mut t)))]
+            (close-target! target)
+            status))))))
+
+; ---- the command --------------------------------------------------------------------------
+;;; The options lint-cmd reads a value after.
+(defn flag-takes-value? [(arg (slice u8))] (-> bool)
+  (or (= arg "--max-analyses")
+      (= arg "--use")
+      (= arg "--target")
+      (= arg "--lint-param")
+      (= arg "--trace-macro")
+      (= arg "--macro-expansion-limit")))
+
+(defn need-value! [(argc i32) (i i64) (message (slice u8))] (-> void)
+  (when (>= (+ i 1) (cast i64 argc))
+    (ps (stderr) message)
+    (exit 2)
+    0))
+
+;;; `coil lint [file.coil]... [flags]`. Every file named is linted, each as the whole
+;;; program it is, one after another, and the run fails if any of them does.
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (io/wants-help? argc argv)
+      (cli-info/command argc argv)
+      (let [(mut storage) (zeroed ScratchArena)
+            arena (ScratchArena::init (mut storage) (malloc-allocator))
+            a (allocator arena)
+            self (argument argv 0)
+            (mut run)
+              (Run
+                :a a
+                :self self
+                :fix false
+                :diff false
+                :progress
+                  (Progress
+                    :on false
+                    :count 0
+                    :budget (default-analysis-budget))
+                :outcome (Outcome :rejected 0 :compiles false)
+                :tally (preflight/new-tally)
+                :preflight (preflight/Context :layout (toolchain/find a self))
+                :uses (ArrayList::new [(slice u8)] a)
+                :params (ArrayList::new [(slice u8)] a)
+                :passthrough (ArrayList::new [(slice u8)] a))
+            (mut paths) (ArrayList::new [(slice u8)] a)
+            (mut i) 2]
+        (options/require-option-values! argc argv)
+        (while (< i (cast i64 argc))
+          (let [arg (argument argv i)]
+            (cond (= arg "--fix") (do (set! (.fix run) true) (set! i (+ i 1)))
+                  (= arg "--diff") (do (set! (.diff run) true) (set! i (+ i 1)))
+                  (= arg "--verbose")
+                    (do (set! (.on (.progress run)) true) (set! i (+ i 1)))
+                  (= arg "--max-analyses")
+                    (do
+                      (match (if (< (+ i 1) (cast i64 argc))
+                                 (reader/parse-int (argument argv (+ i 1)))
+                                 (None [i64]))
+                        (Some [n]
+                              (when (< n 1)
+                                (ps (stderr)
+                                    "error: --max-analyses needs a count of at least 1\n")
+                                (exit 2)
+                                0)
+                              (set! (.budget (.progress run)) n))
+                        (None []
+                              (ps (stderr)
+                                  "error: --max-analyses needs a count\n")
+                              (exit 2)
+                              0))
+                      (set! i (+ i 2)))
+                  (= arg "--use")
+                    (do
+                      (need-value! argc i "error: --use needs a path\n")
+                      (use-add! (mut run) (argument argv (+ i 1)))
+                      (set! i (+ i 2)))
+                  ; The program is checked for this target, as `coil check` does.
+                  (= arg "--target")
+                    (do
+                      (need-value! argc i "error: --target needs a triple\n")
+                      (push! (mut (.passthrough run)) arg)
+                      (push! (mut (.passthrough run)) (argument argv (+ i 1)))
+                      (set! i (+ i 2)))
+                  (= arg "--lint-param")
+                    (do
+                      (need-value! argc
+                                   i
+                                   "error: --lint-param needs KEY=VALUE\n")
+                      (let [spec (argument argv (+ i 1))
+                            eq
+                              (block :eq
+                                (for k (range 0 (len spec))
+                                  (when (= (get spec k) 61) (break :eq k)))
+                                -1)]
+                        (when (<= eq 0)
+                          (ps (stderr)
+                              "error: --lint-param expects a non-empty KEY=VALUE\n")
+                          (exit 2)
+                          0)
+                        (push! (mut (.params run)) spec))
+                      (set! i (+ i 2)))
+                  ; Frontend-wide macro controls, handed to each analysis.
+                  (= arg "--trace-macros")
+                    (do (push! (mut (.passthrough run)) arg) (set! i (+ i 1)))
+                  (or (= arg "--trace-macro") (= arg "--macro-expansion-limit"))
+                    (do
+                      (push! (mut (.passthrough run)) arg)
+                      (when (< (+ i 1) (cast i64 argc))
+                        (push! (mut (.passthrough run)) (argument argv (+ i 1))))
+                      (set! i (+ i 2)))
+                  (io/is-flag? arg)
+                    (do
+                      (ps (stderr) "error: unknown flag '")
+                      (ps (stderr) arg)
+                      (ps (stderr) "'")
+                      (wb (stderr) 10)
+                      (exit 2)
+                      0)
+                  :else (do (push! (mut paths) arg) (set! i (+ i 1))))))
+        ; One explicit standard profile owns every mechanically safe bundled fix.
+        ; Additional project/policy checkers remain opt-in through --use.
+        (use-add! (mut run) "coil.lint.default")
+        (let [status
+                (if (= (len paths) 0)
+                    (lint-project (mut run) argc argv)
+                    (let [(mut rc) 0]
+                      (for path paths
+                        (let [r (lint-file (mut run) path)]
+                          (when (> r rc) (set! rc r))))
+                      rc))]
+          (ScratchArena::close! arena)
+          status))))

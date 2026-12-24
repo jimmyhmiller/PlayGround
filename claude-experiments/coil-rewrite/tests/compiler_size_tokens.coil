@@ -1,0 +1,56 @@
+(module rewrite.tools.compiler_size_tokens)
+(import "rewrite.lexer" :as lexer)
+(import "rewrite.files" :as files)
+(import "coil.reader" :as reader)
+(import "coil.alloc"
+        :use
+        [malloc-allocator arena-new arena-view arena-release!])
+(import "coil.str" :use [from-cstr])
+(import "coil.io" :use [stderr])
+(import "coil.primitive" :as p)
+
+; Audit helper: count lexical tokens without interpreting modules or imports.
+; String contents are one token, so whitespace inside embedded programs cannot
+; inflate the syntax count. No token escapes its iteration. A decoded string
+; cannot exceed its source bytes; geometric buffer growth needs less than four
+; times that space, plus the minimum allocation. Reuse that scratch per token.
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (!= argc 2)
+      2
+      (match (files/read-owned (malloc-allocator)
+                               (from-cstr (load (p/index argv 1))))
+        (Err [_] 2)
+        (Ok [input]
+            (let [(mut bytes) input
+                  arena (arena-new (+ (* (len bytes) 4) 32))
+                  scratch (arena-view arena)
+                  (mut cursor) (lexer/Cursor :pos 0)
+                  (mut tokens) (: 0 u64)
+                  (mut depth) (: 0 i64)
+                  (mut forms) (: 0 u64)
+                  (mut failed) false]
+              (loop (set! (.off arena) 0)
+                (match (lexer/next-token scratch
+                                         (slice bytes)
+                                         (reader/default-reader-config)
+                                         (mut cursor))
+                  (Err [error]
+                       (fmt (stderr) "{} at {}\n" (.msg error) (.lo error))
+                       (set! failed true)
+                       (break))
+                  (Ok [token]
+                      (match token
+                        (None [] (break))
+                        (Some [token]
+                              (set! tokens (+ tokens 1))
+                              (match (.kind token)
+                                (reader/TOpen [_]
+                                              (when (= depth 0)
+                                                (set! forms (+ forms 1)))
+                                              (set! depth (+ depth 1)))
+                                (reader/TClose [_] (set! depth (- depth 1)))
+                                (_ 0)))))))
+              (when (not failed) (println "{} {}" tokens forms))
+              (arena-release! arena)
+              (free! (mut bytes))
+              (if failed 1 0))))))

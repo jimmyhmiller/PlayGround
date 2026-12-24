@@ -1,0 +1,7 @@
+(module extra.gen)
+(import "coil.prop.gen" :use [gen-int])
+
+(defn g [] (-> i64)
+  (gen-int 0 10)
+  (coil.prop.gen.gen-bool)
+  0)

@@ -1,0 +1,74 @@
+(module rewrite.code_semantic_types)
+(import "rewrite.code" :as code)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.code_type_syntax" :as writer)
+(import "rewrite.code_field_types" :as reflection)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as parameters)
+(import "rewrite.declarations" :as declarations)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defn query! [(context (mut code/Context))
+              (table (ptr semantic/Table))
+              (node (ptr i8))]
+  (-> (Result (Option (ptr i8)) code/Error))
+  (try
+    (try! (code/tag context node))
+    (when (= (p/cast u64 table) 0) (break :try (Ok (None [(ptr i8)]))))
+    (when (or (not (.available table))
+              (= (p/cast u64 (.source table)) 0)
+              (= (p/cast u64 (.model table)) 0))
+      (break :try (Err (code/MissingEnvironment))))
+    (let [physical
+            (match (code/source-site context node)
+              (Ok [site]
+                  (semantic/find (load table) (load (.store context)) site))
+              (_ (None [semantic/Fact])))
+          fact
+            (match physical
+              (Some [fact] (Some fact))
+              (_ (match (try! (code/origin-of context node))
+                   (Some [site]
+                         (semantic/find (load table)
+                                        (load (.store context))
+                                        site))
+                   (_ (None [semantic/Fact])))))]
+      (match fact
+        (None [] (Ok (None [(ptr i8)])))
+        (Some [fact]
+              (let [source (.source table)
+                    view
+                      (reflection/View
+                        :model (.model table)
+                        :fields
+                          (p/cast (ptr fields/Table) (mut (.fields table)))
+                        :parameters
+                          (p/cast (ptr parameters/Table)
+                                  (mut (.parameters table)))
+                        :instances
+                          (p/cast (ptr fields/Instances) (mut (.bound table)))
+                        :index
+                          (p/cast (ptr declarations/Index)
+                                  (mut (.index source)))
+                        :bits (.bits table))
+                    variables
+                      (match (get (.variables table) (.owner fact))
+                        (Some [scope] scope)
+                        (_ (.empty table)))
+                    (mut replacements)
+                      (HashMap::new-scalar [u64 (ptr i8)]
+                                           (.alc (.regions context)))
+                    result
+                      (writer/write-mode! (mut context)
+                                          (load source)
+                                          view
+                                          variables
+                                          replacements
+                                          (.type fact)
+                                          true)]
+                (free! (mut replacements))
+                (match result
+                  (Ok [node] (Ok (Some node)))
+                  (Err [error] (Err error)))))))))

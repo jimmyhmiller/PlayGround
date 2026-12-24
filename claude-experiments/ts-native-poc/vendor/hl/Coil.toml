@@ -1,0 +1,28 @@
+# hl: small languages for Coil programs, each a reader metaprogram, each a package of its own in
+# packages/. This package depends on all of them and serves every language's files from one reader
+# provider (hl.readers), which tools/readers.sh precompiles: Coil gives a build one prebuilt
+# provider. Depend on it and its readers apply to your files; map each of your language files to a
+# module under [modules].
+[package]
+name = "hl"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "packages/core" }
+hl-syntax = { path = "packages/syntax" }
+hl-facts = { path = "packages/facts" }
+hl-rewrite = { path = "packages/rewrite" }
+hl-engine = { path = "packages/engine" }
+hl-pipeline = { path = "packages/pipeline" }
+hl-scopes = { path = "packages/scopes" }
+hl-std = { path = "packages/std" }
+hl-rules = { path = "packages/rules" }
+
+[readers]
+".syntax" = "hl.readers"
+".facts" = "hl.readers"
+".rewrite" = "hl.readers"
+".scopes" = "hl.readers"
+".rules" = "hl.readers"
+".attrs" = "hl.readers"
+".pipeline" = "hl.readers"

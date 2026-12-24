@@ -1,0 +1,90 @@
+(defprimitive allocate :alloc-stack)
+
+(defprimitive field :field)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive at :index)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive cast :cast)
+
+(extern memset [(ptr i8) i32 u64] (-> (ptr i8)))
+
+(defsum Choice (Empty) (Value [(x i64)]))
+
+(defn copy-sum [(x Choice)] (-> Choice)
+  x)
+
+(defstruct Pair [(x i64) (y i64)])
+
+(defstruct Outer [(pair Pair)])
+
+(defstruct Empty [])
+
+(defstruct Large [(words (array i64 8))])
+
+(defn copy-large [(x Large)] (-> Large)
+  x)
+
+(defstruct Box [T] [(value T)])
+
+(defn copy [(p Pair)] (-> Pair)
+  p)
+
+(defn identity [T] [(x T)] (-> T)
+  x)
+
+(defn first [T] [(x T) (ignored i64)] (-> T)
+  x)
+
+(defn box-put [T] [(p (ptr (Box T))) (x T)] (-> i64)
+  (put (field p value) x))
+
+(defn box-get [T] [(p (ptr (Box T)))] (-> T)
+  (fetch (field p value)))
+
+(defn change [(p (mut Pair))] (-> i64)
+  (set! (.x p) 42)
+  0)
+
+(defn main [] (-> i64)
+  (let [p (allocate Outer)
+        b (allocate (Box Pair))
+        a (allocate (array Pair 2))
+        sum (allocate Choice)
+        copied (allocate Choice)
+        large (allocate Large)
+        e (allocate Empty)
+        e-copy (allocate Empty)]
+    (put e-copy (identity [Empty] (fetch e)))
+    (put (field large words) [1 2 3 4 5 6 7 42])
+    (memset (cast (ptr i8) sum) 0 (cast u64 (sizeof Choice)))
+    (put copied (identity [Choice] (copy-sum sum)))
+    (set! (.x (.pair p)) 1)
+    (set! (.y (.pair p)) 7)
+    (let [snapshot (copy (.pair p))
+          view (.pair p)
+          (mut independent) (.pair p)
+          large-copy (identity [Large] (copy-large large))
+          captured (first [Pair] (.pair p) (change (mut (.pair p))))]
+      (set! (.x independent) 9)
+      (box-put [Pair] b (identity [Pair] snapshot))
+      (put (at a 1) (box-get [Pair] b))
+      (if (and (same (fetch (at (field large-copy words) 7)) 42)
+               (same (fetch (cast (ptr i32) copied)) 0)
+               (same (.x snapshot) 1)
+               (same (.x view) 1)
+               (same (.x independent) 9)
+               (same (.y independent) 7)
+               (same (.x captured) 1)
+               (same (.y captured) 7)
+               (same (.x (identity [Pair] snapshot)) 1)
+               (same (.x (if true (copy snapshot) (copy independent))) 1)
+               (same (.x (at a 1)) 1)
+               (same (.y (at a 1)) 7))
+          42
+          1))))

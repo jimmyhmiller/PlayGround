@@ -1,0 +1,30 @@
+(import "coil.primitive" :as p)
+
+(defn narrow [(x i7)] (-> i7)
+  (p/iadd 1 x))
+
+(defn nested [(x i7)] (-> i7)
+  (p/iadd (p/iadd 1 2) x))
+
+(defn ascribed [(x i7)] (-> i7)
+  (p/iadd (: 1 i64) x))
+
+(defn contextual [] (-> i7)
+  (p/iadd 63 1))
+
+(deftest numeric-reference-semantics
+  (assert (p/icmp-eq (narrow 41) (: 42 i7)))
+  (assert (p/icmp-eq (nested 39) (: 42 i7)))
+  (assert (p/icmp-eq (ascribed 41) (: 42 i7)))
+  (assert (p/icmp-eq (contextual) (: -64 i7)))
+  (assert-eq (p/idiv -7 2) -3)
+  (assert-eq (p/irem -7 2) -1)
+  (assert-eq (p/idiv (: 255 u8) 2) (: 127 u8))
+  (assert-eq (p/ishr (: -2 i8) 1) (: -1 i8))
+  (assert-eq (p/ishr (: 254 u8) 1) (: 127 u8))
+  (assert (p/icmp-lt (: -1 i8) 1))
+  (assert (p/icmp-gt (: 255 u8) 1))
+  (assert-eq (p/fadd 1.25 2.5) 3.75)
+  (let [nan (p/fdiv 0.0 0.0)]
+    (assert (not (p/fcmp-eq nan nan)))
+    (assert (not (p/fcmp-ne nan nan)))))

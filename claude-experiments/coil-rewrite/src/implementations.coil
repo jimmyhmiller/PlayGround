@@ -1,0 +1,266 @@
+(module rewrite.implementations)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as r)
+(import "coil.try" :use [try try!])
+
+; Per-compilation canonical target patterns. Zero trait denotes an inherent impl;
+; adjacency retains all candidates, never choosing the first overlapping pattern.
+(defstruct Definition
+  [(owner u32) (trait u32) (target u32) (arity u32) (next u32) (bounded bool)])
+
+(defstruct Table
+  [(definitions (ArrayList Definition)) (first (HashMap u32 u32))])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (let [(mut definitions) (ArrayList::new [Definition] a)]
+    (push! (mut definitions) (zeroed Definition))
+    (Table :definitions definitions :first (HashMap::new-scalar [u32 u32] a))))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.definitions table)))
+  (free! (mut (.first table))))
+
+(defn target-kind? [(kind u32)] (-> bool)
+  (or (= kind k/SIGNED)
+      (= kind k/UNSIGNED)
+      (= kind k/FLOAT)
+      (= kind k/BOOL)
+      (= kind k/CODE)
+      (= kind k/CODE-BUILDER)
+      (= kind k/POINTER)
+      (= kind k/SLICE)
+      (= kind k/ARRAY)
+      (= kind k/VECTOR)
+      (= kind k/FUNCTION)
+      (= kind k/NOMINAL)
+      (= kind k/APPLICATION)
+      (= kind k/PARAMETER)
+      (= kind k/PARAMETER-APPLICATION)))
+
+(defn append! [(table (mut Table))
+               (model (mut types/Table))
+               (symbols (mut names/Names))
+               (env resolver/Environment)
+               (variables (mut scopes/Scope))
+               (owner u32)
+               (bits u32)]
+  (-> (Result bool signatures/Error))
+  (try (let [decl (get (.declarations (.index env)) (cast i64 owner))
+             file (get (.files (.store env)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                     (.file decl))
+                                                               0
+                                                               0
+                                                               "implementation source is unavailable"))))))
+             src (slice (.bytes file))
+             raw (declarations/implementation-header tree src (.node decl))
+             header
+               (match (headers/read tree src decl)
+                 (Ok [header] header)
+                 (Err [diag] (break :try (Err (signatures/Source diag)))))
+             _scope
+               (match (kinds/bind-scope! (mut model)
+                                         (mut variables)
+                                         tree
+                                         src
+                                         (.file decl)
+                                         owner
+                                         (.parameters header))
+                 (Ok [_] 0)
+                 (Err [error] (break :try (Err (signatures/Scope error)))))
+             ctx
+               (reader/Context
+                 :module (.module decl)
+                 :file (.file decl)
+                 :word-bits bits
+                 :variables (load variables))
+             target
+               (try! (signatures/type! (mut model)
+                                       (mut symbols)
+                                       env
+                                       owner
+                                       tree
+                                       src
+                                       ctx
+                                       (.target raw)))
+             (mut trait) (: 0 u32)
+             (mut bounded) false]
+         (when (not (target-kind? (.kind (get (.nodes model) (cast i64 target)))))
+           (break
+             :try
+               (Err (signatures/Source (s/diagnostic tree
+                                                     (.file decl)
+                                                     (.target raw)
+                                                     "impl: this type cannot carry an implementation")))))
+         (when (!= (.trait raw) 0)
+           (when (not (syntax/symbol? (s/at tree (.trait raw))))
+             (break
+               :try
+                 (Err (signatures/Source (s/diagnostic tree
+                                                       (.file decl)
+                                                       (.trait raw)
+                                                       "impl: trait name must be a symbol")))))
+           (let [name
+                   (match (declarations/intern-site! (mut symbols)
+                                                     tree
+                                                     src
+                                                     (.trait raw))
+                     (Some [name] name)
+                     (_ (break
+                          :try
+                            (Err (signatures/Source (s/diagnostic tree
+                                                                  (.file decl)
+                                                                  (.trait raw)
+                                                                  "implementation name storage exceeds 32-bit limit"))))))
+                 (mut current) env]
+             (set! (.symbols current) symbols)
+             (match (resolver/declaration current
+                                          (.module decl)
+                                          name
+                                          (: 64 u32))
+               (Ok [id] (set! trait id))
+               (Err [error]
+                    (break
+                      :try
+                        (Err (signatures/Resolution owner (.trait raw) error)))))))
+         (let [(mut entry)
+                 (if (= (.parameters header) 0)
+                     0
+                     (.first (s/at tree (.parameters header))))]
+           (loop (when (= entry 0) (break))
+             (when (and (= (.tag (s/at tree entry)) 5)
+                        (= (kinds/value-site tree src entry) 0)
+                        (!= (s/next tree (.first (s/at tree entry))) 0))
+               (set! bounded true))
+             (set! entry (s/next tree entry))))
+         (when (> (len (.definitions table)) 4294967295)
+           (break
+             :try
+               (Err (signatures/Source (s/diagnostic tree
+                                                     (.file decl)
+                                                     (.node decl)
+                                                     "implementation storage exceeds 32-bit limit")))))
+         (let [id (cast u32 (len (.definitions table)))
+               next
+                 (match (get (.first table) trait) (Some [id] id) (_ (: 0 u32)))]
+           (push! (mut (.definitions table))
+                  (Definition
+                    :owner owner
+                    :trait trait
+                    :target target
+                    :arity (.arity header)
+                    :next next
+                    :bounded bounded))
+           (set! (mut (.first table)) trait id))
+         (Ok true))))
+
+(defn build! [(model (mut types/Table))
+              (symbols (mut names/Names))
+              (env resolver/Environment)
+              (bits u32)]
+  (-> (Result Table signatures/Error))
+  (let [a (.alc (.nodes model))
+        (mut pending) (HashMap::new-scalar [u32 signatures/Error] a)
+        result (build-mode! (mut model) (mut symbols) env bits pending false)]
+    (free! (mut pending))
+    result))
+
+;; A staging build leaves out each implementation still waiting on a
+;; declaration a pending generator may add: one whose head does not resolve
+;; yet, or one with a method whose signature waits (PENDING). The reference's
+;; meta environment likewise omits the declarations that wait on such names.
+(defn build-mode! [(model (mut types/Table))
+                   (symbols (mut names/Names))
+                   (env resolver/Environment)
+                   (bits u32)
+                   (pending (HashMap u32 signatures/Error))
+                   (staging bool)]
+  (-> (Result Table signatures/Error))
+  (let [a (.alc (.nodes model))
+        (mut table) (new a)
+        (mut variables) (scopes/new a)
+        (mut waiting) (HashMap::new-scalar [u32 bool] a)
+        (mut failure) (None [signatures/Error])]
+    (when staging
+      (for method pending
+        (when (= (.kind (get (.declarations (.index env)) (cast i64 method)))
+                 17)
+          (match (get (.members (.index env)) method)
+            (Some [key]
+                  (set! (mut waiting) (cast u32 (p/udiv key 4294967296)) true))
+            (_ 0)))))
+    (for owner (range 1 (len (.declarations (.index env))))
+      (when (!= (.kind (get (.declarations (.index env)) owner)) 16) (continue))
+      (when (contains? waiting (cast u32 owner)) (continue))
+      (match (append! (mut table)
+                      (mut model)
+                      (mut symbols)
+                      env
+                      (mut variables)
+                      (cast u32 owner)
+                      bits)
+        (Err [error]
+             (when (not (and staging (signatures/waiting? error)))
+               (set! failure (Some error))
+               (break)))
+        (_ 0)))
+    (scopes/free-scope! (mut variables))
+    (free! (mut waiting))
+    (match failure
+      (Some [error] (free-table! (mut table)) (Err error))
+      (_ (Ok table)))))
+
+; Candidate is a structural match, not proof of a valid trait implementation.
+; Bounds and parameters inferred from associated method positions remain pending.
+; The caller owns the argument array, including zero slots for unbound parameters.
+(defsum Match (No) (Candidate [(arguments (ArrayList u32)) (pending bool)]))
+
+(defn match! [(model types/Table) (definition Definition) (actual u32)]
+  (-> (Result Match infer/Error))
+  (let [a (.alc (.nodes model))
+        (mut solver) (infer/new a (.owner definition))
+        (mut result) (Ok [Match infer/Error] (No))]
+    (match (infer/exact! (mut solver) model (.target definition) actual)
+      (Err [error]
+           (match error
+             (infer/Conflict [_ _ _] 0)
+             (_ (set! result (Err error)))))
+      (Ok [same]
+          (when same
+            (let [(mut arguments) (ArrayList::new [u32] a)
+                  (mut pending) (.bounded definition)]
+              (for _ (range 0 (cast i64 (.arity definition)))
+                (push! (mut arguments) (: 0 u32)))
+              (for parameter (.bindings solver)
+                (let [node (get (.nodes model) (cast i64 parameter))
+                      position (cast u32 (.identity node))]
+                  (when (< position (.arity definition))
+                    (match (get (.bindings solver) parameter)
+                      (Some [type]
+                            (set! (mut arguments) (cast i64 position) type))
+                      (_ 0)))))
+              (for argument arguments (when (= argument 0) (set! pending true)))
+              (set! result (Ok (Candidate arguments pending)))))))
+    (infer/free-solver! (mut solver))
+    result))

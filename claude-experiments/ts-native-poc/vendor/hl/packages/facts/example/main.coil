@@ -1,0 +1,14 @@
+(module main)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "reach" :as reach)
+
+;; A graph 0 -> 1 -> 2, 3 alone: what 0 reaches, asked of the solved database.
+(defn main [] (-> i64)
+  (let [(mut facts) (ArrayList::new [reach/Fact] (malloc-allocator))]
+    (push! (mut facts) (reach/fact-root 0))
+    (push! (mut facts) (reach/fact-edge 0 1))
+    (push! (mut facts) (reach/fact-edge 1 2))
+    (let [(mut db) (reach/solved facts)]
+      (println "reach 2: {}, reach 3: {}" (reach/has-reach? (mut db) 2) (reach/has-reach? (mut db) 3))
+      0)))

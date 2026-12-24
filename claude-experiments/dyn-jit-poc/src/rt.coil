@@ -1,0 +1,378 @@
+;;; The runtime: how values are represented, the heap objects, functions, and
+;;; the slow paths that both the interpreter and compiled code call.
+;;;
+;;; A value is one 64-bit word.
+;;;   - A small integer has its low bit clear and is the number shifted left
+;;;     by one, so two of them add and compare as they are.
+;;;   - Anything else is a pointer to a heap object with 1 added. Every heap
+;;;     object starts with its shape, which says what kind of thing it is and,
+;;;     for an object, which properties it has in which slots.
+;;; There is no garbage collector: nothing on the heap is ever freed.
+(module dyn.rt)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+
+(const KIND-OBJECT 0)
+(const KIND-FLOAT 1)
+(const KIND-NIL 2)
+(const KIND-TRUE 3)
+(const KIND-FALSE 4)
+(const KIND-STRING 5)
+(const KIND-ARRAY 6)
+(const KIND-SMI 7)
+
+;;; What compiled code returns instead of a value when it gives up: the
+;;; interpreter is to carry on from `(.deopt-pc ctx)` with the frame as the
+;;; compiled code left it. 3 is a pointer to address 2, which no object has.
+(const DEOPT (: 3 u64))
+
+;;; An object's shape: the properties it has, in slot order, and the shapes
+;;; that adding one more property leads to. Shapes are never freed, so
+;;; compiled code can compare a shape's address against a constant.
+(defstruct Shape
+  [(kind i64)
+   (keys (ArrayList i64))
+   (next-keys (ArrayList i64))
+   (next-shapes (ArrayList (ptr Shape)))])
+
+(defstruct Obj [(shape (ptr Shape)) (slots (ptr u64)) (cap i64)])
+(defstruct Flo [(shape (ptr Shape)) (value f64)])
+(defstruct Arr [(shape (ptr Shape)) (length i64) (data (ptr u64))])
+(defstruct Str [(shape (ptr Shape)) (text (slice u8))])
+(defstruct Odd [(shape (ptr Shape))])
+
+;;; Bytecode operations. Each instruction is four words: the operation and
+;;; three operands.
+(const OP-CONST 1)      ; d k        regs[d] = consts[k]
+(const OP-MOVE 2)       ; d s
+(const OP-ADD 3)        ; d a b
+(const OP-SUB 4)
+(const OP-MUL 5)
+(const OP-DIV 6)
+(const OP-MOD 7)
+(const OP-LT 8)
+(const OP-LE 9)
+(const OP-EQ 10)
+(const OP-NE 11)
+(const OP-NOT 12)       ; d a
+(const OP-JUMP 13)      ; t
+(const OP-JUMPIFNOT 14) ; a t
+(const OP-JUMPIF 15)    ; a t
+(const OP-CALL 16)      ; d f base   the callee's frame starts at regs[base], its arguments there
+(const OP-PRINT 17)     ; base n
+(const OP-NEWOBJ 18)    ; d
+(const OP-GETPROP 19)   ; d o k
+(const OP-SETPROP 20)   ; o k v
+(const OP-NEWARR 21)    ; d n
+(const OP-AGET 22)      ; d a i
+(const OP-ASET 23)      ; a i v
+(const OP-ALEN 24)      ; d a
+(const OP-RET 25)       ; a
+
+;;; Feedback the interpreter records for an arithmetic or comparison
+;;; instruction: which kinds of operands it has seen.
+(const FB-SMI 1)        ; both small integers, and the result fit
+(const FB-OTHER 2)      ; anything else
+;;; For a property access: no shape seen yet, one, or more than one; for a
+;;; store, whether the one shape already had the property.
+(const PROP-NONE 0)
+(const PROP-MONO 1)
+(const PROP-MEGA 2)
+(const PROP-MONO-ADD 3)
+
+;;; A function. Compiled code reads `entry` at offset 0: whatever is there is
+;;; called as (ctx, fn, frame) -> value, and is the interpreter until the
+;;; function is compiled.
+(defstruct Fn
+  [(entry (ptr i8))
+   (name (slice u8))
+   (index i64)
+   (nparams i64)
+   (nregs i64)
+   (code (ArrayList i32))
+   (consts (ArrayList u64))
+   ; Two words per instruction.
+   (feedback (ArrayList u64))
+   (calls i64)
+   (backedges i64)
+   (deopts i64)
+   (compiles i64)
+   ; Code compiled to be entered at a loop's head, by the pc of the head.
+   (osr-pc (ArrayList i64))
+   (osr-code (ArrayList (ptr i8)))])
+
+;;; Everything the program shares. Compiled code writes `deopt-pc` at offset 0.
+(defstruct Ctx
+  [(deopt-pc i64)
+   (nil u64)
+   (true u64)
+   (false u64)
+   (root-shape (ptr Shape))
+   (float-shape (ptr Shape))
+   (string-shape (ptr Shape))
+   (array-shape (ptr Shape))
+   (stack (ptr u64))
+   (stack-end (ptr u64))
+   (fns (ArrayList (ptr Fn)))
+   (names (ArrayList (slice u8)))
+   ; How the JIT is set up: 0 off, else the backend's optimization level.
+   (jit-level i64)
+   (hot i64)
+   (osr-hot i64)
+   (trace bool)
+   ; The interpreter's entry and its resumption after a deopt, for compiled code to call.
+   (interp-entry (ptr i8))
+   (resume-entry (ptr i8))
+   ; The JIT's own state.
+   (jit (ptr i8))
+   ; Totals.
+   (deopt-count i64)
+   (discarded i64)])
+
+(extern calloc :cc (cc/C) [u64 u64] (-> (ptr i8)))
+
+;;; `n` words of zeroed memory that are never freed.
+(defn words [(n i64)] (-> (ptr u64))
+  (let [p (calloc (cast u64 (if (< n 1) 1 n)) 8)]
+    (when (= (primitive/cast u64 p) 0) (panic "dyn: out of memory"))
+    (primitive/cast (ptr u64) p)))
+
+(defn shape-new [(kind i64)] (-> (ptr Shape))
+  (let [a (malloc-allocator)]
+    (alloc/box! a Shape (Shape :kind kind :keys (ArrayList::new [i64] a)
+                               :next-keys (ArrayList::new [i64] a)
+                               :next-shapes (ArrayList::new [(ptr Shape)] a)))))
+
+(defn oddball [(kind i64)] (-> u64)
+  (heap (primitive/cast (ptr i8) (alloc/box! (malloc-allocator) Odd (Odd :shape (shape-new kind))))))
+
+(defn ctx-new [(stack-words i64)] (-> (ptr Ctx))
+  (let [a (malloc-allocator)
+        stack (words stack-words)]
+    (alloc/box! a Ctx
+                (Ctx :deopt-pc 0 :nil (oddball KIND-NIL) :true (oddball KIND-TRUE) :false (oddball KIND-FALSE)
+                     :root-shape (shape-new KIND-OBJECT) :float-shape (shape-new KIND-FLOAT)
+                     :string-shape (shape-new KIND-STRING) :array-shape (shape-new KIND-ARRAY)
+                     :stack stack :stack-end (index stack stack-words)
+                     :fns (ArrayList::new [(ptr Fn)] a) :names (ArrayList::new [(slice u8)] a)
+                     :jit-level 0 :hot 1000 :osr-hot 1000 :trace false
+                     :interp-entry (primitive/cast (ptr i8) 0) :resume-entry (primitive/cast (ptr i8) 0)
+                     :jit (primitive/cast (ptr i8) 0) :deopt-count 0 :discarded 0))))
+
+;;; The number a property name has; the same name, the same number.
+(defn intern! [(ctx (ptr Ctx)) (name (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (len (.names ctx)))
+      (when (= (get (.names ctx) i) name) (return-from :found i)))
+    (push! (mut (.names ctx)) name)
+    (- (len (.names ctx)) 1)))
+
+;;; ---- values ----
+
+(defn smi? [(v u64)] (-> bool) (= (& v 1) 0))
+(defn smi [(n i64)] (-> u64) (primitive/cast u64 (primitive/ishl n 1)))
+(defn smi-value [(v u64)] (-> i64) (>> (primitive/cast i64 v) 1))
+(defn smi-fits? [(n i64)] (-> bool) (and (>= n -4611686018427387904) (<= n 4611686018427387903)))
+(defn heap [(p (ptr i8))] (-> u64) (+ (primitive/cast u64 p) 1))
+(defn address [(v u64)] (-> (ptr i8)) (primitive/cast (ptr i8) (- v 1)))
+(defn shape-of [(v u64)] (-> (ptr Shape)) (.shape (primitive/cast (ptr Odd) (address v))))
+
+(defn kind [(v u64)] (-> i64)
+  (if (smi? v) KIND-SMI (.kind (shape-of v))))
+
+(defn float-new [(ctx (ptr Ctx)) (x f64)] (-> u64)
+  (heap (primitive/cast (ptr i8) (alloc/box! (malloc-allocator) Flo (Flo :shape (.float-shape ctx) :value x)))))
+
+(defn float-value [(v u64)] (-> f64) (.value (primitive/cast (ptr Flo) (address v))))
+
+(defn string-new [(ctx (ptr Ctx)) (s (slice u8))] (-> u64)
+  (heap (primitive/cast (ptr i8) (alloc/box! (malloc-allocator) Str (Str :shape (.string-shape ctx) :text s)))))
+
+(defn bool-value [(ctx (ptr Ctx)) (b bool)] (-> u64) (if b (.true ctx) (.false ctx)))
+
+(defn truthy? [(ctx (ptr Ctx)) (v u64)] (-> bool) (and (!= v (.nil ctx)) (!= v (.false ctx))))
+
+(defn kind-name [(k i64)] (-> (slice u8))
+  (cond (= k KIND-OBJECT) "object" (= k KIND-FLOAT) "float" (= k KIND-NIL) "nil" (= k KIND-TRUE) "true"
+        (= k KIND-FALSE) "false" (= k KIND-STRING) "string" (= k KIND-ARRAY) "array" :else "integer"))
+
+(defn number? [(v u64)] (-> bool) (or (smi? v) (= (kind v) KIND-FLOAT)))
+
+(defn as-float [(v u64)] (-> f64) (if (smi? v) (cast f64 (smi-value v)) (float-value v)))
+
+(defn op-name [(op i64)] (-> (slice u8))
+  (cond (= op OP-ADD) "+" (= op OP-SUB) "-" (= op OP-MUL) "*" (= op OP-DIV) "/" (= op OP-MOD) "%"
+        (= op OP-LT) "<" (= op OP-LE) "<=" (= op OP-EQ) "=" (= op OP-NE) "!=" :else "?"))
+
+(defn type-error [(op i64) (a u64) (b u64)] (-> never)
+  (panic "dyn: runtime error: {} on {} and {}" (op-name op) (kind-name (kind a)) (kind-name (kind b))))
+
+;;; An integer result, as a small integer if it fits and a float if not.
+(defn int-result [(ctx (ptr Ctx)) (n i64) (overflowed bool) (exact f64)] (-> u64)
+  (if (and (not overflowed) (smi-fits? n)) (smi n) (float-new ctx exact)))
+
+(defn values-equal? [(a u64) (b u64)] (-> bool)
+  (cond (= a b) true
+        (and (number? a) (number? b) (or (not (smi? a)) (not (smi? b)))) (= (as-float a) (as-float b))
+        (and (not (smi? a)) (not (smi? b)) (= (kind a) KIND-STRING) (= (kind b) KIND-STRING))
+          (= (.text (primitive/cast (ptr Str) (address a))) (.text (primitive/cast (ptr Str) (address b))))
+        :else false))
+
+;;; Any arithmetic or comparison on any values: the slow path.
+(defn rt-arith :cc (cc/C) [(ctx (ptr Ctx)) (op i64) (a u64) (b u64)] (-> u64)
+  (cond
+    (= op OP-EQ) (bool-value ctx (values-equal? a b))
+    (= op OP-NE) (bool-value ctx (not (values-equal? a b)))
+    (not (and (number? a) (number? b))) (type-error op a b)
+    (and (smi? a) (smi? b))
+      (let [x (smi-value a) y (smi-value b)]
+        (cond (= op OP-ADD) (int-result ctx (primitive/iadd x y) false (+ (cast f64 x) (cast f64 y)))
+              (= op OP-SUB) (int-result ctx (primitive/isub x y) false (- (cast f64 x) (cast f64 y)))
+              (= op OP-MUL) (int-result ctx (primitive/imul x y) (primitive/imul-overflow? x y) (* (cast f64 x) (cast f64 y)))
+              (= op OP-DIV) (if (= y 0) (panic "dyn: runtime error: division by zero")
+                                (int-result ctx (/ x y) false (/ (cast f64 x) (cast f64 y))))
+              (= op OP-MOD) (if (= y 0) (panic "dyn: runtime error: division by zero") (smi (% x y)))
+              (= op OP-LT) (bool-value ctx (< x y))
+              (= op OP-LE) (bool-value ctx (<= x y))
+              :else (panic "dyn: bad arithmetic operation {}" op)))
+    :else
+      (let [x (as-float a) y (as-float b)]
+        (cond (= op OP-ADD) (float-new ctx (+ x y))
+              (= op OP-SUB) (float-new ctx (- x y))
+              (= op OP-MUL) (float-new ctx (* x y))
+              (= op OP-DIV) (float-new ctx (/ x y))
+              (= op OP-MOD) (panic "dyn: runtime error: % on a float")
+              (= op OP-LT) (bool-value ctx (< x y))
+              (= op OP-LE) (bool-value ctx (<= x y))
+              :else (panic "dyn: bad arithmetic operation {}" op)))))
+
+(defn rt-not :cc (cc/C) [(ctx (ptr Ctx)) (a u64)] (-> u64) (bool-value ctx (not (truthy? ctx a))))
+
+;;; ---- objects ----
+
+(defn rt-newobj :cc (cc/C) [(ctx (ptr Ctx))] (-> u64)
+  (let [a (malloc-allocator)]
+    (heap (primitive/cast (ptr i8)
+                          (alloc/box! a Obj (Obj :shape (.root-shape ctx)
+                                                 :slots (words 4)
+                                                 :cap 4))))))
+
+(defn slot-of [(s (ptr Shape)) (key i64)] (-> i64)
+  (block :found
+    (for i (range 0 (len (.keys s)))
+      (when (= (get (.keys s) i) key) (return-from :found i)))
+    -1))
+
+(defn object? [(v u64)] (-> bool) (and (not (smi? v)) (= (kind v) KIND-OBJECT)))
+
+(defn not-object [(what (slice u8)) (v u64)] (-> never)
+  (panic "dyn: runtime error: {} of {}, which is not an object" what (kind-name (kind v))))
+
+(defn rt-getprop :cc (cc/C) [(ctx (ptr Ctx)) (o u64) (key i64)] (-> u64)
+  (unless (object? o) (not-object "property read" o))
+  (let [obj (primitive/cast (ptr Obj) (address o))
+        slot (slot-of (.shape obj) key)]
+    (if (< slot 0) (.nil ctx) (load (index (.slots obj) slot)))))
+
+;;; The shape `s` becomes when `key` is added.
+(defn shape-with [(s (ptr Shape)) (key i64)] (-> (ptr Shape))
+  (block :found
+    (for i (range 0 (len (.next-keys s)))
+      (when (= (get (.next-keys s) i) key) (return-from :found (get (.next-shapes s) i))))
+    (let [child (shape-new KIND-OBJECT)]
+      (for k (.keys s) (push! (mut (.keys child)) k))
+      (push! (mut (.keys child)) key)
+      (push! (mut (.next-keys s)) key)
+      (push! (mut (.next-shapes s)) child)
+      child)))
+
+(defn rt-setprop :cc (cc/C) [(ctx (ptr Ctx)) (o u64) (key i64) (v u64)] (-> u64)
+  (unless (object? o) (not-object "property write" o))
+  (let [obj (primitive/cast (ptr Obj) (address o))
+        slot (slot-of (.shape obj) key)]
+    (if (>= slot 0)
+        (store! (index (.slots obj) slot) v)
+        (let [s (shape-with (.shape obj) key)
+              at (- (len (.keys s)) 1)]
+          (when (>= at (.cap obj))
+            (let [cap (* (.cap obj) 2)
+                  slots (words cap)]
+              (for i (range 0 (.cap obj)) (store! (index slots i) (load (index (.slots obj) i))))
+              (set! (.slots obj) slots)
+              (set! (.cap obj) cap)))
+          (store! (index (.slots obj) at) v)
+          (set! (.shape obj) s)))
+    v))
+
+;;; ---- arrays ----
+
+(defn array? [(v u64)] (-> bool) (and (not (smi? v)) (= (kind v) KIND-ARRAY)))
+
+(defn rt-newarr :cc (cc/C) [(ctx (ptr Ctx)) (n u64)] (-> u64)
+  (unless (and (smi? n) (>= (smi-value n) 0))
+    (panic "dyn: runtime error: an array's length must be a non-negative integer, not {}" (kind-name (kind n))))
+  (let [a (malloc-allocator)
+        count (smi-value n)
+        data (words count)]
+    (for i (range 0 count) (store! (index data i) (.nil ctx)))
+    (heap (primitive/cast (ptr i8) (alloc/box! a Arr (Arr :shape (.array-shape ctx) :length count :data data))))))
+
+(defn element-at [(what (slice u8)) (arr u64) (i u64)] (-> (ptr u64))
+  (unless (array? arr) (panic "dyn: runtime error: {} of {}, which is not an array" what (kind-name (kind arr))))
+  (unless (smi? i) (panic "dyn: runtime error: {} with index of {}" what (kind-name (kind i))))
+  (let [a (primitive/cast (ptr Arr) (address arr))
+        at (smi-value i)]
+    (unless (and (>= at 0) (< at (.length a)))
+      (panic "dyn: runtime error: {} at {} of an array of {}" what at (.length a)))
+    (index (.data a) at)))
+
+(defn rt-aget :cc (cc/C) [(ctx (ptr Ctx)) (arr u64) (i u64)] (-> u64) (load (element-at "aget" arr i)))
+
+(defn rt-aset :cc (cc/C) [(ctx (ptr Ctx)) (arr u64) (i u64) (v u64)] (-> u64)
+  (store! (element-at "aset" arr i) v)
+  v)
+
+(defn rt-alen :cc (cc/C) [(ctx (ptr Ctx)) (arr u64)] (-> u64)
+  (unless (array? arr) (panic "dyn: runtime error: len of {}, which is not an array" (kind-name (kind arr))))
+  (smi (.length (primitive/cast (ptr Arr) (address arr)))))
+
+;;; ---- output and calls ----
+
+(defn show [(ctx (ptr Ctx)) (v u64)] (-> void)
+  (let [k (kind v)]
+    (cond (= k KIND-SMI) (print "{}" (smi-value v))
+          (= k KIND-FLOAT) (print "{}" (float-value v))
+          (= k KIND-NIL) (print "nil")
+          (= k KIND-TRUE) (print "true")
+          (= k KIND-FALSE) (print "false")
+          (= k KIND-STRING) (print "{}" (.text (primitive/cast (ptr Str) (address v))))
+          (= k KIND-ARRAY) (print "#<array {}>" (.length (primitive/cast (ptr Arr) (address v))))
+          :else (print "#<object>"))))
+
+(defn rt-print :cc (cc/C) [(ctx (ptr Ctx)) (frame (ptr u64)) (n i64)] (-> u64)
+  (for i (range 0 n)
+    (when (> i 0) (print " "))
+    (show ctx (load (index frame i))))
+  (println "")
+  (.nil ctx))
+
+(defn rt-overflow :cc (cc/C) [(ctx (ptr Ctx))] (-> u64)
+  (panic "dyn: runtime error: stack overflow"))
+
+;;; Whether a frame of `nregs` registers starting at `frame` fits on the stack.
+(defn fits? [(ctx (ptr Ctx)) (frame (ptr u64)) (nregs i64)] (-> bool)
+  (<= (primitive/cast u64 (index frame nregs)) (primitive/cast u64 (.stack-end ctx))))
+
+(defn entry-of [(f (ptr Fn))] (-> (fnptr (cc/C) [(ptr Ctx) (ptr Fn) (ptr u64)] u64))
+  (primitive/cast (fnptr (cc/C) [(ptr Ctx) (ptr Fn) (ptr u64)] u64) (.entry f)))
+
+;;; Calls `f` with its frame at `frame`, its arguments already there. If the
+;;; callee was compiled and gave up partway, the interpreter finishes it.
+(defn invoke [(ctx (ptr Ctx)) (f (ptr Fn)) (frame (ptr u64))] (-> u64)
+  (unless (fits? ctx frame (.nregs f)) (rt-overflow ctx))
+  (let [r (call-ptr (entry-of f) ctx f frame)]
+    (if (= r DEOPT)
+        (call-ptr (primitive/cast (fnptr (cc/C) [(ptr Ctx) (ptr Fn) (ptr u64)] u64) (.resume-entry ctx)) ctx f frame)
+        r)))

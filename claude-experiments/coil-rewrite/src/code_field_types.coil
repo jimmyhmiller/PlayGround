@@ -1,0 +1,310 @@
+(module rewrite.code_field_types)
+(import "rewrite.code" :as code)
+(import "rewrite.code_fields" :as headers)
+(import "rewrite.code_syntax" :as syntax)
+(import "rewrite.nominal_headers" :as nominal)
+(import "rewrite.loader" :as loader)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_reflection" :as reflection)
+(import "rewrite.local_scopes" :as scopes)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Borrowed only during native execution. The engine owns every table; callbacks
+; never retain pointers into a compiler invocation's temporary layout state.
+(defstruct View
+  [(model (ptr types/Table))
+   (fields (ptr fields/Table))
+   (parameters (ptr kinds/Table))
+   (instances (ptr fields/Instances))
+   (index (ptr declarations/Index))
+   (bits u32)])
+
+(defn parse! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view View)
+              (node (ptr i8))
+              (caller u32)]
+  (-> (Result u32 code/Error))
+  (let [model (.model view)
+        a (.alc (.nodes model))
+        document (syntax/document! (mut context) node a 4294967295 false)]
+    (match document
+      (Err [error] (Err error))
+      (Ok [document]
+          (let [(mut owned) document
+                (mut variables) (scopes/new a)
+                module (headers/namespace context source node caller)
+                result
+                  (try (let [ctx
+                               (reader/Context
+                                 :module module
+                                 :file 0
+                                 :word-bits (.bits view)
+                                 :variables variables)
+                             root (.first (get (.nodes (.tree owned)) 0))
+                             type
+                               (match (reader/parse! (mut model)
+                                                     (mut (.symbols source))
+                                                     (.tree owned)
+                                                     (slice (.source owned))
+                                                     ctx
+                                                     root)
+                                 (Ok [type] type)
+                                 (_ (break
+                                      :try
+                                        (Err [u32 code/Error]
+                                             (code/Expected (None))))))
+                             env
+                               (resolver/Environment
+                                 :bindings
+                                   (match (.table source)
+                                     (Some [table] table)
+                                     (_ (break
+                                          :try
+                                            (Err [u32 code/Error]
+                                                 (code/MissingEnvironment)))))
+                                 :graph (.graph source)
+                                 :store (.store source)
+                                 :symbols (.symbols source)
+                                 :index (load (.index view)))]
+                         (match (resolver/resolve-code! (mut model) env type)
+                           (Ok [type] (Ok [u32 code/Error] type))
+                           (_ (Err [u32 code/Error] (code/Expected (None)))))))]
+            (scopes/free-scope! (mut variables))
+            (syntax/free-document! (mut owned))
+            result)))))
+
+(defn substitute! [(model (mut types/Table))
+                   (owner u32)
+                   (raw u32)
+                   (args (slice u32))] (-> (Result u32 code/Error))
+  (let [(mut replacements) (HashMap::new-scalar [u32 u32] (.alc (.nodes model)))
+        result
+          (try
+            (for i (range 0 (len args))
+              (let [parameter
+                      (match (types/intern! (mut model)
+                                            k/PARAMETER
+                                            (declarations/key owner
+                                                              (cast u32 i))
+                                            [])
+                        (Ok [type] type)
+                        (_ (break :try (Err [u32 code/Error] (code/Capacity)))))]
+                (set! (mut replacements) parameter (get args i))))
+            (match (types/substitute-many! (mut model) [raw] replacements)
+              (Ok [values]
+                  (let [(mut owned) values
+                        value (get owned 0)]
+                    (free! (mut owned))
+                    (Ok [u32 code/Error] value)))
+              (_ (Err [u32 code/Error] (code/Capacity)))))]
+    (free! (mut replacements))
+    result))
+
+; A staged declaration may wait on a future type. Parse just its selected
+; field with the normal binder/reader, retaining unresolved canonical names.
+(defstruct Selected [(type u32) (arity u32)])
+
+(defn pending! [(source (ptr loader/Session))
+                (view View)
+                (request headers/Request)
+                (ordinal i64)]
+  (-> (Result Selected code/Error))
+  (let [model (.model view)
+        a (.alc (.nodes model))
+        (mut variables) (scopes/new a)
+        result
+          (try (let [decl
+                       (get (.declarations (.index view))
+                            (cast i64 (.owner request)))
+                     file
+                       (get (.files (.store source)) (cast i64 (.file request)))
+                     tree
+                       (match (.tree file)
+                         (Some [tree] tree)
+                         (_ (break
+                              :try
+                                (Err [Selected code/Error] (code/MissingSource)))))
+                     header
+                       (match (nominal/read tree (slice (.bytes file)) decl)
+                         (Ok [header] header)
+                         (_ (break
+                              :try
+                                (Err [Selected code/Error]
+                                     (code/Expected (None))))))
+                     (mut entry) (.first request)]
+                 (for i (range 0 ordinal)
+                   (set! entry (.next (get (.nodes tree) (cast i64 entry)))))
+                 (match (kinds/bind-scope! (mut model)
+                                           (mut variables)
+                                           tree
+                                           (slice (.bytes file))
+                                           (.file request)
+                                           (.owner request)
+                                           (.parameters header))
+                   (Err [_]
+                        (break
+                          :try
+                            (Err [Selected code/Error] (code/Expected (None)))))
+                   (_ 0))
+                 (let [field (get (.nodes tree) (cast i64 entry))
+                       type-site
+                         (.next (get (.nodes tree) (cast i64 (.first field))))
+                       ctx
+                         (reader/Context
+                           :module (.module decl)
+                           :file (.file request)
+                           :word-bits (.bits view)
+                           :variables variables)
+                       type
+                         (match (reader/parse! (mut model)
+                                               (mut (.symbols source))
+                                               tree
+                                               (slice (.bytes file))
+                                               ctx
+                                               type-site)
+                           (Ok [type] type)
+                           (_ (break
+                                :try
+                                  (Err [Selected code/Error]
+                                       (code/Expected (None))))))
+                       env
+                         (resolver/Environment
+                           :bindings
+                             (match (.table source)
+                               (Some [table] table)
+                               (_ (break
+                                    :try
+                                      (Err [Selected code/Error]
+                                           (code/MissingEnvironment)))))
+                           :graph (.graph source)
+                           :store (.store source)
+                           :symbols (.symbols source)
+                           :index (load (.index view)))]
+                   (match (resolver/resolve-names! (mut model) env type)
+                     (Ok [type]
+                         (Ok [Selected code/Error]
+                             (Selected :type type :arity (.arity header))))
+                     (Err [(resolver/Missing [_ _ _])]
+                          (Ok [Selected code/Error]
+                              (Selected :type type :arity (.arity header))))
+                     (_ (Err [Selected code/Error] (code/Expected (None))))))))]
+    (scopes/free-scope! (mut variables))
+    result))
+
+(defn select! [(source (ptr loader/Session))
+               (view View)
+               (request headers/Request)
+               (ordinal i64)]
+  (-> (Result Selected code/Error))
+  (try
+    (when (or (< ordinal 0) (>= (cast u64 ordinal) (cast u64 (.count request))))
+      (break :try (Err (code/ReflectionIndex ordinal (.count request)))))
+    (let [table (.fields view)]
+      (match (get (.definitions table) (.owner request))
+        (Some [definition]
+              (let [_variant
+                      (when (>= (.variant request) (.count definition))
+                        (break
+                          :try
+                            (Err (code/ReflectionIndex (cast i64
+                                                             (.variant request))
+                                                       (.count definition)))))
+                    variant
+                      (get (.variants table)
+                           (+ (cast i64 (.start definition))
+                              (cast i64 (.variant request))))]
+                (Ok (Selected
+                      :type
+                        (.type (get (.fields table)
+                                    (+ (cast i64 (.start variant)) ordinal)))
+                      :arity (.arity (.header definition))))))
+        (_ (pending! source view request ordinal))))))
+
+(defn bound! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view View)
+              (request headers/Request)
+              (node (ptr i8))
+              (ordinal i64)
+              (caller u32)
+              (args (mut (ArrayList u32)))]
+  (-> (Result u32 code/Error))
+  (try (let [table (.fields view)
+             model (.model view)
+             selected (try! (select! source view request ordinal))
+             available (get (.definitions table) (.owner request))
+             raw (.type selected)
+             arity (.arity selected)
+             tag (try! (code/tag context node))]
+         (when (not (or (= tag 5) (= tag 6))) (break :try (Ok raw)))
+         (let [(mut cursor) (try! (code/cursor (mut context) node))]
+           (code/next! context (mut cursor))
+           (for i (range 0 (cast i64 arity))
+             (let [argument
+                     (match (code/next! context (mut cursor))
+                       (Some [node] node)
+                       (_ (break)))
+                   parsed (parse! (mut context) source view argument caller)]
+               (when (match parsed (Err [(code/Expected [_])] true) (_ false))
+                 (break :try (Ok raw)))
+               (push! (mut args) (try! parsed)))))
+         (when (= (len args) 0) (break :try (Ok raw)))
+         ; Full instances use the existing field binder and its compact cache.
+         ; Partial/unchecked reflection retains the original substitution behavior.
+         (when (and (= (len args) (cast i64 arity))
+                    (match available (Some [_] true) (_ false)))
+           (let [root
+                   (match (types/intern! (mut model)
+                                         k/APPLICATION
+                                         (cast u64 (.owner request))
+                                         (slice args))
+                     (Ok [root] root)
+                     (_ (break :try (Err (code/Capacity)))))
+                 instances (.instances view)]
+             (match (fields/at! (mut instances)
+                                (load table)
+                                (mut model)
+                                (load (.parameters view))
+                                root
+                                ordinal)
+               (Ok [(Some [field])] (break :try (Ok (.type field))))
+               (_ 0))))
+         (substitute! (mut model) (.owner request) raw (slice args)))))
+
+(defn kind! [(context (mut code/Context))
+             (source (ptr loader/Session))
+             (view (ptr View))
+             (request headers/Request)
+             (node (ptr i8))
+             (ordinal i64)
+             (caller u32)] (-> (Result u64 code/Error))
+  (try
+    (when (= (p/cast u64 view) 0) (break :try (Err (code/MissingEnvironment))))
+    (let [model (.model view)
+          (mut args) (ArrayList::new [u32] (.alc (.nodes model)))
+          result
+            (bound! (mut context)
+                    source
+                    (load view)
+                    request
+                    node
+                    ordinal
+                    caller
+                    (mut args))]
+      (free! (mut args))
+      (match (reflection/kind-tag (load model)
+                                  (load (.index view))
+                                  (try! result))
+        (Ok [tag] (Ok tag))
+        (Err [(reflection/Pending [_])] (Ok 8))
+        (_ (Err (code/InvalidOperation)))))))

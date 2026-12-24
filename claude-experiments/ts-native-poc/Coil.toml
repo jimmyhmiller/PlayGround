@@ -1,0 +1,14 @@
+[package]
+name = "ts-native-poc"
+entry = "src/main.coil"
+source-roots = ["src"]
+
+[dependencies]
+hl = { path = "vendor/hl" }
+
+[modules]
+"bundle.js" = "src/js.syntax"
+"poc.lower" = "src/lower.rules"
+"poc.types" = "src/types.facts"
+"bundle.scopes" = "src/js.scopes"
+"poc.program" = "src/program.rules"

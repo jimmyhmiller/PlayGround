@@ -1,0 +1,443 @@
+(module rewrite.types)
+(import "rewrite.constant_values" :as values)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.annotation_values" :as annotations)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; Canonical structural keys. The semantic parser owns kind/payload meaning;
+; interning does not declare an arbitrary key to be a legal language type.
+; Nominal identity is a declaration ID, not a source spelling. Recursive nominal
+; fields live in the declaration table, so the type argument graph stays acyclic.
+(defstruct Node [(identity u64) (kind u32) (start u32) (count u32) (next u32)])
+
+(defstruct Table
+  [(nodes (ArrayList Node))
+   (arguments (ArrayList u32))
+   (buckets (HashMap u64 u32))
+   ; Borrowed from the active immutable declaration generation, never owned here.
+   (constants (ptr values/Table))
+   (annotations (ptr annotations/Table))
+   ; Borrowed validated use list during generative stages. Values remain
+   ; unpublished until the complete candidate succeeds. Never owned here.
+   (annotation-uses (ptr annotations/Table))])
+
+(defsum Error
+  (ReservedKind)
+  (InvalidChild [(id u32)])
+  (PackArity [(minimum u32) (actual u32)])
+  (PackPlacement [(id u32)])
+  (Limit))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (let [(mut nodes) (ArrayList::new [Node] a)]
+    (push! (mut nodes) (zeroed Node))
+    (Table
+      :nodes nodes
+      :arguments (ArrayList::new [u32] a)
+      :buckets (HashMap::new-scalar [u64 u32] a)
+      :annotation-uses (p/cast (ptr annotations/Table) 0)
+      :annotations (p/cast (ptr annotations/Table) 0)
+      :constants (p/cast (ptr values/Table) 0))))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.nodes table)))
+  (free! (mut (.arguments table)))
+  (free! (mut (.buckets table)))
+  (set! (.constants table) (p/cast (ptr values/Table) 0))
+  (set! (.annotations table) (p/cast (ptr annotations/Table) 0))
+  (set! (.annotation-uses table) (p/cast (ptr annotations/Table) 0)))
+
+(defn arguments [(table Table) (id u32)] (-> (slice u32))
+  (let [node (get (.nodes table) (cast i64 id))]
+    (subslice (slice (.arguments table))
+              (cast i64 (.start node))
+              (+ (cast i64 (.start node)) (cast i64 (.count node))))))
+
+(defn mix [(hash u64) (word u64)] (-> u64)
+  (p/imul (p/ixor hash word) (: 1099511628211 u64)))
+
+(defn fingerprint [(kind u32) (identity u64) (args (slice u32))] (-> u64)
+  (let [(mut hash)
+          (mix (mix (: 14695981039346656037 u64) (cast u64 kind)) identity)]
+    (set! hash (mix hash (cast u64 (len args))))
+    (for arg args (set! hash (mix hash (cast u64 arg))))
+    hash))
+
+(defn equal-key? [(table Table)
+                  (node Node)
+                  (kind u32)
+                  (identity u64)
+                  (args (slice u32))] (-> bool)
+  (and (= (.kind node) kind)
+       (= (.identity node) identity)
+       (= (cast i64 (.count node)) (len args))
+       (let [(mut same) true]
+         (for i (range 0 (len args))
+           (when (!= (get (.arguments table) (+ (cast i64 (.start node)) i))
+                     (get args i))
+             (set! same false)
+             (break)))
+         same)))
+
+(defn find-key [(table Table)
+                (kind u32)
+                (identity u64)
+                (args (slice u32))
+                (hash u64)] (-> u32)
+  (let [(mut id) (match (get (.buckets table) hash) (Some [id] id) (None [] 0))]
+    (loop (when (= id 0) (break))
+      (let [node (get (.nodes table) (cast i64 id))]
+        (when (equal-key? table node kind identity args) (break))
+        (set! id (.next node))))
+    id))
+
+(defn fits? [(nodes i64) (arguments i64) (added i64)] (-> bool)
+  (and (> nodes 0)
+       (<= nodes 4294967295)
+       (>= arguments 0)
+       (>= added 0)
+       (<= added 4294967295)
+       (<= arguments (- 4294967295 added))))
+
+;;; A repeated type returns its existing ID without allocating argument storage.
+;;; New children must already exist: each new node points backward in the DAG.
+;;; Full key comparison handles hash collisions, never hash equality alone.
+(defn intern! [(table (mut Table)) (kind u32) (identity u64) (args (slice u32))]
+  (-> (Result u32 Error))
+  (let [(mut failure) (None [Error])]
+    (when (= kind 0) (set! failure (Some (ReservedKind))))
+    (for child args
+      (when (or (= child 0) (>= (cast i64 child) (len (.nodes table))))
+        (set! failure (Some (InvalidChild child)))
+        (break)))
+    (match failure
+      (Some [error] (Err error))
+      (None []
+            (let [hash (fingerprint kind identity args)
+                  existing (find-key table kind identity args hash)]
+              (if (!= existing 0)
+                  (Ok existing)
+                  (if (not (fits? (len (.nodes table))
+                                  (len (.arguments table))
+                                  (len args)))
+                      (Err (Limit))
+                      (let [id (cast u32 (len (.nodes table)))
+                            start (len (.arguments table))
+                            count (len args)
+                            prior
+                              (match (get (.buckets table) hash)
+                                (Some [id] id)
+                                (None [] 0))
+                            relative
+                              (p/isub (p/cast u64 (data args))
+                                      (p/cast u64 (.data (.arguments table))))
+                            borrowed
+                              (and (<= relative (* (cast u64 start) 4))
+                                   (= (p/urem relative 4) 0)
+                                   (<= (cast u64 count)
+                                       (p/isub (cast u64 start)
+                                               (p/udiv relative 4))))]
+                        ; Rebase internally borrowed arguments after pool relocation.
+                        (reserve! (mut (.arguments table)) (+ start count))
+                        (let [values
+                                (if borrowed
+                                    (subslice (slice (.arguments table))
+                                              (cast i64 (p/udiv relative 4))
+                                              (+ (cast i64 (p/udiv relative 4))
+                                                 count))
+                                    args)]
+                          (for child values
+                            (push! (mut (.arguments table)) child)))
+                        (push! (mut (.nodes table))
+                               (Node
+                                 :identity identity
+                                 :kind kind
+                                 :start (cast u32 start)
+                                 :count (cast u32 count)
+                                 :next prior))
+                        (set! (mut (.buckets table)) hash id)
+                        (Ok id)))))))))
+
+(defstruct Work [(id u32) (cursor u32)])
+
+;;; Parallel substitution across a forest, sharing one memo and scratch buffer.
+; Reify published scalar values without evaluating declarations here. Named
+; constants remain references until their owning evaluation phase publishes them.
+;;; A constant whose value is a Keyword of nominal type `keyword`: its name.
+(defn keyword-constant [(table Table) (owner u32) (keyword u32)]
+  (-> (Option (slice u8)))
+  (block :keyword
+    (when (or (= (p/cast u64 (.constants table)) 0) (= keyword 0))
+      (break :keyword (None)))
+    (let [value
+            (match (values/value (load (.constants table)) owner)
+              (Some [value] value)
+              (_ (break :keyword (None))))]
+      (when (or (= (.type value) 0)
+                (>= (cast i64 (.type value)) (len (.nodes table))))
+        (break :keyword (None)))
+      (let [shape (get (.nodes table) (cast i64 (.type value)))]
+        (when (or (!= (.kind shape) k/NOMINAL)
+                  (!= (.identity shape) (cast u64 keyword)))
+          (break :keyword (None)))
+        (values/keyword-text (load (.constants table)) value)))))
+
+(defn value-constant! [(table (mut Table)) (owner u32)]
+  (-> (Result (Option u32) Error))
+  (block :value
+    (when (= (p/cast u64 (.constants table)) 0)
+      (break :value (Ok (None [u32]))))
+    (let [value
+            (match (values/value (load (.constants table)) owner)
+              (Some [value] value)
+              (_ (break :value (Ok (None [u32])))))
+          _valid
+            (when (or (> (.flags value) values/LITERAL)
+                      (= (.type value) 0)
+                      (>= (cast i64 (.type value)) (len (.nodes table)))
+                      (!= (.high value) 0))
+              (break :value (Ok (None [u32]))))
+          shape (get (.nodes table) (cast i64 (.type value)))
+          kind (.kind shape)
+          bits (.identity shape)
+          (mut literal) (.low value)
+          (mut result-kind) k/INTEGER-CONSTANT]
+      (when (!= (.count shape) 0) (break :value (Ok (None [u32]))))
+      (if (= kind k/BOOL)
+          (do
+            (when (> literal 1) (break :value (Ok (None [u32]))))
+            (set! result-kind k/BOOLEAN-CONSTANT))
+          (do
+            (when (or (not (or (= kind k/SIGNED) (= kind k/UNSIGNED)))
+                      (= bits 0)
+                      (> bits 64))
+              (break :value (Ok (None [u32]))))
+            (when (< bits 64)
+              (when (!= (p/ishr literal bits) 0)
+                (break :value (Ok (None [u32]))))
+              (when (and (= kind k/SIGNED)
+                         (!= (p/iand literal (p/ishl (: 1 u64) (- bits 1))) 0))
+                (set! literal
+                      (p/ior literal (p/ishl (p/cast u64 (: -1 i64)) bits)))))))
+      (match (intern! (mut table) result-kind literal [])
+        (Ok [id] (Ok (Some id)))
+        (Err [error] (Err [(Option u32) Error] error))))))
+
+;;; Replacements are inserted as-is, never rewritten again by this map. Only
+;;; reachable nodes are visited. A cursor frame visits one child at a time, so
+;;; work storage follows depth rather than the number of edges or repeated roots.
+;;; The returned root list is owned by the caller; input roots may borrow the
+;;; type argument pool and are copied before interning can relocate that pool.
+(defn substitute-many-mode! [(table (mut Table))
+                             (roots (slice u32))
+                             (replacements (HashMap u32 u32))
+                             (expand bool)]
+  (-> (Result (ArrayList u32) Error))
+  (let [a (.alc (.nodes table))
+        limit (len (.nodes table))
+        (mut failure) (None [Error])
+        (mut output) (ArrayList::new [u32] a)
+        (mut pending) (ArrayList::new [Work] a)
+        (mut memo) (HashMap::new-scalar [u32 u32] a)
+        (mut args) (ArrayList::new [u32] a)]
+    ; Validate the entire request before any canonical types are published.
+    (for root roots
+      (when (or (= root 0) (>= (cast i64 root) limit))
+        (set! failure (Some (InvalidChild root))))
+      (push! (mut output) root))
+    (for source replacements
+      (match (get replacements source)
+        (None [] 0)
+        (Some [target]
+              (cond (or (= source 0) (>= (cast i64 source) limit))
+                      (set! failure (Some (InvalidChild source)))
+                    (or (= target 0) (>= (cast i64 target) limit))
+                      (set! failure (Some (InvalidChild target)))
+                    :else 0))))
+    (for root-position (range 0 (len output))
+      (when (and (not expand) (= (len replacements) 0)) (break))
+      (when (match failure (Some [_] true) (None [] false)) (break))
+      (push! (mut pending) (Work :id (get output root-position) :cursor 0))
+      (loop (when (or (= (len pending) 0)
+                      (match failure (Some [_] true) (None [] false)))
+              (break))
+        (let [position (- (len pending) 1)
+              work (get pending position)
+              id (.id work)]
+          (if (contains? memo id)
+              (pop! (mut pending))
+              (match (get replacements id)
+                (Some [replacement]
+                      (set! (mut memo) id replacement)
+                      (pop! (mut pending)))
+                (None []
+                      (let [node (get (.nodes table) (cast i64 id))]
+                        (if (< (.cursor work) (.count node))
+                            (let [child
+                                    (get (.arguments table)
+                                         (+ (cast i64 (.start node))
+                                            (cast i64 (.cursor work))))]
+                              (set! (.cursor (elem (mut pending) position))
+                                    (+ (.cursor work) 1))
+                              (when (not (contains? memo child))
+                                (push! (mut pending) (Work :id child :cursor 0))))
+                            (let [(mut changed) false]
+                              (clear! (mut args))
+                              (let [(mut index) (: 0 u32)]
+                                (for child (arguments table id)
+                                  (match (get memo child)
+                                    (None []
+                                          (set! failure
+                                                (Some (InvalidChild child))))
+                                    (Some [value]
+                                          (when (!= child value)
+                                            (set! changed true))
+                                          (if (and expand
+                                                   (= (.kind (get (.nodes table)
+                                                                  (cast i64
+                                                                        child)))
+                                                      k/PACK)
+                                                   (= (.kind (get (.nodes table)
+                                                                  (cast i64
+                                                                        value)))
+                                                      k/TYPE-PACK))
+                                              (cond (or (= (.kind node)
+                                                           k/TYPE-PACK)
+                                                        (and (= (.kind node)
+                                                                k/FUNCTION)
+                                                             (> index 0)
+                                                             (< (+ index 1)
+                                                                (.count node))))
+                                                      (do
+                                                        (set! changed true)
+                                                        (for item (arguments table
+                                                                             value)
+                                                          (push! (mut args)
+                                                                 item)))
+                                                    (or (= (.kind node) k/PACK)
+                                                        (= (.kind node)
+                                                           k/APPLICATION)
+                                                        (= (.kind node)
+                                                           k/UNRESOLVED-APPLICATION))
+                                                      (push! (mut args) value)
+                                                    :else
+                                                      (set! failure
+                                                            (Some (PackPlacement child))))
+                                              (push! (mut args) value))))
+                                  (set! index (+ index 1))))
+                              (match (match failure
+                                       (Some [error] (Err [u32 Error] error))
+                                       (_ (cond (and expand
+                                                     (= (.kind node) k/PACK)
+                                                     (= (len args) 1)
+                                                     (= (.kind (get (.nodes table)
+                                                                    (cast i64
+                                                                          (get args
+                                                                               0))))
+                                                        k/TYPE-PACK))
+                                                  (Ok [u32 Error] (get args 0))
+                                                changed
+                                                  (intern! (mut table)
+                                                           (.kind node)
+                                                           (.identity node)
+                                                           (slice args))
+                                                :else (Ok [u32 Error] id))))
+                                (Err [error] (set! failure (Some error)))
+                                (Ok [value] (set! (mut memo) id value)))
+                              (pop! (mut pending))))))))))
+      (match (get memo (get output root-position))
+        (Some [id] (set! (mut output) root-position id))
+        (None [] 0)))
+    (free! (mut pending))
+    (free! (mut memo))
+    (free! (mut args))
+    (match failure
+      (Some [error] (free! (mut output)) (Err error))
+      (None [] (Ok output)))))
+
+; Plain substitution preserves replacement values as-is. ABI/type-sequence
+; expansion is an explicit operation and shares the same forest memo/worklist.
+(defn substitute-many! [(table (mut Table))
+                        (roots (slice u32))
+                        (replacements (HashMap u32 u32))]
+  (-> (Result (ArrayList u32) Error))
+  (substitute-many-mode! (mut table) roots replacements false))
+
+(defn expand-many! [(table (mut Table))
+                    (roots (slice u32))
+                    (replacements (HashMap u32 u32))]
+  (-> (Result (ArrayList u32) Error))
+  (substitute-many-mode! (mut table) roots replacements true))
+
+; Retain one argument per declared binder. Prefix/suffix slots stay positional;
+; the middle range is one canonical pack, including when it has no elements.
+(defn pack-arguments! [(table (mut Table))
+                       (supplied (slice u32))
+                       (prefix u32)
+                       (suffix u32)]
+  (-> (Result (ArrayList u32) Error))
+  (let [a (.alc (.nodes table))
+        n (len supplied)
+        minimum (+ (cast i64 prefix) (cast i64 suffix))
+        (mut output) (ArrayList::new [u32] a)
+        result
+          (try
+            (when (or (> n 4294967295) (>= minimum 4294967295))
+              (break :try (Err [bool Error] (Limit))))
+            (when (< n minimum)
+              (break
+                :try
+                  (Err [bool Error] (PackArity (cast u32 minimum) (cast u32 n)))))
+            (for id supplied
+              (when (or (= id 0) (>= (cast i64 id) (len (.nodes table))))
+                (break :try (Err [bool Error] (InvalidChild id))))
+              (push! (mut output) id))
+            (when (and (= n (+ minimum 1))
+                       (= (.kind (get (.nodes table)
+                                      (cast i64 (get output (cast i64 prefix)))))
+                          k/TYPE-PACK))
+              (break :try (Ok [bool Error] true)))
+            (let [count (- n minimum)
+                  packed
+                    (try! (match (intern! (mut table)
+                                          k/TYPE-PACK
+                                          0
+                                          (subslice (slice output)
+                                                    (cast i64 prefix)
+                                                    (- n (cast i64 suffix))))
+                            (Ok [id] (Ok [u32 Error] id))
+                            (Err [error] (Err [u32 Error] error))))]
+              (if (= count 0)
+                  (do
+                    (push! (mut output) (: 0 u32))
+                    (for i (range 0 (cast i64 suffix))
+                      (set! (mut output) (- n i) (get output (- (- n 1) i)))))
+                  (do
+                    (for i (range 0 (cast i64 suffix))
+                      (set! (mut output)
+                            (+ (+ (cast i64 prefix) 1) i)
+                            (get output (+ (+ (cast i64 prefix) count) i))))
+                    (loop (when (<= (len output) (+ minimum 1)) (break))
+                      (pop! (mut output)))))
+              (set! (mut output) (cast i64 prefix) packed))
+            (Ok [bool Error] true))]
+    (match result
+      (Err [error] (free! (mut output)) (Err [(ArrayList u32) Error] error))
+      (_ (Ok output)))))
+
+;;; Single-root compatibility entry point; shares the same traversal semantics.
+(defn substitute! [(table (mut Table))
+                   (root u32)
+                   (replacements (HashMap u32 u32))]
+  (-> (Result u32 Error))
+  (match (substitute-many! (mut table) [root] replacements)
+    (Err [error] (Err error))
+    (Ok [roots]
+        (let [(mut owned) roots
+              result (get owned 0)]
+          (free! (mut owned))
+          (Ok result)))))

@@ -1,0 +1,4 @@
+(defprimitive same :icmp-eq)
+
+(defn main [(argc i64) (argv (ptr (ptr u8)))] (-> u64)
+  (if (same argc 0) 42 (main 0 argv)))

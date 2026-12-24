@@ -1,0 +1,1131 @@
+(module rewrite.tests.staging_eval)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.staging_eval" :as staging)
+(import "rewrite.reporting" :as cli)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.code" :as code)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.io" :use [stderr])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as reader)
+(import "coil.str" :use [StrBuf format!])
+
+(defstruct Case [(body (slice u8)) (scopes u64) (checks bool)])
+
+(deftest checked-values-bindings-branches-and-queries-match-explicit-native-execution
+  (for level [(: 0 u32) 2]
+    (for case [(Case
+                 :body "`~(add 20 22)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(sub 63 21)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(mul 6 7)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(band 63 42)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(bor 40 2)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(bxor 63 21)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body
+                   "(if (eq (add 9223372036854775807 1) -9223372036854775808) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body
+                   "(if (eq (sub -9223372036854775808 1) 9223372036854775807) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (eq (mul 9223372036854775807 2) -2) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (lt -1 0) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (le -1 -1) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (gt 0 -1) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (ge -1 -1) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (eq -1 -1) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (ne -1 0) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (lt 0 -1) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (le 0 -1) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (gt -1 0) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (ge -1 0) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (eq 0 -1) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (ne -1 -1) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (checked?) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (checked?) b a)"
+                 :scopes 0
+                 :checks true)
+               (Case
+                 :body "(if (integer? b) b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if (same a b) a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "`~(int b)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "(at '(7 42) 1)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~b"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~42"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(if true 42 0)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "`~(let [x 42] x)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "b"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "'42"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "(do 'ignored b)"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "(let [x a y b] y)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if true b a)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(if false a b)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(let [x b] (if false '0 x))"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(let [x (if true b a)] (do 'discarded x))"
+                 :scopes 1
+                 :checks false)
+               (Case
+                 :body "(let [x true] (if x b a))"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(: b Code)"
+                 :scopes 0
+                 :checks false)
+               (Case
+                 :body "(do (if false 'unused 'discarded) b)"
+                 :scopes 1
+                 :checks false)]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            _text
+              (format! (mut text)
+                       "(defprimitive add :iadd) (defprimitive sub :isub) (defprimitive mul :imul) (defprimitive band :iand) (defprimitive bor :ior) (defprimitive bxor :ixor) (defprimitive lt :icmp-lt) (defprimitive le :icmp-le) (defprimitive gt :icmp-gt) (defprimitive ge :icmp-ge) (defprimitive eq :icmp-eq) (defprimitive ne :icmp-ne) (defprimitive checked? :debug-checks?) (defprimitive integer? :code-int?) (defprimitive same :code-eq) (defprimitive int :code-int) (defprimitive at :code-nth) (defprimitive window :code-slice) (defn choose [(a Code) (b Code)] (-> Code) {}) (defn main [] (-> i64) 42)"
+                       (.body case))
+            (mut source) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (compiler/environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new a))))
+            (mut machine) (zeroed target/Machine)
+            (mut context)
+              (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            file
+              (match (sources/add! (mut (.store source))
+                                   a
+                                   "arguments"
+                                   "7 42"
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [value] value)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            left
+              (match (code/nth! (mut context) root 0)
+                (Ok [value] value)
+                (_ (do (assert false) root)))
+            right
+              (match (code/nth! (mut context) root 1)
+                (Ok [value] value)
+                (_ (do (assert false) root)))
+            owner
+              (declarations/lookup (.index source)
+                                   0
+                                   (names/find (.symbols source) "choose"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (set! (.checks machine) (.checks case))
+        (let [(mut staged)
+                (engine/new (p/cast (ptr loader/Session) (mut source))
+                            (p/cast (ptr types/Table) (mut model))
+                            sigs
+                            machine
+                            (p/cast (ptr runtime/Invocation) (mut invocation))
+                            a)
+              (mut last) right]
+          (for native [false false true]
+            (when native
+              (assert-eq (len (.plans staged)) 1)
+              (assert-eq (len (.images staged)) 0)
+              (match (engine/address! (mut staged) owner)
+                (Ok [address] (assert (!= address 0)))
+                (Err [error] (engine/free-error! a error) (assert false))))
+            (let [before (.introduction context)]
+              (match (engine/invoke! (mut staged) owner [left right])
+                (Ok [value]
+                    (set! last value)
+                    (match (code/integer context value)
+                      (Ok [n] (assert-eq n 42))
+                      (_ (assert false))))
+                (Err [error] (engine/free-error! a error) (assert false)))
+              (assert-eq (- (.introduction context) before) (.scopes case))))
+          (assert-eq (len (.plans staged)) 1)
+          (assert-eq (len (.images staged)) 1)
+          (match (engine/close! (mut staged))
+            (Ok [_] 0)
+            (Err [error] (compiler/free-error! a error) (assert false)))
+          (match (code/integer context last)
+            (Ok [n] (assert-eq n 42))
+            (_ (assert false))))
+        (runtime/close! (mut invocation))
+        (code/close! (mut context))
+        (target/close! (mut machine))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))
+        (free! (mut text))))))
+
+(extern test-env-get :as "getenv" [(ptr i8)] (-> (ptr i8)))
+
+(extern test-env-unset :as "unsetenv" [(ptr i8)] (-> i32))
+
+(deftest unsupported-bodies-select-native-execution-before-any-quote-effects
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut source)
+            (from-source "(defprimitive cast :cast)
+            (extern lookup :as \"getenv\" [(ptr i8)] (-> (ptr i8)))
+            (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+            (defn effect-leaf [] (-> Code) 'discarded
+              (if (cast u64 (lookup c\"COIL_REWRITE_EVAL_EFFECT\")) '0
+                (do (setenv c\"COIL_REWRITE_EVAL_EFFECT\" c\"1\" 1) '42)))
+            (defn effect [] (-> Code) (effect-leaf))
+            (defn main [] (-> i64) 42)")
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (compiler/environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut machine) (zeroed target/Machine)
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          owner
+            (declarations/lookup (.index source)
+                                 0
+                                 (names/find (.symbols source) "effect"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut staged)
+              (engine/new (p/cast (ptr loader/Session) (mut source))
+                          (p/cast (ptr types/Table) (mut model))
+                          sigs
+                          machine
+                          (p/cast (ptr runtime/Invocation) (mut invocation))
+                          a)]
+        (for _ (range 0 2)
+          (test-env-unset c"COIL_REWRITE_EVAL_EFFECT")
+          (let [before (.introduction context)]
+            (match (engine/invoke! (mut staged) owner [])
+              (Ok [value]
+                  (match (code/integer context value)
+                    (Ok [n] (assert-eq n 42))
+                    (_ (assert false))))
+              (Err [error] (engine/free-error! a error) (assert false)))
+            (assert (!= (p/cast u64 (test-env-get c"COIL_REWRITE_EVAL_EFFECT"))
+                        0))
+            (assert-eq (- (.introduction context) before) (: 2 u64))))
+        (assert-eq (len (.plans staged)) 0)
+        (assert-eq (len (.images staged)) 1)
+        (match (engine/close! (mut staged))
+          (Ok [_] 0)
+          (Err [error] (compiler/free-error! a error) (assert false))))
+      (runtime/close! (mut invocation))
+      (code/close! (mut context))
+      (target/close! (mut machine))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))
+    (test-env-unset c"COIL_REWRITE_EVAL_EFFECT")))
+
+(defstruct QuasiCase
+  [(body (slice u8)) (expected i64) (fault bool) (operation u32) (scopes u64)])
+
+(deftest quasiquote-containers-and-splice-failures-match-native-execution
+  (for level [(: 0 u32) 2]
+    (for case [(QuasiCase
+                 :body "`(pair ~a ~@b)"
+                 :expected 2
+                 :fault false
+                 :operation 0
+                 :scopes 1)
+               (QuasiCase
+                 :body "`[~a ~@b]"
+                 :expected 3
+                 :fault false
+                 :operation 0
+                 :scopes 1)
+               (QuasiCase
+                 :body "`(pair ~@b ~a)"
+                 :expected 4
+                 :fault false
+                 :operation 0
+                 :scopes 1)
+               (QuasiCase
+                 :body "`(~@a ~'later)"
+                 :expected 0
+                 :fault true
+                 :operation ops/QQ-SPLICE
+                 :scopes 1)
+               (QuasiCase
+                 :body "(window b 0 2)"
+                 :expected 1
+                 :fault false
+                 :operation 0
+                 :scopes 0)
+               (QuasiCase
+                 :body "(do (at a 0) 'later)"
+                 :expected 0
+                 :fault true
+                 :operation 4
+                 :scopes 0)]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            _text
+              (format! (mut text)
+                       "(defprimitive add :iadd) (defprimitive sub :isub) (defprimitive mul :imul) (defprimitive band :iand) (defprimitive bor :ior) (defprimitive bxor :ixor) (defprimitive lt :icmp-lt) (defprimitive le :icmp-le) (defprimitive gt :icmp-gt) (defprimitive ge :icmp-ge) (defprimitive eq :icmp-eq) (defprimitive ne :icmp-ne) (defprimitive checked? :debug-checks?) (defprimitive integer? :code-int?) (defprimitive same :code-eq) (defprimitive int :code-int) (defprimitive at :code-nth) (defprimitive window :code-slice) (defn choose [(a Code) (b Code)] (-> Code) {}) (defn main [] (-> i64) 42)"
+                       (.body case))
+            (mut source) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (compiler/environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new a))))
+            (mut machine) (zeroed target/Machine)
+            (mut context)
+              (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            file
+              (match (sources/add! (mut (.store source))
+                                   a
+                                   "arguments"
+                                   "42 (7 8) (pair 42 7 8) [42 7 8] (pair 7 8 42)"
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [value] value)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            left
+              (match (code/nth! (mut context) root 0)
+                (Ok [value] value)
+                (_ (do (assert false) root)))
+            right
+              (match (code/nth! (mut context) root 1)
+                (Ok [value] value)
+                (_ (do (assert false) root)))
+            owner
+              (declarations/lookup (.index source)
+                                   0
+                                   (names/find (.symbols source) "choose"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [(mut staged)
+                (engine/new (p/cast (ptr loader/Session) (mut source))
+                            (p/cast (ptr types/Table) (mut model))
+                            sigs
+                            machine
+                            (p/cast (ptr runtime/Invocation) (mut invocation))
+                            a)
+              expected
+                (match (code/nth! (mut context) root (.expected case))
+                  (Ok [value] value)
+                  (_ (do (assert false) root)))
+              (mut fault-site) (: 0 u32)]
+          (for native [false true]
+            (when native
+              (assert-eq (len (.plans staged)) 1)
+              (assert-eq (len (.images staged)) 0)
+              (match (engine/address! (mut staged) owner)
+                (Ok [address] (assert (!= address 0)))
+                (Err [error] (engine/free-error! a error) (assert false))))
+            (let [before (.introduction context)]
+              (match (engine/invoke! (mut staged) owner [left right])
+                (Ok [value]
+                    (assert (not (.fault case)))
+                    (match (code/equal? (mut context) value expected)
+                      (Ok [same] (assert same))
+                      (_ (assert false))))
+                (Err [error]
+                     (assert (.fault case))
+                     (match error
+                       (engine/Fault [fault]
+                                     (assert-eq (.operation fault)
+                                                (.operation case))
+                                     (match (.cause fault)
+                                       (code/Expected [_] 0)
+                                       (_ (assert false)))
+                                     (if native
+                                         (assert-eq (.site fault) fault-site)
+                                         (set! fault-site (.site fault))))
+                       (_ (assert false)))
+                     (engine/free-error! a error)))
+              (assert-eq (- (.introduction context) before) (.scopes case))))
+          (assert-eq (len (.plans staged)) 1)
+          (assert-eq (len (.images staged)) 1)
+          (match (engine/close! (mut staged))
+            (Ok [_] 0)
+            (Err [error] (compiler/free-error! a error) (assert false))))
+        (runtime/close! (mut invocation))
+        (code/close! (mut context))
+        (target/close! (mut machine))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))
+        (free! (mut text))))))
+
+(defstruct HelperCase
+  [(definitions (slice u8))
+   (body (slice u8))
+   (answer i64)
+   (functions i64)
+   (fault bool)
+   (native-helper bool)])
+
+(deftest complete-helper-graphs-use-isolated-activations-and-match-native
+  (for level [(: 0 u32) 2]
+    (for case [(HelperCase
+                 :definitions "(defn identity [(x Code)] (-> Code) x)"
+                 :body "(identity a)"
+                 :answer 42
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn walk [(n i64) (x Code)] (-> Code) (if (eq n 0) x (walk (sub n 1) x)))"
+                 :body "(walk 10000 a)"
+                 :answer 42
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn even? [(n i64)] (-> bool) (if (eq n 0) true (odd? (sub n 1)))) (defn odd? [(n i64)] (-> bool) (if (eq n 0) false (even? (sub n 1))))"
+                 :body "(if (even? 1001) '0 a)"
+                 :answer 42
+                 :functions 3
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn sum [(n i64)] (-> i64) (if (eq n 0) 0 (let [tail (sum (sub n 1))] (add n tail))))"
+                 :body "`~(add (sum 10) (sum 3))"
+                 :answer 61
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn fib [(n i64)] (-> i64) (if (lt n 2) n (add (fib (sub n 1)) (fib (sub n 2)))))"
+                 :body "`~(fib 12)"
+                 :answer 144
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn leaf [(x Code)] (-> Code) (at x 0)) (defn middle [(x Code)] (-> Code) (leaf x))"
+                 :body "(middle a)"
+                 :answer 4
+                 :functions 3
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions "(defn identity [(x Code)] (-> Code) x)"
+                 :body "(identity a)"
+                 :answer 42
+                 :functions 0
+                 :fault false
+                 :native-helper true)
+               (HelperCase
+                 :definitions
+                   "(extern unsafe :as \"getenv\" [Code] (-> Code)) (defn helper [(x Code)] (-> Code) (if false (unsafe x) x))"
+                 :body "(helper a)"
+                 :answer 42
+                 :functions 0
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions "(defn text [] (-> (slice u8)) \"a\\nb\")"
+                 :body "`~(count (bytes (text)))"
+                 :answer 3
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions "(defn text [] (-> (slice u8)) \"\")"
+                 :body "`~(count (bytes (text)))"
+                 :answer 0
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions "(defn name [(x Code)] (-> (slice u8)) (sym x))"
+                 :body
+                   "(let [first (name 'alpha) second (name 'x)] `~(count (bytes first)))"
+                 :answer 5
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn text [(n i64) (x (slice u8))] (-> (slice u8)) (if (eq n 0) x (text (sub n 1) x)))"
+                 :body "(if (same `~(text 100 \"hello\") '\"hello\") a '0)"
+                 :answer 42
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn fail [(text (slice u8))] (-> never) (error text)) (defn text [] (-> (slice u8)) \"expected failure\")"
+                 :body "(do (fail (text)) (at a 0))"
+                 :answer 9
+                 :functions 3
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(if true (error \"expected failure\") (at a 0))"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn name [(text (slice u8))] (-> Code) (fresh text))"
+                 :body "`~(count (bytes (sym (name \"hello\"))))"
+                 :answer 5
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes (sym (fresh 'alpha))))"
+                 :answer 5
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes (sym (datum a \"hello\"))))"
+                 :answer 5
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes (sym (datum a 'alpha))))"
+                 :answer 5
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn sum [(n i64)] (-> i64) (let [(mut i) 0 (mut total) 0] (loop (if (lt i n) (do (set! total (add total i)) (set! i (add i 1))) (break total)))))"
+                 :body "`~(add (sum 10) (sum 4))"
+                 :answer 51
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "`~(let [(mut i) 0] (loop (set! i (add i 1)) (if (lt i 42) (continue) (break i))))"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(loop :outer (loop (break :outer a)))"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(let [(mut i) 0] (loop :outer (set! i (add i 1)) (loop (if (lt i 5) (continue :outer) (break :outer a)))))"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(loop :x (loop :x (break :x 7)) (break :x a))"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(let [(mut text) \"short\"] (set! text \"abcdef\") `~(count (bytes text)))"
+                 :answer 6
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(let [(mut x) '0] (set! x a) x)"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(let [(mut x) 0 (mut alias) (mut x)] (set! alias 42) `~x)"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(let [(mut i) 0] (loop (set! i (add i 1)) (if (lt i 3) (continue) (error \"expected failure\"))))"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn fill [(b CodeBuilder) (x Code) (n i64)] (-> CodeBuilder) (let [(mut i) 0] (loop (if (lt i n) (do (push b x) (set! i (add i 1))) (break)))) b)"
+                 :body "`~(count (done (fill (builder) a 42)))"
+                 :answer 42
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(let [b (builder)] (push b a) (let [first (done b)] (push b a) `~(add (count first) (count (done b)))))"
+                 :answer 4
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(let [(mut x) 42 view (mut x)] `~(add view 0))"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions "(defn read [(value (ref i64))] (-> i64) value)"
+                 :body "`~(read 42)"
+                 :answer 42
+                 :functions 0
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "`~(let [(mut x) 42] (loop (if true (break x) (break 0))))"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes (join)))"
+                 :answer 0
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes (sym (identifier))))"
+                 :answer 0
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(if (same `~(join \"pre\" -9223372036854775808 '(Box i64 :flag) \"\" 9223372036854775807) '\"pre-9223372036854775808Box__i64__kw_flag9223372036854775807\") a '0)"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(if (same `~(sym (identifier \"pre\" 42 'Box)) '\"pre42Box\") a '0)"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn name [(n i64)] (-> (slice u8)) (join \"item\" n))"
+                 :body
+                   "(let [old (name 7) new (name 8)] (if (same `~old '\"item7\") a '0))"
+                 :answer 42
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(if (same (identifier \":\" 'flag) ':flag) a '0)"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(do (identifier '1.25) a)"
+                 :answer 12
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(remainder -1 2)"
+                 :answer 1
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(quotient -1 2)"
+                 :answer 9223372036854775807
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(remainder -9223372036854775808 -1)"
+                 :answer -9223372036854775808
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(quotient -9223372036854775808 -1)"
+                 :answer 0
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(let [divisor (int a)] `~(remainder 43 divisor))"
+                 :answer 1
+                 :functions 0
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes '\"hello\"))"
+                 :answer 5
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(count (bytes '\"\"))"
+                 :answer 0
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions "(defn convert [(x Code)] (-> Code) (bytes x))"
+                 :body "`~(count (convert '\"a\\nb\"))"
+                 :answer 3
+                 :functions 2
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(do (bytes '42) 'later)"
+                 :answer 28
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(do (int (error \"expected failure\")) a)"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(at a (error \"expected failure\"))"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(bytes (error \"expected failure\"))"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body
+                   "(identifier \"prefix\" (error \"expected failure\") 'later)"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(datum (error \"expected failure\") \"suffix\")"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(fresh (error \"expected failure\"))"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "(error (error \"expected failure\"))"
+                 :answer 9
+                 :functions 1
+                 :fault true
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(left -1 63)"
+                 :answer -9223372036854775808
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(left 42 0)"
+                 :answer 42
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(right -9223372036854775808 63)"
+                 :answer -1
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(right -1 1)"
+                 :answer -1
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions ""
+                 :body "`~(right 9223372036854775807 63)"
+                 :answer 0
+                 :functions 1
+                 :fault false
+                 :native-helper false)
+               (HelperCase
+                 :definitions
+                   "(defn shift [(x i64) (n i64)] (-> i64) (left x n))"
+                 :body "`~(shift 1 (int a))"
+                 :answer 4398046511104
+                 :functions 2
+                 :fault false
+                 :native-helper false)]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            _text
+              (format! (mut text)
+                       "(defprimitive add :iadd) (defprimitive sub :isub) (defprimitive eq :icmp-eq) (defprimitive lt :icmp-lt) (defprimitive at :code-nth) (defprimitive bytes :str-bytes) (defprimitive count :code-count) (defprimitive sym :code-sym) (defprimitive same :code-eq) (defprimitive error :error) (defprimitive fresh :fresh-identifier) (defprimitive datum :datum->syntax) (defprimitive builder :code-list-new) (defprimitive push :code-list-push!) (defprimitive done :code-list-done) (defprimitive join :code-str) (defprimitive identifier :code-symbol) (defprimitive quotient :udiv) (defprimitive remainder :urem) (defprimitive int :code-int) (defprimitive left :ishl) (defprimitive right :ishr) {} (defn choose [(a Code)] (-> Code) {}) (defn main [] (-> i64) 42)"
+                       (.definitions case)
+                       (.body case))
+            (mut source) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (compiler/environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new a))))
+            (mut machine) (zeroed target/Machine)
+            (mut context)
+              (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            file
+              (match (sources/add! (mut (.store source))
+                                   a
+                                   "arguments"
+                                   "42"
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [value] value)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            argument
+              (match (code/nth! (mut context) root 0)
+                (Ok [value] value)
+                (_ (do (assert false) root)))
+            owner
+              (declarations/lookup (.index source)
+                                   0
+                                   (names/find (.symbols source) "choose"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [(mut staged)
+                (engine/new (p/cast (ptr loader/Session) (mut source))
+                            (p/cast (ptr types/Table) (mut model))
+                            sigs
+                            machine
+                            (p/cast (ptr runtime/Invocation) (mut invocation))
+                            a)
+              (mut fault-site) (: 0 u32)]
+          (when (.native-helper case)
+            (let [helper
+                    (declarations/lookup (.index source)
+                                         0
+                                         (names/find (.symbols source)
+                                                     "identity"))]
+              (match (engine/address! (mut staged) helper)
+                (Ok [address] (assert (!= address 0)))
+                (Err [error] (engine/free-error! a error) (assert false)))))
+          (for native [false false true]
+            (when native
+              (match (engine/address! (mut staged) owner)
+                (Ok [address] (assert (!= address 0)))
+                (Err [error] (engine/free-error! a error) (assert false))))
+            (let [before (.introduction context)]
+              (match (engine/invoke! (mut staged) owner [argument])
+                (Ok [value]
+                    (assert (not (.fault case)))
+                    (match (code/integer context value)
+                      (Ok [n] (assert-eq n (.answer case)))
+                      (_ (assert false))))
+                (Err [error]
+                     (when (not (.fault case))
+                       (fmt (stderr)
+                            "unexpected helper error: {} / {}\n"
+                            (.definitions case)
+                            (.body case))
+                       (match error
+                         (engine/Fault [fault]
+                                       (fmt (stderr)
+                                            "operation {}\n"
+                                            (.operation fault)))
+                         (_ 0)))
+                     (assert (.fault case))
+                     (match error
+                       (engine/Fault [fault]
+                                     (assert-eq (.operation fault)
+                                                (cast u32 (.answer case)))
+                                     (when (= (.answer case) 9)
+                                       (match (.cause fault)
+                                         (code/Reported [message]
+                                                        (assert-eq (.text message)
+                                                                   "expected failure"))
+                                         (_ (assert false))))
+                                     (if (= fault-site 0)
+                                         (set! fault-site (.site fault))
+                                         (assert-eq (.site fault) fault-site)))
+                       (_ (assert false)))
+                     (engine/free-error! a error)))
+              (when (and (.fault case) (= (.answer case) 9))
+                (assert-eq (.introduction context) before)))
+            (match (get (.plans staged) owner)
+              (Some [plan]
+                    (assert-eq (len (.functions plan)) (.functions case)))
+              (_ (when (!= (.functions case) 0)
+                   (fmt (stderr)
+                        "missing helper plan: {} / {}\n"
+                        (.definitions case)
+                        (.body case)))
+                 (assert-eq (.functions case) 0)))
+            (assert-eq (len (.images staged))
+                       (if (= (.functions case) 0)
+                           (if (.native-helper case) 2 1)
+                           (if native 1 0))))
+          (match (engine/close! (mut staged))
+            (Ok [_] 0)
+            (Err [error] (compiler/free-error! a error) (assert false))))
+        (runtime/close! (mut invocation))
+        (code/close! (mut context))
+        (target/close! (mut machine))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))
+        (free! (mut text))))))
+
+(deftest unsigned-division-requires-a-proven-nonzero-divisor-before-execution
+  (for operator ["quotient" "remainder"]
+    (for divisor ["0" "n"]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            _text
+              (format! (mut text)
+                       "(defprimitive quotient :udiv) (defprimitive remainder :urem) (defn probe [(n i64)] (-> i64) ({} 42 {}))"
+                       operator
+                       divisor)
+            (mut source) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (compiler/environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new a))))
+            owner
+              (declarations/lookup (.index source)
+                                   0
+                                   (names/find (.symbols source) "probe"))
+            sig
+              (match (get (.functions sigs) owner)
+                (Some [sig] sig)
+                (_ (do (assert false) (zeroed signatures/Signature))))]
+        (match (ir/check! (mut model)
+                          (mut (.symbols source))
+                          (compiler/environment source)
+                          sigs
+                          owner
+                          64)
+          (Ok [body]
+              (let [(mut owned) body]
+                (assert (not (staging/accepts? model sigs sig body)))
+                (ir/free-body! (mut owned))))
+          (_ (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))
+        (free! (mut text))))))
+
+(deftest oversized-shifts-do-not-introduce-poison-into-the-interpreter
+  (for count [(: 64 u64) 65 18446744073709551615]
+    (assert-eq (staging/binary-value 10 1 count) (: 0 u64))
+    (assert-eq (staging/binary-value 11 18446744073709551615 count) (: 0 u64))))

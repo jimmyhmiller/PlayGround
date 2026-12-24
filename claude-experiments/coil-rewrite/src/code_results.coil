@@ -1,0 +1,398 @@
+(module rewrite.code_results)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.code_program_ops" :as program)
+(import "rewrite.code" :as code)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.try" :use [try try!])
+
+; Native answers use the compiling helper image's schema, independently of
+; the target program's reflection/query model.
+(defstruct View
+  [(model (ptr types/Table))
+   (fields (ptr fields/Table))
+   (symbols (ptr names/Names))])
+
+(const TAGGED (: 5 u32))
+
+(defn default-name [(op u32)] (-> (slice u8))
+  (cond (program/member? op) (program/default-name op)
+        (= op ops/TYPE-OF) "coil.primitive.TypeAnswer"
+        (= op 75) "coil.primitive.TypeShape"
+        (= op 86) "coil.primitive.Traits"
+        (= op 115) "coil.primitive.VariantRef"
+        (= op 116) "coil.primitive.TypeRef"
+        (= op ops/CHECK-ERROR) "coil.primitive.CheckOutcome"
+        (= op ops/MODEL-STATUS) "coil.primitive.ModelStatus"
+        :else ""))
+
+(defn arm [(op u32) (value u64)] (-> (slice u8))
+  (cond (= op ops/TYPE-OF)
+          (cond (= value 0) "TypeIs" (= value 1) "TypeUnknown" :else "")
+        (= op 75)
+          (cond (= value 0) "StructShape"
+                (= value 1) "SumShape"
+                (= value 2) "UnknownShape"
+                :else "")
+        (= op 86)
+          (cond (= value 0) "TraitsAre" (= value 1) "TraitsUnknown" :else "")
+        (= op 115)
+          (cond (= value 0) "NamesVariant"
+                (= value 1) "NamesNoVariant"
+                :else "")
+        (= op 116)
+          (cond (= value 0) "NamesType" (= value 1) "NamesNoType" :else "")
+        (= op ops/CHECK-ERROR)
+          (cond (= value 0) "FailsAt" (= value 1) "ChecksClean" :else "")
+        (= op ops/MODEL-STATUS)
+          (cond (= value 0) "ModelComplete"
+                (= value 1) "ModelPartial"
+                (= value 2) "NoModel"
+                :else "")
+        :else ""))
+
+; The arms whose single payload is the answer's Code.
+;; The answers some arm of which carries the answer's Code.
+(defn code-answer? [(op u32)] (-> bool)
+  (or (= op ops/TYPE-OF) (= op 86) (= op 115) (= op 116) (= op ops/CHECK-ERROR)))
+
+(defn code-arm? [(op u32) (value u64)] (-> bool)
+  (and (= value 0) (code-answer? op)))
+
+(defn sum? [(model types/Table) (index declarations/Index) (type u32)] (-> bool)
+  (and (> type 0)
+       (< (cast i64 type) (len (.nodes model)))
+       (let [node (get (.nodes model) (cast i64 type))
+             owner (.identity node)]
+         (and (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+              (> owner 0)
+              (< owner (cast u64 (len (.declarations index))))
+              (= (.kind (get (.declarations index) (cast i64 owner))) 5)))))
+
+; Only physical ABI properties belong to emission validation. Variant names and
+; selected payload arity are checked by the callback against live metadata.
+(defn abi? [(model types/Table) (source fields/Table) (type u32)] (-> bool)
+  (block :abi
+    (when (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      (break :abi false))
+    (let [node (get (.nodes model) (cast i64 type))]
+      (when (not (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION)))
+        (break :abi false))
+      (match (get (.definitions source) (cast u32 (.identity node)))
+        (Some [definition]
+              (and (not (.pending definition))
+                   (> (.count definition) 0)
+                   (= (.count node) (.arity (.header definition)))
+                   (!= (.name (get (.variants source)
+                                   (cast i64 (.start definition))))
+                       0)))
+        (_ false)))))
+
+(defn payloadless? [(source fields/Table) (definition fields/Definition)]
+  (-> bool)
+  (block :empty
+    (for i (range 0 (cast i64 (.count definition)))
+      (when (!= (.count (get (.variants source)
+                             (+ (cast i64 (.start definition)) i)))
+                0)
+        (break :empty false)))
+    true))
+
+; Native answer schemas contain Code or recursively such sums. Most schemas
+; are enums, which need no work list or visited set at all.
+(defn schema? [(model types/Table) (source fields/Table) (type u32)] (-> bool)
+  (block :schema
+    (when (not (abi? model source type)) (break :schema false))
+    (let [node (get (.nodes model) (cast i64 type))
+          definition
+            (match (get (.definitions source) (cast u32 (.identity node)))
+              (Some [definition] definition)
+              (_ (break :schema false)))]
+      (when (payloadless? source definition) (break :schema true)))
+    (let [a (.alc (.nodes model))
+          (mut work) (ArrayList::new [u32] a)
+          (mut seen) (HashMap::new-scalar [u32 bool] a)
+          _root (push! (mut work) type)
+          valid
+            (block :walk
+              (loop (when (= (len work) 0) (break))
+                (let [id (get work (- (len work) 1))]
+                  (pop! (mut work))
+                  (when (contains? seen id) (continue))
+                  (set! (mut seen) id true)
+                  (when (not (abi? model source id)) (break :walk false))
+                  (let [node (get (.nodes model) (cast i64 id))
+                        definition
+                          (match (get (.definitions source)
+                                      (cast u32 (.identity node)))
+                            (Some [definition] definition)
+                            (_ (break :walk false)))]
+                    (for i (range 0 (cast i64 (.count definition)))
+                      (let [variant
+                              (get (.variants source)
+                                   (+ (cast i64 (.start definition)) i))]
+                        (for field (fields/fields source variant)
+                          (when (!= (.kind (get (.nodes model)
+                                                (cast i64 (.type field))))
+                                    k/CODE)
+                            (push! (mut work) (.type field)))))))))
+              true)]
+      (free! (mut seen))
+      (free! (mut work))
+      valid)))
+
+(defn ordinal [(model types/Table)
+               (source fields/Table)
+               (symbols names/Names)
+               (op u32)
+               (type u32)
+               (value u64)]
+  (-> (Result u64 code/Error))
+  (try
+    (when (not (abi? model source type))
+      (break :try (Err (code/InvalidOperation))))
+    (let [name (arm op value)
+          node (get (.nodes model) (cast i64 type))
+          definition
+            (match (get (.definitions source) (cast u32 (.identity node)))
+              (Some [definition] definition)
+              (_ (break :try (Err (code/InvalidOperation)))))]
+      (when (= name "") (break :try (Err (code/InvalidOperation))))
+      (for i (range 0 (cast i64 (.count definition)))
+        (let [variant
+                (get (.variants source) (+ (cast i64 (.start definition)) i))]
+          (when (= (names/spelling symbols (.name variant)) name)
+            (when (not (if (code-arm? op value)
+                           (and (= (.count variant) 1)
+                                (= (.kind (get (.nodes model)
+                                               (cast i64
+                                                     (.type (get (.fields source)
+                                                                 (cast i64
+                                                                       (.start variant)))))))
+                                   k/CODE))
+                           (= (.count variant) 0)))
+              (break :try (Err (code/Answer type (cast u32 value)))))
+            (break :try (Ok (cast u64 i))))))
+      (Err (code/Answer type (cast u32 value))))))
+
+; A single-Code payload fits the same physical union slot regardless of the
+; variant's source ordinal. No name lookup or runtime schema table is emitted.
+(defn code-payload? [(model types/Table) (source fields/Table) (type u32)]
+  (-> bool)
+  (block :payload
+    (when (not (abi? model source type)) (break :payload false))
+    (let [node (get (.nodes model) (cast i64 type))
+          definition
+            (match (get (.definitions source) (cast u32 (.identity node)))
+              (Some [definition] definition)
+              (_ (break :payload false)))]
+      (for i (range 0 (cast i64 (.count definition)))
+        (let [variant
+                (get (.variants source) (+ (cast i64 (.start definition)) i))]
+          (when (and (= (.count variant) 1)
+                     (= (.kind (get (.nodes model)
+                                    (cast i64
+                                          (.type (get (.fields source)
+                                                      (cast i64
+                                                            (.start variant)))))))
+                        k/CODE))
+            (break :payload true)))))
+    false))
+
+; ---- program-query answers ---------------------------------------------------
+; A program query answers with a sum whose payload-bearing variants share one
+; physical shape: up to four fields, each Code or a payloadless sum (an enum
+; such as DeclKind). The native query names the arm and its fields; the
+; lowering copies the fields from the answer words into that shared layout.
+(const PAYLOAD-WORDS (: 4 u32))
+
+(defstruct Shape [(variant u32) (count u32) (enums u32)])
+
+(defn definition-of [(model types/Table) (source fields/Table) (type u32)]
+  (-> (Option fields/Definition))
+  (if (not (abi? model source type))
+      (None)
+      (get (.definitions source)
+           (cast u32 (.identity (get (.nodes model) (cast i64 type)))))))
+
+(defn enum? [(model types/Table) (source fields/Table) (type u32)] (-> bool)
+  (match (definition-of model source type)
+    (Some [definition]
+          (and (> (.count definition) 0) (payloadless? source definition)))
+    (_ false)))
+
+; The shared payload shape, None for a sum no variant of which carries one,
+; or Err when the payload variants disagree or hold anything else.
+(defn shape [(model types/Table) (source fields/Table) (type u32)]
+  (-> (Result (Option Shape) bool))
+  (try (let [definition
+               (match (definition-of model source type)
+                 (Some [d] d)
+                 (_ (break :try (Err false))))
+             (mut found) (None [Shape])]
+         (for i (range 0 (cast i64 (.count definition)))
+           (let [variant
+                   (get (.variants source) (+ (cast i64 (.start definition)) i))]
+             (when (> (.count variant) 0)
+               (when (> (.count variant) PAYLOAD-WORDS)
+                 (break :try (Err false)))
+               (let [(mut enums) (: 0 u32)
+                     (mut at) (: 0 u32)]
+                 (for field (fields/fields source variant)
+                   (let [kind
+                           (.kind (get (.nodes model) (cast i64 (.type field))))]
+                     (cond (= kind k/CODE) 0
+                           (enum? model source (.type field))
+                             (set! enums (p/ior enums (p/ishl (: 1 u32) at)))
+                           :else (break :try (Err false))))
+                   (set! at (+ at 1)))
+                 (match found
+                   (Some [other]
+                         (when (or (!= (.count other) (.count variant))
+                                   (!= (.enums other) enums))
+                           (break :try (Err false))))
+                   (_ (set! found
+                            (Some (Shape
+                                    :variant (cast u32 i)
+                                    :count (.count variant)
+                                    :enums enums)))))))))
+         (Ok found))))
+
+(defn program-schema? [(model types/Table) (source fields/Table) (type u32)]
+  (-> bool)
+  (match (shape model source type) (Ok [_] true) (_ false)))
+
+(defn field-type [(model types/Table)
+                  (source fields/Table)
+                  (type u32)
+                  (variant u32)
+                  (index u32)] (-> u32)
+  (match (definition-of model source type)
+    (Some [definition]
+          (let [v
+                  (get (.variants source)
+                       (+ (cast i64 (.start definition)) (cast i64 variant)))]
+            (.type (get (.fields source)
+                        (+ (cast i64 (.start v)) (cast i64 index))))))
+    (_ 0)))
+
+(defn arm-ordinal [(model types/Table)
+                   (source fields/Table)
+                   (symbols names/Names)
+                   (type u32)
+                   (arm (slice u8))] (-> (Option u32))
+  (match (definition-of model source type)
+    (Some [definition]
+          (block :found
+            (for i (range 0 (cast i64 (.count definition)))
+              (when (= (names/spelling symbols
+                                       (.name (get (.variants source)
+                                                   (+ (cast i64
+                                                            (.start definition))
+                                                      i))))
+                       arm)
+                (break :found (Some (cast u32 i)))))
+            (None)))
+    (_ (None))))
+
+; One field of an answer: Code, or the arm of an enum when ARM is nonempty.
+(defstruct Value [(code (ptr i8)) (arm (slice u8))])
+
+(defstruct Answer
+  [(arm (slice u8))
+   (count u32)
+   (first Value)
+   (second Value)
+   (third Value)
+   (fourth Value)])
+
+(defn none-value [] (-> Value)
+  (Value :code (p/cast (ptr i8) 0) :arm ""))
+
+(defn code-value [(code (ptr i8))] (-> Value)
+  (Value :code code :arm ""))
+
+(defn enum-value [(arm (slice u8))] (-> Value)
+  (Value :code (p/cast (ptr i8) 0) :arm arm))
+
+(defn answer0 [(arm (slice u8))] (-> Answer)
+  (Answer
+    :arm arm
+    :count 0
+    :first (none-value)
+    :second (none-value)
+    :third (none-value)
+    :fourth (none-value)))
+
+(defn answer1 [(arm (slice u8)) (value Value)] (-> Answer)
+  (Answer
+    :arm arm
+    :count 1
+    :first value
+    :second (none-value)
+    :third (none-value)
+    :fourth (none-value)))
+
+(defn answer4 [(arm (slice u8)) (a Value) (b Value) (c Value) (d Value)]
+  (-> Answer)
+  (Answer
+    :arm arm
+    :count 4
+    :first a
+    :second b
+    :third c
+    :fourth d))
+
+(defn value-at [(answer Answer) (i u32)] (-> Value)
+  (cond (= i 0) (.first answer)
+        (= i 1) (.second answer)
+        (= i 2) (.third answer)
+        :else (.fourth answer)))
+
+; The ordinal of ANSWER's arm in TYPE, with its fields written to WORDS. An arm
+; the schema lacks, or whose fields do not match, is the Answer error.
+(defn encode [(model types/Table)
+              (source fields/Table)
+              (symbols names/Names)
+              (type u32)
+              (answer Answer)
+              (words (ptr u64))]
+  (-> (Result u64 code/Error))
+  (try (let [ordinal
+               (match (arm-ordinal model source symbols type (.arm answer))
+                 (Some [o] o)
+                 (_ (break :try (Err (code/Answer type 4294967295)))))
+             definition
+               (match (definition-of model source type)
+                 (Some [d] d)
+                 (_ (break :try (Err (code/Answer type ordinal)))))
+             variant
+               (get (.variants source)
+                    (+ (cast i64 (.start definition)) (cast i64 ordinal)))]
+         (when (or (!= (.count variant) (.count answer))
+                   (> (.count variant) PAYLOAD-WORDS))
+           (break :try (Err (code/Answer type ordinal))))
+         (for i (range 0 (cast i64 (.count variant)))
+           (let [value (value-at answer (cast u32 i))
+                 field
+                   (.type (get (.fields source)
+                               (+ (cast i64 (.start variant)) i)))
+                 kind (.kind (get (.nodes model) (cast i64 field)))]
+             (if (= (len (.arm value)) 0)
+                 (do
+                   (when (!= kind k/CODE)
+                     (break :try (Err (code/Answer type ordinal))))
+                   (store! (p/index words i) (p/cast u64 (.code value))))
+                 (do
+                   (when (not (enum? model source field))
+                     (break :try (Err (code/Answer type ordinal))))
+                   (match (arm-ordinal model source symbols field (.arm value))
+                     (Some [inner] (store! (p/index words i) (cast u64 inner)))
+                     (_ (break :try (Err (code/Answer field 4294967295)))))))))
+         (Ok (cast u64 ordinal)))))

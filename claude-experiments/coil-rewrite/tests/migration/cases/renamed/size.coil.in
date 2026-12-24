@@ -1,0 +1,6 @@
+(module renamed.size)
+(import "coil.hashmap" :use * :rename [[hm-cap capacity]])
+
+(defn size [(m (HashMap i64 i64))] (-> i64) (+ (hm-len m) (capacity m)))
+
+(defn heads [(m Code)] (-> Code) `(do (hm-len ~m) (quote hm-len) (quote coil.hashmap.hm-len) hm-get))

@@ -1,0 +1,8 @@
+(module nativeDriver.main)
+(import "nativeDriver.left" :as left)
+(import "nativeDriver.right" :as right)
+
+(defprimitive plus :iadd)
+
+(defn main [] (-> i32)
+  (plus (left/answer) (right/answer)))

@@ -1,0 +1,105 @@
+(module rewrite.dynamic_traits)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.imports" :as s)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+
+; The ABI erases exactly the first ptr-Self parameter. No other parameter or
+; result may depend on Self, and method-local type parameters cannot be erased.
+(defn safe? [(model (mut types/Table))
+             (env resolver/Environment)
+             (sigs signatures/Table)
+             (metadata traits/Context)
+             (trait u32)] (-> bool)
+  (let [a (.alc (.nodes model))
+        (mut work) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        answer
+          (block :safe
+            (when (or (not (.ready metadata))
+                      (= trait 0)
+                      (>= (cast i64 trait) (len (.declarations (.index env)))))
+              (break :safe false))
+            (let [decl (get (.declarations (.index env)) (cast i64 trait))
+                  file (get (.files (.store env)) (cast i64 (.file decl)))
+                  tree
+                    (match (.tree file)
+                      (Some [tree] tree)
+                      (_ (break :safe false)))
+                  header
+                    (match (headers/read tree (slice (.bytes file)) decl)
+                      (Ok [header] header)
+                      (_ (break :safe false)))]
+              (when (or (!= (.kind decl) 6) (!= (.arity header) 1))
+                (break :safe false)))
+            (let [(mut at)
+                    (match (get (.heads (.contracts metadata)) trait)
+                      (Some [at] at)
+                      (_ (: 0 u32)))]
+              (loop (when (= at 0) (break))
+                (let [entry (get (.entries (.contracts metadata)) (cast i64 at))
+                      method (.method entry)
+                      sig
+                        (match (get (.functions sigs) method)
+                          (Some [sig] sig)
+                          (_ (break :safe false)))
+                      decl (get (.declarations (.index env)) (cast i64 method))
+                      file (get (.files (.store env)) (cast i64 (.file decl)))
+                      tree
+                        (match (.tree file)
+                          (Some [tree] tree)
+                          (_ (break :safe false)))
+                      self
+                        (match (types/intern! (mut model)
+                                              k/PARAMETER
+                                              (declarations/key method 0)
+                                              [])
+                          (Ok [self] self)
+                          (_ (break :safe false)))]
+                  (when (or (= (.count sig) 0)
+                            (= (.generics sig) 0)
+                            (!= (s/next tree
+                                        (.first (s/at tree (.generics sig))))
+                                0))
+                    (break :safe false))
+                  (let [receiver
+                          (get (.nodes model)
+                               (cast i64
+                                     (.type (get (.parameters sigs)
+                                                 (cast i64 (.start sig))))))]
+                    (when (or (!= (.kind receiver) k/POINTER)
+                              (!= (.count receiver) 1)
+                              (!= (get (types/arguments model
+                                                        (.type (get (.parameters sigs)
+                                                                    (cast i64
+                                                                          (.start sig)))))
+                                       0)
+                                  self))
+                      (break :safe false)))
+                  (for i (range 1 (cast i64 (.count sig)))
+                    (when (traits/mentions! (mut work)
+                                            (mut seen)
+                                            model
+                                            (.type (get (.parameters sigs)
+                                                        (+ (cast i64
+                                                                 (.start sig))
+                                                           i)))
+                                            self)
+                      (break :safe false)))
+                  (when (traits/mentions! (mut work)
+                                          (mut seen)
+                                          model
+                                          (.result sig)
+                                          self)
+                    (break :safe false))
+                  (set! at (.next entry)))))
+            true)]
+    (free! (mut work))
+    (free! (mut seen))
+    answer))

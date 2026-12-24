@@ -1,0 +1,90 @@
+; Fast, syntax-only probes for source spellings that a newer Coil toolchain can
+; migrate mechanically. This is deliberately separate from the linter: it answers
+; only "should build offer a migration?" without loading or typechecking a project.
+; The rewrites themselves are `coil lint --fix`'s, in its syntax preflight
+; (the original's `prelint-run`).
+;
+; Adding a breaking change means teaching both this probe and that preflight:
+;
+;   * a removed standard-library name: add a row to API-RENAMES in
+;     rewrite.api_renames. Nothing here changes; `ar-breaking?` reads the same table
+;     the fix applies.
+;   * a removed spelling of a core form: its old call head below, and its rewrite
+;     in the preflight (or, when it still loads, in the standard lint profile).
+;
+; Match parsed symbols rather than bytes, so examples in comments and strings do
+; not make every future build nag the user.
+;
+; Ported from the original's src/compiler/breaking_changes.coil at c228dd539b4d.
+(module rewrite.breaking_changes)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.result" :use *)
+(import "coil.reader" :use [Sexp KList KVec KSym KStr read-all])
+(import "rewrite.generic_migration" :use [gm-breaking?])
+(import "rewrite.api_migration" :use [ar-breaking?])
+
+; Only spellings that are no longer accepted belong here. `primitive/load`,
+; `primitive/store!`, and `primitive/field` remain valid low-level operations:
+; the semantic linter can modernize some uses, but a reader-only scan cannot know
+; which ones without types. Treating all of them as breaking made the compiler
+; nag about its own metaprogram ABI shim forever.
+(defn breaking-head? [(name (slice u8))] (-> bool)
+  (cond (= name "alloc-stack") true
+        (= name "alloc-static") true
+        (= name "alloc-heap") true
+        :else false))
+
+;;; An import path that names a file rather than a namespace: one with a `/`, or one
+;;; ending `.coil`.
+(defn breaking-import-path? [(name (slice u8))] (-> bool)
+  (let [n (len name)
+        (mut slash) false]
+    (for [i 0 n]
+      (when (= (cast i64 (get name i)) 47) (set! slash true)))
+    (or slash
+        (and (>= n 5)
+             (= (cast i64 (get name (- n 5))) 46)
+             (= (cast i64 (get name (- n 4))) 99)
+             (= (cast i64 (get name (- n 3))) 111)
+             (= (cast i64 (get name (- n 2))) 105)
+             (= (cast i64 (get name (- n 1))) 108)))))
+
+(defn breaking-list-head? [(items (ptr (ArrayList Sexp)))] (-> bool)
+  (let [n (len items)]
+    (and (> n 0)
+         (match (.kind (elem items 0))
+           (KSym [name]
+                 (or (breaking-head? name)
+                     (and (= name "import")
+                          (> n 1)
+                          (match (.kind (elem items 1))
+                            (KStr [path] (breaking-import-path? path))
+                            (_ false)))))
+           (_ false)))))
+
+(defn breaking-form? [(form (ptr Sexp))] (-> bool)
+  (match (.kind form)
+    (KList [items] (or (breaking-list-head? items) (breaking-forms? items)))
+    (KVec [items] (breaking-forms? items))
+    (_ false)))
+
+(defn breaking-forms? [(forms (ptr (ArrayList Sexp)))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len forms)]
+      (when (and (not found) (breaking-form? (elem forms i))) (set! found true)))
+    found))
+
+;;; True only for readable Coil containing a catalogued obsolete form. A damaged
+;;; file is the compiler diagnostic's job; it must not turn a build into a migration
+;;; prompt which cannot repair it.
+(defn breaking-changes-in-source? [(a (dyn Allocator)) (src (slice u8))]
+  (-> bool)
+  (match (read-all a src 0)
+    (Err [_] false)
+    (Ok [forms]
+        (or (breaking-forms? forms)
+            ; keyword primitive types and undeclared width parameters
+            (gm-breaking? a forms)
+            ; standard-library names that became methods and traits
+            (ar-breaking? a forms src)))))

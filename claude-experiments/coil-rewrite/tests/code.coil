@@ -1,0 +1,525 @@
+(module rewrite.tests.code)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest source-code-uses-checked-borrowed-nodes-and-shared-child-indices
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/adopt! (mut store)
+                                 a
+                                 "input"
+                                 (sources/copy-bytes a
+                                                     "(answer 42 [1 2] :key 1.5)")
+                                 (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        form
+          (match (code/nth! (mut context) root 0)
+            (Ok [p] p)
+            (_ (do (assert false) root)))
+        symbol
+          (match (code/nth! (mut context) form 0)
+            (Ok [p] p)
+            (_ (do (assert false) root)))
+        integer
+          (match (code/nth! (mut context) form 1)
+            (Ok [p] p)
+            (_ (do (assert false) root)))]
+    (assert-eq (sizeof syntax/Node) 20)
+    (match (code/count! (mut context) form)
+      (Ok [n] (assert-eq n 5))
+      (_ (assert false)))
+    (match (code/text context symbol)
+      (Ok [s] (assert-eq s "answer"))
+      (_ (assert false)))
+    (match (code/integer context integer)
+      (Ok [n] (assert-eq n 42))
+      (_ (assert false)))
+    (let [indexed (len (.children context))]
+      (for _ (range 0 1000)
+        (match (code/nth! (mut context) form 1)
+          (Ok [p] (assert-eq (p/cast u64 p) (p/cast u64 integer)))
+          (_ (assert false))))
+      (assert-eq (len (.children context)) indexed))
+    (for at [(: -1 i64) 5]
+      (match (code/nth! (mut context) form at)
+        (Err [(code/Index [_ _ _])] 0)
+        (_ (assert false))))
+    (match (code/integer context symbol)
+      (Err [(code/Expected [_])] 0)
+      (_ (assert false)))
+    (for invalid [(p/cast (ptr i8) 0) (p/cast (ptr i8) (+ (p/cast u64 root) 1))]
+      (match (code/resolve context invalid)
+        (Err [(code/InvalidHandle)] 0)
+        (_ (assert false))))
+    (code/close! (mut context))
+    (match (code/resolve context root)
+      (Err [(code/Closed)] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut store))))
+
+(deftest admitted-code-survives-store-growth-and-preserves-literal-bits-and-prefixes
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)]
+    (match (code/admit! (mut context) 0)
+      (Err [(code/MissingSource)] 0)
+      (_ (assert false)))
+    (let [file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "literals"
+                                   (sources/copy-bytes a
+                                                       "[1.5 :key \"a\\nb\" c\"bytes\" 'name]")
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          form
+            (match (code/nth! (mut context) root 0)
+              (Ok [p] p)
+              (_ (do (assert false) root)))]
+      (match (code/tag context form)
+        (Ok [tag] (assert-eq tag (: 6 u32)))
+        (_ (assert false)))
+      (let [p
+              (match (code/nth! (mut context) form 0)
+                (Ok [p] p)
+                (_ (do (assert false) root)))]
+        (match (code/float-bits context p)
+          (Ok [bits] (assert-eq bits (: 4609434218613702656 i64)))
+          (_ (assert false))))
+      (for i (range 1 4)
+        (let [p
+                (match (code/nth! (mut context) form i)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))]
+          (match (code/text context p)
+            (Ok [s]
+                (assert-eq s (if (= i 1) "key" (if (= i 2) "a\nb" "bytes"))))
+            (_ (assert false)))))
+      (let [quoted
+              (match (code/nth! (mut context) form 4)
+                (Ok [p] p)
+                (_ (do (assert false) root)))
+            prefix
+              (match (code/nth! (mut context) quoted 0)
+                (Ok [p] p)
+                (_ (do (assert false) root)))]
+        (match (code/text context prefix)
+          (Ok [s] (assert-eq s "quote"))
+          (_ (assert false))))
+      (for _ (range 0 64)
+        (let [id
+                (match (sources/adopt! (mut store)
+                                       a
+                                       "other"
+                                       (sources/copy-bytes a "(other)")
+                                       (reader/default-reader-config))
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))]
+          (match (code/admit! (mut context) id) (Ok [_] 0) (_ (assert false)))))
+      (match (code/resolve context form)
+        (Ok [site] (assert-eq (.file site) file))
+        (_ (assert false)))
+      (let [regions (len (.regions context))]
+        (match (code/admit! (mut context) file)
+          (Ok [p] (assert-eq (p/cast u64 p) (p/cast u64 root)))
+          (_ (assert false)))
+        (assert-eq (len (.regions context)) regions))
+      (for i (range 1 (len (.regions context)))
+        (assert (<= (.end (get (.regions context) (- i 1)))
+                    (.base (get (.regions context) i)))))
+      (match (code/count! (mut context) form)
+        (Ok [n] (assert-eq n 5))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest structural-code-equality-compares-values-shapes-and-normalized-prefixes
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        text
+          ["name :key 42 1.5 0.0 \"text\" c\"text\" (a [1 :k] ()) [a] 'a () (a b)"
+           "name :key 0x2a 1.50 -0.0 \"text\" \"text\" (a [1 :k] ()) (a) (quote a) [] (a)"]
+        expected
+          [true true true true false true false true false true false false]
+        (mut roots) (ArrayList::new [(ptr i8)] a)]
+    (for source text
+      (let [file
+              (match (sources/adopt! (mut store)
+                                     a
+                                     "equality"
+                                     (sources/copy-bytes a source)
+                                     (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))]
+        (push! (mut roots)
+               (match (code/admit! (mut context) file)
+                 (Ok [node] node)
+                 (_ (do (assert false) (p/cast (ptr i8) 0)))))))
+    (for i (range 0 12)
+      (let [left
+              (match (code/nth! (mut context) (get roots 0) i)
+                (Ok [p] p)
+                (_ (do (assert false) (get roots 0))))
+            right
+              (match (code/nth! (mut context) (get roots 1) i)
+                (Ok [p] p)
+                (_ (do (assert false) (get roots 1))))
+            indexed (len (.children context))]
+        (match (code/equal? (mut context) left right)
+          (Ok [same] (assert-eq same (get expected i)))
+          (_ (assert false)))
+        (match (code/equal? (mut context) right left)
+          (Ok [same] (assert-eq same (get expected i)))
+          (_ (assert false)))
+        (match (code/equal? (mut context) left left)
+          (Ok [same] (assert same))
+          (_ (assert false)))
+        (assert-eq (len (.children context)) indexed)))
+    (match (code/equal? (mut context) (get roots 0) (p/cast (ptr i8) 0))
+      (Err [(code/InvalidHandle)] 0)
+      (_ (assert false)))
+    (let [root (get roots 0)]
+      (code/close! (mut context))
+      (match (code/equal? (mut context) root root)
+        (Err [(code/Closed)] 0)
+        (_ (assert false))))
+    (free! (mut roots))
+    (sources/free-store! (mut store))))
+
+(import "coil.str" :use [StrBuf])
+
+(deftest structural-code-equality-handles-deep-trees-without-child-indexes
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut text) (StrBuf::new a)
+        (mut roots) (ArrayList::new [(ptr i8)] a)]
+    (for _ (range 0 100000) (push! (mut text) (: 40 u8)))
+    (push-str! (mut text) "42")
+    (for _ (range 0 100000) (push! (mut text) (: 41 u8)))
+    (for i (range 0 3)
+      (when (= i 2)
+        (store! (p/index (p/cast (ptr u8) (data (str text))) 100001) (: 51 u8)))
+      (let [file
+              (match (sources/adopt! (mut store)
+                                     a
+                                     "deep equality"
+                                     (sources/copy-bytes a (str text))
+                                     (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))]
+        (push! (mut roots)
+               (match (code/admit! (mut context) file)
+                 (Ok [p] p)
+                 (_ (do (assert false) (p/cast (ptr i8) 0)))))))
+    (match (code/equal? (mut context) (get roots 0) (get roots 1))
+      (Ok [same] (assert same))
+      (_ (assert false)))
+    (match (code/equal? (mut context) (get roots 0) (get roots 2))
+      (Ok [same] (assert (not same)))
+      (_ (assert false)))
+    (assert-eq (len (.children context)) 0)
+    (assert-eq (len (.indices context)) 0)
+    (code/close! (mut context))
+    (free! (mut roots))
+    (free! (mut text))
+    (sources/free-store! (mut store))))
+
+(deftest generated-code-shares-children-and-preserves-origins-and-borrowed-text
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/adopt! (mut store)
+                                 a
+                                 "generated"
+                                 (sources/copy-bytes a
+                                                     "answer 42 [name :key] \"text\" 1.5 (answer 42 [name :key] \"text\" 1.5) () [] \"\"")
+                                 (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        (mut originals) (ArrayList::new [(ptr i8)] a)
+        (mut items) (ArrayList::new [(ptr i8)] a)]
+    (for i (range 0 9)
+      (push! (mut originals)
+             (match (code/nth! (mut context) root i)
+               (Ok [p] p)
+               (_ (do (assert false) root)))))
+    (let [symbol
+            (match (code/atom! (mut context) root 1 "answer")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          integer
+            (match (code/number! (mut context) root 42 false)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          string
+            (match (code/atom! (mut context) root 2 "text")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          bits
+            (match (code/float-bits context (get originals 4))
+              (Ok [n] n)
+              (_ (do (assert false) 0)))
+          floating
+            (match (code/number! (mut context) root bits true)
+              (Ok [p] p)
+              (_ (do (assert false) root)))]
+      (for item [symbol integer (get originals 2) string floating]
+        (push! (mut items) item))
+      (let [list
+              (match (code/list! (mut context) symbol (slice items) false)
+                (Ok [p] p)
+                (_ (do (assert false) root)))
+            vector
+              (match (code/list! (mut context) root (slice items) true)
+                (Ok [p] p)
+                (_ (do (assert false) root)))
+            text
+              (match (code/text context string)
+                (Ok [s] s)
+                (_ (do (assert false) "")))
+            origin
+              (match (code/resolve context list)
+                (Ok [s] s)
+                (_ (do (assert false) (zeroed sources/Site))))]
+        (assert-eq (.file origin) file)
+        (assert-eq (.node origin) (: 0 u32))
+        (match (code/count! (mut context) list)
+          (Ok [n] (assert-eq n 5))
+          (_ (assert false)))
+        (match (code/nth! (mut context) list 2)
+          (Ok [p] (assert-eq p (get originals 2)))
+          (_ (assert false)))
+        (match (code/equal? (mut context) list (get originals 5))
+          (Ok [same] (assert same))
+          (_ (assert false)))
+        (match (code/equal? (mut context) (get originals 5) list)
+          (Ok [same] (assert same))
+          (_ (assert false)))
+        (match (code/equal? (mut context) list vector)
+          (Ok [same] (assert (not same)))
+          (_ (assert false)))
+        (match (code/integer context string)
+          (Err [(code/Expected [_])] 0)
+          (_ (assert false)))
+        (match (code/nth! (mut context) list 5)
+          (Err [(code/Index [_ at n])] (assert-eq at 5) (assert-eq n (: 5 u32)))
+          (_ (assert false)))
+        (for i (range 0 1000)
+          (match (code/number! (mut context) root i false)
+            (Ok [_] 0)
+            (_ (assert false))))
+        (assert-eq text "text")
+        (let [empty-list
+                (match (code/list! (mut context) root [] false)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              empty-vector
+                (match (code/list! (mut context) root [] true)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              empty-text
+                (match (code/atom! (mut context) root 2 "")
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))]
+          (match (code/equal? (mut context) empty-list (get originals 6))
+            (Ok [same] (assert same))
+            (_ (assert false)))
+          (match (code/equal? (mut context) empty-vector (get originals 7))
+            (Ok [same] (assert same))
+            (_ (assert false)))
+          (match (code/equal? (mut context) empty-text (get originals 8))
+            (Ok [same] (assert same))
+            (_ (assert false))))
+        (for i (range 0 5)
+          (let [item
+                  (match (code/nth! (mut context) list i)
+                    (Ok [p] p)
+                    (_ (do (assert false) root)))]
+            (assert-eq item (get items i))))
+        (let [invalid [(p/cast (ptr i8) 0)]
+              (mut other) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+              other-root
+                (match (code/admit! (mut other) file)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))]
+          (match (code/list! (mut context) root invalid false)
+            (Err [(code/InvalidHandle)] 0)
+            (_ (assert false)))
+          (match (code/list! (mut other) other-root [list] false)
+            (Err [(code/InvalidHandle)] 0)
+            (_ (assert false)))
+          (code/close! (mut other)))
+        (code/close! (mut context))
+        (match (code/tag context list)
+          (Err [(code/Closed)] 0)
+          (_ (assert false)))))
+    (free! (mut items))
+    (free! (mut originals))
+    (sources/free-store! (mut store))))
+
+(deftest mixed-generated-source-comparison-descends-deep-syntax-without-index-growth
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut text) (StrBuf::new a)]
+    (for _ (range 0 100000) (push! (mut text) (: 40 u8)))
+    (push-str! (mut text) "42")
+    (for _ (range 0 100000) (push! (mut text) (: 41 u8)))
+    (let [file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "mixed depth"
+                                   (sources/copy-bytes a (str text))
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          source
+            (match (code/nth! (mut context) root 0)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          (mut generated)
+            (match (code/number! (mut context) root 42 false)
+              (Ok [p] p)
+              (_ (do (assert false) root)))]
+      (for _ (range 0 100000)
+        (set! generated
+              (match (code/list! (mut context) root [generated] false)
+                (Ok [p] p)
+                (_ (do (assert false) root)))))
+      (match (code/equal? (mut context) source generated)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (match (code/equal? (mut context) generated source)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (assert-eq (len (.children context)) 0)
+      (assert-eq (len (.indices context)) 0)
+      (code/close! (mut context)))
+    (free! (mut text))
+    (sources/free-store! (mut store))))
+
+(deftest builders-done-lists-alias-state-and-retain-unlocated-origins
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        builder
+          (match (code/builder! (mut context))
+            (Ok [p] p)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        empty
+          (match (code/freeze! (mut context) builder)
+            (Ok [p] p)
+            (_ (do (assert false) builder)))
+        number
+          (match (code/number! (mut context) empty 42 false)
+            (Ok [p] p)
+            (_ (do (assert false) empty)))]
+    (match (code/origin-of context empty) (Ok [(None [])] 0) (_ (assert false)))
+    (match (code/resolve context empty)
+      (Err [(code/MissingSource)] 0)
+      (_ (assert false)))
+    (match (code/push! (mut context) builder number)
+      (Ok [p] (assert-eq p builder))
+      (_ (assert false)))
+    (let [one
+            (match (code/freeze! (mut context) builder)
+              (Ok [p] p)
+              (_ (do (assert false) empty)))]
+      (for _ (range 0 10000)
+        (match (code/push! (mut context) builder number)
+          (Ok [_] 0)
+          (_ (assert false))))
+      (let [all
+              (match (code/freeze! (mut context) builder)
+                (Ok [p] p)
+                (_ (do (assert false) empty)))]
+        (match (code/count! (mut context) all)
+          (Ok [n] (assert-eq n 10001))
+          (_ (assert false)))
+        (match (code/equal? (mut context) one all)
+          (Ok [same] (assert same))
+          (_ (assert false)))
+        (match (code/count! (mut context) one)
+          (Ok [n] (assert-eq n 10001))
+          (_ (assert false)))
+        (match (code/count! (mut context) empty)
+          (Ok [n] (assert-eq n 10001))
+          (_ (assert false)))
+        (match (code/nth! (mut context) one 0)
+          (Ok [p] (assert-eq p number))
+          (_ (assert false)))
+        (match (code/nth! (mut context) empty 10001)
+          (Err [(code/Index [(None []) at n])]
+               (assert-eq at 10001)
+               (assert-eq n (: 10001 u32)))
+          (_ (assert false)))
+        (match (code/tag context builder)
+          (Err [(code/InvalidHandle)] 0)
+          (_ (assert false)))
+        (match (code/push! (mut context) builder builder)
+          (Err [(code/InvalidHandle)] 0)
+          (_ (assert false)))
+        (match (code/push! (mut context) all number)
+          (Err [(code/InvalidBuilder)] 0)
+          (_ (assert false)))
+        (code/close! (mut context))
+        (match (code/freeze! (mut context) builder)
+          (Err [(code/Closed)] 0)
+          (_ (assert false)))))
+    (sources/free-store! (mut store))))
+
+(deftest source-import-rejects-missing-and-unparsed-files-before-retaining-them
+  (let [a (malloc-allocator)
+        (mut source) (sources/new a)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)]
+    (match (code/import-source! (mut context) (mut source) 0)
+      (Err [(code/MissingSource)] 0)
+      (_ (assert false)))
+    (let [file
+            (match (sources/add! (mut source)
+                                 a
+                                 "broken"
+                                 "("
+                                 (reader/default-reader-config))
+              (Err [diag] (cast u32 (.source diag)))
+              (_ (do (assert false) 0)))]
+      (match (code/import-source! (mut context) (mut source) file)
+        (Err [(code/MissingSource)] 0)
+        (_ (assert false)))
+      (assert-eq (len (.files store)) 0)
+      (assert-eq (p/cast u64 (.lease (get (.files source) (cast i64 file)))) 0))
+    (code/close! (mut context))
+    (match (code/import-source! (mut context) (mut source) 0)
+      (Err [(code/Closed)] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut source))
+    (sources/free-store! (mut store))))

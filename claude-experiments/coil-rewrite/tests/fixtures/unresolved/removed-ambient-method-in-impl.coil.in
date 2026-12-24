@@ -1,0 +1,7 @@
+(module amb)
+(defstruct P [(a i64)])
+(impl Display P
+  (display-fmt [(p P) (f (ptr Formatter))] (-> i64)
+    (formatter-disarm! f)
+    0))
+(defn main [] (-> i64) 0)

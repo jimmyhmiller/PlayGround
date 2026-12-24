@@ -1,0 +1,313 @@
+(module rewrite.trait_requirements)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as r)
+(import "coil.try" :use [try try!])
+
+; Shared argument storage avoids a heap allocation for each bound. Empty args
+; retain the traditional unconstrained associated-type spelling. A declared
+; pack occupies one canonical TYPE-PACK slot, determined by its trait binder.
+(defstruct Requirement [(trait u32) (start u32) (count u32)])
+
+(defn arguments [(pool (slice u32)) (requirement Requirement)] (-> (slice u32))
+  (subslice pool
+            (cast i64 (.start requirement))
+            (+ (cast i64 (.start requirement)) (cast i64 (.count requirement)))))
+
+; Applied traits have an implicit Self followed by logical associated
+; binders. Normalize a written flattened sequence once, before publishing it.
+(defn normalize! [(pool (mut (ArrayList u32)))
+                  (model (mut types/Table))
+                  (env resolver/Environment)
+                  (trait u32)
+                  (start i64)] (-> (Result u32 signatures/Error))
+  (try (let [decl (get (.declarations (.index env)) (cast i64 trait))
+             file (get (.files (.store env)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                     (.file decl))
+                                                               0
+                                                               0
+                                                               "trait binder source is unavailable"))))))
+             text (slice (.bytes file))
+             header
+               (try! (match (headers/read tree text decl)
+                       (Ok [header]
+                           (Ok [headers/Header signatures/Error] header))
+                       (Err [diag]
+                            (Err [headers/Header signatures/Error]
+                                 (signatures/Source diag)))))
+             (mut at)
+               (if (= (.parameters header) 0)
+                   0
+                   (.first (s/at tree (.parameters header))))
+             (mut position) (: 0 u32)
+             (mut pack) (None [u32])]
+         (loop (when (= at 0) (break))
+           (when (kinds/pack-binder? tree text at)
+             (when (or (= position 0) (match pack (Some [_] true) (_ false)))
+               (break
+                 :try
+                   (Err (signatures/Source (s/diagnostic tree
+                                                         (.file decl)
+                                                         at
+                                                         "trait associated binders require a single pack after Self")))))
+             (set! pack (Some position)))
+           (set! position (+ position 1))
+           (set! at (s/next tree at)))
+         (match pack
+           (None [] (Ok (cast u32 (- (len (load pool)) start))))
+           (Some [position]
+                 (let [(mut values)
+                         (try! (match (types/pack-arguments! (mut model)
+                                                             (subslice (slice (load pool))
+                                                                       start
+                                                                       (len (load pool)))
+                                                             (- position 1)
+                                                             (- (.arity header)
+                                                                (+ position 1)))
+                                 (Ok [values]
+                                     (Ok [(ArrayList u32) signatures/Error]
+                                         values))
+                                 (Err [error]
+                                      (Err [(ArrayList u32) signatures/Error]
+                                           (signatures/Storage error)))))
+                       count (len values)]
+                   (when (> (+ start count) 4294967295)
+                     (free! (mut values))
+                     (break :try (Err (signatures/Storage (types/Limit)))))
+                   (loop (when (<= (len (load pool)) start) (break))
+                     (pop! (mut pool)))
+                   (for value values (push! (mut pool) value))
+                   (free! (mut values))
+                   (Ok (cast u32 count))))))))
+
+; The caller binds all generic parameters before reading any requirement, so a
+; bound can mention parameters declared later in the same binder. Resolution of
+; the trait head and each argument retains its authored lexical/module context.
+; Failure rolls back the caller's argument prefix; canonical type interning is
+; shared with all other type-reading operations.
+(defn append! [(pool (mut (ArrayList u32)))
+               (model (mut types/Table))
+               (symbols (mut names/Names))
+               (env resolver/Environment)
+               (owner u32)
+               (tree syntax/Tree)
+               (text (slice u8))
+               (context reader/Context)
+               (site u32)] (-> (Result Requirement signatures/Error))
+  (let [start (len (load pool))
+        result
+          (try
+            (when (or (= site 0) (>= (cast i64 site) (len (.nodes tree))))
+              (break
+                :try
+                  (Err [Requirement signatures/Error]
+                       (signatures/Source (s/diagnostic tree
+                                                        (.file context)
+                                                        0
+                                                        "trait bound source is unavailable")))))
+            (let [node (s/at tree site)
+                  applied (= (.tag node) 5)
+                  head (if applied (.first node) site)
+                  (mut at) (if applied (s/next tree head) 0)]
+              (when (or (= head 0) (not (syntax/symbol? (s/at tree head))))
+                (break
+                  :try
+                    (Err [Requirement signatures/Error]
+                         (signatures/Source (s/diagnostic tree
+                                                          (.file context)
+                                                          site
+                                                          "trait bound head must be a symbol")))))
+              (let [name
+                      (match (declarations/intern-site! (mut symbols)
+                                                        tree
+                                                        text
+                                                        head)
+                        (Some [id] id)
+                        (_ (break
+                             :try
+                               (Err [Requirement signatures/Error]
+                                    (signatures/Source (s/diagnostic tree
+                                                                     (.file context)
+                                                                     head
+                                                                     "trait bound identity exceeds storage limits"))))))
+                    (mut current) env]
+                (set! (.symbols current) symbols)
+                (let [trait
+                        (try! (match (resolver/declaration current
+                                                           (.module context)
+                                                           name
+                                                           (: 64 u32))
+                                (Ok [trait] (Ok [u32 signatures/Error] trait))
+                                (Err [error]
+                                     (Err [u32 signatures/Error]
+                                          (signatures/Resolution owner
+                                                                 head
+                                                                 error)))))]
+                  (loop (when (= at 0) (break))
+                    (let [written
+                            (try! (match (reader/parse! (mut model)
+                                                        (mut symbols)
+                                                        tree
+                                                        text
+                                                        context
+                                                        at)
+                                    (Ok [id] (Ok [u32 signatures/Error] id))
+                                    (Err [diag]
+                                         (Err [u32 signatures/Error]
+                                              (signatures/Source diag)))))
+                          _symbols (set! (.symbols current) symbols)
+                          type
+                            (try! (match (resolver/resolve-bound! (mut model)
+                                                                  current
+                                                                  written)
+                                    (Ok [id] (Ok [u32 signatures/Error] id))
+                                    (Err [error]
+                                         (Err [u32 signatures/Error]
+                                              (signatures/Resolution owner
+                                                                     at
+                                                                     error)))))]
+                      (when (>= (len (load pool)) 4294967295)
+                        (break
+                          :try
+                            (Err [Requirement signatures/Error]
+                                 (signatures/Source (s/diagnostic tree
+                                                                  (.file context)
+                                                                  at
+                                                                  "trait bound argument storage exceeds 32-bit limits")))))
+                      (push! (mut pool) type))
+                    (set! at (s/next tree at)))
+                  (Ok [Requirement signatures/Error]
+                      (Requirement
+                        :trait trait
+                        :start (cast u32 start)
+                        :count
+                          (try! (normalize! (mut pool)
+                                            (mut model)
+                                            current
+                                            trait
+                                            start))))))))]
+    (match result
+      (Err [_]
+           (loop (when (<= (len (load pool)) start) (break)) (pop! (mut pool))))
+      (_ 0))
+    result))
+
+; Apply the same substitution to every associated argument in one DAG traversal.
+; The caller owns the returned vector, while requirements continue to borrow pool.
+(defn substitute! [(model (mut types/Table))
+                   (pool (slice u32))
+                   (requirement Requirement)
+                   (bindings (HashMap u32 u32))]
+  (-> (Result (ArrayList u32) types/Error))
+  (types/expand-many! (mut model) (arguments pool requirement) bindings))
+
+; Per-implementation associated patterns, indexed by the implementation table's
+; dense IDs. Self is already stored as Definition.target and is not duplicated.
+; A zero pattern remains unresolved, never evidence of a matching requirement.
+(defstruct Associated [(values (ArrayList u32)) (ranges (ArrayList u64))])
+
+(defn new-associated [(a (dyn Allocator))] (-> Associated)
+  (let [(mut ranges) (ArrayList::new [u64] a)]
+    (push! (mut ranges) (: 0 u64))
+    (Associated :values (ArrayList::new [u32] a) :ranges ranges)))
+
+(defn free-associated! [(table (mut Associated))] (-> void)
+  (free! (mut (.values table)))
+  (free! (mut (.ranges table))))
+
+(defn publish-associated! [(table (mut Associated))
+                           (id u32)
+                           (arguments (slice u32))] (-> bool)
+  (let [start (len (.values table))
+        count (if (= (len arguments) 0) 0 (- (len arguments) 1))]
+    (if (or (!= (cast i64 id) (len (.ranges table)))
+            (> (+ start count) 4294967295))
+        false
+        (do
+          (for i (range 1 (len arguments))
+            (push! (mut (.values table)) (get arguments i)))
+          (push! (mut (.ranges table))
+                 (declarations/key (cast u32 start) (cast u32 count)))
+          true))))
+
+(defn associated [(table Associated) (id u32)] (-> (slice u32))
+  (let [range
+          (if (or (= id 0) (>= (cast i64 id) (len (.ranges table))))
+              (: 0 u64)
+              (get (.ranges table) (cast i64 id)))
+        start (cast i64 (p/udiv range 4294967296))
+        count (cast i64 (cast u32 range))]
+    (subslice (slice (.values table)) start (+ start count))))
+
+; These equations share the candidate's Self solver. Associated patterns may
+; determine implementation parameters absent from Self. The caller discards
+; partial candidate bindings after Mismatch or an error, as for infer/exact!.
+(defsum Match (Holds) (Mismatch) (Pending))
+
+(defn constrain-core! [(solver (mut infer/Solver))
+                       (model types/Table)
+                       (storage (ptr types/Table))
+                       (patterns (slice u32))
+                       (wanted (slice u32))] (-> (Result Match infer/Error))
+  (try
+    (when (= (len wanted) 0) (break :try (Ok (Holds))))
+    (when (!= (len patterns) (len wanted)) (break :try (Ok (Mismatch))))
+    (for i (range 0 (len patterns))
+      (when (or (= (get patterns i) 0) (= (get wanted i) 0))
+        (break :try (Ok (Pending)))))
+    (for i (range 0 (len patterns))
+      (match (if (= (p/cast u64 storage) 0)
+                 (infer/exact! (mut solver)
+                               model
+                               (get patterns i)
+                               (get wanted i))
+                 (infer/exact-expanded! (mut solver)
+                                        storage
+                                        (get patterns i)
+                                        (get wanted i)))
+        (Ok [same] (when (not same) (break :try (Ok (Mismatch)))))
+        (Err [error]
+             (match error
+               (infer/Conflict [_ _ _] (break :try (Ok (Mismatch))))
+               (_ (break :try (Err error)))))))
+    (Ok (Holds))))
+
+(defn constrain! [(solver (mut infer/Solver))
+                  (model types/Table)
+                  (patterns (slice u32))
+                  (wanted (slice u32))] (-> (Result Match infer/Error))
+  (constrain-core! (mut solver)
+                   model
+                   (p/cast (ptr types/Table) 0)
+                   patterns
+                   wanted))
+
+(defn constrain-expanded! [(solver (mut infer/Solver))
+                           (model (mut types/Table))
+                           (patterns (slice u32))
+                           (wanted (slice u32))] (-> (Result Match infer/Error))
+  (constrain-core! (mut solver)
+                   (load model)
+                   (p/cast (ptr types/Table) model)
+                   patterns
+                   wanted))

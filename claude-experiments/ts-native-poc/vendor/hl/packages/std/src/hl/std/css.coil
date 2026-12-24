@@ -1,0 +1,152 @@
+;;; What CSS engines do with numbers: cssparser's reading of a number token, and dtoa-short's
+;;; text of an F32 (the dtoa crate's, cut to six significant digits).
+(module hl.std.css)
+(import "coil.alloc"
+        :use
+        [malloc-allocator overflow-arena-allocator box! Allocator AllocRequest alloc
+         reallocate free create unwrap-ptr oom-at])
+(import "coil.mem" :as mem)
+(import "coil.math" :use [max min])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.hashmap" :use [HashMap MapIter KeyOps Entry i64-keyops bytewise-hash])
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.fmt" :as fmt)
+(import "coil.os" :as os)
+(import "coil.path" :as cpath)
+(import "coil.primitive" :as primitive)
+(import "coil.unicode" :as u)
+(import "coil.time"
+        :use
+        [monotonic-now-ms monotonic-now Instant sleep Duration])
+(import "coil.thread"
+        :use
+        [Thread ThreadConfig available-parallelism current-id])
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.socket" :use [TcpListener TcpConnection])
+(import "coil.args" :as args)
+(import "hl.rt" :as rt)
+(extern c-pow :cc (cc/C) :as "pow" [f64 f64] (-> f64))
+
+;;; cssparser's reading of a number (`[+-]?\d*(\.\d+)?([eE][+-]?\d+)?`, the whole text): digits
+;;; summed in doubles, the fraction digit by digit times a factor that is divided by ten each time,
+;;; the exponent through `pow`. The double, before it is made a float.
+(defn css-number-double [(s (slice u8))] (-> f64)
+  (let [(mut i) 0
+        (mut sign) 1.0
+        (mut integral) 0.0
+        (mut fractional) 0.0]
+    (when (and (< i (len s)) (or (= (get s i) #\-) (= (get s i) #\+)))
+      (when (= (get s i) #\-) (set! sign -1.0))
+      (set! i (+ i 1)))
+    (while (and (< i (len s)) (rt/digit? (get s i)))
+      (set! integral (+ (* integral 10.0) (cast f64 (- (cast i64 (get s i)) 48))))
+      (set! i (+ i 1)))
+    (when (and (< (+ i 1) (len s)) (= (get s i) #\.) (rt/digit? (get s (+ i 1))))
+      (set! i (+ i 1))
+      (let [(mut factor) 0.1]
+        (while (and (< i (len s)) (rt/digit? (get s i)))
+          (set! fractional (+ fractional (* (cast f64 (- (cast i64 (get s i)) 48)) factor)))
+          (set! factor (* factor 0.1))
+          (set! i (+ i 1)))))
+    (let [(mut value) (* sign (+ integral fractional))]
+      (when (and (< i (len s)) (or (= (get s i) #\e) (= (get s i) #\E)))
+        (set! i (+ i 1))
+        (let [(mut esign) 1.0
+              (mut exponent) 0.0]
+          (when (and (< i (len s)) (or (= (get s i) #\-) (= (get s i) #\+)))
+            (when (= (get s i) #\-) (set! esign -1.0))
+            (set! i (+ i 1)))
+          (while (and (< i (len s)) (rt/digit? (get s i)))
+            (set! exponent (+ (* exponent 10.0) (cast f64 (- (cast i64 (get s i)) 48))))
+            (set! i (+ i 1)))
+          (set! value (* value (c-pow 10.0 (* esign exponent))))))
+      value)))
+
+;;; A number token's value.
+(defn css-number-of [(s (slice u8))] (-> f32) (cast f32 (css-number-double s)))
+
+;;; A percentage token's value: the number divided by a hundred, in doubles, then made a float.
+(defn css-percent-of [(s (slice u8))] (-> f32) (cast f32 (/ (css-number-double s) 100.0)))
+
+;;; An integer token's `int_value`: the double saturated to i32's bounds, toward zero.
+(defn css-int-of [(s (slice u8))] (-> i64)
+  (let [v (css-number-double s)]
+    (cond (>= v 2147483647.0) 2147483647
+          (<= v -2147483648.0) -2147483648
+          :else (cast i64 (cast i32 v)))))
+
+;;; dtoa-short's `write` of a float: the dtoa crate's text rounded to six significant digits, the
+;;; trailing zeros of its fraction gone (`100.0` is `100`, `0.25` is `0.25`, `1e30` stays).
+(defn f32-short-text [(value f32)] (-> (slice u8))
+  (restrict-prec (rt/f32-dtoa-text value) 6))
+(defn restrict-prec [(text (slice u8)) (prec i64)] (-> (slice u8))
+  (let [(mut buf) (ArrayList::new [u8] (rt/value-allocator))]
+    (push! (mut buf) #\0)
+    (for c text (push! (mut buf) c))
+    (let [n (len buf)
+          sign (if (or (= (get (slice buf) 1) #\+) (= (get (slice buf) 1) #\-)) (get (slice buf) 1) 0)
+          (mut pos-dot) -1
+          (mut pos-exp) -1
+          (mut prec-start) -1
+          (mut i) 1]
+      (when (!= sign 0) (set! (mut buf) 1 #\0))
+      (while (< i n)
+        (let [c (get (slice buf) i)]
+          (cond (= c #\.) (set! pos-dot i)
+                (= c #\e) (do (set! pos-exp i) (set! i n))
+                (and (< prec-start 0) (!= c #\0)) (set! prec-start i)
+                :else 0))
+        (set! i (+ i 1)))
+      (if (< prec-start 0)
+          "0"
+          (let [coeff-end (if (>= pos-exp 0) pos-exp n)
+                dot (if (>= pos-dot 0) pos-dot coeff-end)
+                prec-end (let [end (+ prec-start prec)]
+                           (if (and (> dot prec-start) (<= dot end)) (+ end 1) end))
+                (mut new-end) coeff-end]
+            (when (< prec-end coeff-end)
+              (let [next (get (slice buf) prec-end)]
+                (set! new-end prec-end)
+                (when (>= next #\5)
+                  (let [(mut j) (- prec-end 1)
+                        (mut going) true]
+                    (while (and going (>= j 0))
+                      (let [c (get (slice buf) j)]
+                        (cond (= c #\.) 0
+                              (!= c #\9) (do (set! (mut buf) j (+ c 1)) (set! new-end (+ j 1)) (set! going false))
+                              :else (set! (mut buf) j #\0)))
+                      (set! j (- j 1)))))))
+            (if (< new-end dot)
+                (do (for j (range new-end dot) (set! (mut buf) j #\0))
+                    (set! new-end dot))
+                (let [(mut j) (- new-end 1)
+                      (mut going) true]
+                  (while (and going (>= j 0))
+                    (let [c (get (slice buf) j)]
+                      (if (!= c #\0)
+                          (do (when (= c #\.) (set! new-end j)) (set! going false))
+                          (set! new-end j)))
+                    (set! j (- j 1)))))
+            (let [(mut out) (str/StrBuf::new (rt/value-allocator))
+                  whole (slice buf)
+                  coefficient (subslice whole 0 new-end)
+                  exponent (if (>= pos-exp 0) (subslice whole pos-exp n) "")]
+              ;; The leading zero that caught a carry goes unless it is all there is before the dot.
+              (if (!= sign 0)
+                  (if (and (= (get coefficient 1) #\0) (!= (get-or coefficient 2 0) #\.))
+                      (do (push! (mut (.bytes out)) sign)
+                          (push-str! (mut out) (subslice coefficient 2 (len coefficient))))
+                      (do (push! (mut (.bytes out)) sign)
+                          (push-str! (mut out) (subslice coefficient 1 (len coefficient)))))
+                  (if (and (= (get coefficient 0) #\0) (!= (get-or coefficient 1 0) #\.))
+                      (push-str! (mut out) (subslice coefficient 1 (len coefficient)))
+                      (push-str! (mut out) coefficient)))
+              (push-str! (mut out) exponent)
+              (finish! (mut out))))))))
+(defn get-or [(s (slice u8)) (i i64) (d u8)] (-> u8)
+  (if (< i (len s)) (get s i) d))

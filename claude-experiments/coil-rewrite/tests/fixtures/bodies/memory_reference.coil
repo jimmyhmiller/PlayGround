@@ -1,0 +1,21 @@
+(import "coil.primitive" :as p)
+
+(defn read-reference [(value (ref i32))] (-> i32)
+  (p/load value))
+
+(defn write-reference [(value (mut i32))] (-> i64)
+  (p/store! value 42))
+
+(deftest scalar-memory-reference-semantics
+  (let [value (p/alloc-stack i32)]
+    (assert-eq (p/store! value 36) 0)
+    (let [snapshot (p/load value)]
+      (assert-eq (write-reference value) 0)
+      (assert-eq snapshot (: 36 i32))
+      (assert-eq (read-reference value) (: 42 i32))))
+  (let [value (p/alloc-stack f64)]
+    (p/store! value 1.25)
+    (assert-eq (p/load value) 1.25))
+  (let [value (p/alloc-stack bool)]
+    (p/store! value true)
+    (assert (p/load value))))

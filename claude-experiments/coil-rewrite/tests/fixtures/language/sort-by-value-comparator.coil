@@ -1,0 +1,14 @@
+(import "coil.slice" :use [sort])
+
+(defstruct Point [(x i64) (y i64)])
+
+(defn by-rank [(a Point) (b Point)] (-> i64)
+  (- (.y a) (.y b)))
+
+(defn cmp [(a i64) (b i64)] (-> i64)
+  (- a b))
+
+(defn main [] (-> i64)
+  (let [(mut ranked) [(Point :x 1 :y 3) (Point :x 2 :y 1) (Point :x 3 :y 2)]]
+    (sort (: (mut ranked) (slice Point)) (fnptr-of by-rank))
+    (.x (get ranked 0))))

@@ -1,0 +1,7 @@
+(define-record-type point (fields (mutable x) (mutable y)))
+(define (step p dx) (point-x-set! p (+ (point-x p) dx)) (point-y-set! p (- (point-y p) 1)) p)
+(define (run n)
+  (let ((p (make-point 0 0)))
+    (let loop ((i 0) (sum 0))
+      (if (< i n) (begin (step p 3) (loop (+ i 1) (+ sum (+ (point-x p) (point-y p))))) sum))))
+(display (run 30000000)) (newline)

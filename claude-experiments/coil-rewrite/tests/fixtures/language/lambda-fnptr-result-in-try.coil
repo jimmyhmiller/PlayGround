@@ -1,0 +1,18 @@
+(import "coil.cc" :as cc)
+
+(defsum Fault (Negative [(n i64)]))
+
+(defsum Wrapped (Wrap [(fault Fault)]))
+
+(defn positive [(n i64)] (-> (Result i64 Fault))
+  (if (> n 0) (Ok n) (Err (Negative n))))
+
+(defn map-fault [T E F] [(r (Result T E)) (f (fnptr (cc/C) [E] F))]
+  (-> (Result T F))
+  (match r (Ok [v] (Ok v)) (Err [e] (Err (call-ptr f e)))))
+
+(defn wrapped-sum [(n i64)] (-> (Result i64 Wrapped))
+  (try (Ok (+ 1 (try! (map-fault (positive n) (fn [e] (Wrap e))))))))
+
+(defn main [] (-> i64)
+  (match (wrapped-sum 4) (Ok [v] v) (Err [_] -1)))

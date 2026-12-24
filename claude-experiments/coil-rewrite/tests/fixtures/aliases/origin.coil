@@ -1,0 +1,44 @@
+(module rewriteAliasOrigin)
+
+(export Public callAlias BoxPublic Size)
+
+(defalias Public Hidden)
+
+(defalias callAlias target)
+
+(defstruct Hidden [(value i64)])
+
+(defn target [] (-> i64)
+  42)
+
+(defalias BoxPublic Box)
+
+(defstruct Box [T] [(value T)])
+
+(defalias Size hiddenSize)
+
+(const hiddenSize 4)
+
+(defsum Choice [T] (First [(value T)]) (Empty))
+
+(defsum Signal (Ready) (Stop))
+
+(defstruct Sized [(const N i64)] [(value (array i64 N))])
+
+(defannotation :header/marked bool)
+
+(defstruct Marked :header/marked false [T] [(value T)])
+
+(defstruct Narrow [(const N i7)] [])
+
+(defstruct Unsigned [(const N u7)] [])
+
+(defstruct Flagged [(const B bool)] [])
+
+(defstruct WordSized [(const N usize)] [])
+
+(defn identityGeneric [T] [(value T)] (-> T)
+  value)
+
+(defn sameSized [(const N i64)] [(value (array i64 N))] (-> (array i64 N))
+  value)

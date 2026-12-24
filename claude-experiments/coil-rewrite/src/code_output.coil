@@ -1,0 +1,152 @@
+(module rewrite.code_output)
+(import "rewrite.imports" :as s)
+(import "rewrite.code" :as code)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.cli_io" :as io)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+
+(defstruct Pending [(node (ptr i8)) (exit bool)])
+
+; Recursively splice only program-level do bundles. Explicit work frames preserve
+; order, allow shared subtrees, and reject cycles without native-stack recursion.
+(defn forms! [(context (mut code/Context)) (root (ptr i8)) (limit u32)]
+  (-> (Result (ptr i8) code/Error))
+  (let [a (.alc (.regions context))
+        (mut work) (ArrayList::new [Pending] a)
+        (mut active) (HashMap::new-scalar [u64 bool] a)
+        (mut forms) (ArrayList::new [(ptr i8)] a)
+        result
+          (try
+            (push! (mut work) (Pending :node root :exit false))
+            (let [(mut visited) (: 0 u32)]
+              (while (> (len work) 0)
+                (let [next (get work (- (len work) 1))
+                      node (.node next)
+                      key (p/cast u64 node)]
+                  (pop! (mut work))
+                  (when (.exit next) (remove! (mut active) key) (continue))
+                  (when (>= visited limit) (break :try (Err (code/Capacity))))
+                  (set! visited (+ visited 1))
+                  (let [tag (try! (code/tag context node))
+                        count
+                          (if (and (code/list? tag) (!= tag 6))
+                              (try! (code/count! (mut context) node))
+                              0)
+                        bundle
+                          (and (> count 0)
+                               (let [head
+                                       (try! (code/nth! (mut context) node 0))]
+                                 (and (code/symbol? (try! (code/tag context
+                                                                    head)))
+                                      (= (try! (code/text context head)) "do"))))]
+                    (if bundle
+                        (do
+                          (when (contains? active key)
+                            (break
+                              :try
+                                (Err (code/Cyclic (try! (code/origin-of context
+                                                                        node))))))
+                          (set! (mut active) key true)
+                          (push! (mut work) (Pending :node node :exit true))
+                          (for i (range 1 count)
+                            (push! (mut work)
+                                   (Pending
+                                     :node
+                                       (try! (code/nth! (mut context)
+                                                        node
+                                                        (- count i)))
+                                     :exit false))))
+                        (push! (mut forms) node))))))
+            (code/arguments! (mut context) (slice forms)))]
+    (free! (mut work))
+    (free! (mut active))
+    (free! (mut forms))
+    result))
+
+(defn write! [(context (mut code/Context)) (root (ptr i8))]
+  (-> (Result bool code/Error))
+  (try (let [forms (try! (forms! (mut context) root 1000000))
+             (mut document)
+               (try! (material/materialize-source-forms! (mut context)
+                                                         forms
+                                                         (.alc (.regions context))
+                                                         1000000))
+             text (slice (.source document))
+             ok
+               (or (= (len text) 0)
+                   (and (= (io/write-stdout-all text) 0)
+                        (= (io/write-stdout-all "\n") 0)))]
+         (material/free-document! (mut document))
+         (Ok ok))))
+
+; Materialize records in one document, then stream its source form spans with
+; module separators. Lexical identities stay shared across all output records.
+(defn write-records! [(context (mut code/Context)) (records (ptr i8))]
+  (-> (Result bool code/Error))
+  (let [a (.alc (.regions context))
+        (mut forms) (ArrayList::new [(ptr i8)] a)
+        (mut gaps) (ArrayList::new [bool] a)
+        result
+          (try
+            (let [count (try! (code/count! (mut context) records))
+                  empty (try! (code/arguments! (mut context) []))
+                  module (try! (code/atom! (mut context) empty 1 "module"))]
+              (for i (range 0 count)
+                (let [record (try! (code/nth! (mut context) records i))
+                      tag (try! (code/tag context record))
+                      n
+                        (if (= tag 5)
+                            (try! (code/count! (mut context) record))
+                            0)
+                      head
+                        (if (> n 0)
+                            (try! (code/nth! (mut context) record 0))
+                            empty)]
+                  (if (and (> n 0)
+                           (code/symbol? (try! (code/tag context head))))
+                      (do
+                        (push! (mut forms)
+                               (try! (code/arguments! (mut context)
+                                                      [module head])))
+                        (push! (mut gaps) (> i 0))
+                        (for j (range 1 n)
+                          (push! (mut forms)
+                                 (try! (code/nth! (mut context) record j)))
+                          (push! (mut gaps) false)))
+                      (do (push! (mut forms) record) (push! (mut gaps) (> i 0)))))))
+            (let [root (try! (code/arguments! (mut context) (slice forms)))
+                  (mut document)
+                    (try! (material/materialize-source-forms! (mut context)
+                                                              root
+                                                              a
+                                                              1000000))
+                  text (slice (.source document))
+                  tree (.tree document)
+                  ok
+                    (block :write
+                      (let [(mut node) (.first (s/at tree 0))
+                            (mut i) 0]
+                        (while (!= node 0)
+                          (let [span (s/at tree node)]
+                            (when (or (and (get gaps i)
+                                           (!= (io/write-stdout-all "\n") 0))
+                                      (!= (io/write-stdout-all (subslice text
+                                                                         (cast i64
+                                                                               (.lo span))
+                                                                         (cast i64
+                                                                               (.hi span))))
+                                          0)
+                                      (!= (io/write-stdout-all "\n") 0))
+                              (break :write false)))
+                          (set! node (s/next tree node))
+                          (set! i (+ i 1))))
+                      true)]
+              (material/free-document! (mut document))
+              (Ok ok)))]
+    (free! (mut forms))
+    (free! (mut gaps))
+    result))

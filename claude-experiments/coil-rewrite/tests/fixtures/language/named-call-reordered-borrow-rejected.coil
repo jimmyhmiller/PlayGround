@@ -1,0 +1,6 @@
+(defn bump [(c (mut i64)) (n i64)] (-> i64)
+  (set! c (+ c n))
+  0)
+
+(defn main [] (-> i64)
+  (let [(mut c) 1] (bump :n 5 :c (mut c)) c))

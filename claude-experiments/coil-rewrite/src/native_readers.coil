@@ -1,0 +1,1113 @@
+(module rewrite.native_readers)
+(import "rewrite.source_reader" :as service)
+(import "rewrite.code_entry" :as entry)
+(import "rewrite.code_inputs" :as raw-inputs)
+(import "rewrite.cli_io" :as cli-io)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.code_registrations" :as registrations)
+(import "rewrite.code_output" :as output)
+(import "rewrite.reader_context" :as context)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.generated_units" :as generated)
+(import "rewrite.provider_artifacts" :as artifact)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.code_quote" :as quote)
+(import "rewrite.code_program" :as program)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.code" :as code)
+(import "rewrite.pipeline_expand" :as host)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.loader" :as loader)
+(import "rewrite.session_snapshot" :as snapshot)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.files" :as files)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.reporting" :as reporting)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "coil.scratch" :as scratch)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [from-cstr to-cstr StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.io" :as io :use [stderr])
+
+; ARTIFACT, when the provider is a provider artifact's: its image runs, not
+; a compilation of its source.
+(defstruct Provider
+  [(container (slice u8))
+   (definition entry/Reader)
+   (setup (ptr loader/Session))
+   (handler (ptr host/Handler))
+   (owner u32)
+   (artifact (Option artifact/Loaded))])
+
+(defstruct Mapping [(suffix (slice u8)) (provider (ptr Provider))])
+
+(defsum Failure
+  (Message [(text (slice u8))])
+  (Load [(source (ptr loader/Session)) (error loader/Failure)])
+  (Expand [(source (ptr loader/Session)) (error expand/Error)])
+  (Read [(path (slice u8))
+         (provider (slice u8))
+         (source (ptr loader/Session))
+         (error expand/Error)])
+  (Input [(path (slice u8)) (error io/IoError)])
+  (Syntax [(error code/Error)]))
+
+; Every provider has an isolated, ordinary-Coil setup. No target source is
+; passed through a provider while that provider's own closure is being loaded.
+(defstruct State
+  [(config inputs/Inputs)
+   (machine target/Machine)
+   (arena scratch/ScratchArena)
+   (initialized bool)
+   (base (ptr loader/Session))
+   (providers (ArrayList (ptr Provider)))
+   (mappings (ArrayList Mapping))
+   (uses (ArrayList (slice u8)))
+   (requests sources/Store)
+   (inputs (ArrayList context/Input))
+   (arguments (ArrayList (slice u8)))
+   (fallback (ptr Provider))
+   (interface service/Service)
+   (failure (Option Failure))])
+
+(defn new [(config inputs/Inputs)] (-> State)
+  (State
+    :config config
+    :machine (zeroed target/Machine)
+    :arena (zeroed scratch/ScratchArena)
+    :initialized false
+    :base (p/cast (ptr loader/Session) 0)
+    :providers (zeroed (ArrayList (ptr Provider)))
+    :mappings (zeroed (ArrayList Mapping))
+    :uses (zeroed (ArrayList (slice u8)))
+    :requests (zeroed sources/Store)
+    :inputs (zeroed (ArrayList context/Input))
+    :arguments (zeroed (ArrayList (slice u8)))
+    :fallback (p/cast (ptr Provider) 0)
+    :interface (zeroed service/Service)
+    :failure (None [Failure])))
+
+(defn unlocated-message [(error expand/Error)] (-> (Option (slice u8)))
+  (match error
+    (expand/Invocation [_ (engine/Fault [fault])]
+                       (match (.cause fault)
+                         (code/Reported [message] (Some (.text message)))
+                         (_ (None))))
+    (_ (None))))
+
+(defn report! [(state (ptr State))] (-> void)
+  (match (.failure state)
+    (Some [(Message [text])] (fmt (stderr) "error: {}\n" text))
+    (Some [(Load [source error])] (reporting/failure (load source) error))
+    (Some [(Expand [source error])] (reporting/entry-error (load source) error))
+    (Some [(Input [path error])] (reporting/input-io-error path error))
+    (Some [(Read [path provider source error])]
+          (match (unlocated-message error)
+            (Some [message]
+                  (fmt (stderr)
+                       "error: reading '{}' with reader '{}': {}\n"
+                       path
+                       provider
+                       message))
+            (_ (reporting/expansion-error (load source) error))))
+    (Some [(Syntax [error])]
+          (fmt (stderr) "error: {}\n" (reporting/macro-code-message error)))
+    (_ 0)))
+
+(defn report-callback! :cc (cc/C) [(raw (ptr u8))] (-> void)
+  (report! (p/cast (ptr State) raw)))
+
+(defn failed [(state (ptr State))] (-> service/Error)
+  (service/Reader (service/Report
+                    :state (p/cast (ptr u8) state)
+                    :write (p/fnptr-of report-callback!))))
+
+(defn remember! [(state (ptr State)) (error Failure)] (-> bool)
+  (set! (.failure state) (Some error))
+  false)
+
+(defn discover! [(state (ptr State)) (container (slice u8))]
+  (-> (Option (ptr Provider)))
+  (block :discover
+    (for provider (.providers state)
+      (when (= (.container provider) container)
+        (break :discover (Some provider))))
+    (let [base (.base state)
+          a (.alc (.files (.store base)))
+          arena (p/cast (ptr scratch/ScratchArena) (mut (.arena state)))
+          name
+            (match (names/intern! (mut (.symbols base)) container)
+              (Some [name] name)
+              (_ (break :discover (None))))
+          path
+            (match (catalog/resolve (.catalog base) name)
+              (Ok [path] path)
+              (_ (break :discover (None))))]
+      (when (= path 0) (break :discover (None)))
+      (let [(mut bytes)
+              (match (files/read-owned a (names/spelling (.symbols base) path))
+                (Ok [bytes] bytes)
+                (_ (break :discover (None))))
+            definition
+              (match (syntax/read-source a
+                                         a
+                                         (slice bytes)
+                                         (r/default-reader-config))
+                (Err [_] (None [entry/Reader]))
+                (Ok [tree]
+                    (let [(mut tree) tree
+                          result
+                            (entry/provider-mode (allocator arena)
+                                                 tree
+                                                 (slice bytes)
+                                                 false)]
+                      (syntax/free-tree! (mut tree))
+                      (match result
+                        (Ok [value] value)
+                        (Err [text]
+                             (remember! state (Message text))
+                             (None [entry/Reader]))))))]
+        (free! (mut bytes))
+        (match definition
+          (None [] (None))
+          (Some [definition]
+                (match (alloc/create [Provider] (allocator arena))
+                  (None []
+                        (remember! state
+                                   (Message "reader provider storage exhausted"))
+                        (None))
+                  (Some [provider]
+                        (store! provider
+                                (Provider
+                                  :container container
+                                  :definition definition
+                                  :setup (p/cast (ptr loader/Session) 0)
+                                  :handler (p/cast (ptr host/Handler) 0)
+                                  :owner 0
+                                  :artifact (None [artifact/Loaded])))
+                        (push! (mut (.providers state)) provider)
+                        (Some provider)))))))))
+
+(defn open-provider! [(state (ptr State)) (provider (ptr Provider))] (-> bool)
+  (block :open
+    (when (!= (p/cast u64 (.handler provider)) 0) (break :open true))
+    (let [base (.base state)
+          a (.alc (.files (.store base)))
+          arena (p/cast (ptr scratch/ScratchArena) (mut (.arena state)))
+          setup
+            (match (alloc/create [loader/Session] (allocator arena))
+              (Some [setup] setup)
+              (_ (break
+                   :open
+                     (remember! state
+                                (Message "reader setup storage exhausted")))))
+          copied
+            (match (snapshot/fork! (mut base))
+              (Ok [source] source)
+              (_ (break
+                   :open
+                     (remember! state (Message "reader setup snapshot failed")))))]
+      (store! setup copied)
+      (set! (.setup provider) setup)
+      (set! (.reader setup) (p/cast (ptr service/Service) 0))
+      (let [config (.config state)
+            language
+              (loader/Language
+                :prelude
+                  (if (> (len (.language-prelude (.manifest config))) 0)
+                      (.language-prelude (.manifest config))
+                      "coil.core")
+                :bundled (.language-stdlib (.manifest config))
+                :hermetic
+                  (= (.language-stdlib-profile (.manifest config)) "hermetic")
+                :providers
+                  (slice (load (.language-core-providers (.manifest config)))))
+            (mut text) (StrBuf::new a)]
+        ; Admit the implementation as an imported dependency, preserving its
+        ; bundled/source role rather than treating library code as a user root.
+        (push-str! (mut text) "(module coil-read-setup)\n(import \"")
+        (for byte (.module (.definition provider))
+          (when (or (= byte 34) (= byte 92)) (push! (mut text) (: 92 u8)))
+          (push! (mut text) byte))
+        (push-str! (mut text) "\" :use *)\n")
+        (let [owned
+                (sources/add! (mut (.store setup))
+                              a
+                              "<read setup>"
+                              (str text)
+                              (r/default-reader-config))]
+          (free! (mut text))
+          (let [file
+                  (match owned
+                    (Ok [file] file)
+                    (Err [diag]
+                         (break
+                           :open
+                             (remember! state
+                                        (Load setup (loader/Diagnostic diag))))))]
+            (match (loader/run-language-source! (mut setup) file language)
+              (Err [error] (break :open (remember! state (Load setup error))))
+              (_ 0)))))
+      ; Read is invoked only after helper definitions settle. Exclude its
+      ; symbol from expansion's closure seeds, without hiding it from a later
+      ; explicit invocation or from another helper's real dependency closure.
+      (let [module
+              (modules/import-target (.graph setup)
+                                     (names/find (.symbols setup)
+                                                 (.module (.definition provider))))
+            found
+              (resolver/lookup-text (compiler/environment (load setup))
+                                    module
+                                    (.name (.definition provider))
+                                    2)]
+        (when (or (= (.first found) 0) (!= (.second found) 0))
+          (break
+            :open
+              (remember! state
+                         (Message "reader provider must be a Code-signed function in its module"))))
+        (let [decl
+                (get (.declarations (.index setup)) (cast i64 (.first found)))]
+          (set! (mut (.phase-owned setup))
+                (declarations/key (.module decl) (.name decl))
+                true)))
+      (match (expand/session! (mut setup)
+                              (.machine state)
+                              (.expansion-limit (.config state)))
+        (Err [error] (break :open (remember! state (Expand setup error))))
+        (_ 0))
+      (let [handler
+              (match (alloc/create [host/Handler] (allocator arena))
+                (Some [handler] handler)
+                (_ (break
+                     :open
+                       (remember! state
+                                  (Message "reader handler storage exhausted")))))
+            value
+              (match (host/create! (mut setup))
+                (Ok [handler] handler)
+                (Err [error]
+                     (break :open (remember! state (Expand setup error)))))]
+        (store! handler value)
+        (set! (.handler provider) handler)
+        (loader/free-session! (mut setup))
+        (set! (.setup provider) (p/cast (ptr loader/Session) 0))
+        (match (host/open! (mut handler)
+                           (.machine state)
+                           (.expansion-limit (.config state))
+                           (p/cast (ptr retained/State) 0))
+          (Err [error]
+               (break :open (remember! state (Expand (.source handler) error))))
+          (_ 0))
+        (let [source (.source handler)
+              env (compiler/environment (load source))
+              module
+                (modules/import-target (.graph source)
+                                       (names/find (.symbols source)
+                                                   (.module (.definition provider))))
+              found
+                (resolver/lookup-text env
+                                      module
+                                      (.name (.definition provider))
+                                      2)
+              signature (get (.functions (.signatures handler)) (.first found))]
+          (when (or (= (.first found) 0)
+                    (!= (.second found) 0)
+                    (match signature
+                      (Some [sig]
+                            (not (signatures/code-macro? (.model handler)
+                                                         (.signatures handler)
+                                                         sig)))
+                      (_ true)))
+            (break
+              :open
+                (remember! state
+                           (Message "reader provider must be a Code-signed function in its module"))))
+          (set! (.owner provider) (.first found))
+          (let [decl
+                  (get (.declarations (.index source))
+                       (cast i64 (.first found)))
+                site (sources/Site :file (.file decl) :node (.node decl))]
+            (match (engine/prepare-annotations! (mut (.engine (.state handler))))
+              (Err [error]
+                   (break
+                     :open
+                       (remember! state
+                                  (Expand source (expand/Invocation site error)))))
+              (_ 0))
+            (match (.artifact provider)
+              (Some [loaded]
+                    (when (not (adopt-artifact! state provider loaded site))
+                      (break :open false)))
+              (_ 0)))))
+      true)))
+
+;; Run PROVIDER's entry from LOADED, its artifact's image: bind the image to
+;; the handler's invocation and this compiler's callbacks, then prepare the
+;; entry as the build did and adopt the image's entry for it.
+(defn adopt-artifact! [(state (ptr State))
+                       (provider (ptr Provider))
+                       (loaded artifact/Loaded)
+                       (site sources/Site)] (-> bool)
+  (block
+    :adopt
+      (let [handler (.handler provider)
+            source (.source handler)
+            m (.metadata loaded)
+            a (.alc (.files (.store source)))
+            (mut callbacks) (ArrayList::new [(ptr i8)] a)]
+        (for callback (runtime/meta-callbacks)
+          (when (not (.flag callback))
+            (push! (mut callbacks) (p/cast (ptr i8) (.address callback)))))
+        (when (!= (len callbacks) 5)
+          (break
+            :adopt
+              (remember! state
+                         (Message "provider artifact binding does not match this compiler's callbacks"))))
+        (p/call-ptr (p/cast (fnptr (cc/C)
+                                   [(ptr i8)
+                                    (ptr i8)
+                                    (ptr i8)
+                                    (ptr i8)
+                                    (ptr i8)
+                                    (ptr i8)
+                                    (ptr i8)]
+                                   void)
+                            (.bind loaded))
+                    (p/cast (ptr i8) (mut (.invocation handler)))
+                    (p/cast (ptr i8) (p/fnptr-of runtime/query))
+                    (get callbacks 0)
+                    (get callbacks 1)
+                    (get callbacks 2)
+                    (get callbacks 3)
+                    (get callbacks 4))
+        (free! (mut callbacks))
+        (let [stale
+                "stale provider artifact: its setup no longer reproduces the build's; rebuild the provider"
+              (mut dependencies) (ArrayList::new [u32] a)
+              (mut templates) (ArrayList::new [quote/Recorded] a)]
+          (for dependency (.dependencies m)
+            (when (or (>= (cast i64 (.owner dependency))
+                          (len (.declarations (.index source))))
+                      (!= (program/qualified (load source)
+                                             (.owner dependency)
+                                             a)
+                          (.name dependency)))
+              (break :adopt (remember! state (Message stale))))
+            (push! (mut dependencies) (.owner dependency)))
+          (for template (.templates m)
+            (when (or (>= (cast i64 (.file template))
+                          (len (.files (.store source))))
+                      (!= (slice (.path (get (.files (.store source))
+                                             (cast i64 (.file template)))))
+                          (.display template)))
+              (break :adopt (remember! state (Message stale))))
+            (push! (mut templates)
+                   (quote/Recorded
+                     :site
+                       (sources/Site
+                         :file (.file template)
+                         :node (.node template))
+                     :module (.module template))))
+          (match (host/adopt-entry! (mut handler)
+                                    (.owner provider)
+                                    site
+                                    (slice dependencies)
+                                    (slice templates)
+                                    (p/cast u64 (.entry loaded)))
+            (Err [error] (break :adopt (remember! state (Expand source error))))
+            (_ 0))
+          true))))
+
+(defn select [(state (ptr State)) (path (slice u8)) (entry bool)]
+  (-> (ptr Provider))
+  (if entry
+      (if (= (len (.mappings state)) 0)
+          (.fallback state)
+          (p/cast (ptr Provider) 0))
+      (let [(mut found) (p/cast (ptr Provider) 0)
+            (mut length) 0]
+        (for mapping (.mappings state)
+          (when (and (> (len (.suffix mapping)) length)
+                     (and (<= (len (.suffix mapping)) (len path))
+                          (= (subslice path
+                                       (- (len path) (len (.suffix mapping)))
+                                       (len path))
+                             (.suffix mapping))))
+            (set! found (.provider mapping))
+            (set! length (len (.suffix mapping)))))
+        found)))
+
+(defn capture-input! [(state (ptr State))
+                      (source (ptr sources/Store))
+                      (file u32)] (-> bool)
+  (if (= (len (.inputs state)) 0)
+      true
+      (match (sources/share! (mut (.requests state)) (mut source) file)
+        (Err [_] (remember! state (Message "reader input lease failed")))
+        (Ok [id]
+            (set! (.text (elem (mut (.inputs state)) 0))
+                  (slice (.bytes (get (.files (.requests state)) (cast i64 id)))))
+            true))))
+
+(defn explicit-use? [(config inputs/Inputs) (name (slice u8))] (-> bool)
+  (block :use
+    (for use (load (.metaprograms (.manifest config)))
+      (when (= name use) (break :use true)))
+    (let [args (.args config)]
+      (for i (range 2 (- (len args) 2))
+        (when (= (inputs/arg (.data args) i) "--") (break))
+        (when (and (= (inputs/arg (.data args) i) "--use")
+                   (= (inputs/arg (.data args) (+ i 1)) name))
+          (break :use true))))
+    false))
+
+(defn seed-inputs! [(state (ptr State))] (-> bool)
+  (block
+    :seed
+      (let [config (.config state)
+            args (.args config)
+            count (- (len args) 1)
+            file (inputs/positional (cast i32 count) (.data args))
+            (mut extra) (ArrayList::new [(slice u8)] (.alc (.inputs state)))
+            (mut i) 2
+            (mut after) false]
+        (push! (mut (.inputs state))
+               (context/Input :path (.entry config) :text ""))
+        (while (< i count)
+          (let [arg (inputs/arg (.data args) i)]
+            (cond after
+                    (do (push! (mut (.arguments state)) arg) (set! i (+ i 1)))
+                  (= arg "--") (do (set! after true) (set! i (+ i 1)))
+                  (= i file) (set! i (+ i 1))
+                  (cli-io/is-flag? arg)
+                    (set! i (+ i (if (options/flag-takes-value? arg) 2 1)))
+                  :else
+                    (let [id
+                            (match (raw-inputs/read-mode! (mut (.requests state))
+                                                          arg
+                                                          true)
+                              (Ok [id] id)
+                              (Err [error]
+                                   (match error
+                                     (raw-inputs/Io [path error]
+                                                    (remember! state
+                                                               (Input path
+                                                                      error)))
+                                     (raw-inputs/Read [diag]
+                                                      (remember! state
+                                                                 (Message (.msg diag)))))
+                                   (break :seed false)))
+                          text
+                            (slice (.bytes (get (.files (.requests state))
+                                                (cast i64 id))))]
+                      (push! (mut (.inputs state))
+                             (context/Input :path arg :text text))
+                      (push! (mut extra) arg)
+                      (set! i (+ i 1))))))
+        ; Once a raw entry reader owns the additional inputs, they are its batch,
+        ; rather than namespace imports. Explicit and manifest --use survive.
+        (when (and (!= (p/cast u64 (.fallback state)) 0)
+                   (= (len (.mappings state)) 0))
+          (let [(mut kept) 0]
+            (for use (.uses state)
+              (let [(mut input) false]
+                (for path extra (when (= path use) (set! input true) (break)))
+                (when (and input (not (explicit-use? config use))) (continue))
+                (set! (mut (.uses state)) kept use)
+                (set! kept (+ kept 1))))
+            (while (> (len (.uses state)) kept) (pop! (mut (.uses state))))))
+        (free! (mut extra))
+        true)))
+
+(defn retain-reader-contexts! [(state (ptr State))
+                               (source (ptr loader/Session))
+                               (destination (mut sources/Store))
+                               (tree syntax/Tree)]
+  (-> (Option (slice service/Context)))
+  (block
+    :retain
+      (let [arena (p/cast (ptr scratch/ScratchArena) (mut (.arena state)))
+            a (allocator arena)
+            (mut contexts) (ArrayList::new [service/Context] a)
+            table (.context tree)]
+        (when (= (p/cast u64 table) 0) (break :retain (Some [])))
+        (for i (range 1 (len (.entries (.modules table))))
+          (let [name (names/spelling (.modules table) (cast u32 i))
+                module
+                  (match (modules/lookup-definition-context (.graph source)
+                                                            (names/find (.symbols source)
+                                                                        name))
+                    (Some [module] module)
+                    (_ (continue)))
+                (mut sites) (ArrayList::new [sources/Site] a)
+                (mut bundled) false]
+            (for j (range 0 (modules/import-count (.graph source)))
+              (let [edge (modules/import-edge (.graph source) j)]
+                (when (!= (.module edge) module) (continue))
+                (let [import (.import edge)
+                      original
+                        (sources/Site :file (.file import) :node (.node import))
+                      file
+                        (match (sources/share! (mut destination)
+                                               (mut (.store source))
+                                               (.file import))
+                          (Ok [file] file)
+                          (_ (break :retain (None))))]
+                  (set! bundled (loader/bundled-site? (load source) original))
+                  (push! (mut sites)
+                         (sources/Site :file file :node (.node import))))))
+            (push! (mut contexts)
+                   (service/Context
+                     :name name
+                     :imports (slice sites)
+                     :bundled bundled))))
+        (Some (slice contexts)))))
+
+(defn read-callback! :cc (cc/C) [(raw (ptr u8))
+                                 (store (ptr sources/Store))
+                                 (canonical (slice u8))
+                                 (display (slice u8))
+                                 (bytes (ArrayList u8))
+                                 (entry bool)]
+  (-> (Result service/Product service/Error))
+  (let [state (p/cast (ptr State) raw)
+        provider (select state canonical entry)
+        a (.alc (.files store))]
+    (if (= (p/cast u64 provider) 0)
+        (block
+          :ordinary
+            (match (sources/adopt! (mut store)
+                                   a
+                                   display
+                                   bytes
+                                   (r/default-reader-config))
+              (Ok [file]
+                  (when (and entry (not (capture-input! state store file)))
+                    (break :ordinary (Err (failed state))))
+                  (Ok (service/Product
+                        :file file
+                        :generated false
+                        :hygiene [])))
+              (Err [diag] (Err (service/Diagnostic diag)))))
+        (block
+          :read
+            (let [raw-file
+                    (match (sources/adopt-raw! (mut store) display bytes)
+                      (Some [file] file)
+                      (_ (remember! state
+                                    (Message "reader source storage exhausted"))
+                         (break :read (Err (failed state)))))]
+              (when (and entry (not (capture-input! state store raw-file)))
+                (break :read (Err (failed state))))
+              (when (not (open-provider! state provider))
+                (break :read (Err (failed state))))
+              (let [handler (.handler provider)
+                    source (.source handler)
+                    input
+                      (match (sources/share! (mut (.store source))
+                                             (mut store)
+                                             raw-file)
+                        (Ok [file] file)
+                        (_ (remember! state
+                                      (Message "reader source lease failed"))
+                           (break :read (Err (failed state)))))
+                    arena
+                      (p/cast (ptr scratch/ScratchArena) (mut (.arena state)))
+                    context
+                      (match (context/make-invocation! (mut (.context handler))
+                                                       input
+                                                       (if entry
+                                                           "entry"
+                                                           "import")
+                                                       (slice (.inputs state))
+                                                       (slice (.arguments state))
+                                                       (context/package-for (allocator arena)
+                                                                            (.project-manifest (.config state))
+                                                                            canonical))
+                        (Ok [value] value)
+                        (Err [error]
+                             (remember! state (Syntax error))
+                             (break :read (Err (failed state)))))
+                    decl
+                      (get (.declarations (.index source))
+                           (cast i64 (.owner provider)))
+                    site (sources/Site :file (.file decl) :node (.node decl))
+                    ; A generated module may be registered only while a reader runs.
+                    accepting (generated/accepting! true)
+                    invoked
+                      (host/invoke-entry! (mut handler)
+                                          (.owner provider)
+                                          site
+                                          [context]
+                                          (p/cast (ptr runtime/Environment) 0))
+                    _restore (generated/accepting! accepting)
+                    value
+                      (match invoked
+                        (Ok [value] value)
+                        (Err [error]
+                             (remember! state
+                                        (if entry
+                                            (Expand source error)
+                                            (Read display
+                                                  (.container provider)
+                                                  source
+                                                  error)))
+                             (break :read (Err (failed state)))))
+                    forms
+                      (match (output/forms! (mut (.context handler))
+                                            value
+                                            1000000)
+                        (Ok [value] value)
+                        (Err [error]
+                             (remember! state (Syntax error))
+                             (break :read (Err (failed state)))))
+                    document
+                      (match (material/materialize-forms! (mut (.context handler))
+                                                          forms
+                                                          a
+                                                          1000000)
+                        (Ok [document] document)
+                        (Err [error]
+                             (remember! state (Syntax error))
+                             (break :read (Err (failed state)))))]
+                ; Output syntax owns its buffers and leases before the executable
+                ; scope closes. No global cell or native address crosses reads.
+                (match (engine/close-images! (mut (.engine (.state handler))))
+                  (Err [error]
+                       (let [(mut document) document]
+                         (material/free-document! (mut document)))
+                       (remember! state (Expand source (expand/Build error)))
+                       (break :read (Err (failed state))))
+                  (_ 0))
+                (match (sources/adopt-tree! (mut store)
+                                            display
+                                            (.source document)
+                                            (.tree document))
+                  (Some [file]
+                        (match (retain-reader-contexts! state
+                                                        source
+                                                        (mut store)
+                                                        (.tree document))
+                          (Some [contexts]
+                                (Ok (service/Product
+                                      :file file
+                                      :generated true
+                                      :hygiene contexts)))
+                          (_ (remember! state
+                                        (Message "reader lexical context storage exhausted"))
+                             (Err (failed state)))))
+                  (_ (remember! state
+                                (Message "reader output storage exhausted"))
+                     (Err (failed state))))))))))
+
+;; The reader state's storage, and a catalog for providers' setups: SOURCE,
+;; forked before it loads anything.
+(defn begin! [(state (mut State))
+              (source (mut loader/Session))
+              (machine target/Machine)] (-> bool)
+  (block
+    :begin
+      (let [config (.config state)
+            arena
+              (scratch/ScratchArena::init (mut (.arena state))
+                                          (.alc (.files (.store source))))
+            a (allocator arena)]
+        (set! (.initialized state) true)
+        (set! (.machine state) machine)
+        (set! (.providers state) (ArrayList::new [(ptr Provider)] a))
+        (set! (.mappings state) (ArrayList::new [Mapping] a))
+        (set! (.uses state) (ArrayList::new [(slice u8)] a))
+        (set! (.requests state) (sources/new (.alc (.files (.store source)))))
+        (set! (.inputs state) (ArrayList::new [context/Input] a))
+        (set! (.arguments state) (ArrayList::new [(slice u8)] a))
+        (for name (.uses config) (push! (mut (.uses state)) name))
+        (let [base
+                (match (alloc/create [loader/Session] a)
+                  (Some [base] base)
+                  (_ (break
+                       :begin
+                         (remember! (mut state)
+                                    (Message "reader catalog storage exhausted")))))
+              copied
+                (match (snapshot/fork-source! (mut source))
+                  (Ok [source] source)
+                  (_ (break
+                       :begin
+                         (remember! (mut state)
+                                    (Message "reader catalog snapshot failed")))))]
+          (store! base copied)
+          (set! (.base state) base)
+          (set! (.reader base) (p/cast (ptr service/Service) 0)))
+        true)))
+
+;; The `--reader-artifact` directory the command names, or "".
+(defn reader-artifact [(config inputs/Inputs)] (-> (slice u8))
+  (let [args (.args config)
+        (mut found) ""]
+    (for i (range 2 (- (len args) 1))
+      (when (= (inputs/arg (.data args) i) "--") (break))
+      (when (and (= (inputs/arg (.data args) i) "--reader-artifact")
+                 (< (+ i 1) (- (len args) 1)))
+        (set! found (inputs/arg (.data args) (+ i 1)))))
+    found))
+
+;; What a provider artifact's identity holds of the compilation's configuration:
+;; the metaprogram level, sanitizer and debug checks, the environment that
+;; selects sources and engines, the --use list and the link flags.
+(defn artifact-options [(a (dyn Allocator)) (config inputs/Inputs)]
+  (-> (slice u8))
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text)
+             "meta-opt={}\nsanitize={}\nchecks={}\n"
+             (.meta-level config)
+             (.sanitizer config)
+             (if (.checks config) 1 0))
+    (for key ["COIL_NAMESPACE_ROOTS"
+              "COIL_NAMESPACE_EXCLUDES"
+              "COIL_MODULE_MAP"
+              "COIL_READERS"
+              "COIL_MANIFEST_READERS"
+              "COIL_MANIFEST_PROVIDERS"
+              "COIL_MANIFEST_PATH"
+              "COIL_PACKAGE_NAME"
+              "COIL_WORKSPACE_PACKAGES"
+              "COIL_STDLIB"
+              "COIL_STDLIB_PROFILE"
+              "COIL_STRICT_BUNDLE"
+              "COIL_PRELUDE"
+              "COIL_CORE_PROVIDERS"
+              "COIL_TRACE_MACROS"
+              "COIL_MACRO_EXPANSION_LIMIT"
+              "COIL_META_JIT"
+              "COIL_META_INTERP"
+              "COIL_META_CACHE"
+              "COIL_META_ARENA"
+              "COIL_META_MAIN"]
+      (let [value (options/getenv (to-cstr a key))]
+        (if (= (p/cast u64 value) 0)
+            (format! (mut text) "env {} unset\n" key)
+            (format! (mut text) "env {}={}\n" key (from-cstr value)))))
+    (for use (.uses config) (format! (mut text) "use {}\n" use))
+    (for flag (.native-flags config) (format! (mut text) "link {}\n" flag))
+    (str text)))
+
+(defn initialize! [(state (mut State))
+                   (source (mut loader/Session))
+                   (machine target/Machine)] (-> bool)
+  (block
+    :initialize
+      (let [config (.config state)
+            configured (options/getenv c"COIL_READERS")
+            text (if (= (p/cast u64 configured) 0) "" (from-cstr configured))
+            artifact-path (reader-artifact config)]
+        (when (and (= (len (.uses config)) 0)
+                   (= (len text) 0)
+                   (= (len artifact-path) 0))
+          (break :initialize true))
+        (when (not (begin! (mut state) (mut source) machine))
+          (break :initialize false))
+        (let [a
+                (allocator (p/cast (ptr scratch/ScratchArena)
+                                   (mut (.arena state))))]
+          (let [(mut start) 0]
+            (for end (range 0 (+ (len text) 1))
+              (when (or (= end (len text)) (= (get text end) 10))
+                (let [line (subslice text start end)
+                      (mut eq) -1]
+                  (for i (range 0 (len line))
+                    (when (= (get line i) 61) (set! eq i)))
+                  (when (and (> eq 0) (< (+ eq 1) (len line)))
+                    (let [container (subslice line (+ eq 1) (len line))]
+                      (project/m-push-unique! (mut (.uses state)) container)
+                      (match (discover! (mut state) container)
+                        (Some [provider]
+                              (push! (mut (.mappings state))
+                                     (Mapping
+                                       :suffix (subslice line 0 eq)
+                                       :provider provider)))
+                        (_ (break
+                             :initialize
+                               (remember! (mut state)
+                                          (Message (project/sconcat3 a
+                                                                     "configured reader module '"
+                                                                     container
+                                                                     "' does not declare a reader-provider")))))))))
+                (set! start (+ end 1)))))
+          (for name (.uses config)
+            (match (discover! (mut state) name)
+              (Some [provider]
+                    (when (and (= (len (.mappings state)) 0)
+                               (!= (p/cast u64 (.fallback state)) 0)
+                               (let [old (.definition (.fallback state))
+                                     next (.definition provider)]
+                                 (or (!= (.module old) (.module next))
+                                     (!= (.name old) (.name next)))))
+                      (break
+                        :initialize
+                          (remember! (mut state)
+                                     (Message "reader-provider: more than one --use module declares a reader provider"))))
+                    (set! (.fallback state) provider))
+              (_ 0)))
+          (when (match (.failure state) (Some [_] true) (_ false))
+            (break :initialize false))
+          ; A provider artifact is the entry's reader, in place of a source one.
+          (when (> (len artifact-path) 0)
+            (when (or (> (len (.mappings state)) 0)
+                      (!= (p/cast u64 (.fallback state)) 0))
+              (break
+                :initialize
+                  (remember! (mut state)
+                             (Message "--reader-artifact cannot be combined with source reader providers"))))
+            (match (artifact/open a
+                                  artifact-path
+                                  (artifacts/host-triple a)
+                                  (artifact-options a config))
+              (Err [message]
+                   (break :initialize (remember! (mut state) (Message message))))
+              (Ok [loaded]
+                  (let [m (.metadata loaded)
+                        module (.provider m)
+                        name
+                          (if (and (> (len (.entry m)) (+ (len module) 1))
+                                   (= (subslice (.entry m) 0 (len module))
+                                      module))
+                              (subslice (.entry m)
+                                        (+ (len module) 1)
+                                        (len (.entry m)))
+                              (.entry m))]
+                    (match (alloc/create [Provider] a)
+                      (None []
+                            (break
+                              :initialize
+                                (remember! (mut state)
+                                           (Message "reader provider storage exhausted"))))
+                      (Some [provider]
+                            (store! provider
+                                    (Provider
+                                      :container module
+                                      :definition
+                                        (entry/Reader :module module :name name)
+                                      :setup (p/cast (ptr loader/Session) 0)
+                                      :handler (p/cast (ptr host/Handler) 0)
+                                      :owner 0
+                                      :artifact (Some loaded)))
+                            (push! (mut (.providers state)) provider)
+                            (set! (.fallback state) provider)))))))
+          (when (> (len (.providers state)) 0)
+            (when (not (seed-inputs! (mut state))) (break :initialize false))
+            (let [sink
+                    (match (loader/diagnostics! (mut source))
+                      (Some [sink] sink)
+                      (_ (break
+                           :initialize
+                             (remember! (mut state)
+                                        (Message "reader diagnostics storage exhausted")))))]
+              (when (not (diagnostics/retain! sink))
+                (break
+                  :initialize
+                    (remember! (mut state)
+                               (Message "reader diagnostic reference limit reached"))))
+              (set! (.diagnostics (.base state)) sink))
+            (for provider (.providers state)
+              (when (not (open-provider! (mut state) provider))
+                (break :initialize false)))
+            (set! (.interface state)
+                  (service/Service
+                    :state (p/cast (ptr u8) (mut state))
+                    :read (p/fnptr-of read-callback!)))
+            (set! (.reader source)
+                  (p/cast (ptr service/Service) (mut (.interface state)))))
+          true))))
+
+(defn uses [(state State) (otherwise (slice (slice u8)))]
+  (-> (slice (slice u8)))
+  (if (.initialized state) (slice (.uses state)) otherwise))
+
+(defn close! [(state (mut State))] (-> bool)
+  (let [(mut success) true]
+    (when (.initialized state)
+      (match (.failure state)
+        (Some [(Read [_ _ source error])]
+              (expand/free-error! (.alc (.files (.store source))) error))
+        (Some [(Expand [source error])]
+              (expand/free-error! (.alc (.files (.store source))) error))
+        (Some [(Syntax [error])] (code/free-error! error))
+        (_ 0))
+      (set! (.failure state) (None [Failure]))
+      (for provider (.providers state)
+        (when (!= (p/cast u64 (.handler provider)) 0)
+          (let [handler (.handler provider)]
+            (match (host/close! (mut handler))
+              (Some [error]
+                    (set! success false)
+                    (reporting/entry-error (load (.source handler)) error)
+                    (expand/free-error! (.alc (.files (.store (.source handler))))
+                                        error))
+              (_ 0))
+            (host/release-source! (load handler))))
+        (when (!= (p/cast u64 (.setup provider)) 0)
+          (let [setup (.setup provider)] (loader/free-session! (mut setup)))))
+      (when (!= (p/cast u64 (.base state)) 0)
+        (let [base (.base state)] (loader/free-session! (mut base))))
+      (sources/free-store! (mut (.requests state)))
+      (scratch/ScratchArena::close! (mut (.arena state)))
+      (set! (.initialized state) false))
+    success))
+
+;; The file on disk a source path names: a bundled source is displayed as
+;; `<bundled NAME>` or `<prelude>`; a synthetic one names no file at all ("").
+(defn real-path [(a (dyn Allocator))
+                 (session loader/Session)
+                 (display (slice u8))] (-> (slice u8))
+  (let [path
+          (cond (= display "<prelude>") (.bundled-prelude session)
+                (and (> (len display) 18)
+                     (= (subslice display 0 18) "<bundled compiler/"))
+                  (project/sconcat3 a
+                                    (.bundled-sdk session)
+                                    "/"
+                                    (subslice display 18 (- (len display) 1)))
+                (and (> (len display) 10)
+                     (= (subslice display 0 9) "<bundled "))
+                  (project/sconcat3 a
+                                    (.bundled-libs session)
+                                    "/"
+                                    (subslice display 9 (- (len display) 1)))
+                :else display)]
+    (if (and (> (len path) 0)
+             (!= (get path 0) 60)
+             (= (options/access (to-cstr a path) 0) 0))
+        path
+        "")))
+
+;; `coil build-provider MODULE FUNCTION -o ROOT`: compile MODULE's FUNCTION,
+;; a reader provider's entry, once into an artifact under ROOT, and print its
+;; directory. An unchanged provider publishes nothing: the existing, validated
+;; artifact is the answer.
+(defn build-artifact! [(config inputs/Inputs)
+                       (source (mut loader/Session))
+                       (machine target/Machine)
+                       (module (slice u8))
+                       (function (slice u8))
+                       (root (slice u8))] (-> i64)
+  (let [(mut state) (new config)
+        status
+          (block :build
+            (when (not (begin! (mut state) (mut source) machine))
+              (report! (p/cast (ptr State) (mut state)))
+              (break :build 1))
+            (let [a
+                    (allocator (p/cast (ptr scratch/ScratchArena)
+                                       (mut (.arena state))))
+                  provider
+                    (match (alloc/create [Provider] a)
+                      (Some [provider] provider)
+                      (_ (fmt (stderr)
+                              "error: reader provider storage exhausted\n")
+                         (break :build 1)))]
+              (store! provider
+                      (Provider
+                        :container module
+                        :definition (entry/Reader :module module :name function)
+                        :setup (p/cast (ptr loader/Session) 0)
+                        :handler (p/cast (ptr host/Handler) 0)
+                        :owner 0
+                        :artifact (None [artifact/Loaded])))
+              (push! (mut (.providers state)) provider)
+              (when (not (open-provider! (p/cast (ptr State) (mut state))
+                                         provider))
+                (report! (p/cast (ptr State) (mut state)))
+                (break :build 1))
+              (let [handler (.handler provider)
+                    owner (.owner provider)
+                    setup (.source handler)
+                    decl (get (.declarations (.index setup)) (cast i64 owner))
+                    site (sources/Site :file (.file decl) :node (.node decl))
+                    (mut m) (artifact/metadata a)]
+                (set! (.provider m) module)
+                (set! (.entry m) (program/qualified (load setup) owner a))
+                (set! (.sdk m)
+                      (match (artifact/sdk a)
+                        (Ok [id] id)
+                        (Err [message]
+                             (fmt (stderr) "error: {}\n" message)
+                             (break :build 1))))
+                (set! (.host m) (artifact/host))
+                (set! (.target m) (artifacts/host-triple a))
+                (set! (.options m) (artifact-options a config))
+                ; Every real source the setup read, with what it read there.
+                (let [(mut seen) (ArrayList::new [(slice u8)] a)]
+                  (for file (.files (.store setup))
+                    (let [path (real-path a (load setup) (slice (.path file)))]
+                      (when (and (> (len path) 0)
+                                 (block :new
+                                   (for known seen
+                                     (when (= known path) (break :new false)))
+                                   true))
+                        (push! (mut seen) path)
+                        (push! (mut (.inputs m))
+                               (artifact/Input
+                                 :path path
+                                 :digest
+                                   (artifact/bytes-digest a
+                                                          (slice (.bytes file))))))))
+                  (free! (mut seen)))
+                (set! (.key m) (artifact/key a m))
+                (let [final (artifact/destination a root m)]
+                  (when (= (options/access (to-cstr a final) 0) 0)
+                    (match (artifact/reuse a final m)
+                      (Ok [directory] (println "{}" directory) (break :build 0))
+                      (Err [message]
+                           (fmt (stderr) "error: {}\n" message)
+                           (break :build 1))))
+                  (let [(mut dependencies) (ArrayList::new [u32] a)
+                        (mut templates) (ArrayList::new [quote/Recorded] a)
+                        object
+                          (match (host/object-entry! (mut handler)
+                                                     owner
+                                                     site
+                                                     (mut dependencies)
+                                                     (mut templates))
+                            (Ok [object] object)
+                            (Err [error]
+                                 (reporting/entry-error (load setup) error)
+                                 (break :build 1)))]
+                    (for dependency dependencies
+                      (push! (mut (.dependencies m))
+                             (artifact/Dependency
+                               :owner dependency
+                               :name
+                                 (program/qualified (load setup) dependency a))))
+                    (for template templates
+                      (push! (mut (.templates m))
+                             (artifact/Template
+                               :file (.file (.site template))
+                               :node (.node (.site template))
+                               :display
+                                 (slice (.path (get (.files (.store setup))
+                                                    (cast i64
+                                                          (.file (.site template))))))
+                               :module (.module template))))
+                    (let [published (artifact/publish! a root (mut m) object)]
+                      (target/LLVMDisposeMemoryBuffer object)
+                      (match published
+                        (Ok [directory] (println "{}" directory) 0)
+                        (Err [message] (fmt (stderr) "error: {}\n" message) 1))))))))]
+    (if (close! (mut state)) status 1)))

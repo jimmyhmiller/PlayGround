@@ -1,0 +1,404 @@
+(module rewrite.trait_context)
+(import "rewrite.trait_requirements" :as requirements)
+(import "rewrite.inherent_methods" :as inherent)
+(import "rewrite.trait_methods" :as methods)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.trait_contracts" :as contracts)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as r)
+(import "coil.try" :use [try])
+(import "rewrite.names" :as names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.hashmap" :use [HashMap])
+
+; One immutable signature generation owns these tables. Bodies borrow them;
+; parsing/name interning may relocate source storage, never declaration IDs.
+(defstruct Context
+  [(associated requirements/Associated)
+   (methods methods/Table)
+   (inherent inherent/Table)
+   (impls impl/Table)
+   (bounds bounds/Table)
+   (self (HashMap u32 u32))
+   (contracts contracts/Members)
+   (ready bool)])
+
+(defsum Error
+  (Inherent [(error inherent/Error)])
+  (Build [(error signatures/Error)])
+  (Contract [(owner u32) (error contracts/Error)])
+  (Storage [(error types/Error)])
+  (Query [(error query/Error)])
+  (UnusedParameter [(owner u32) (position u32)])
+  (InherentBlanket [(owner u32)])
+  (CircularBlanket [(owner u32) (trait u32)])
+  (Supertrait [(owner u32) (required u32)])
+  (PendingSupertrait [(owner u32) (required u32)])
+  (MissingSignature [(method u32)])
+  (MissingSelf [(method u32)]))
+
+(defn waiting? [(error Error)] (-> bool)
+  (match error
+    (Build [error] (signatures/waiting? error))
+    (Contract [_ (contracts/Build [error])] (signatures/waiting? error))
+    (_ false)))
+
+; Routing needs only declaration identities. Incomplete semantic tables cannot
+; be queried or used as generic-bound evidence until build! marks them ready.
+(defn routing [(env resolver/Environment)] (-> Context)
+  (let [a (.alc (.declarations (.index env)))]
+    (Context
+      :associated (requirements/new-associated a)
+      :methods (methods/build a env)
+      :inherent (inherent/new a)
+      :impls (impl/new a)
+      :bounds (bounds/new a)
+      :self (HashMap::new-scalar [u32 u32] a)
+      :contracts (contracts/index-members env)
+      :ready false)))
+
+(defn signature-error [(sigs signatures/Table) (method u32)] (-> Error)
+  (match (get (.pending sigs) method)
+    (Some [error] (Build error))
+    (_ (MissingSignature method))))
+
+(defn free-context! [(ctx (mut Context))] (-> void)
+  (requirements/free-associated! (mut (.associated ctx)))
+  (methods/free-table! (mut (.methods ctx)))
+  (inherent/free-table! (mut (.inherent ctx)))
+  (impl/free-table! (mut (.impls ctx)))
+  (bounds/free-table! (mut (.bounds ctx)))
+  (free! (mut (.self ctx)))
+  (contracts/free-members! (mut (.contracts ctx))))
+
+(defn mentions! [(work (mut (ArrayList u32)))
+                 (seen (mut (HashMap u32 bool)))
+                 (model types/Table)
+                 (root u32)
+                 (parameter u32)] (-> bool)
+  (block :mentions
+    (clear! (mut work))
+    (clear! (mut seen))
+    (push! (mut work) root)
+    (loop (when (= (len (load work)) 0) (break))
+      (let [id (get (load work) (- (len (load work)) 1))]
+        (pop! (mut work))
+        (when (= id parameter) (break :mentions true))
+        (when (contains? (load seen) id) (continue))
+        (set! (mut seen) id true)
+        (for child (types/arguments model id) (push! (mut work) child))))
+    false))
+
+; Check every written member, including forms omitted by name collection.
+; A malformed marker trait has no signature to trigger header validation later.
+(defn source-shapes [(env resolver/Environment)]
+  (-> (Result bool signatures/Error))
+  (try
+    (for id (range 1 (len (.declarations (.index env))))
+      (let [decl (get (.declarations (.index env)) id)]
+        (when (not (or (= (.kind decl) 6) (= (.kind decl) 16))) (continue))
+        (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+              tree
+                (match (.tree file)
+                  (Some [tree] tree)
+                  (_ (break
+                       :try
+                         (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                      (.file decl))
+                                                                0
+                                                                0
+                                                                "trait declaration source is unavailable"))))))
+              src (slice (.bytes file))
+              header
+                (match (headers/read tree src decl)
+                  (Ok [header] header)
+                  (Err [diag] (break :try (Err (signatures/Source diag)))))
+              (mut member) (.body header)]
+          (loop (when (= member 0) (break))
+            (let [node (s/at tree member)
+                  head (if (= (.tag node) 5) (.first node) 0)]
+              (when (or (= head 0) (not (syntax/symbol? (s/at tree head))))
+                (break
+                  :try
+                    (Err (signatures/Source (s/diagnostic tree
+                                                          (.file decl)
+                                                          member
+                                                          "trait or implementation member must be a named method")))))
+              (set! member (s/next tree member)))))))
+    (Ok true)))
+
+; Collect parameter positions once per type DAG and method binder namespace.
+; Bounds and method bodies do not make an implementation parameter inferable.
+(defn used-parameters! [(work (mut (ArrayList u32)))
+                        (seen (mut (HashMap u32 bool)))
+                        (used (mut (HashMap u32 bool)))
+                        (model types/Table)
+                        (owner u32)
+                        (root u32)] (-> void)
+  (clear! (mut work))
+  (push! (mut work) root)
+  (loop (when (= (len (load work)) 0) (break))
+    (let [id (get (load work) (- (len (load work)) 1))]
+      (pop! (mut work))
+      (when (contains? (load seen) id) (continue))
+      (set! (mut seen) id true)
+      (let [node (get (.nodes model) (cast i64 id))
+            kind (.kind node)]
+        (when (and (or (= kind k/PARAMETER) (= kind k/PARAMETER-APPLICATION))
+                   (= (p/udiv (.identity node) 4294967296) (cast u64 owner)))
+          (set! (mut used) (cast u32 (.identity node)) true))
+        (for child (types/arguments model id) (push! (mut work) child))))))
+
+(defn parameter-legality [(model types/Table)
+                          (sigs signatures/Table)
+                          (ctx Context)
+                          (work (mut (ArrayList u32)))
+                          (seen (mut (HashMap u32 bool)))] (-> (Option Error))
+  (let [(mut used) (HashMap::new-scalar [u32 bool] (.alc (.nodes model)))
+        (mut failure) (None [Error])]
+    (for i (range 1 (len (.definitions (.impls ctx))))
+      (let [definition (get (.definitions (.impls ctx)) i)]
+        (when (= (.arity definition) 0) (continue))
+        (clear! (mut seen))
+        (clear! (mut used))
+        (used-parameters! (mut work)
+                          (mut seen)
+                          (mut used)
+                          model
+                          (.owner definition)
+                          (.target definition))
+        (let [(mut complete) true]
+          (for position (range 0 (cast i64 (.arity definition)))
+            (when (not (contains? used (cast u32 position)))
+              (set! complete false)
+              (break)))
+          (when complete (continue)))
+        (when (!= (.trait definition) 0)
+          (let [(mut at)
+                  (match (get (.heads (.contracts ctx)) (.owner definition))
+                    (Some [id] id)
+                    (_ (: 0 u32)))]
+            (loop (when (= at 0) (break))
+              (let [entry (get (.entries (.contracts ctx)) (cast i64 at))
+                    method (.method entry)
+                    sig
+                      (match (get (.functions sigs) method)
+                        (Some [sig] sig)
+                        (_ (set! failure (Some (signature-error sigs method)))
+                           (break)))]
+                (clear! (mut seen))
+                (used-parameters! (mut work)
+                                  (mut seen)
+                                  (mut used)
+                                  model
+                                  method
+                                  (.result sig))
+                (for j (range 0 (cast i64 (.count sig)))
+                  (used-parameters! (mut work)
+                                    (mut seen)
+                                    (mut used)
+                                    model
+                                    method
+                                    (.type (get (.parameters sigs)
+                                                (+ (cast i64 (.start sig)) j)))))
+                (set! at (.next entry))))))
+        (when (match failure (Some [_] true) (_ false)) (break))
+        (for position (range 0 (cast i64 (.arity definition)))
+          (when (not (contains? used (cast u32 position)))
+            (set! failure
+                  (Some (UnusedParameter (.owner definition)
+                                         (cast u32 position))))
+            (break)))
+        (when (match failure (Some [_] true) (_ false)) (break))))
+    (free! (mut used))
+    failure))
+
+; A blanket target is the impl's own bare parameter. Its own trait cannot
+; justify coverage of that parameter, and an inherent blanket has no trait
+; whose bounds could define which types receive its methods.
+(defn blanket-legality [(model types/Table) (ctx Context)] (-> (Option Error))
+  (block :blankets
+    (for i (range 1 (len (.definitions (.impls ctx))))
+      (let [definition (get (.definitions (.impls ctx)) i)]
+        (when (not (query/blanket? model definition)) (continue))
+        (when (= (.trait definition) 0)
+          (break :blankets (Some (InherentBlanket (.owner definition)))))
+        (let [parameter (get (.nodes model) (cast i64 (.target definition)))]
+          (for bound (bounds/traits (.bounds ctx)
+                                    (.owner definition)
+                                    (cast u32 (.identity parameter)))
+            (when (= bound (.trait definition))
+              (break
+                :blankets (Some (CircularBlanket (.owner definition) bound))))))))
+    (None)))
+
+; Source-level supertraits use selection existence over the whole registered
+; implementation set. Generic Self patterns stay rigid on the query side;
+; candidate implementation parameters may bind to those symbolic types.
+(defn supertraits! [(model (mut types/Table)) (ctx Context)]
+  (-> (Result bool Error))
+  (let [(mut work) (query/new (.alc (.nodes model)))
+        (mut failure) (None [Error])]
+    (set! (.symbolic work) true)
+    (for i (range 1 (len (.definitions (.impls ctx))))
+      (when (match failure (Some [_] true) (_ false)) (break))
+      (let [definition (get (.definitions (.impls ctx)) i)]
+        (for required (bounds/required (.bounds ctx) (.trait definition))
+          (match (query/run-expanded! (mut work)
+                                      (mut model)
+                                      (.impls ctx)
+                                      (.bounds ctx)
+                                      required
+                                      (.target definition)
+                                      false)
+            (Err [error] (set! failure (Some (Query error))))
+            (Ok [answer]
+                (match answer
+                  (query/No []
+                            (set! failure
+                                  (Some (Supertrait (.owner definition)
+                                                    required))))
+                  (query/Pending []
+                                 (set! failure
+                                       (Some (PendingSupertrait (.owner definition)
+                                                                required))))
+                  (_ 0))))
+          (when (match failure (Some [_] true) (_ false)) (break)))))
+    (query/free-work! (mut work))
+    (match failure (Some [error] (Err error)) (_ (Ok true)))))
+
+; Validate signature contracts once, and index the first parameter mentioning
+; Self once. Bounds/visibility/annotations and implementation legality are still
+; checked by their owning phases; this is not a blanket validity certificate.
+(defn build! [(model (mut types/Table))
+              (symbols (mut names/Names))
+              (env resolver/Environment)
+              (sigs signatures/Table)
+              (bits u32)]
+  (-> (Result Context Error))
+  (build-mode! (mut model) (mut symbols) env sigs bits false))
+
+;; A staging build omits implementations still waiting on declarations; see
+;; implementations/build-mode!.
+(defn build-mode! [(model (mut types/Table))
+                   (symbols (mut names/Names))
+                   (env resolver/Environment)
+                   (sigs signatures/Table)
+                   (bits u32)
+                   (staging bool)]
+  (-> (Result Context Error))
+  (let [a (.alc (.nodes model))
+        (mut current) env
+        (mut ctx) (routing env)
+        (mut work) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        (mut failure) (None [Error])]
+    (match (source-shapes current)
+      (Ok [_] 0)
+      (Err [error] (set! failure (Some (Build error)))))
+    (when (match failure (None [] true) (_ false))
+      (match (impl/build-mode! (mut model)
+                               (mut symbols)
+                               current
+                               bits
+                               (.pending sigs)
+                               staging)
+        (Ok [table]
+            (impl/free-table! (mut (.impls ctx)))
+            (set! (.impls ctx) table))
+        (Err [error] (set! failure (Some (Build error))))))
+    (set! (.symbols current) symbols)
+    (when (match failure (None [] true) (_ false))
+      (match (bounds/build! a (mut symbols) current)
+        (Ok [table]
+            (bounds/free-table! (mut (.bounds ctx)))
+            (set! (.bounds ctx) table))
+        (Err [error] (set! failure (Some (Build error))))))
+    (set! (.symbols current) symbols)
+    (when (match failure (None [] true) (_ false))
+      (match (bounds/validate! (mut (.bounds ctx))
+                               (mut model)
+                               (mut symbols)
+                               current
+                               bits)
+        (Err [error] (set! failure (Some (Build error))))
+        (_ 0)))
+    (set! (.symbols current) symbols)
+    (when (match failure (None [] true) (_ false))
+      (set! failure (parameter-legality model sigs ctx (mut work) (mut seen))))
+    (when (match failure (None [] true) (_ false))
+      (set! failure (blanket-legality model ctx)))
+    (when (match failure (None [] true) (_ false))
+      (match (supertraits! (mut model) ctx)
+        (Ok [_] 0)
+        (Err [error] (set! failure (Some error)))))
+    (for i (range 1 (len (.definitions (.impls ctx))))
+      (when (match failure (Some [_] true) (_ false)) (break))
+      (match (contracts/check-indexed! (.contracts ctx)
+                                       (mut model)
+                                       current
+                                       sigs
+                                       (get (.definitions (.impls ctx)) i))
+        (Ok [arguments]
+            (let [(mut owned) arguments]
+              (when (not (requirements/publish-associated! (mut (.associated ctx))
+                                                           (cast u32 i)
+                                                           (slice owned)))
+                (set! failure (Some (Storage (types/Limit)))))
+              (free! (mut owned))))
+        (Err [error]
+             (set! failure
+                   (Some (Contract (.owner (get (.definitions (.impls ctx)) i))
+                                   error))))))
+    (for i (range 1 (len (.entries (.methods ctx))))
+      (when (match failure (Some [_] true) (_ false)) (break))
+      (let [method (.method (get (.entries (.methods ctx)) i))
+            sig
+              (match (get (.functions sigs) method)
+                (Some [sig] sig)
+                (_ (set! failure (Some (signature-error sigs method))) (break)))
+            parameter
+              (match (types/intern! (mut model)
+                                    k/PARAMETER
+                                    (declarations/key method 0)
+                                    [])
+                (Ok [id] id)
+                (Err [error] (set! failure (Some (Storage error))) (break)))
+            (mut found) false]
+        (for position (range 0 (cast i64 (.count sig)))
+          (when (mentions! (mut work)
+                           (mut seen)
+                           model
+                           (.type (get (.parameters sigs)
+                                       (+ (cast i64 (.start sig)) position)))
+                           parameter)
+            (set! (mut (.self ctx)) method (cast u32 position))
+            (set! found true)
+            (break)))
+        (when (not found) (set! failure (Some (MissingSelf method))))))
+    (when (match failure (None [] true) (_ false))
+      (match (inherent/build! model current sigs (.impls ctx) staging)
+        (Ok [table]
+            (inherent/free-table! (mut (.inherent ctx)))
+            (set! (.inherent ctx) table))
+        (Err [error]
+             (set! failure
+                   (Some (match error
+                           (inherent/Signature [method]
+                                               (signature-error sigs method))
+                           (_ (Inherent error))))))))
+    (free! (mut work))
+    (free! (mut seen))
+    (match failure
+      (Some [error] (free-context! (mut ctx)) (Err error))
+      (_ (set! (.ready ctx) true) (Ok ctx)))))

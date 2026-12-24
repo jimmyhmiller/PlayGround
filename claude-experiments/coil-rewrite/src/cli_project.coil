@@ -1,0 +1,213 @@
+(module rewrite.cli_project)
+
+; Project commands that drive this compiler's own subcommands: `coil verify` and
+; `coil install`, ported from pinned c228dd539b4d (driver.coil verify-cmd and
+; install-cmd). The original assembles one `sh -c` line joined by `&&`; each step
+; here is the same command spawned directly (no shell interprets a path), run in
+; order, stopping at the first that fails and exiting with its status.
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_info" :as info)
+(import "rewrite.cli_new" :use [make-dirs!])
+(import "rewrite.native_command" :use [signal-name])
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [ps wb sconcat sconcat3 exit read-file parse-manifest m-dep-name?
+         m-shell-value?])
+(import "rewrite.project_profiles" :use [m-select-profile!])
+(import "rewrite.toolchain_layout" :as layout)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :as scratch)
+(import "coil.process" :as process)
+(import "coil.str" :use [from-cstr to-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stdout stderr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern chmod :cc (cc/C) [(ptr i8) u16] (-> i32))
+
+; A child's outcome as `sh` reports it: its exit status, or 128 plus the signal
+; that ended it. SIGNALED names the signal when a caller reports one.
+(defstruct Outcome [(code i64) (signal i64)])
+
+(defn spawn-outcome [(a (dyn Allocator)) (args (slice (slice u8)))] (-> Outcome)
+  (let [(mut child) (zeroed process/Child)]
+    (match (process/Child::spawn a
+                                 (mut child)
+                                 (get args 0)
+                                 (subslice args 1 (len args))
+                                 (process/Inherit)
+                                 (process/Inherit)
+                                 (process/Inherit))
+      (Err [_]
+           (ps (stderr) (sconcat3 a "error: cannot start " (get args 0) "\n"))
+           (Outcome :code 127 :signal 0))
+      (Ok [_]
+          (let [result
+                  (match (process/Child::wait (mut child))
+                    (Ok [(process/Exited [code])]
+                        (Outcome :code code :signal 0))
+                    (Ok [(process/Signaled [signal])]
+                        (Outcome :code (+ 128 signal) :signal signal))
+                    (_ (process/Child::kill-and-wait (mut child))
+                       (Outcome :code 1 :signal 0)))]
+            (process/Child::close (mut child))
+            result)))))
+
+; The original's `m-library-package?`: a package with no entry and no src/main.coil.
+(defn library-package? [(a (dyn Allocator)) (m (ptr project/Manifest))]
+  (-> bool)
+  (and (not (project/m-workspace? m))
+       (= (len (.entry m)) 0)
+       (!= (access c"src/main.coil" 0) 0)))
+
+; `coil verify`: fmt --check, lint, check, the package link (which is what
+; validates [link]/[cc]; `check` never links), and test.
+(defn verify! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [text (read-file a c"Coil.toml")]
+    (if (= (len text) 0)
+        (do (ps (stderr) "error: no Coil.toml in the current directory\n") 1)
+        (let [self (layout/resolve-command a (from-cstr (load (index argv 0))))
+              ; Parsing first makes manifest validation a distinct, early phase.
+              library (library-package? a (parse-manifest a text))]
+          (block :steps
+            (let [fmt (spawn-outcome a [self "fmt" "--check"])]
+              (when (!= (.code fmt) 0) (break :steps (.code fmt))))
+            (let [lint (spawn-outcome a [self "lint"])]
+              (when (!= (.code lint) 0) (break :steps (.code lint))))
+            (let [check (spawn-outcome a [self "check"])]
+              (when (!= (.code check) 0) (break :steps (.code check))))
+            ; A library package has no program to link; check covered its modules.
+            ; The artifact is compiler-owned, never the package output [build] names.
+            (unless library
+              (make-dirs! a ".coil/build/verify")
+              (let [outcome
+                      (spawn-outcome a
+                                     [self
+                                      "build"
+                                      "-o"
+                                      ".coil/build/verify/project"
+                                      "--quiet"])]
+                (when (!= (.code outcome) 0) (break :steps (.code outcome)))))
+            (.code (spawn-outcome a [self "test"])))))))
+
+; The executable's install root: --root DIR, then COIL_INSTALL_ROOT, then ~/.local.
+(defn install! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [text (read-file a c"Coil.toml")]
+    (if (= (len text) 0)
+        (do (ps (stderr) "error: no Coil.toml in the current directory\n") 1)
+        (let [m (parse-manifest a text)
+              name (.name m)
+              home (getenv c"HOME")
+              _profile (m-select-profile! a argc argv m)
+              configured (getenv c"COIL_INSTALL_ROOT")
+              (mut root)
+                (cond (!= (p/cast u64 configured) 0) (from-cstr configured)
+                      (!= (p/cast u64 home) 0)
+                        (sconcat a (from-cstr home) "/.local")
+                      :else "")
+              (mut i) 2]
+          (unless (m-dep-name? name)
+            (ps (stderr)
+                "error: [package].name is required and may contain only letters, digits, '-' and '_'\n")
+            (exit 1))
+          (while (< i (cast i64 argc))
+            (let [arg (from-cstr (load (index argv i)))]
+              (if (= arg "--root")
+                  (if (>= (+ i 1) (cast i64 argc))
+                      (do
+                        (ps (stderr) "error: --root requires a directory\n")
+                        (exit 1))
+                      (do
+                        (set! root (from-cstr (load (index argv (+ i 1)))))
+                        (set! i (+ i 2))))
+                  (do
+                    (ps (stderr)
+                        (sconcat3 a "error: unknown install option '" arg "'\n"))
+                    (exit 1)))))
+          (when (= (len root) 0)
+            (ps (stderr)
+                "error: cannot choose an install root; set HOME, COIL_INSTALL_ROOT, or pass --root DIR\n")
+            (exit 1))
+          (unless (m-shell-value? root)
+            (ps (stderr)
+                "error: install root cannot contain quotes or newlines\n")
+            (exit 1))
+          (let [self
+                  (layout/resolve-command a (from-cstr (load (index argv 0))))
+                entry (if (= (len (.entry m)) 0) "src/main.coil" (.entry m))
+                artifact (sconcat a ".coil/build/install/" name)
+                bindir (sconcat a root "/bin")
+                destination (sconcat3 a bindir "/" name)
+                (mut args) (ArrayList::new [(slice u8)] a)]
+            (when (and (> (len (.entry m)) 0)
+                       (or (!= (access (to-cstr a entry) 0) 0)
+                           (project/dir? (to-cstr a entry))))
+              (ps (stderr)
+                  (sconcat3 a
+                            "error: Coil.toml: [package] entry '"
+                            entry
+                            "' is not a file; `entry` is a path relative to Coil.toml, such as \"src/main.coil\"\n"))
+              (exit 1))
+            ; The build runs inside the project, so the manifest's dependencies,
+            ; metaprograms, [link], [cc] and target apply to it as to `coil build`;
+            ; the selected profile's settings are passed as the original passes them.
+            (make-dirs! a ".coil/build/install")
+            (for arg [self "build" entry "-o" artifact] (push! (mut args) arg))
+            (when (> (len (.optimization m)) 0)
+              (push! (mut args) (sconcat a "-O" (.optimization m))))
+            (when (.debug m) (push! (mut args) "-g"))
+            (when (.debug-checks m) (push! (mut args) "--debug-checks"))
+            (let [outcome (spawn-outcome a (slice args))]
+              (when (!= (.signal outcome) 0)
+                (let [signal-text (signal-name (.signal outcome))]
+                  (ps (stderr)
+                      (sconcat3 a
+                                "install terminated by signal "
+                                (project/i64->str a (.signal outcome))
+                                (if (= (len signal-text) 0)
+                                    "\n"
+                                    (sconcat3 a " (" signal-text ")\n"))))))
+              (if (!= (.code outcome) 0)
+                  (.code outcome)
+                  (do
+                    (make-dirs! a bindir)
+                    (if (!= (io/d-write-file a
+                                             destination
+                                             (read-file a (to-cstr a artifact)))
+                            0)
+                        1
+                        (if (!= (chmod (to-cstr a destination) (: 493 u16)) 0)
+                            (do
+                              (ps (stderr)
+                                  (sconcat3 a
+                                            "error: cannot make "
+                                            destination
+                                            " executable\n"))
+                              1)
+                            (do
+                              (ps (stdout)
+                                  (sconcat3 a
+                                            "installed "
+                                            name
+                                            (sconcat3 a " -> " destination "\n")))
+                              0)))))))))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (io/wants-help? argc argv)
+      (info/command argc argv)
+      (let [(mut storage) (zeroed scratch/ScratchArena)
+            arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+            a (allocator arena)
+            sub (from-cstr (load (index argv 1)))
+            status
+              (if (= sub "verify") (verify! a argc argv) (install! a argc argv))]
+        (scratch/ScratchArena::close! arena)
+        status)))

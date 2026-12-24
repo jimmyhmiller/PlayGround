@@ -1,0 +1,101 @@
+(module rewrite.tests.code_inputs)
+(import "rewrite.code_inputs" :as inputs)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr])
+(import "coil.primitive" :as p)
+
+(defn parse [(a (dyn Allocator)) (parameters u32) (args (slice (slice u8)))]
+  (-> inputs/Plan)
+  (let [(mut argv) (ArrayList::new [(ptr i8)] a)]
+    (for arg args (push! (mut argv) (to-cstr a arg)))
+    (push! (mut argv) (p/cast (ptr i8) 0))
+    (inputs/parse a (cast i32 (len args)) (.data argv) parameters)))
+
+(deftest named-files-select-the-loaded-contract-only-for-one-code-parameter
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)]
+    (for parameters [(: 0 u32) 1 2 9]
+      (let [plan
+              (parse a
+                     parameters
+                     ["coil" "run" "main.coil" "one.coil" "two.coil"])]
+        (assert-eq (.loaded plan) (= parameters 1))
+        (assert (not (.implicit-stdin plan)))
+        (assert-eq (inputs/count plan) 2)
+        (assert-eq (inputs/path plan 0) "one.coil")
+        (assert-eq (inputs/path plan 1) "two.coil")))
+    (ScratchArena::close! arena)))
+
+(deftest explicit-or-implicit-stdin-remains-a-raw-fragment
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        implicit (parse a 1 ["coil" "run" "main.coil"])
+        generator (parse a 0 ["coil" "run" "main.coil"])
+        explicit (parse a 1 ["coil" "run" "main.coil" "-"])
+        mixed (parse a 1 ["coil" "run" "main.coil" "one.coil" "-"])]
+    (for direct [(parse a 1 ["coil" "run" "main.coil" "/dev/stdin"])
+                 (parse a
+                        1
+                        ["coil" "run" "main.coil" "--run-in" "/dev" "stdin"])]
+      (assert (not (.loaded direct)))
+      (assert (not (.implicit-stdin direct)))
+      (assert-eq (inputs/path direct 0) "/dev/stdin"))
+    (assert (.implicit-stdin implicit))
+    (assert (not (.loaded implicit)))
+    (assert-eq (inputs/count implicit) 1)
+    (assert-eq (inputs/path implicit 0) "/dev/stdin")
+    (assert (not (.implicit-stdin generator)))
+    (assert-eq (inputs/count generator) 0)
+    (assert (not (.implicit-stdin explicit)))
+    (assert (not (.loaded explicit)))
+    (assert-eq (inputs/path explicit 0) "/dev/stdin")
+    (assert (not (.loaded mixed)))
+    (assert-eq (inputs/count mixed) 2)
+    (ScratchArena::close! arena)))
+
+(deftest compiler-flags-are-skipped-and-run-in-applies-only-to-relative-file-inputs
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        plan
+          (parse a
+                 2
+                 ["coil"
+                  "run"
+                  "main.coil"
+                  "--run-in"
+                  "inputs"
+                  "--use"
+                  "dialect"
+                  "-O2"
+                  "--"
+                  "one.coil"
+                  "/absolute/two.coil"
+                  "-"])]
+    (assert-eq (inputs/count plan) 3)
+    (assert (not (.loaded plan)))
+    (assert-eq (inputs/path plan 0) "inputs/one.coil")
+    (assert-eq (inputs/path plan 1) "/absolute/two.coil")
+    (assert-eq (inputs/path plan 2) "/dev/stdin")
+    (let [last
+            (parse a
+                   2
+                   ["coil"
+                    "run"
+                    "main.coil"
+                    "--run-in"
+                    "first"
+                    "--run-in"
+                    "second"
+                    "--"
+                    "--run-in"
+                    "ignored"
+                    "one.coil"
+                    "two.coil"])]
+      (assert-eq (inputs/count last) 2)
+      (assert-eq (inputs/path last 0) "second/one.coil"))
+    (ScratchArena::close! arena)))

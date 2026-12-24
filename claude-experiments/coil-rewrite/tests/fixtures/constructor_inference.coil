@@ -1,0 +1,69 @@
+(defprimitive zero :zeroed)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive add :iadd)
+
+(defprimitive fetch :load)
+
+(defprimitive field :field)
+
+(defprimitive at :index)
+
+(defstruct Box [T] [(value T)])
+
+(defstruct Duo [T] [(first T) (second T)])
+
+(defstruct Vectors [T (const N i64)] [(left (array T N)) (right (array T N))])
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defn tick [(s (mut i64))] (-> i64)
+  (set! s (add s 1))
+  (puts c"peer")
+  s)
+
+(defn make [T] [(s (mut i64))] (-> T)
+  (set! s (add s 1))
+  (puts c"first")
+  (zero T))
+
+(defn wrap [T] [(x T)] (-> T)
+  (let [b (Box :value x)] (.value b)))
+
+(defn default [T] [] (-> T)
+  (zero T))
+
+(defn choose [T] [(x T) (y T)] (-> T)
+  y)
+
+(defn clone [T (const N i64)] [(x (array T N))] (-> (Vectors T N))
+  (let [b (Vectors :left x :right x)] b))
+
+(defn main [] (-> i64)
+  (let [(mut state) (: 0 i64)
+        pair (Duo :first (make [i64] (mut state)) :second (tick (mut state)))
+        captured (Duo :first state :second (tick (mut state)))
+        reordered (Duo :second (tick (mut state)) :first state)
+        unsigned (Duo :first (: 1 u32) :second (: 41 u32))
+        arrays (Vectors :left [1 2] :right [40 2])
+        nested
+          (Box
+            :value (Box :value 42))
+        picked (choose (default) (Box :value 42))
+        cloned (clone [i64 (const 2)] [40 2])]
+    (if (and (same (.first pair) 0)
+             (same (.second pair) 2)
+             (same state 4)
+             (same (.first captured) 2)
+             (same (.second captured) 3)
+             (same (.first reordered) 4)
+             (same (.second reordered) 4)
+             (same (add (.first unsigned) (.second unsigned)) 42)
+             (same (fetch (at (field cloned left) 1)) 2)
+             (same (.value picked) 42)
+             (same (.value (.value nested)) 42)
+             (same (wrap [i64] 42) 42)
+             (same (sizeof (Vectors i64 2)) 32))
+        42
+        1)))

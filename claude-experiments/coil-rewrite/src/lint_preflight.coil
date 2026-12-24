@@ -1,0 +1,1158 @@
+; `coil lint`'s syntax preflight: rewrites that run on a file's read syntax before
+; anything loads it, so they can repair source whose module graph no longer loads
+; at all (legacy import paths, legacy metal operation names, the removed
+; `(ptr Allocator)`, character literals and hex escapes in their old spellings,
+; legacy serde derives). Ported from the reference driver's prelint-* functions.
+(module rewrite.lint_preflight)
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [ps wb sconcat sconcat3 i64->str path-join m-realpath read-file
+         d-ends-with?])
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "rewrite.c_import" :as c-import)
+(import "rewrite.lint_edits" :as edits :use [LintEdit])
+(import "rewrite.generic_migration" :as gm :use [GmNamespaceText])
+(import "rewrite.api_migration" :as ar :use [ArFinding])
+(import "coil.compiler.stdlib_manifest" :as library)
+(import "coil.reader"
+        :as
+        r
+        :use
+        [Sexp KInt KFloat KSym KKw KStr KCStr KList KVec KView KSeg])
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [to-cstr from-cstr starts-with])
+(import "coil.io" :use [stderr stdout])
+(import "coil.primitive" :as p)
+
+(extern getenv [(ptr i8)] (-> (ptr i8)))
+
+; ---- read-syntax helpers (the reference loader's l-* accessors) -----------------
+(defn sym-name [(f (ptr Sexp))] (-> (Option (slice u8)))
+  (match (.kind f) (KSym [s] (Some s)) (_ (None [(slice u8)]))))
+
+(defn as-str [(f (ptr Sexp))] (-> (Option (slice u8)))
+  (match (.kind f) (KStr [s] (Some s)) (_ (None [(slice u8)]))))
+
+(defn list-head [(f (ptr Sexp))] (-> (Option (slice u8)))
+  (match (.kind f)
+    (KList [items]
+           (if (> (len (load items)) 0)
+               (sym-name (elem items 0))
+               (None [(slice u8)])))
+    (_ (None [(slice u8)]))))
+
+;;; The items of a form already known to be a list (list-head answered for it).
+(defn as-list [(f (ptr Sexp))] (-> (ptr (ArrayList Sexp)))
+  (match (.kind f)
+    (KList [items] items)
+    (_ (panic "lint preflight: expected a list form"))))
+
+(defn declared-module [(forms (ptr (ArrayList Sexp)))] (-> (Option (slice u8)))
+  (block :found
+    (for i (range 0 (len (load forms)))
+      (let [f (elem forms i)]
+        (when (match (list-head f) (Some [h] (= h "module")) (_ false))
+          (let [items (as-list f)]
+            (break
+              :found
+                (if (< (len (load items)) 2)
+                    (None [(slice u8)])
+                    (sym-name (elem items 1))))))))
+    (None [(slice u8)])))
+
+(defn basename [(path (slice u8))] (-> (slice u8))
+  (let [(mut at) -1]
+    (for i (range 0 (len path)) (when (= (get path i) 47) (set! at i)))
+    (subslice path (+ at 1) (len path))))
+
+(defn slash-at [(path (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (len path)) (when (= (get path i) 47) (break :found i)))
+    -1))
+
+(defn hex-digit? [(c u8)] (-> bool)
+  (or (and (>= c 48) (<= c 57))
+      (and (>= c 65) (<= c 70))
+      (and (>= c 97) (<= c 102))))
+
+; ---- character literals and hex escapes --------------------------------------
+(defn terminated-hex? [(src (slice u8)) (i i64) (n i64)] (-> bool)
+  (let [(mut at) i]
+    (block :done
+      (while (< at n)
+        (let [c (get src at)]
+          (cond (= c 59) (break :done true)
+                (hex-digit? c) (set! at (+ at 1))
+                :else (break :done false))))
+      false)))
+
+;;; A string's two-digit `\xHH` escape that no `;` terminates gains one, and a
+;;; legacy `\c` character literal gains its `#` prefix. Pushed in descending order.
+(defn hex-escape-edits! [(a (dyn Allocator))
+                         (out (mut (ArrayList LintEdit)))
+                         (src (slice u8))] (-> void)
+  (let [n (len src)
+        (mut found) (ArrayList::new [LintEdit] a)
+        (mut i) 0
+        (mut in-string) false
+        (mut in-comment) false]
+    (while (< i n)
+      (let [c (get src i)]
+        (cond in-comment
+                (do (when (= c 10) (set! in-comment false)) (set! i (+ i 1)))
+              in-string
+                (if (= c 92)
+                    (if (>= (+ i 1) n)
+                        (set! i n)
+                        (let [e (get src (+ i 1))]
+                          (if (and (= e 120)
+                                   (< (+ i 3) n)
+                                   (hex-digit? (get src (+ i 2)))
+                                   (hex-digit? (get src (+ i 3)))
+                                   (not (terminated-hex? src (+ i 4) n)))
+                              (let [at (+ i 4)]
+                                (push! (mut found) (edits/edit 0 at at ";"))
+                                (set! i at))
+                              (set! i (+ i 2)))))
+                    (do (when (= c 34) (set! in-string false)) (set! i (+ i 1))))
+              (= c 59) (do (set! in-comment true) (set! i (+ i 1)))
+              (= c 34) (do (set! in-string true) (set! i (+ i 1)))
+              ; A canonical character literal is opaque to this lexical pass too.
+              ; Skipping its first payload byte keeps #\" from opening a string.
+              (and (= c 35) (< (+ i 1) n) (= (get src (+ i 1)) 92))
+                (set! i (+ i 3))
+              (and (= c 92) (or (= i 0) (!= (get src (- i 1)) 35)))
+                (do
+                  (push! (mut found) (edits/edit 0 i i "#"))
+                  ; Consume the legacy character's payload as one token: a `\"`
+                  ; character must not make what follows look like a string.
+                  (set! i (+ i 2)))
+              :else (set! i (+ i 1)))))
+    (let [(mut j) (- (len found) 1)]
+      (while (>= j 0)
+        (push! (mut out) (get found j))
+        (set! j (- j 1))))))
+
+; ---- legacy operations -----------------------------------------------------------
+(defn module-in-text [(a (dyn Allocator)) (text (slice u8))]
+  (-> (Option (slice u8)))
+  (match (r/read-all a text 0)
+    (Ok [forms] (declared-module forms))
+    (Err [_] (None [(slice u8)]))))
+
+(defn legacy-import? [(name (slice u8))] (-> bool)
+  (or (>= (slash-at name) 0) (d-ends-with? name ".coil")))
+
+(defn alloc-op? [(name (slice u8))] (-> bool)
+  (or (= name "alloc-stack")
+      (= name "alloc-static")
+      (= name "alloc-heap")
+      (= name "stack")
+      (= name "static")
+      (= name "heap")))
+
+(defn primitive-op? [(name (slice u8))] (-> bool)
+  ; `target-arch` is not here: a bare call is coil.core's typed target-arch, which
+  ; answers a coil.core.Arch, not a legacy spelling of the primitive
+  (or (= name "code-eq")
+      (= name "fadd")
+      (= name "fsub")
+      (= name "fmul")
+      (= name "fdiv")
+      (= name "frem")
+      (= name "iand")
+      (= name "ior")
+      (= name "ixor")
+      (= name "ishl")
+      (= name "ishr")
+      (= name "udiv")
+      (= name "urem")
+      (= name "fcmp-eq")
+      (= name "fcmp-ne")
+      (= name "fcmp-lt")
+      (= name "fcmp-le")
+      (= name "fcmp-gt")
+      (= name "fcmp-ge")))
+
+(defn legacy-op [(a (dyn Allocator))
+                 (name (slice u8))
+                 (alloc-alias (slice u8))
+                 (primitive-alias (slice u8))] (-> (slice u8))
+  (cond (= name "icmp-eq") "="
+        (= name "icmp-ne") "!="
+        (= name "icmp-lt") "<"
+        (= name "icmp-le") "<="
+        (= name "icmp-gt") ">"
+        (= name "icmp-ge") ">="
+        (= name "iadd") "+"
+        (= name "isub") "-"
+        (= name "imul") "*"
+        (= name "idiv") "/"
+        (= name "irem") "%"
+        (= name "alloc-stack") (sconcat a primitive-alias "/alloc-stack")
+        (= name "alloc-static") (sconcat a primitive-alias "/alloc-static")
+        (= name "alloc-heap") (sconcat a primitive-alias "/alloc-heap")
+        (= name "stack") (sconcat a primitive-alias "/alloc-stack")
+        (= name "static") (sconcat a primitive-alias "/alloc-static")
+        (= name "heap") (sconcat a primitive-alias "/alloc-heap")
+        (or (= name (sconcat a alloc-alias "/stack"))
+            (= name "coil.alloc/stack"))
+          (sconcat a primitive-alias "/alloc-stack")
+        (or (= name (sconcat a alloc-alias "/static"))
+            (= name "coil.alloc/static"))
+          (sconcat a primitive-alias "/alloc-static")
+        (or (= name (sconcat a alloc-alias "/heap")) (= name "coil.alloc/heap"))
+          (sconcat a primitive-alias "/alloc-heap")
+        (primitive-op? name) (sconcat a primitive-alias (sconcat a "/" name))
+        :else ""))
+
+; `stack`, `static` and `heap` are ordinary words, and this pass is syntax-blind: it
+; rewrites the head of ANY list. A `defstruct`/`defsum` body is a vector of BINDERS
+; — `(name Type)` pairs — whose field named `stack` must not become `alloc/stack`.
+(defn binder-form? [(name (slice u8))] (-> bool)
+  (or (= name "defstruct")
+      (= name "defsum")
+      (= name "derive-serde")
+      (= name "derive-serde-sum")
+      (= name "derive-serialize")
+      (= name "derive-deserialize")))
+
+(defn serde-trait [(a (dyn Allocator))
+                   (src (slice u8))
+                   (items (ptr (ArrayList Sexp)))
+                   (trait (slice u8))] (-> (slice u8))
+  (let [n (len (load items))]
+    (if (= n 2)
+        trait
+        (let [(mut out) (sconcat a "(" trait)]
+          (for i (range 2 n)
+            (let [opt (get (load items) i)]
+              (set! out
+                    (sconcat a
+                             (sconcat a out " ")
+                             (subslice src (.lo opt) (.hi opt))))))
+          (sconcat a out ")")))))
+
+(defn serde-derive-edit [(a (dyn Allocator)) (src (slice u8)) (f (ptr Sexp))]
+  (-> (Option LintEdit))
+  (match (list-head f)
+    (Some [head]
+          (if (or (= head "derive-serde")
+                  (= head "derive-serde-sum")
+                  (= head "derive-serialize")
+                  (= head "derive-deserialize"))
+              (let [items (as-list f)
+                    n (len (load items))]
+                (if (< n 2)
+                    (None [LintEdit])
+                    (let [target (get (load items) 1)
+                          ttext (subslice src (.lo target) (.hi target))
+                          ser (serde-trait a src items "Serialize")
+                          de (serde-trait a src items "Deserialize")
+                          replacement
+                            (cond (or (= head "derive-serde")
+                                      (= head "derive-serde-sum"))
+                                    (sconcat a
+                                             (sconcat3 a
+                                                       "(derive "
+                                                       ser
+                                                       (sconcat3 a " " de " "))
+                                             (sconcat a ttext ")"))
+                                  (= head "derive-serialize")
+                                    (sconcat a
+                                             (sconcat3 a "(derive " ser " ")
+                                             (sconcat a ttext ")"))
+                                  :else
+                                    (sconcat a
+                                             (sconcat3 a "(derive " de " ")
+                                             (sconcat a ttext ")")))]
+                      (Some (edits/edit 0 (.lo f) (.hi f) replacement)))))
+              (None [LintEdit])))
+    (None [] (None [LintEdit]))))
+
+; The ambient allocator always takes exactly one argument, so any other arity is
+; some other function that merely shares the name: `(heap)` — a zero-arg accessor
+; for a bump arena — must not become `(alloc/heap …)`.
+(defn bare-alloc-name? [(name (slice u8))] (-> bool)
+  (or (= name "stack") (= name "static") (= name "heap")))
+
+(defn allocator-type? [(a (dyn Allocator))
+                       (ty (slice u8))
+                       (alloc-alias (slice u8))] (-> bool)
+  (or (= ty "Allocator")
+      (= ty (sconcat a alloc-alias "/Allocator"))
+      (= ty "coil.alloc/Allocator")
+      (= ty "coil.alloc.Allocator")))
+
+;;; `(ptr Allocator)` is `(dyn Allocator)` in any position, a defstruct field type
+;;; included: the removed concrete allocator type must be fixed before resolution.
+(defn allocator-type-edits! [(a (dyn Allocator))
+                             (out (mut (ArrayList LintEdit)))
+                             (f (ptr Sexp))
+                             (alloc-alias (slice u8))] (-> void)
+  (match (.kind f)
+    (KList [items]
+           (let [n (len (load items))]
+             (when (and (= n 2)
+                        (match (sym-name (elem items 0))
+                          (Some [head] (= head "ptr"))
+                          (None [] false)))
+               (match (sym-name (elem items 1))
+                 (Some [ty]
+                       (when (allocator-type? a ty alloc-alias)
+                         (let [head (get (load items) 0)]
+                           (push! (mut out)
+                                  (edits/edit 0 (.lo head) (.hi head) "dyn")))))
+                 (None [] 0)))
+             (let [(mut i) (- n 1)]
+               (while (>= i 0)
+                 (allocator-type-edits! a (mut out) (elem items i) alloc-alias)
+                 (set! i (- i 1))))))
+    (KVec [items]
+          (let [(mut i) (- (len (load items)) 1)]
+            (while (>= i 0)
+              (allocator-type-edits! a (mut out) (elem items i) alloc-alias)
+              (set! i (- i 1)))))
+    (_ 0)))
+
+; A parameter vector immediately precedes a declaration's return annotation; that
+; covers defn/defn*, trait signatures and impl methods. Anonymous fn/fn* parameters
+; have no return annotation and always occupy position one.
+(defn parameter-index [(items (ptr (ArrayList Sexp))) (hname (slice u8))]
+  (-> i64)
+  (let [n (len (load items))
+        found
+          (block :found
+            (for i (range 2 n)
+              (when (and (match (list-head (elem items i))
+                           (Some [head] (= head "->"))
+                           (None [] false))
+                         (match (.kind (elem items (- i 1)))
+                           (KVec [_] true)
+                           (_ false)))
+                (break :found (- i 1))))
+            -1)]
+    (if (>= found 0)
+        found
+        (if (and (or (= hname "fn") (= hname "fn*")) (> n 1)) 1 -1))))
+
+(defn op-edits! [(a (dyn Allocator))
+                 (out (mut (ArrayList LintEdit)))
+                 (f (ptr Sexp))
+                 (alloc-alias (slice u8))
+                 (primitive-alias (slice u8))
+                 (needs-alloc (mut bool))
+                 (needs-primitive (mut bool))] (-> void)
+  (match (.kind f)
+    (KList [items]
+           (let [n (len (load items))
+                 hname
+                   (if (> n 0)
+                       (match (sym-name (elem items 0))
+                         (Some [h] h)
+                         (None [] ""))
+                       "")
+                 parameter (parameter-index items hname)]
+             (if (binder-form? hname)
+                 (allocator-type-edits! a (mut out) f alloc-alias)
+                 (do
+                   (let [(mut i) (- n 1)]
+                     (while (>= i 0)
+                       ; Parameter binders are not calls. Still migrate allocator
+                       ; pointer types declared inside them.
+                       (if (= i parameter)
+                           (allocator-type-edits! a
+                                                  (mut out)
+                                                  (elem items i)
+                                                  alloc-alias)
+                           (op-edits! a
+                                      (mut out)
+                                      (elem items i)
+                                      alloc-alias
+                                      primitive-alias
+                                      (mut needs-alloc)
+                                      (mut needs-primitive)))
+                       (set! i (- i 1))))
+                   (when (and (> n 0)
+                              (not (and (bare-alloc-name? hname) (!= n 2))))
+                     ; The old allocator was a struct pointer; the trait replacement is
+                     ; an object-safe value spelled `(dyn Allocator)`.
+                     (when (and (= hname "ptr") (= n 2))
+                       (match (sym-name (elem items 1))
+                         (Some [ty]
+                               (when (allocator-type? a ty alloc-alias)
+                                 (let [head (get (load items) 0)]
+                                   (push! (mut out)
+                                          (edits/edit 0
+                                                      (.lo head)
+                                                      (.hi head)
+                                                      "dyn")))))
+                         (None [] 0)))
+                     (let [head (get (load items) 0)
+                           replacement
+                             (legacy-op a hname alloc-alias primitive-alias)]
+                       (when (> (len replacement) 0)
+                         (when (or (alloc-op? hname)
+                                   (= hname (sconcat a alloc-alias "/stack"))
+                                   (= hname (sconcat a alloc-alias "/static"))
+                                   (= hname (sconcat a alloc-alias "/heap"))
+                                   (= hname "coil.alloc/stack")
+                                   (= hname "coil.alloc/static")
+                                   (= hname "coil.alloc/heap"))
+                           (set! needs-primitive true))
+                         (when (primitive-op? hname)
+                           (set! needs-primitive true))
+                         (push! (mut out)
+                                (edits/edit 0 (.lo head) (.hi head) replacement)))))))))
+    (KVec [items]
+          (let [(mut i) (- (len (load items)) 1)]
+            (while (>= i 0)
+              (op-edits! a
+                         (mut out)
+                         (elem items i)
+                         alloc-alias
+                         primitive-alias
+                         (mut needs-alloc)
+                         (mut needs-primitive))
+              (set! i (- i 1)))))
+    (_ 0)))
+
+; Import planning must inspect function bodies even though the edit walker above
+; avoids binder structure: establish the qualification owner before the semantic
+; round that modernizes those calls.
+(defn has-legacy-kind? [(f (ptr Sexp)) (alloc-kind bool)] (-> bool)
+  (match (.kind f)
+    (KList [items]
+           (let [n (len (load items))
+                 head
+                   (if (> n 0)
+                       (match (sym-name (elem items 0))
+                         (Some [h] h)
+                         (None [] ""))
+                       "")
+                 binder (binder-form? head)
+                 parameter (parameter-index items head)
+                 direct
+                   (and (not binder)
+                        (or (not (bare-alloc-name? head)) (= n 2))
+                        (if alloc-kind (alloc-op? head) (primitive-op? head)))]
+             (or direct
+                 (and (not binder)
+                      (block :found
+                        (for i (range 0 n)
+                          (when (and (!= i parameter)
+                                     (has-legacy-kind? (elem items i)
+                                                       alloc-kind))
+                            (break :found true)))
+                        false)))))
+    (KVec [items]
+          (block :found
+            (for i (range 0 (len (load items)))
+              (when (has-legacy-kind? (elem items i) alloc-kind)
+                (break :found true)))
+            false))
+    (_ false)))
+
+; Before slash qualification, imported aliases used `alias.member` in both value
+; and type positions; the modern resolver rejects the dotted spelling.
+(defn dot-alias-edits! [(a (dyn Allocator))
+                        (out (mut (ArrayList LintEdit)))
+                        (f (ptr Sexp))
+                        (aliases (ptr (ArrayList (slice u8))))] (-> void)
+  (match (.kind f)
+    (KList [items]
+           (let [(mut i) (- (len (load items)) 1)]
+             (while (>= i 0)
+               (dot-alias-edits! a (mut out) (elem items i) aliases)
+               (set! i (- i 1)))))
+    (KVec [items]
+          (let [(mut i) (- (len (load items)) 1)]
+            (while (>= i 0)
+              (dot-alias-edits! a (mut out) (elem items i) aliases)
+              (set! i (- i 1)))))
+    (KSym [name]
+          (for alias (load aliases)
+            (let [an (len alias)
+                  nn (len name)]
+              (when (and (> nn (+ an 1))
+                         (= (subslice name 0 an) alias)
+                         (= (get name an) 46))
+                (push! (mut out)
+                       (edits/edit 0
+                                   (.lo f)
+                                   (.hi f)
+                                   (sconcat3 a
+                                             alias
+                                             "/"
+                                             (subslice name (+ an 1) nn))))
+                (break)))))
+    (_ 0)))
+
+(defn import-alias-list [(a (dyn Allocator)) (forms (ptr (ArrayList Sexp)))]
+  (-> (ptr (ArrayList (slice u8))))
+  (let [(mut aliases) (ArrayList::new [(slice u8)] a)]
+    (for i (range 0 (len (load forms)))
+      (let [f (elem forms i)]
+        (when (match (list-head f)
+                (Some [head] (= head "import"))
+                (None [] false))
+          (let [items (as-list f)
+                n (len (load items))
+                (mut j) 2]
+            (while (< (+ j 1) n)
+              (match (.kind (elem items j))
+                (KKw [kw]
+                     (if (= kw "as")
+                         (do
+                           (match (sym-name (elem items (+ j 1)))
+                             (Some [alias] (push! (mut aliases) alias))
+                             (None [] 0))
+                           (break))
+                         (set! j (+ j 1))))
+                (_ (set! j (+ j 1)))))))))
+    (box! a (ArrayList (slice u8)) aliases)))
+
+; Older checking tolerated a void-valued C `free` call opposite an integer branch;
+; `if` now requires identical branch types, so only the affected `(do … (free p))`
+; branch ends in zero. coil.alloc's `(free [T] a memory)` returns an i64 already.
+(defn void-free-branch? [(f (ptr Sexp))] (-> bool)
+  (match (list-head f)
+    (Some [head]
+          (and (= head "do")
+               (let [items (as-list f)
+                     n (len (load items))]
+                 (and (> n 1)
+                      (let [last (elem items (- n 1))]
+                        (match (list-head last)
+                          (Some [tail]
+                                (and (= tail "free")
+                                     (= (len (load (as-list last))) 2)))
+                          (None [] false)))))))
+    (None [] false)))
+
+(defn void-free-edits! [(out (mut (ArrayList LintEdit))) (f (ptr Sexp))]
+  (-> void)
+  (match (.kind f)
+    (KList [items]
+           (let [n (len (load items))
+                 head (match (list-head f) (Some [h] h) (None [] ""))]
+             (when (= head "if")
+               (let [(mut branch) 2]
+                 (while (and (< branch n) (<= branch 3))
+                   (let [bp (elem items branch)]
+                     (when (void-free-branch? bp)
+                       (push! (mut out)
+                              (edits/edit 0 (- (.hi bp) 1) (- (.hi bp) 1) " 0"))))
+                   (set! branch (+ branch 1)))))
+             (let [(mut i) (- n 1)]
+               (while (>= i 0)
+                 (void-free-edits! (mut out) (elem items i))
+                 (set! i (- i 1))))))
+    (KVec [items]
+          (let [(mut i) (- (len (load items)) 1)]
+            (while (>= i 0)
+              (void-free-edits! (mut out) (elem items i))
+              (set! i (- i 1)))))
+    (_ 0)))
+
+; ---- legacy imports ------------------------------------------------------------------
+;;; Where the preflight finds source it may need: the toolchain's library, for a
+;;; legacy `std/…` or bundled-file import's declared namespace.
+(defstruct Context [(layout (Option toolchain/Layout))])
+
+;;; Text of one library file of the toolchain, as the reference's bundled-text: a
+;;; library that is missing is fatal, not an empty file.
+(defn bundled-text [(a (dyn Allocator)) (context Context) (bn (slice u8))]
+  (-> (slice u8))
+  (match (.layout context)
+    (None []
+          (panic "lint preflight: cannot locate the compiler's standard library to read {}"
+                 bn))
+    (Some [layout]
+          (let [sdk? (starts-with bn "compiler/")
+                path
+                  (path-join a
+                             (if sdk? (.sdk layout) (.libs layout))
+                             (if sdk? (subslice bn 9 (len bn)) bn))
+                text (read-file a (to-cstr a path))]
+            (when (= (len text) 0)
+              (panic "lint preflight: the standard library file {} is missing"
+                     path))
+            text))))
+
+(defn bundled? [(name (slice u8))] (-> bool)
+  (or (library/stdlib-manifest-file? name) (library/sdk-manifest-file? name)))
+
+;;; Legacy dependency-path resolution (`dep/file.coil` under COIL_DEP_dep), kept only
+;;; for this migration: the text of the file a legacy path named, contained in its root.
+(defn dependency-text [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Option (slice u8)))
+  (let [slash (slash-at path)]
+    (if (<= slash 0)
+        (None [(slice u8)])
+        (let [name (subslice path 0 slash)
+              rel (subslice path (+ slash 1) (len path))
+              ep (getenv (to-cstr a (sconcat a "COIL_DEP_" name)))]
+          (if (= (p/cast u64 ep) 0)
+              (None [(slice u8)])
+              (let [root (from-cstr ep)]
+                (match (m-realpath a (path-join a root rel))
+                  (None [] (None [(slice u8)]))
+                  (Some [canon]
+                        (if (contained? root canon)
+                            (Some (read-file a (to-cstr a canon)))
+                            (None [(slice u8)]))))))))))
+
+(defn contained? [(root (slice u8)) (path (slice u8))] (-> bool)
+  (let [rn (len root)
+        pn (len path)]
+    (and (>= pn rn)
+         (= (subslice path 0 rn) root)
+         (or (= pn rn)
+             (and (= rn 1) (= (get root 0) 47))
+             (= (get path rn) 47)))))
+
+; Resolve using the pre-refactor rules solely to discover the target file's
+; declared namespace for an autofix. Normal compilation never does this.
+(defn legacy-target [(a (dyn Allocator))
+                     (context Context)
+                     (source-path (slice u8))
+                     (old (slice u8))] (-> (Option (slice u8)))
+  (if (and (> (len old) 4) (= (subslice old 0 4) "std/"))
+      (Some (sconcat a "coil." (subslice old 4 (len old))))
+      (match (m-realpath a (path-join a (toolchain/dirname source-path) old))
+        (Some [found] (module-in-text a (read-file a (to-cstr a found))))
+        (None []
+              ; Older projects mixed file-relative and invocation-relative paths; the
+              ; migration understands both historical spellings.
+              (match (m-realpath a old)
+                (Some [found]
+                      (module-in-text a (read-file a (to-cstr a found))))
+                (None []
+                      (match (dependency-text a old)
+                        (Some [text] (module-in-text a text))
+                        (None []
+                              (let [bn (basename old)]
+                                (if (bundled? bn)
+                                    (module-in-text a
+                                                    (bundled-text a context bn))
+                                    (None [(slice u8)])))))))))))
+
+(defn form-import-alias [(f (ptr Sexp)) (target (slice u8))]
+  (-> (Option (slice u8)))
+  (if (match (list-head f) (Some [h] (= h "import")) (None [] false))
+      (let [items (as-list f)]
+        (if (and (>= (len (load items)) 4)
+                 (match (as-str (elem items 1))
+                   (Some [module] (= module target))
+                   (None [] false))
+                 (match (.kind (elem items 2)) (KKw [kw] (= kw "as")) (_ false)))
+            (sym-name (elem items 3))
+            (None [(slice u8)])))
+      (None [(slice u8)])))
+
+(defn import-has-use? [(f (ptr Sexp))] (-> bool)
+  (let [items (as-list f)]
+    (block :found
+      (for i (range 2 (len (load items)))
+        (match (.kind (elem items i))
+          (KKw [kw] (when (= kw "use") (break :found true)))
+          (_ 0)))
+      false)))
+
+(defn has-import? [(forms (ptr (ArrayList Sexp))) (target (slice u8))] (-> bool)
+  (block :found
+    (for i (range 0 (len (load forms)))
+      (let [f (elem forms i)]
+        (when (match (list-head f) (Some [h] (= h "import")) (None [] false))
+          (let [items (as-list f)]
+            (when (and (>= (len (load items)) 2)
+                       (match (as-str (elem items 1))
+                         (Some [name] (= name target))
+                         (None [] false)))
+              (break :found true))))))
+    false))
+
+(defn import-alias [(forms (ptr (ArrayList Sexp))) (target (slice u8))]
+  (-> (Option (slice u8)))
+  (block :found
+    (for i (range 0 (len (load forms)))
+      (match (form-import-alias (elem forms i) target)
+        (Some [alias] (break :found (Some alias)))
+        (None [] 0)))
+    (None [(slice u8)])))
+
+(defn has-head? [(f (ptr Sexp)) (wanted (slice u8))] (-> bool)
+  (match (.kind f)
+    (KList [items]
+           (or (match (list-head f)
+                 (Some [head] (= head wanted))
+                 (None [] false))
+               (block :found
+                 (for i (range 0 (len (load items)))
+                   (when (has-head? (elem items i) wanted) (break :found true)))
+                 false)))
+    (KVec [items]
+          (block :found
+            (for i (range 0 (len (load items)))
+              (when (has-head? (elem items i) wanted) (break :found true)))
+            false))
+    (_ false)))
+
+(defn forms-have-head? [(forms (ptr (ArrayList Sexp))) (wanted (slice u8))]
+  (-> bool)
+  (block :found
+    (for i (range 0 (len (load forms)))
+      (when (has-head? (elem forms i) wanted) (break :found true)))
+    false))
+
+; A handwritten C declaration can opt into authoritative header validation with
+; `:header "..."`. When Clang can import that symbol selectively, replace the
+; declaration with the equivalent one-symbol cimport: that prevents ABI drift
+; (notably fixed-vs-variadic declarations) and exposes nothing else of the header.
+(defn extern-header-edit [(a (dyn Allocator)) (f (ptr Sexp))]
+  (-> (Option LintEdit))
+  (block :edit
+    (unless (match (list-head f)
+              (Some [head] (= head "extern"))
+              (None [] false))
+      (break :edit (None [LintEdit])))
+    (let [items (as-list f)
+          n (len (load items))
+          name
+            (match (if (>= n 4) (sym-name (elem items 1)) (None [(slice u8)]))
+              (Some [name] name)
+              (None [] (break :edit (None [LintEdit]))))
+          header
+            (block :found
+              (let [(mut i) 2]
+                (while (< (+ i 1) n)
+                  (match (.kind (elem items i))
+                    (KKw [kw]
+                         (when (= kw "header")
+                           (break
+                             :found
+                               (match (as-str (elem items (+ i 1)))
+                                 (Some [h] h)
+                                 (None [] "")))))
+                    (_ 0))
+                  (set! i (+ i 1))))
+              "")]
+      (when (= (len header) 0) (break :edit (None [LintEdit])))
+      ; Asked as the replacement cimport will ask it, so that load is served from
+      ; the process's cimport cache.
+      (let [(mut names) (ArrayList::new [(slice u8)] a)]
+        (push! (mut names) name)
+        (match (c-import/request-text a
+                                      (c-import/Request
+                                        :path header
+                                        :flags ""
+                                        :use-present true
+                                        :use-names (slice names)
+                                        :probes
+                                          (slice (ArrayList::new [c-import/Probe]
+                                                                 a))
+                                        :link ""
+                                        :probe-only false))
+          (Err [_] (None [LintEdit]))
+          (Ok [generated]
+              (if (c-import/contains? generated
+                                      (sconcat3 a "(extern " name " "))
+                  (Some (edits/edit 0
+                                    (.lo f)
+                                    (.hi f)
+                                    (sconcat3 a
+                                              "(cimport \""
+                                              header
+                                              (sconcat3 a "\" :use [" name "])"))))
+                  (None [LintEdit]))))))))
+
+(defn insert-at-end [(f (ptr Sexp)) (text (slice u8))] (-> LintEdit)
+  (edits/edit 0 (- (.hi f) 1) (- (.hi f) 1) text))
+
+(defn import-edits [(a (dyn Allocator))
+                    (context Context)
+                    (path (slice u8))
+                    (src (slice u8))] (-> (ptr (ArrayList LintEdit)))
+  (let [(mut out) (ArrayList::new [LintEdit] a)]
+    (hex-escape-edits! a (mut out) src)
+    (match (r/read-all a src 0)
+      (Err [_] 0)
+      (Ok [forms]
+          (let [alloc-import (import-alias forms "coil.alloc")
+                primitive-import (import-alias forms "coil.primitive")
+                aliases (import-alias-list a forms)
+                alloc-alias
+                  (match alloc-import (Some [alias] alias) (None [] "alloc"))
+                primitive-alias
+                  (match primitive-import
+                    (Some [alias] alias)
+                    (None [] "primitive"))
+                needs-box-helpers
+                  (or (forms-have-head? forms (sconcat a alloc-alias "/box"))
+                      (forms-have-head? forms (sconcat a alloc-alias ".box"))
+                      (forms-have-head? forms "unwrap-ptr")
+                      (forms-have-head? forms
+                                        (sconcat a alloc-alias "/unwrap-ptr"))
+                      (forms-have-head? forms "coil.alloc.unwrap-ptr"))
+                (mut needs-alloc) false
+                (mut needs-primitive) false]
+            (for i (range 0 (len (load forms)))
+              (let [form (elem forms i)]
+                (when (has-legacy-kind? form true) (set! needs-primitive true))
+                (when (has-legacy-kind? form false) (set! needs-primitive true))))
+            ; Operation edits cover the whole file in descending source order.
+            ; Import declarations are at the beginning, so their edits come after.
+            (let [(mut i) (- (len (load forms)) 1)]
+              (while (>= i 0)
+                (dot-alias-edits! a (mut out) (elem forms i) aliases)
+                (void-free-edits! (mut out) (elem forms i))
+                (op-edits! a
+                           (mut out)
+                           (elem forms i)
+                           alloc-alias
+                           primitive-alias
+                           (mut needs-alloc)
+                           (mut needs-primitive))
+                (set! i (- i 1))))
+            ; Reverse source order is already the order lint-apply requires.
+            (let [(mut i) (- (len (load forms)) 1)]
+              (while (>= i 0)
+                (let [f (elem forms i)]
+                  (match (serde-derive-edit a src f)
+                    (Some [e] (push! (mut out) e))
+                    (None [] 0))
+                  (match (extern-header-edit a f)
+                    (Some [e] (push! (mut out) e))
+                    (None [] 0))
+                  (when (match (list-head f)
+                          (Some [h] (= h "import"))
+                          (None [] false))
+                    (let [items (as-list f)]
+                      (when (>= (len (load items)) 2)
+                        (let [arg (get (load items) 1)]
+                          ; Pre-option imports used a third list as their selective
+                          ; import: `(import "m" (a b))` is `:use [a b]`.
+                          (when (= (len (load items)) 3)
+                            (let [spec (get (load items) 2)]
+                              (match (.kind spec)
+                                (KList [_]
+                                       (push! (mut out)
+                                              (edits/edit 0
+                                                          (.lo spec)
+                                                          (.hi spec)
+                                                          (sconcat3 a
+                                                                    ":use ["
+                                                                    (subslice src
+                                                                              (+ (.lo spec)
+                                                                                 1)
+                                                                              (- (.hi spec)
+                                                                                 1))
+                                                                    "]"))))
+                                (_ 0))))
+                          (match (.kind arg)
+                            (KStr [old]
+                                  (when (legacy-import? old)
+                                    (match (legacy-target a context path old)
+                                      (Some [name]
+                                            (push! (mut out)
+                                                   (edits/edit 0
+                                                               (.lo arg)
+                                                               (.hi arg)
+                                                               (sconcat3 a
+                                                                         "\""
+                                                                         name
+                                                                         "\""))))
+                                      (None [] 0)))
+                                  (when (and (= old "coil.alloc")
+                                             needs-box-helpers)
+                                    (if (import-has-use? f)
+                                        ; The manual-box fixer emits bare `box!` when
+                                        ; unwrap-ptr was imported bare.
+                                        (for ui (range 2 (len (load items)))
+                                          (match (.kind (elem items ui))
+                                            (KVec [use-items]
+                                                  (let [has-box
+                                                          (block :has
+                                                            (for vi (range 0
+                                                                           (len (load use-items)))
+                                                              (when (match (sym-name (elem use-items
+                                                                                           vi))
+                                                                      (Some [name]
+                                                                            (= name
+                                                                               "box!"))
+                                                                      (None []
+                                                                            false))
+                                                                (break
+                                                                  :has true)))
+                                                            false)]
+                                                    (unless has-box
+                                                      (push! (mut out)
+                                                             (insert-at-end (elem items
+                                                                                  ui)
+                                                                            " box!")))
+                                                    (break)))
+                                            (_ 0)))
+                                        (push! (mut out)
+                                               (insert-at-end f
+                                                              (match alloc-import
+                                                                (Some [_]
+                                                                      " :use [unwrap-ptr create box!]")
+                                                                (None []
+                                                                      " :as alloc :use [unwrap-ptr create box!]"))))))
+                                  (when (and (= old "coil.alloc")
+                                             needs-alloc
+                                             (not (and needs-box-helpers
+                                                       (not (import-has-use? f))))
+                                             (match alloc-import
+                                               (Some [_] false)
+                                               (None [] true)))
+                                    (push! (mut out)
+                                           (insert-at-end f " :as alloc")))
+                                  (when (and (= old "coil.primitive")
+                                             needs-primitive
+                                             (match primitive-import
+                                               (Some [_] false)
+                                               (None [] true)))
+                                    (push! (mut out)
+                                           (insert-at-end f " :as primitive"))))
+                            (_ 0)))))))
+                (set! i (- i 1))))
+            ; Every owner import a call-head rewrite needs joins the same transaction,
+            ; after `(module …)`, so a failed retry rolls the file back byte for byte.
+            (let [(mut imports) ""]
+              (when (and needs-alloc
+                         (not (has-import? forms "coil.alloc"))
+                         (match alloc-import (Some [_] false) (None [] true)))
+                (set! imports
+                      (sconcat a imports "\n(import \"coil.alloc\" :as alloc)")))
+              (when (and needs-primitive
+                         (not (has-import? forms "coil.primitive"))
+                         (match primitive-import
+                           (Some [_] false)
+                           (None [] true)))
+                (set! imports
+                      (sconcat a
+                               imports
+                               "\n(import \"coil.primitive\" :as primitive)")))
+              (when (and (> (len imports) 0) (> (len (load forms)) 0))
+                (let [at (.hi (get (load forms) 0))]
+                  (push! (mut out) (edits/edit 0 at at imports))))))))
+    (box! a (ArrayList LintEdit) out)))
+
+; ---- running the steps -------------------------------------------------------------------
+;;; Whether TEXT no longer reads as Coil.
+(defn unreadable? [(a (dyn Allocator)) (text (slice u8))] (-> bool)
+  (match (r/read-all a text 0) (Ok [_] false) (Err [_] true)))
+
+;;; What the syntax preflight made of one file: its status (0, or 1 when findings
+;;; remain or its edits were only reported) and the file's text with its fixes
+;;; applied, which is the text it was given when it applied none. The run analyses
+;;; that text in place of the file's and never writes it to try.
+(defstruct PrelintOut [(rc i64) (text (slice u8))])
+
+;;; What the syntax preflight of one lint run left undone: uses of removed names it
+;;; cannot rewrite (`findings`), and files whose rewrites it only reported
+;;; (`pending`, without --fix or --diff). Reset when the run begins.
+(defstruct Tally [(findings i64) (pending i64)])
+
+(defn new-tally [] (-> Tally)
+  (Tally :findings 0 :pending 0))
+
+;;; The end of one preflight migration step: print each edit's warning (`notes` is
+;;; parallel to `edits`, which are in descending source order; "" prints nothing)
+;;; and, with --diff, its patch; then, when fixing, the text with the edits applied.
+;;; `unfixed` findings were already reported: the file cannot load, so nothing is
+;;; applied and the step fails.
+(defn report-apply [(a (dyn Allocator))
+                    (tally (mut Tally))
+                    (path (slice u8))
+                    (src (slice u8))
+                    (found (ptr (ArrayList LintEdit)))
+                    (notes (ptr (ArrayList (slice u8))))
+                    (unfixed i64)
+                    (fix bool)
+                    (diff bool)] (-> PrelintOut)
+  (let [n (len (load found))
+        (mut last-line) -1
+        (mut last-note) ""]
+    ; In source order, once per line and message; an edit that only follows from
+    ; another has no message of its own.
+    (for k (range 0 n)
+      (let [i (- (- n 1) k)
+            e (get (load found) i)
+            note (get (load notes) i)
+            line (edits/line-of src (.lo e))]
+        (when (and (> (len note) 0)
+                   (not (and (= line last-line) (= note last-note))))
+          (ps (stderr) path)
+          (ps (stderr) ":")
+          (ps (stderr) (i64->str a line))
+          (ps (stderr) ": warning: ")
+          (ps (stderr) note)
+          (wb (stderr) 10)
+          (set! last-line line)
+          (set! last-note note))
+        (when diff (edits/print-diff a (stdout) path src e))))
+    (set! (.findings tally) (+ (.findings tally) unfixed))
+    (when (and (not fix) (> n 0))
+      (set! (.pending tally) (+ (.pending tally) 1)))
+    (cond (> unfixed 0) (PrelintOut :rc 1 :text src)
+          (= n 0) (PrelintOut :rc 0 :text src)
+          (not fix) (PrelintOut :rc 1 :text src)
+          :else (PrelintOut :rc 0 :text (edits/apply-edits a src found 0)))))
+
+;;; The legacy-syntax step: each edit is reported with what it migrates.
+(defn legacy-run [(a (dyn Allocator))
+                  (context Context)
+                  (tally (mut Tally))
+                  (path (slice u8))
+                  (src (slice u8))
+                  (fix bool)
+                  (diff bool)] (-> PrelintOut)
+  (let [found (import-edits a context path src)
+        n (len (load found))]
+    (if (= n 0)
+        (PrelintOut :rc 0 :text src)
+        (do
+          (for e (load found)
+            (ps (stderr) path)
+            (ps (stderr) ":")
+            (ps (stderr) (i64->str a (edits/line-of src (.lo e))))
+            (ps (stderr)
+                (cond (match (find (.text e) "(cimport ")
+                        (Some [_] true)
+                        (None [] false))
+                        ": warning: handwritten extern duplicates a C header declaration; use selective cimport to prevent ABI drift\n"
+                      (match (find (.text e) "(derive ")
+                        (Some [_] true)
+                        (None [] false))
+                        ": warning: legacy serde derive has a registry-backed replacement\n"
+                      (= (.text e) "#")
+                        ": warning: legacy character literal requires the canonical #\\ prefix\n"
+                      (= (.text e) ";")
+                        ": warning: legacy two-digit hex escape requires a semicolon terminator\n"
+                      (= (get src (.lo e)) 34)
+                        ": warning: import paths are no longer supported; import the declared namespace instead\n"
+                      :else
+                        ": warning: legacy metal operation has a clean coil.core replacement\n"))
+            (when diff (edits/print-diff a (stdout) path src e)))
+          (if (not fix)
+              (do
+                (set! (.pending tally) (+ (.pending tally) 1))
+                (PrelintOut :rc 1 :text src))
+              (PrelintOut :rc 0 :text (edits/apply-edits a src found 0)))))))
+
+;;; Typed generic parameters removed two spellings the loader now rejects: keyword
+;;; primitive types and undeclared width parameters. The generic migration finds
+;;; them in the file, reading the modules it imports (NAMESPACES) for their
+;;; declarations.
+(defn generic-run [(a (dyn Allocator))
+                   (tally (mut Tally))
+                   (namespaces GmNamespaceText)
+                   (path (slice u8))
+                   (src (slice u8))
+                   (fix bool)
+                   (diff bool)] (-> PrelintOut)
+  (match (r/read-all a src 0)
+    (Err [_] (PrelintOut :rc 0 :text src))
+    (Ok [forms]
+        (let [found (gm/gm-migrate a forms namespaces)
+              (mut out) (ArrayList::new [LintEdit] a)
+              (mut notes) (ArrayList::new [(slice u8)] a)]
+          (for g (load found)
+            (push! (mut out) (edits/edit 0 (.lo g) (.hi g) (.text g)))
+            (push! (mut notes) (gm/gm-edit-note (.what g))))
+          (report-apply a (mut tally) path src (mut out) (mut notes) 0 fix diff)))))
+
+;;; Print each of FOUND as `PATH:LINE` + LABEL + its message.
+(defn print-findings [(a (dyn Allocator))
+                      (path (slice u8))
+                      (src (slice u8))
+                      (found (ptr (ArrayList ArFinding)))
+                      (label (slice u8))] (-> void)
+  (for f (load found)
+    (ps (stderr) path)
+    (ps (stderr) ":")
+    (ps (stderr) (i64->str a (edits/line-of src (.lo f))))
+    (ps (stderr) label)
+    (ps (stderr) (.message f))
+    (wb (stderr) 10)))
+
+;;; Standard-library names a namespace no longer has: calls are rewritten to the
+;;; methods and traits that replaced them. A use it cannot rewrite is an error, and
+;;; the file is left as it was; one it leaves as written on purpose is a warning.
+(defn api-renames-run [(a (dyn Allocator))
+                       (tally (mut Tally))
+                       (path (slice u8))
+                       (src (slice u8))
+                       (fix bool)
+                       (diff bool)] (-> PrelintOut)
+  (match (r/read-all a src 0)
+    (Err [_] (PrelintOut :rc 0 :text src))
+    (Ok [forms]
+        (let [result (ar/ar-migrate a forms src)
+              (mut out) (ArrayList::new [LintEdit] a)
+              (mut notes) (ArrayList::new [(slice u8)] a)]
+          (print-findings a path src (.findings result) ": error: ")
+          (print-findings a path src (.notes result) ": warning: ")
+          (for g (load (.edits result))
+            (push! (mut out) (edits/edit 0 (.lo g) (.hi g) (.text g)))
+            (push! (mut notes) (.note g)))
+          (report-apply a
+                        (mut tally)
+                        path
+                        src
+                        (mut out)
+                        (mut notes)
+                        (len (load (.findings result)))
+                        fix
+                        diff)))))
+
+;;; The syntax preflight of one file: legacy imports and operations, then the
+;;; generic-parameter spellings, then removed library names. Each step starts from
+;;; the text the step before it left, never from a fresh read; the status is the
+;;; worst of the three.
+(defn run [(a (dyn Allocator))
+           (context Context)
+           (tally (mut Tally))
+           (namespaces GmNamespaceText)
+           (path (slice u8))
+           (src (slice u8))
+           (fix bool)
+           (diff bool)] (-> PrelintOut)
+  (let [legacy (legacy-run a context (mut tally) path src fix diff)
+        generic
+          (generic-run a (mut tally) namespaces path (.text legacy) fix diff)
+        renames (api-renames-run a (mut tally) path (.text generic) fix diff)
+        worse (if (> (.rc legacy) (.rc generic)) (.rc legacy) (.rc generic))]
+    (PrelintOut
+      :rc (if (> worse (.rc renames)) worse (.rc renames))
+      :text (.text renames))))
+
+;;; A run that stops at the syntax preflight has printed a line for every use it
+;;; found, most of them warnings; say why the run fails.
+(defn stopped! [(tally Tally) (fix bool) (diff bool)] (-> void)
+  (let [w (stderr)
+        by-hand (> (.findings tally) 0)]
+    (if (or fix diff)
+        (do
+          (ps w
+              (if diff
+                  "error: lint --diff has no patch"
+                  "error: lint --fix wrote nothing"))
+          (when by-hand
+            (ps w
+                ": the uses of removed names reported above as errors cannot be rewritten automatically; rewrite them by hand, then run it again"))
+          (wb w 10))
+        (do
+          (when by-hand
+            (ps w
+                "error: the uses of removed names reported above as errors cannot be rewritten automatically; rewrite them by hand\n"))
+          (when (> (.pending tally) 0)
+            (ps w
+                "error: lint stopped before analysing the program: it needs the rewrites reported above first, which `coil lint --fix` applies\n"))))))

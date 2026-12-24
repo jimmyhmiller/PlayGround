@@ -1,0 +1,587 @@
+(module rewrite.native_x64)
+(import "rewrite.native_bytes" :as bytes)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; x86-64 encoders. Each appends one instruction to the buffer. Registers use the
+; hardware numbering (rax rcx rdx rbx rsp rbp rsi rdi r8..r15); xmm registers are
+; 0..15 in their own space. Branches to labels record rel32 fixups measured from
+; the end of the instruction.
+(const RAX (: 0 u32))
+
+(const RCX (: 1 u32))
+
+(const RDX (: 2 u32))
+
+(const RBX (: 3 u32))
+
+(const RSP (: 4 u32))
+
+(const RBP (: 5 u32))
+
+(const RSI (: 6 u32))
+
+(const RDI (: 7 u32))
+
+(const R8 (: 8 u32))
+
+(const R9 (: 9 u32))
+
+(const R10 (: 10 u32))
+
+(const R11 (: 11 u32))
+
+(const R12 (: 12 u32))
+
+(const R13 (: 13 u32))
+
+(const R14 (: 14 u32))
+
+(const R15 (: 15 u32))
+
+(defsum FixupKind (Rel32) (Rel8))
+
+(defstruct Fixup [(at u64) (label u32) (kind FixupKind) (end u64)])
+
+(defstruct Asm
+  [(buf (ArrayList u8)) (labels (ArrayList i64)) (fixups (ArrayList Fixup))])
+
+(defsum Error (Unbound [(label u32)]) (OutOfRange [(label u32)]))
+
+(defn new [(a (dyn Allocator))] (-> Asm)
+  (Asm
+    :buf (ArrayList::new [u8] a)
+    :labels (ArrayList::new [i64] a)
+    :fixups (ArrayList::new [Fixup] a)))
+
+(defn free-asm! [(s (mut Asm))] (-> void)
+  (free! (mut (.buf s)))
+  (free! (mut (.labels s)))
+  (free! (mut (.fixups s))))
+
+(defn off [(s Asm)] (-> u64)
+  (cast u64 (len (.buf s))))
+
+(defn b! [(s (mut Asm)) (v u32)] (-> void)
+  (bytes/u8! (mut (.buf s)) (cast u64 v)))
+
+(defn op! [(s (mut Asm)) (code (slice u8))] (-> void)
+  (bytes/bytes! (mut (.buf s)) code))
+
+(defn w16! [(s (mut Asm)) (v i64)] (-> void)
+  (bytes/u16! (mut (.buf s)) (p/cast u64 v)))
+
+(defn w32! [(s (mut Asm)) (v i64)] (-> void)
+  (bytes/u32! (mut (.buf s)) (p/cast u64 v)))
+
+(defn w64! [(s (mut Asm)) (v u64)] (-> void)
+  (bytes/u64! (mut (.buf s)) v))
+
+(defn new-label [(s (mut Asm))] (-> u32)
+  (push! (mut (.labels s)) -1)
+  (cast u32 (- (len (.labels s)) 1)))
+
+(defn bind-label! [(s (mut Asm)) (label u32)] (-> void)
+  (set! (mut (.labels s)) (cast i64 label) (cast i64 (off s))))
+
+; `at` is where the displacement starts, `end` one past the whole instruction.
+(defn add-fixup! [(s (mut Asm)) (at u64) (label u32) (kind FixupKind) (end u64)]
+  (-> void)
+  (push! (mut (.fixups s))
+         (Fixup
+           :at at
+           :label label
+           :kind kind
+           :end end)))
+
+(defn resolve-fixups! [(s (mut Asm))] (-> (Result bool Error))
+  (block :resolve
+    (for f (.fixups s)
+      (let [target (get (.labels s) (cast i64 (.label f)))
+            delta (- target (cast i64 (.end f)))]
+        (when (< target 0) (return-from :resolve (Err (Unbound (.label f)))))
+        (match (.kind f)
+          (Rel32 []
+                 (when (or (< delta -2147483648) (> delta 2147483647))
+                   (return-from :resolve (Err (OutOfRange (.label f)))))
+                 (bytes/patch-u32! (mut (.buf s)) (.at f) (p/cast u64 delta)))
+          (Rel8 []
+                (when (or (< delta -128) (> delta 127))
+                  (return-from :resolve (Err (OutOfRange (.label f)))))
+                (set! (mut (.buf s)) (cast i64 (.at f)) (p/cast u8 delta))))))
+    (clear! (mut (.fixups s)))
+    (clear! (mut (.labels s)))
+    (Ok true)))
+
+; ---- REX / ModRM / SIB
+; REX 0100WRXB, emitted only when a bit is set; each argument contributes bit 0.
+(defn rex! [(s (mut Asm)) (w u32) (r u32) (x u32) (b u32)] (-> void)
+  (let [v (| (<< (& w 1) 3) (<< (& r 1) 2) (<< (& x 1) 1) (& b 1))]
+    (when (!= v 0) (b! (mut s) (| v 0x40)))))
+
+; REX.W, always present; the extension bits are bit 3 of each register.
+(defn rexw! [(s (mut Asm)) (r u32) (x u32) (b u32)] (-> void)
+  (rex! (mut s) 1 (>> r 3) (>> x 3) (>> b 3)))
+
+; Byte-register ops need a bare REX when the register accessed as a byte (breg,
+; the reg or rm operand, never a memory base) is 4..7: without one those
+; encodings mean ah/ch/dh/bh instead of spl/bpl/sil/dil.
+(defn rex-byte-of! [(s (mut Asm)) (r u32) (b u32) (breg u32)] (-> void)
+  (let [v (| (<< (& (>> r 3) 1) 2) (& (>> b 3) 1))
+        low (& breg 15)]
+    (when (or (!= v 0) (and (>= low 4) (<= low 7))) (b! (mut s) (| v 0x40)))))
+
+(defn rex-byte! [(s (mut Asm)) (r u32) (b u32)] (-> void)
+  (rex-byte-of! (mut s) r b r))
+
+(defn modrm! [(s (mut Asm)) (md u32) (reg u32) (rm u32)] (-> void)
+  (b! (mut s) (| (<< (& md 3) 6) (<< (& reg 7) 3) (& rm 7))))
+
+(defn sib! [(s (mut Asm)) (scale u32) (index u32) (base u32)] (-> void)
+  (b! (mut s) (| (<< (& scale 3) 6) (<< (& index 7) 3) (& base 7))))
+
+; [base + disp] with reg in the reg field. rsp/r12 always need a SIB byte;
+; rbp/r13 cannot use mod 00 (that is rip-relative), so they take a zero disp8.
+(defn mem! [(s (mut Asm)) (reg u32) (base u32) (disp i64)] (-> void)
+  (let [low (& base 7)
+        md
+          (cond (and (= disp 0) (!= low 5)) (: 0 u32)
+                (and (>= disp -128) (<= disp 127)) 1
+                :else 2)]
+    (modrm! (mut s) md reg base)
+    (when (= low 4) (sib! (mut s) 0 4 base))
+    (case md 1 (b! (mut s) (p/cast u32 (& disp 255))) 2 (w32! (mut s) disp) 0)))
+
+; [rip + disp32], normally filled by a relocation.
+(defn mem-rip! [(s (mut Asm)) (reg u32) (disp i64)] (-> void)
+  (modrm! (mut s) 0 reg 5)
+  (w32! (mut s) disp))
+
+; The common shapes: REX.W, opcode bytes, then a register or memory operand.
+(defn rr! [(s (mut Asm)) (code (slice u8)) (reg u32) (rm u32)] (-> void)
+  (rexw! (mut s) reg 0 rm)
+  (op! (mut s) code)
+  (modrm! (mut s) 3 reg rm))
+
+(defn rm! [(s (mut Asm)) (code (slice u8)) (reg u32) (base u32) (disp i64)]
+  (-> void)
+  (rexw! (mut s) reg 0 base)
+  (op! (mut s) code)
+  (mem! (mut s) reg base disp))
+
+; Without REX.W: 32-bit operations, and SSE where REX only extends registers.
+(defn rr32! [(s (mut Asm)) (code (slice u8)) (reg u32) (rm u32)] (-> void)
+  (rex! (mut s) 0 (>> reg 3) 0 (>> rm 3))
+  (op! (mut s) code)
+  (modrm! (mut s) 3 reg rm))
+
+(defn rm32! [(s (mut Asm)) (code (slice u8)) (reg u32) (base u32) (disp i64)]
+  (-> void)
+  (rex! (mut s) 0 (>> reg 3) 0 (>> base 3))
+  (op! (mut s) code)
+  (mem! (mut s) reg base disp))
+
+; ---- moves
+(defn mov-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (rr! (mut s) [0x89] src dst))
+
+(defn mov-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x8B] dst base disp))
+
+(defn mov-mr! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (rm! (mut s) [0x89] src base disp))
+
+; movabs: always 10 bytes
+(defn mov-imm64! [(s (mut Asm)) (dst u32) (v u64)] (-> void)
+  (rexw! (mut s) 0 0 dst)
+  (b! (mut s) (+ 0xB8 (& dst 7)))
+  (w64! (mut s) v))
+
+; The shortest form: xor r32 for 0, mov r32 (zero-extending) for a u32,
+; mov r/m64 with a sign-extended imm32, else movabs.
+(defn mov-imm! [(s (mut Asm)) (dst u32) (v i64)] (-> void)
+  (cond (= v 0) (rr32! (mut s) [0x31] dst dst)
+        (and (>= v 0) (<= v 4294967295))
+          (do
+            (rex! (mut s) 0 0 0 (>> dst 3))
+            (b! (mut s) (+ 0xB8 (& dst 7)))
+            (w32! (mut s) v))
+        (and (>= v -2147483648) (<= v 2147483647))
+          (do (rr! (mut s) [0xC7] 0 dst) (w32! (mut s) v))
+        :else (mov-imm64! (mut s) dst (p/cast u64 v))))
+
+(defn movzx8-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x0F 0xB6] dst base disp))
+
+(defn movsx8-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x0F 0xBE] dst base disp))
+
+(defn movzx16-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x0F 0xB7] dst base disp))
+
+(defn movsx16-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x0F 0xBF] dst base disp))
+
+(defn movsx32-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x63] dst base disp))
+
+; a 32-bit load zero-extends to 64 bits
+(defn mov32-rm! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm32! (mut s) [0x8B] dst base disp))
+
+(defn mov8-mr! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (rex-byte! (mut s) src base)
+  (b! (mut s) 0x88)
+  (mem! (mut s) src base disp))
+
+(defn mov16-mr! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (b! (mut s) 0x66)
+  (rm32! (mut s) [0x89] src base disp))
+
+(defn mov32-mr! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (rm32! (mut s) [0x89] src base disp))
+
+(defn lea! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rm! (mut s) [0x8D] dst base disp))
+
+(defn lea-rip! [(s (mut Asm)) (dst u32) (disp i64)] (-> void)
+  (rexw! (mut s) dst 0 0)
+  (b! (mut s) 0x8D)
+  (mem-rip! (mut s) dst disp))
+
+(defn mov-rip! [(s (mut Asm)) (dst u32) (disp i64)] (-> void)
+  (rexw! (mut s) dst 0 0)
+  (b! (mut s) 0x8B)
+  (mem-rip! (mut s) dst disp))
+
+; ---- ALU, "r/m64, r64" forms: add 01, or 09, and 21, sub 29, xor 31, cmp 39
+(defn alu-rr! [(s (mut Asm)) (code u32) (dst u32) (src u32)] (-> void)
+  (rexw! (mut s) src 0 dst)
+  (b! (mut s) code)
+  (modrm! (mut s) 3 src dst))
+
+(defn add-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (alu-rr! (mut s) 0x01 dst src))
+
+(defn or-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (alu-rr! (mut s) 0x09 dst src))
+
+(defn and-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (alu-rr! (mut s) 0x21 dst src))
+
+(defn sub-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (alu-rr! (mut s) 0x29 dst src))
+
+(defn xor-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (alu-rr! (mut s) 0x31 dst src))
+
+(defn cmp-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (alu-rr! (mut s) 0x39 dst src))
+
+; With an immediate, the shortest of: 83 /n ib, the accumulator form (05 0D 25
+; 2D 35 3D) and 81 /n id. n is 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp. Wider
+; immediates must be materialized by the caller.
+(defn alu-ri! [(s (mut Asm)) (n u32) (dst u32) (imm i64)] (-> void)
+  (when (or (< imm -2147483648) (> imm 2147483647))
+    (panic "native_x64: ALU immediate {} does not fit in imm32" imm))
+  (let [ax (case n 0 0x05 1 0x0D 4 0x25 5 0x2D 6 0x35 7 0x3D (: 0 u32))]
+    (cond (and (>= imm -128) (<= imm 127))
+            (do
+              (rr! (mut s) [0x83] n dst)
+              (b! (mut s) (p/cast u32 (& imm 255))))
+          (and (= dst 0) (!= ax 0))
+            (do (rexw! (mut s) 0 0 0) (b! (mut s) ax) (w32! (mut s) imm))
+          :else (do (rr! (mut s) [0x81] n dst) (w32! (mut s) imm)))))
+
+(defn add-ri! [(s (mut Asm)) (dst u32) (imm i64)] (-> void)
+  (alu-ri! (mut s) 0 dst imm))
+
+(defn and-ri! [(s (mut Asm)) (dst u32) (imm i64)] (-> void)
+  (alu-ri! (mut s) 4 dst imm))
+
+(defn sub-ri! [(s (mut Asm)) (dst u32) (imm i64)] (-> void)
+  (alu-ri! (mut s) 5 dst imm))
+
+(defn cmp-ri! [(s (mut Asm)) (dst u32) (imm i64)] (-> void)
+  (alu-ri! (mut s) 7 dst imm))
+
+; F7 group: /2 not, /3 neg, /4 mul, /5 imul (rdx:rax), /6 div, /7 idiv
+(defn neg! [(s (mut Asm)) (dst u32)] (-> void)
+  (rr! (mut s) [0xF7] 3 dst))
+
+(defn not! [(s (mut Asm)) (dst u32)] (-> void)
+  (rr! (mut s) [0xF7] 2 dst))
+
+(defn mul-wide! [(s (mut Asm)) (src u32) (signed bool)] (-> void)
+  (rr! (mut s) [0xF7] (if signed 5 4) src))
+
+(defn idiv! [(s (mut Asm)) (src u32)] (-> void)
+  (rr! (mut s) [0xF7] 7 src))
+
+; unsigned: rdx must be zeroed first
+(defn div! [(s (mut Asm)) (src u32)] (-> void)
+  (rr! (mut s) [0xF7] 6 src))
+
+; cqo sign-extends rax into rdx:rax before idiv
+(defn cqo! [(s (mut Asm))] (-> void)
+  (op! (mut s) [0x48 0x99]))
+
+; low 64 bits of the product, the same signed or unsigned
+(defn imul-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (rr! (mut s) [0x0F 0xAF] dst src))
+
+(defn count! [(s (mut Asm)) (code u32) (dst u32) (src u32)] (-> void)
+  (b! (mut s) 0xF3)
+  (rexw! (mut s) dst 0 src)
+  (b! (mut s) 0x0F)
+  (b! (mut s) code)
+  (modrm! (mut s) 3 dst src))
+
+(defn lzcnt! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (count! (mut s) 0xBD dst src))
+
+(defn tzcnt! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (count! (mut s) 0xBC dst src))
+
+(defn popcnt! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (count! (mut s) 0xB8 dst src))
+
+(defn bswap! [(s (mut Asm)) (dst u32)] (-> void)
+  (rexw! (mut s) 0 0 dst)
+  (b! (mut s) 0x0F)
+  (b! (mut s) (+ 0xC8 (& dst 7))))
+
+; ---- shifts: D3 /n by cl, C1 /n ib; 0 rol, 1 ror, 4 shl, 5 shr, 7 sar
+(defn shift-cl! [(s (mut Asm)) (n u32) (dst u32)] (-> void)
+  (rr! (mut s) [0xD3] n dst))
+
+(defn shl-cl! [(s (mut Asm)) (dst u32)] (-> void)
+  (shift-cl! (mut s) 4 dst))
+
+(defn shr-cl! [(s (mut Asm)) (dst u32)] (-> void)
+  (shift-cl! (mut s) 5 dst))
+
+(defn sar-cl! [(s (mut Asm)) (dst u32)] (-> void)
+  (shift-cl! (mut s) 7 dst))
+
+(defn rol-cl! [(s (mut Asm)) (dst u32)] (-> void)
+  (shift-cl! (mut s) 0 dst))
+
+(defn ror-cl! [(s (mut Asm)) (dst u32)] (-> void)
+  (shift-cl! (mut s) 1 dst))
+
+(defn shift-imm! [(s (mut Asm)) (n u32) (dst u32) (imm u32)] (-> void)
+  (rr! (mut s) [0xC1] n dst)
+  (b! (mut s) (& imm 63)))
+
+(defn shl-imm! [(s (mut Asm)) (dst u32) (imm u32)] (-> void)
+  (shift-imm! (mut s) 4 dst imm))
+
+(defn shr-imm! [(s (mut Asm)) (dst u32) (imm u32)] (-> void)
+  (shift-imm! (mut s) 5 dst imm))
+
+(defn sar-imm! [(s (mut Asm)) (dst u32) (imm u32)] (-> void)
+  (shift-imm! (mut s) 7 dst imm))
+
+; ---- condition codes (tttn), setcc, cmov, test
+(const CC-B (: 2 u32))
+
+(const CC-AE (: 3 u32))
+
+(const CC-E (: 4 u32))
+
+(const CC-NE (: 5 u32))
+
+(const CC-BE (: 6 u32))
+
+(const CC-A (: 7 u32))
+
+(const CC-P (: 10 u32))
+
+(const CC-NP (: 11 u32))
+
+(const CC-L (: 12 u32))
+
+(const CC-GE (: 13 u32))
+
+(const CC-LE (: 14 u32))
+
+(const CC-G (: 15 u32))
+
+(defn invert [(cc u32)] (-> u32)
+  (^ cc 1))
+
+; setcc writes only the low byte, which is its rm operand
+(defn setcc! [(s (mut Asm)) (cc u32) (dst u32)] (-> void)
+  (rex-byte-of! (mut s) 0 dst dst)
+  (b! (mut s) 0x0F)
+  (b! (mut s) (+ 0x90 cc))
+  (modrm! (mut s) 3 0 dst))
+
+(defn movzx8-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (rr! (mut s) [0x0F 0xB6] dst src))
+
+(defn setcc-bool! [(s (mut Asm)) (cc u32) (dst u32)] (-> void)
+  (setcc! (mut s) cc dst)
+  (movzx8-rr! (mut s) dst dst))
+
+(defn cmovcc! [(s (mut Asm)) (cc u32) (dst u32) (src u32)] (-> void)
+  (rexw! (mut s) dst 0 src)
+  (b! (mut s) 0x0F)
+  (b! (mut s) (+ 0x40 cc))
+  (modrm! (mut s) 3 dst src))
+
+(defn test-rr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (rr! (mut s) [0x85] src dst))
+
+; ---- control flow; push/pop never take REX.W
+(defn push! [(s (mut Asm)) (r u32)] (-> void)
+  (rex! (mut s) 0 0 0 (>> r 3))
+  (b! (mut s) (+ 0x50 (& r 7))))
+
+(defn pop! [(s (mut Asm)) (r u32)] (-> void)
+  (rex! (mut s) 0 0 0 (>> r 3))
+  (b! (mut s) (+ 0x58 (& r 7))))
+
+(defn ret! [(s (mut Asm))] (-> void)
+  (b! (mut s) 0xC3))
+
+(defn leave! [(s (mut Asm))] (-> void)
+  (b! (mut s) 0xC9))
+
+(defn ud2! [(s (mut Asm))] (-> void)
+  (op! (mut s) [0x0F 0x0B]))
+
+(defn nop! [(s (mut Asm))] (-> void)
+  (b! (mut s) 0x90))
+
+(defn rel32-label! [(s (mut Asm)) (label u32)] (-> void)
+  (let [at (off s)]
+    (w32! (mut s) 0)
+    (add-fixup! (mut s) at label (Rel32) (off s))))
+
+(defn jmp-label! [(s (mut Asm)) (label u32)] (-> void)
+  (b! (mut s) 0xE9)
+  (rel32-label! (mut s) label))
+
+(defn jcc-label! [(s (mut Asm)) (cc u32) (label u32)] (-> void)
+  (b! (mut s) 0x0F)
+  (b! (mut s) (+ 0x80 cc))
+  (rel32-label! (mut s) label))
+
+(defn jmp-r! [(s (mut Asm)) (r u32)] (-> void)
+  (rex! (mut s) 0 0 0 (>> r 3))
+  (b! (mut s) 0xFF)
+  (modrm! (mut s) 3 4 r))
+
+(defn call-r! [(s (mut Asm)) (r u32)] (-> void)
+  (rex! (mut s) 0 0 0 (>> r 3))
+  (b! (mut s) 0xFF)
+  (modrm! (mut s) 3 2 r))
+
+; call rel32 for a PLT32 relocation; returns where the displacement starts
+(defn call-rel32! [(s (mut Asm))] (-> u64)
+  (b! (mut s) 0xE8)
+  (let [at (off s)] (w32! (mut s) 0) at))
+
+; ---- SSE scalars: F2 (double) or F3 (single) comes before any REX
+(defn sse! [(s (mut Asm)) (dbl bool) (code u32) (dst u32) (src u32)] (-> void)
+  (b! (mut s) (if dbl 0xF2 0xF3))
+  (rr32! (mut s) [0x0F (p/cast u8 code)] dst src))
+
+(defn movs-rr! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x10 dst src))
+
+(defn movs-rm! [(s (mut Asm)) (dbl bool) (dst u32) (base u32) (disp i64)]
+  (-> void)
+  (b! (mut s) (if dbl 0xF2 0xF3))
+  (rm32! (mut s) [0x0F 0x10] dst base disp))
+
+(defn movs-mr! [(s (mut Asm)) (dbl bool) (base u32) (disp i64) (src u32)]
+  (-> void)
+  (b! (mut s) (if dbl 0xF2 0xF3))
+  (rm32! (mut s) [0x0F 0x11] src base disp))
+
+(defn adds! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x58 dst src))
+
+(defn muls! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x59 dst src))
+
+(defn subs! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x5C dst src))
+
+(defn divs! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x5E dst src))
+
+(defn sqrts! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x51 dst src))
+
+; cvtss2sd/cvtsd2ss: the prefix names the source width
+(defn cvts2s! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (sse! (mut s) dbl 0x5A dst src))
+
+; ucomisd takes 66, ucomiss no prefix
+(defn ucomis! [(s (mut Asm)) (dbl bool) (a u32) (b u32)] (-> void)
+  (when dbl (b! (mut s) 0x66))
+  (rr32! (mut s) [0x0F 0x2E] a b))
+
+(defn cvtsi2s! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (b! (mut s) (if dbl 0xF2 0xF3))
+  (rr! (mut s) [0x0F 0x2A] dst src))
+
+; truncating, as every float-to-integer cast is
+(defn cvtts2si! [(s (mut Asm)) (dbl bool) (dst u32) (src u32)] (-> void)
+  (b! (mut s) (if dbl 0xF2 0xF3))
+  (rr! (mut s) [0x0F 0x2C] dst src))
+
+; bit moves between a GPR and an xmm
+(defn movq-xr! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (b! (mut s) 0x66)
+  (rr! (mut s) [0x0F 0x6E] dst src))
+
+(defn movq-rx! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (b! (mut s) 0x66)
+  (rr! (mut s) [0x0F 0x7E] src dst))
+
+(defn xorps! [(s (mut Asm)) (dst u32) (src u32)] (-> void)
+  (rr32! (mut s) [0x0F 0x57] dst src))
+
+; ---- atomics; xadd and cmpxchg leave the old value in src and rax
+(defn lock! [(s (mut Asm))] (-> void)
+  (b! (mut s) 0xF0))
+
+(defn lock-xadd! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (lock! (mut s))
+  (rm! (mut s) [0x0F 0xC1] src base disp))
+
+(defn xchg-mr! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (rm! (mut s) [0x87] src base disp))
+
+(defn lock-cmpxchg! [(s (mut Asm)) (base u32) (disp i64) (src u32)] (-> void)
+  (lock! (mut s))
+  (rm! (mut s) [0x0F 0xB1] src base disp))
+
+(defn mfence! [(s (mut Asm))] (-> void)
+  (op! (mut s) [0x0F 0xAE 0xF0]))
+
+; ---- fixed-width forms patched once the frame size is known
+; sub r64, imm32 is always 7 bytes; its immediate starts 3 bytes in.
+(defn sub-ri32! [(s (mut Asm)) (dst u32) (imm i64)] (-> void)
+  (rr! (mut s) [0x81] 5 dst)
+  (w32! (mut s) imm))
+
+(defn patch-sub-ri32! [(s (mut Asm)) (at u64) (imm i64)] (-> void)
+  (bytes/patch-u32! (mut (.buf s)) (+ at 3) (p/cast u64 imm)))
+
+; lea dst, [base+disp32] with a SIB byte is always 8 bytes; disp starts 4 bytes in.
+(defn lea32! [(s (mut Asm)) (dst u32) (base u32) (disp i64)] (-> void)
+  (rexw! (mut s) dst 0 base)
+  (b! (mut s) 0x8D)
+  (modrm! (mut s) 2 dst base)
+  (sib! (mut s) 0 4 base)
+  (w32! (mut s) disp))
+
+(defn patch-lea32! [(s (mut Asm)) (at u64) (disp i64)] (-> void)
+  (bytes/patch-u32! (mut (.buf s)) (+ at 4) (p/cast u64 disp)))

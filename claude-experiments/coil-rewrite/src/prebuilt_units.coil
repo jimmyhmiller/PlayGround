@@ -1,0 +1,88 @@
+(module rewrite.prebuilt_units)
+
+;;; The prebuilt units a compilation links instead of compiling. A unit is a
+;;; module `coil build-unit` compiled ahead of time: its directory holds
+;;; `interface.coil`, which a consumer reads in place of the module's source,
+;;; and `unit.o`, which defines what the interface declares. A unit stands in
+;;; for its module only once something imports that module, and only then is
+;;; its object linked.
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.fs" :as fs)
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf])
+
+(defstruct UnitSource [(text (slice u8)) (incdir (slice u8)) (disp (slice u8))])
+
+(defstruct PrebuiltUnit
+  [(module (slice u8))
+   (dir (slice u8))
+   (object (slice u8))
+   (dylib (slice u8))
+   ; Set the first time the unit's interface stands in for an import, so its
+   ; object is linked. An explicitly named `--unit` is used from registration.
+   (used bool)
+   (pending bool)
+   ; The backend that emitted the unit's object: 1 LLVM, 2 arm64, 5 x64.
+   (backend i64)
+   (source UnitSource)])
+
+;; `(declare NAME TYPE)` storage: the defining unit's `coil_def.` symbol and
+;; the type it was declared with, as every backend reads it.
+(defstruct DeclaredStorage [(symbol (slice u8)) (type u32)])
+
+(defn none [] (-> (ptr (ArrayList PrebuiltUnit)))
+  (p/cast (ptr (ArrayList PrebuiltUnit)) 0))
+
+;;; The registered unit standing in for MODULE, or -1.
+(defn find [(units (ptr (ArrayList PrebuiltUnit))) (module (slice u8))] (-> i64)
+  (if (= (p/cast u64 units) 0)
+      -1
+      (block :found
+        (for i (range 0 (len (load units)))
+          (let [unit (get (load units) i)]
+            (when (and (= (.module unit) module) (not (.pending unit)))
+              (break :found i))))
+        -1)))
+
+(defn mark-used! [(units (ptr (ArrayList PrebuiltUnit))) (at i64)] (-> void)
+  (set! (.used (elem units at)) true))
+
+;;; The link inputs units contribute: only those actually imported, so a unit
+;;; made available but never imported costs nothing. Their objects define what
+;;; the program declared, so they follow its own objects.
+(defn append-objects! [(units (ptr (ArrayList PrebuiltUnit)))
+                       (flags (mut (ArrayList (slice u8))))] (-> i64)
+  (let [(mut count) 0]
+    (when (!= (p/cast u64 units) 0)
+      (for unit (load units)
+        (when (.used unit)
+          (push! (mut flags) (.object unit))
+          (set! count (+ count 1)))))
+    count))
+
+;;; Every source the unit was built from: its `unit.sources`, one "digest path"
+;;; per line. A unit without the file records none.
+(defn recorded-sources [(a (dyn Allocator)) (unit PrebuiltUnit)]
+  (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        (mut path) (StrBuf::new a)]
+    (push-str! (mut path) (.dir unit))
+    (push-str! (mut path) "/unit.sources")
+    (match (fs/read-file a (str path))
+      (Ok [bytes]
+          (let [text bytes
+                (mut start) 0]
+            (for end (range 0 (+ (len text) 1))
+              (when (or (= end (len text)) (= (get text end) (: 10 u8)))
+                (let [line (subslice text start end)
+                      (mut space) -1]
+                  (for k (range 0 (len line))
+                    (when (and (< space 0) (= (get line k) (: 32 u8)))
+                      (set! space k)))
+                  (when (>= space 0)
+                    (push! (mut out) (subslice line (+ space 1) (len line)))))
+                (set! start (+ end 1))))))
+      (_ 0))
+    out))

@@ -1,0 +1,273 @@
+rules poc.lower over bundle.js
+use bundle.js as js
+use poc.types as types
+
+main run
+
+fn reject(n: Node, message: Text) -> Never =
+  fail-build("byte " ++ int-text(n.lo) ++ ": " ++ message)
+
+record Local { id: Int, values: [Node] }
+
+record Loop {
+  name: Text, array: Text, index: Text, acc: Text, item: Text,
+  initial: Node, term: Node, array-type: Text, result-type: Text
+}
+
+fn spelling(src: Text, n: Node) -> Text = match n {
+  None() => ""
+  _ => src[n.lo..n.hi]
+}
+
+fn one-line(text: Text) -> Text =
+  join(split(join(split(join(split(join(split(text, "\n"), " "), "\r"), " "), " "), " "), " "), " ")
+
+fn array-hint?(annotation: Text) -> Bool {
+  let normalized = join(split(join(split(one-line(annotation), " "), ""), "\t"), "")
+  normalized == ":number[]" or normalized == ":readonlynumber[]"
+}
+
+fn find-loop(src: Text, n: Node) -> Loop? = match n {
+  FuncDecl(BindName(name), Params(List(Param(BindName(a), ann, None()))), ret,
+    FuncBody(List(
+      LetDecl(List(Declarator(BindName(acc), _, initial))),
+      For(LetInit(List(Declarator(BindName(i), _, Num("0")))),
+          Lt(Ident(test-index), Member(Ident(test-array), PropName("length"))),
+          PostInc(Ident(step-index)),
+          Block(List(
+            ConstDecl(List(Declarator(BindName(item), _, Index(Ident(read-array), Ident(read-index))))),
+            ExprStmt(Assignment(Ident(set-acc), AssignOp("+="), term))
+          ))),
+      Return(Ident(result))
+    )))
+    if i == test-index and i == step-index and i == read-index
+       and a == test-array and a == read-array and acc == set-acc and acc == result
+       and name != "console" and len([k for k in [a, i, acc, item] distinct k]) == 4 =>
+    some(Loop(name: name, array: a, index: i, acc: acc, item: item,
+         initial: initial,
+         term: term, array-type: spelling(src, ann), result-type: spelling(src, ret)))
+  _ => none
+}
+
+fn loop-of(src: Text, n: Node) -> Loop =
+  find-loop(src, n) ?? reject(n, "expected one array reduction with a numeric accumulator, a zero-based for loop and a single indexed read")
+
+fn atom-number?(t: Text) -> Bool =
+  len(t) > 0 and (all c in t: c == '.' or (c >= '0' and c <= '9'))
+  and (len(t) == 1 or t[0] != '0' or t[1] == '.')
+
+# Collect evidence from the same expression tree used by lowering. Unknown
+# identifiers, calls, writes and computed properties are outside this language.
+fn infer(n: Node, loop: Loop) -> [types.Fact] = match n {
+  Num(t) if atom-number?(t) => [types.fact-known-number(n.lo)]
+  Ident(s) if s == loop.acc or s == loop.index => [types.fact-known-number(n.lo)]
+  Ident(s) if s == loop.item => []
+  Mul(l, r) | Sub(l, r) | Div(l, r) =>
+    infer(l, loop) ++ infer(r, loop) ++ [types.fact-numeric-coercion(n.lo)]
+  Add(l, r) => infer(l, loop) ++ infer(r, loop) ++ [types.fact-add(n.lo, l.lo, r.lo)]
+  Paren(e) => infer(e, loop) ++ [types.fact-group(n.lo, e.lo)]
+  _ => reject(n, "unsupported reduction expression " ++ js.kind-name(n.kind))
+}
+
+fn literal(t: Text) -> Text =
+  if atom-number?(t) then
+    (if starts-with(t, ".") then "0" else "") ++ t
+    ++ (if ends-with(t, ".") then "0" else if any c in t: c == '.' then "" else ".0")
+  else fail-build("unsupported numeric literal " ++ t)
+
+fn binary(op: Text, l: Node, r: Node, loop: Loop) -> Text =
+  "(" ++ op ++ " " ++ expr(l, loop) ++ " " ++ expr(r, loop) ++ ")"
+
+fn expr(n: Node, loop: Loop) -> Text = match n {
+  Num(t) => literal(t)
+  Ident(s) if s == loop.item => "element"
+  Ident(s) if s == loop.index => "(cast f64 (load index))"
+  Ident(s) if s == loop.acc => "(load sum)"
+  Mul(l, r) => binary("*", l, r, loop)
+  Add(l, r) => binary("+", l, r, loop)
+  Sub(l, r) => binary("-", l, r, loop)
+  Div(l, r) => binary("/", l, r, loop)
+  Paren(e) => expr(e, loop)
+  _ => reject(n, "unsupported reduction expression")
+}
+
+# The optional specialization must admit every expression in the matched body.
+fn specializable-term?(n: Node, loop: Loop) -> Bool = match n {
+  Num(t) => atom-number?(t)
+  Ident(s) => s == loop.item or s == loop.acc or s == loop.index
+  Mul(l, r) | Sub(l, r) | Div(l, r) | Add(l, r) => specializable-term?(l, loop) and specializable-term?(r, loop)
+  Paren(e) => specializable-term?(e, loop)
+  _ => false
+}
+
+fn packed-candidate(src: Text, decl: Node) -> Loop? {
+  match find-loop(src, decl) {
+    some(loop) if loop.initial is Num(t) and atom-number?(t) and specializable-term?(loop.term, loop) => {
+      let evidence = infer(loop.term, loop)
+      let db = types.solved(hints(loop) ++ evidence ++ [types.fact-reduction-result(0, loop.term.lo)])
+      if 0 in [id for db.packed-kernel(?id)] {
+        some(loop)
+      } else { none }
+    }
+    _ => none
+  }
+}
+
+fn check(loop: Loop) -> Void {
+  match loop.initial {
+    Num(t) if atom-number?(t) => 0
+    _ => reject(loop.initial, "expected a decimal initial accumulator")
+  }
+  let db = types.solved(infer(loop.term, loop))
+  let unsafe = sort id in [id for db.unsafe-add(?id)] by id
+  if len(unsafe) > 0 {
+    fail-build("byte " ++ int-text(unsafe[0]) ++ ": an addition can be non-numeric under JavaScript semantics")
+  }
+  if not (loop.term.lo in [id for db.number(?id)]) {
+    reject(loop.term, "the reduction term can be non-numeric under JavaScript semantics")
+  }
+}
+
+fn kernel(loop: Loop, name: Text, packed: Bool) -> Text =
+  "(defn " ++ name ++ (if packed then " [(base (ptr f64)) (length i64)]" else " [(a rt/Array)]") ++ " (-> f64)\n"
+  ++ (if packed then "  (let [(mut index) 0\n" else "  (let [length (rt/elements a)\n        (mut index) 0\n")
+  ++ "        (mut sum) " ++ literal(loop.initial.text) ++ "]\n"
+  ++ "    (while (< (load index) length)\n"
+  ++ "      (let [element " ++ (if packed then "(load (primitive/index base (load index)))" else "(rt/number-at a (load index))") ++ "]\n"
+  ++ "        (set! sum (+ (load sum) " ++ expr(loop.term, loop) ++ ")))\n"
+  ++ "      (set! index (+ (load index) 1)))\n"
+  ++ "    (load sum)))\n"
+
+fn reads-element?(n: Node, name: Text) -> Bool = match n {
+  Ident(s) if s == name => true
+  _ => any child in n.kids: reads-element?(child, name)
+}
+
+fn hints(loop: Loop) -> [types.Fact] =
+  [types.fact-annotation-hint(0) if array-hint?(loop.array-type)]
+  ++ [types.fact-numeric-use-hint(0) if reads-element?(loop.term, loop.item)]
+
+fn slot(n: Node) -> Node = match n {
+  Elem(value) | ElemLast(value) => value
+  Hole() => n
+  _ => reject(n, "unsupported array slot")
+}
+
+fn number-slot?(n: Node) -> Bool = match n {
+  Num(t) => atom-number?(t)
+  _ => false
+}
+
+fn element(n: Node) -> Text = match n {
+  Num(t) => "(rt/Number " ++ literal(t) ++ ")"
+  True() => "(rt/Boolean true)"
+  False() => "(rt/Boolean false)"
+  Null() => "(rt/Null)"
+  Hole() => "(rt/Hole)"
+  _ => reject(n, "expected a numeric, Boolean, null or missing array element")
+}
+
+fn emit-main(values: [Node], packed: Bool) -> Void {
+  print "(defn main [] (-> i64)"
+  print "  (let [(mut storage) (ArrayList::new [{}] (malloc-allocator))]", if packed then "f64" else "rt/Element"
+  for n in values {
+    print "    (push! (mut storage) {})", if packed then literal(n.text) else element(n)
+  }
+  if packed {
+    print "{}", "    (println \"{}\" (packed (data (slice (load storage))) (len (load storage))))"
+  } else {
+    print "{}", "    (println \"{}\" (generic (rt/Mixed (slice (load storage)))))"
+  }
+  print "    (free! (mut storage)) 0))"
+}
+
+fn emit(loop: Loop, candidate: Bool, standalone: Bool) -> Void {
+  print "{}", if standalone then "(module poc.program)" else "(module poc.generated)"
+  print "(import \"poc.runtime\" :as rt)"
+  print "(import \"coil.primitive\" :as primitive)"
+  print "(import \"coil.arraylist\" :use [ArrayList])"
+  print "(import \"coil.alloc\" :use [malloc-allocator])"
+  print ""
+  print ";; Source function: {}", one-line(loop.name)
+  print ";; TS parameter annotation: {}", if loop.array-type == "" then "(absent)" else one-line(loop.array-type)
+  print ";; TS return annotation: {}", if loop.result-type == "" then "(absent)" else one-line(loop.result-type)
+  if candidate {
+    print ";; Packed candidate from {}. Entry checks the runtime representation.", if array-hint?(loop.array-type) then "TypeScript array annotation" else "indexed access and numeric use"
+    print "{}", kernel(loop, "packed", true)
+  }
+  print "{}", kernel(loop, "generic", false)
+  print "(defn guarded [(a rt/Array)] (-> f64)"
+  if candidate {
+    print "  (match a"
+    print "    (rt/Packed [values] (packed (data values) (len values)))"
+    print "    (rt/Mixed [_] (generic a))))"
+  } else {
+    print "  (generic a))"
+  }
+  if candidate {
+    print "(export packed generic guarded)"
+    print "{}", "(export-c [packed :as \"ts_poc_packed\"])"
+  }
+  if not candidate { print "(export generic guarded)" }
+}
+
+fn entry-arg(n: Node, name: Text) -> Text = match n {
+  ExprStmt(CallExpr(Member(Ident("console"), PropName("log")),
+    Args(List(CallExpr(Ident(callee), Args(List(Ident(arg)))))))) if callee == name => arg
+  _ => reject(n, "expected console.log of the reduction applied to one local array")
+}
+
+fn compile-program(loop: Loop, statements: [Node]) -> Void {
+  check(loop)
+  var facts: [types.Fact] = hints(loop)
+  if len(statements) == 0 {
+    let decisions = types.solved(facts)
+    emit(loop, 0 in [id for decisions.candidate(?id)], false)
+  } else {
+    var locals: {Text:Local} = {}
+    for i in 0..(len(statements) - 1) {
+      let stmt = statements[i]
+      match stmt {
+        ConstDecl(List(Declarator(BindName(name), _, init)))
+          if not (name in locals) and name != loop.name and name != "console" => {
+          match init {
+            ArrayLit(List(slots...)) => {
+              let values = [slot(s) for s in slots]
+              # Validate even an unused literal so rejection follows the input language.
+              for v in values { let code = element(v) }
+              if all v in values: number-slot?(v) { facts += types.fact-packed-literal(stmt.lo) }
+              locals = locals ++ {name: Local(id: stmt.lo, values: values)}
+            }
+            Ident(target) if target in locals => {
+              let parent = locals[target] ?? fail-build("missing local " ++ target)
+              facts += types.fact-alias(stmt.lo, parent.id)
+              locals = locals ++ {name: Local(id: stmt.lo, values: parent.values)}
+            }
+            _ => reject(init, "expected a private array literal or a prior const alias")
+          }
+        }
+        _ => reject(stmt, "expected a distinct const before the entry call")
+      }
+    }
+    let name = entry-arg(last(statements), loop.name)
+    let data = locals[name] ?? fail-build("entry argument " ++ name ++ " is not defined")
+    let db = types.solved(facts)
+    let proved = data.id in [id for db.packed(?id)]
+    emit(loop, proved or 0 in [id for db.candidate(?id)], true)
+    print ";; Entry call: {}.", if proved then "packed layout proved through local bindings" else "generic layout"
+    emit-main(data.values, proved)
+  }
+}
+
+fn run() -> Int {
+  if arg-count() != 3 { fail-build("usage: ts-native-poc --kernel FILE.js|FILE.ts") }
+  let path = arg-at(2)
+  let src = read-file(path)
+  let flags = if ends-with(path, ".ts") then js.flag-bit("ts") else 0
+  let tree = js.parse-opt(src, path, flags) ?? fail-last-parse()
+  match tree.body.kids {
+    [decl, rest...] => compile-program(loop-of(src, decl), rest)
+    _ => fail-build(path ++ ": expected a reduction function")
+  }
+  0
+}

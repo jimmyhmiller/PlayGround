@@ -1,0 +1,154 @@
+(module rewrite.test_arguments)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [from-cstr to-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+(defstruct Plan
+  [(compiler (ArrayList (ptr i8)))
+   (compiler-prefix i64)
+   (runner (ArrayList (slice u8)))
+   (no-run bool)
+   (error (Option (slice u8)))])
+
+(defn arg [(argv (ptr (ptr i8))) (i i64)] (-> (slice u8))
+  (from-cstr (load (index argv i))))
+
+(defn value-flag? [(arg (slice u8))] (-> bool)
+  (or (= arg "--cases")
+      (= arg "--filter")
+      (= arg "--jobs")
+      (= arg "--seed")
+      (= arg "--size")
+      (= arg "--shrink")
+      (= arg "--max-rejects")
+      (= arg "--timeout")
+      (= arg "--candidate-timeout")
+      (= arg "--arena")
+      (= arg "--fuzz")
+      (= arg "--target-steps")))
+
+(defn switch? [(arg (slice u8))] (-> bool)
+  (or (= arg "--list")
+      (= arg "--verbose")
+      (= arg "--alloc-tracked")
+      (= arg "--no-fork")))
+
+(defn inline-name [(arg (slice u8))] (-> (slice u8))
+  (let [eq (project/m-index arg (: 61 u8))]
+    (if (<= eq 0)
+        ""
+        (let [name (subslice arg 0 eq)]
+          (if (or (value-flag? name) (= name "--verbose")) name "")))))
+
+(defn file-index [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (block :file
+    (let [(mut i) 2]
+      (while (< i (cast i64 argc))
+        (let [text (arg argv i)]
+          (when (= text "--") (break))
+          (when (not (io/is-flag? text)) (break :file i))
+          (set! i
+                (+ i
+                   (if (or (= text "--suite")
+                           (value-flag? text)
+                           (options/flag-takes-value? text))
+                       2
+                       1))))))
+    0))
+
+(defn digits? [(text (slice u8))] (-> bool)
+  (and (> (len text) 0)
+       (block :digits
+         (for byte text
+           (when (or (< byte 48) (> byte 57)) (break :digits false)))
+         true)))
+
+(defn error! [(plan (mut Plan)) (message (slice u8))] (-> void)
+  (match (.error plan) (None [] (set! (.error plan) (Some message))) (_ 0)))
+
+(defn runner-value! [(a (dyn Allocator))
+                     (plan (mut Plan))
+                     (name (slice u8))
+                     (value (slice u8))] (-> void)
+  (when (and (= name "--filter") (= (len value) 0))
+    (error! (mut plan) "--filter needs a nonempty substring"))
+  (if (= name "--verbose")
+      (do
+        (when (not (digits? value))
+          (error! (mut plan)
+                  (project/sconcat3 a
+                                    "--verbose=N takes a level, a number; got '"
+                                    value
+                                    "'")))
+        (push! (mut (.runner plan)) (project/sconcat a "--verbose=" value)))
+      (do (push! (mut (.runner plan)) name) (push! (mut (.runner plan)) value))))
+
+; Parse without side effects. A usage error is retained until project/profile
+; preparation has run, preserving the reference's file-command failure order.
+; The compiler argv owns only compiler flags; runner values remain literal.
+(defn parse [(a (dyn Allocator))
+             (argc i32)
+             (argv (ptr (ptr i8)))
+             (command (slice u8))] (-> Plan)
+  (let [file (file-index argc argv)
+        (mut plan)
+          (Plan
+            :compiler (ArrayList::new [(ptr i8)] a)
+            :compiler-prefix 0
+            :runner (ArrayList::new [(slice u8)] a)
+            :no-run false
+            :error (None [(slice u8)]))
+        (mut i) 2]
+    (push! (mut (.compiler plan)) (to-cstr a command))
+    (push! (mut (.compiler plan)) c"build")
+    (when (> file 0) (push! (mut (.compiler plan)) (load (index argv file))))
+    (push! (mut (.compiler plan)) c"--use")
+    (push! (mut (.compiler plan)) c"coil.test-runner")
+    (push! (mut (.compiler plan)) c"--quiet")
+    (set! (.compiler-prefix plan) (len (.compiler plan)))
+    (while (< i (cast i64 argc))
+      (let [text (arg argv i)
+            inline (inline-name text)]
+        (when (= text "--") (break))
+        (cond (= i file) (set! i (+ i 1))
+              (= text "-o")
+                (do
+                  (error! (mut plan)
+                          "coil test owns its output path; -o is not supported")
+                  (set! i (+ i 2)))
+              (= text "--no-run")
+                (do (set! (.no-run plan) true) (set! i (+ i 1)))
+              (switch? text)
+                (do (push! (mut (.runner plan)) text) (set! i (+ i 1)))
+              (> (len inline) 0)
+                (do
+                  (runner-value! a
+                                 (mut plan)
+                                 inline
+                                 (subslice text (+ (len inline) 1) (len text)))
+                  (set! i (+ i 1)))
+              (value-flag? text)
+                (if (or (>= (+ i 1) (cast i64 argc))
+                        (io/is-flag? (arg argv (+ i 1))))
+                    (do
+                      (error! (mut plan)
+                              (project/sconcat3 a text " needs a value" ""))
+                      (set! i (+ i 1)))
+                    (do
+                      (runner-value! a (mut plan) text (arg argv (+ i 1)))
+                      (set! i (+ i 2))))
+              :else
+                (do
+                  (push! (mut (.compiler plan)) (load (index argv i)))
+                  (when (and (options/flag-takes-value? text)
+                             (< (+ i 1) (cast i64 argc)))
+                    (set! i (+ i 1))
+                    (push! (mut (.compiler plan)) (load (index argv i))))
+                  (set! i (+ i 1))))))
+    (push! (mut (.compiler plan)) (p/cast (ptr i8) 0))
+    plan))

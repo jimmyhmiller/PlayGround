@@ -1,0 +1,6 @@
+(module extra.named)
+(import "coil.arraylist" :as al)
+
+(defn f [(xs (al/ArrayList i64))] (-> i64)
+  (al/al-push! xs :value 1)
+  (al/al-len xs))

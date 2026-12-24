@@ -1,0 +1,3115 @@
+;;; The incremental engine `.rules` and `.pipeline` programs run on: what each answer read and
+;;; when it is out of date, the cache on disk read lazily, contexts, a run's strategy (what it
+;;; keeps, what it trusts), the memo audit and versions of answers. It watches what core reads
+;;; (hl.rt's `watch-with!`).
+(module hl.engine)
+(import "coil.alloc"
+        :use
+        [malloc-allocator overflow-arena-allocator box! Allocator AllocRequest alloc
+         reallocate free create unwrap-ptr oom-at])
+(import "coil.mem" :as mem)
+(import "coil.math" :use [max min])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.hashmap" :use [HashMap MapIter KeyOps Entry i64-keyops bytewise-hash])
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.fmt" :as fmt)
+(import "coil.os" :as os)
+(import "coil.path" :as cpath)
+(import "coil.primitive" :as primitive)
+(import "coil.unicode" :as u)
+(import "coil.time"
+        :use
+        [monotonic-now-ms monotonic-now Instant sleep Duration])
+(import "coil.thread"
+        :use
+        [Thread ThreadConfig available-parallelism current-id])
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.socket" :use [TcpListener TcpConnection])
+(import "coil.args" :as args)
+(import "hl.rt" :as rt)
+(import "hl.facts.rt" :as hl-facts-rt)
+(extern ftruncate :cc (cc/C) [i32 i64] (-> i32))
+(extern getrlimit :cc (cc/C) [i32 (ptr i8)] (-> i32))
+(extern lseek :cc (cc/C) [i32 i64 i32] (-> i64))
+(extern malloc :cc (cc/C) [isize] (-> (ptr i8)))
+(extern poll :cc (cc/C) [(ptr i8) u32 i32] (-> i32))
+(extern read :cc (cc/C) [i32 (ptr i8) isize] (-> isize))
+(extern setrlimit :cc (cc/C) [i32 (ptr i8)] (-> i32))
+(extern write :cc (cc/C) [i32 (ptr i8) isize] (-> isize))
+
+;;; The end of a build, while watching: what nothing holds any more let go, once the cache's last
+;;; save is done (it reads what builds made), and the cache's writer told what went, since it knows
+;;; values by where they were.
+;; ---------------------------------------------------------------- working apart
+
+(defn regions-safe-point! [] (-> void)
+  (when (rt/reclaiming?)
+    (cache-saved!)
+    (let [q (rt/region-queue)
+          before (.let-go q)
+          bytes-before (.bytes-let-go q)
+          (mut ranges) (rt/regions-let-go!)]
+      (rt/chunk-pool-trim!)
+      (when (> (len ranges) 0) (rt/writer-forget-ranges! (rt/the-writer) ranges))
+      (when (rt/env-on? "HL_REGION_TRACE")
+        (println "[regions] let go {} regions, {} KB; {} alive, {} KB"
+                 (- (.let-go q) before)
+                 (/ (- (.bytes-let-go q) bytes-before) 1024)
+                 (- (atomic/read (field q made)) (.let-go q))
+                 (/ (- (atomic/read (field q bytes-made)) (.bytes-let-go q)) 1024))
+        (when (rt/region-labels?) (rt/regions-labels-report!))
+        (let [d (deps)]
+          (println "[regions] graph: {} nodes, {} edges, {} sites"
+                   (len (.texts d)) (len (.edge-to d)) (len (.sites d)))))
+      (free! (mut ranges))))
+  0)
+
+;;; A file the program wrote that answers have read (a framework's generated route tree, written as
+;;; each build starts and read by the build): what they read changed now, not when the next wait for
+;;; changes looks, so the build that wrote it reads it as it is. A file nothing read is not an input.
+;; ---------------------------------------------------------------- files read ahead
+
+(defn input-rewritten! [(path (slice u8))] (-> void)
+  (let [d (deps)]
+    (when (.tracking d)
+      (let [node (rt/join "f:" path)]
+        (deps-lock! d)
+        (let [known (dep-input-id d node)]
+          (deps-unlock! d)
+          (match known
+            (Some [id]
+                  (let [now (input-print-now node)]
+                    (deps-lock! d)
+                    (let [was (get (.prints d) id)]
+                      (rt/stored-text-set! (elem (mut (.stamps d)) id) (input-stamp node))
+                      (if (and (> (len was) 0) (!= now was))
+                          (do (rt/stored-text-set! (elem (mut (.prints d)) id) now)
+                              (deps-unlock! d)
+                              (dep-changed-id! id))
+                          (deps-unlock! d)))))
+            (None [] 0))))))
+  0)
+
+;; ---------------------------------------------------------------- dependencies
+
+;;; What each memo's answer was made from, so answers can be kept from one build to the next, and
+;;; what changed can stop where it makes no difference. A node is named by text: a memo's answer (its
+;;; function, a NUL, its key), a setting ("s:" and its name), or an input: a file read ("f:"), a
+;;; directory listed ("d:"), a path asked about ("e:", "r:").
+;;;
+;;; Every change moves the revision on. Each node keeps the revision it last changed in, and a
+;;; memo's answer the revision it was last known current in and the nodes it read, in order. Asked
+;;; for in a later revision, an answer first brings each node it read up to date, in the order it
+;;; read them (a memo's answer through that memo, by its key); only if one of them changed since is
+;;; it computed again, and only if the new answer differs from the old does it count as changed
+;;; itself. So an edit that leaves something's answer the same goes no further than that answer.
+
+;;; A frame's notes: what the memo computing on a worker has read, each once. `literals` holds the
+;;; addresses of names given as literals, the same each time a place reads them, so a setting read
+;;; in a loop is checked without hashing.
+(defstruct DepFrame
+  [(notes (ArrayList i64))
+   (seen rt/IntTable)
+   (literals (ArrayList i64))
+   ;; Elements read by index, by site and index, each once; and their keys, in the order read. A
+   ;; note -1 - i stands for the element `pending[i]`, whose node is found when the frame closes,
+   ;; under the lock taken then anyway, rather than once per read.
+   (elements rt/IntTable)
+   (pending (ArrayList i64))
+   ;; Whether a numbered node was noted by its id, as what other threads read is: then an element
+   ;; pending may be one noted already.
+   (mixed bool)])
+
+;;; A frame that closed: its tables freed, its notes kept.
+(defn frame-free! [(f (mut DepFrame))] (-> void)
+  (free! (mut (.keys (.seen f))))
+  (free! (mut (.vals (.seen f))))
+  (free! (mut (.keys (.elements f))))
+  (free! (mut (.vals (.elements f))))
+  (free! (mut (.literals f)))
+  (free! (mut (.pending f)))
+  0)
+
+;;; A closing frame's notes with each element read by index replaced by its node, made when it
+;;; has none, and still each once. Under the lock.
+(defn frame-resolve! [(d (ptr Deps)) (f (mut DepFrame))] (-> void)
+  (when (> (len (.pending f)) 0)
+    (let [(mut out) (ArrayList::new [i64] (malloc-allocator))]
+      (reserve! (mut out) (len (.notes f)))
+      (for x (.notes f)
+        (if (>= x 0)
+            (push! (mut out) x)
+            (let [key (get (.pending f) (- -1 x))
+                  site (/ key 4294967296)
+                  id (dep-element! d site (- key (* site 4294967296)))]
+              ;; Elements pending are each a different node; only one noted by id could repeat.
+              (when (or (not (.mixed f)) (< (rt/int-get (mut (.seen f)) id) 0))
+                (push! (mut out) id)))))
+      (free! (mut (.notes f)))
+      (set! (.notes f) out)))
+  0)
+
+;;; The lock word comes first. How many frames a thread has open is core's (`frame-depth-key`).
+(defstruct Deps
+  [(lock i64)
+   (revision i64)
+   (ready i64)
+   (ids (HashMap (slice u8) i64))
+   ;; Whether `ids` is yet to be made from `texts`: after the cache is read, not until something
+   ;; looks a node up by its text, which a run that finds nothing changed may never do.
+   (ids-pending bool)
+   (texts (ArrayList (slice u8)))
+   (changed (ArrayList i64))
+   (verified (ArrayList i64))
+   (reads (ArrayList (ArrayList i64)))
+   ;; Who read each node, and whether a node may have changed since it was last current: a
+   ;; change marks all that read it, through any number of answers, so an answer nothing marked is
+   ;; current without a look at what it read. Who read a node is a chain of edges from its head,
+   ;; through `edge-next`, each naming the reader in `edge-to`: one store for all of them, so a
+   ;; node costs no allocation of its own.
+   (dep-heads (ArrayList i64))
+   (edge-to (ArrayList i64))
+   (edge-next (ArrayList i64))
+   ;; Whether the edges are yet to be made from `reads` (see `dep-edges-ready!`): the cache holds
+   ;; what each answer read and not who read it, which is the same, turned round.
+   (edges-pending bool)
+   (dirty (ArrayList bool))
+   (prints (ArrayList (slice u8)))
+   ;; A file input's size and modification time when its print was taken: while they stay, the
+   ;; file is not read again to see whether it changed.
+   (stamps (ArrayList (slice u8)))
+   ;; Each input's stamp as the thread that read the graph took it (see `deps-decoder-run`): the
+   ;; first look for changed inputs uses them, while `early-stamped`, and then lets them go.
+   (early-stamps (ArrayList (slice u8)))
+   (early-stamped bool)
+   ;; Places that read an element of a setting by index: each one's setting and path before the
+   ;; index, by the site's number; and the node each site and index is.
+   ;; Query paths of database settings, by what a row would have to hold to be seen by one: the
+   ;; setting, relation, first bound column and its value; or only the setting and relation when
+   ;; no column is bound. A changed row finds the queries it changes there.
+   (queries (HashMap (slice u8) (ArrayList i64)))
+   (sites (ArrayList (slice u8)))
+   (site-settings (ArrayList i64))
+   (site-prefixes (ArrayList (slice u8)))
+   (site-suffixes (ArrayList (slice u8)))
+   ;; A query site's relation and column; and the sites of each setting.
+   (site-rels (ArrayList (slice u8)))
+   (site-cols (ArrayList i64))
+   ;; A site that reads a map by Text: the keys it has read, numbered in turn.
+   (site-keys (ArrayList (ArrayList (slice u8))))
+   ;; Each site by its `site-key`.
+   (site-ids (HashMap (slice u8) i64))
+   (site-key-ids (ArrayList (HashMap (slice u8) i64)))
+   (setting-sites (HashMap (slice u8) (ArrayList i64)))
+   ;; Numbered nodes, the elements read by index: leaves that only change and are read, so each
+   ;; keeps just that, its site and its index, apart from the nodes with text. Their ids carry
+   ;; `numbered-tag`, and the rest is the place in these.
+   (num-changed (ArrayList i64))
+   (num-heads (ArrayList i64))
+   (num-sites (ArrayList i64))
+   (num-indexes (ArrayList i64))
+   ;; Each site's nodes by index, in pages of 1024 made as an index in one is first read (-1: none).
+   (site-pages (ArrayList (ArrayList (ArrayList i64))))
+   ;; Each memo's function that brings one of its answers up to date, by the answer's node: its
+   ;; store, read from the cache first if it must be, makes its key from the node's text.
+   (ensurers (HashMap (slice u8) (fnptr (cc/C) [i64] i64)))
+   ;; Each memo's place among the kept functions (-1: none), by its name, for how its answers are
+   ;; checked (see `kept-check`); and what each node with text is, as `dep-kind` tells it.
+   (ensurer-numbers (HashMap (slice u8) i64))
+   (kinds (ArrayList i64))
+   (paths (HashMap (slice u8) (ArrayList (slice u8))))
+   (stacks (ArrayList (ArrayList DepFrame)))
+   (computed i64)
+   (tracking bool)
+   (untracked i64)
+   ;; How many nodes with text the cache held when it was read: those numbered below are an earlier
+   ;; run's, whose answers, made again while all they read is unchanged, are what they were.
+   (before i64)])
+(defn deps [] (-> (ptr Deps))
+  (let [d (primitive/alloc-static Deps)]
+    (unless (rt/once-ready? (field d ready))
+      (rt/init-lock!)
+      (unless (rt/once-ready? (field d ready))
+        (set! (.ids d)
+              (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+        (set! (.texts d) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.changed d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.verified d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.reads d) (ArrayList::new [(ArrayList i64)] (malloc-allocator)))
+        (set! (.dep-heads d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.edge-to d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.edge-next d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.dirty d) (ArrayList::new [bool] (malloc-allocator)))
+        (set! (.prints d) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.stamps d) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.early-stamps d) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.queries d)
+              (HashMap::new [(slice u8) (ArrayList i64)]
+                            (malloc-allocator)
+                            (rt/text-keyops)))
+        (set! (.sites d) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.site-settings d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.site-prefixes d)
+              (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.site-suffixes d)
+              (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.site-rels d) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.site-cols d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.site-keys d)
+              (ArrayList::new [(ArrayList (slice u8))] (malloc-allocator)))
+        (set! (.site-ids d)
+              (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+        (set! (.site-key-ids d)
+              (ArrayList::new [(HashMap (slice u8) i64)] (malloc-allocator)))
+        (set! (.setting-sites d)
+              (HashMap::new [(slice u8) (ArrayList i64)]
+                            (malloc-allocator)
+                            (rt/text-keyops)))
+        (set! (.num-changed d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.num-heads d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.num-sites d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.num-indexes d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.site-pages d)
+              (ArrayList::new [(ArrayList (ArrayList i64))] (malloc-allocator)))
+        (set! (.ensurers d)
+              (HashMap::new [(slice u8) (fnptr (cc/C) [i64] i64)]
+                            (malloc-allocator)
+                            (rt/text-keyops)))
+        (set! (.ensurer-numbers d)
+              (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+        (set! (.kinds d) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.paths d)
+              (HashMap::new [(slice u8) (ArrayList (slice u8))]
+                            (malloc-allocator)
+                            (rt/text-keyops)))
+        (set! (.stacks d)
+              (ArrayList::new [(ArrayList DepFrame)] (malloc-allocator)))
+        (for _ (range 0 (rt/max-workers))
+          (push! (mut (.stacks d))
+                 (ArrayList::new [DepFrame] (malloc-allocator))))
+        (atomic/store (field d revision) 1)
+        (atomic/store (field d untracked) 0)
+        (rt/once-made! (field d ready)))
+      (rt/init-unlock!))
+    d))
+(defn deps-lock! [(d (ptr Deps))] (-> void)
+  (rt/spin-lock! (cast (ptr i64) d)))
+(defn deps-unlock! [(d (ptr Deps))] (-> void)
+  (rt/spin-unlock! (cast (ptr i64) d)))
+
+;;; A node's id, made when it has none: changed and known current in no revision yet. Under the lock.
+;;; `ids` made from `texts`, if it is yet to be (see `ids-pending`): a node unclaimed since (its text
+;;; "") is found by none. Under the lock.
+;;; The input named `node`, if one was read. While `ids` is yet to be made, found among the inputs
+;;; alone (those with a print), which a run writing its files asks about once a file. Under the lock.
+(defn dep-input-id [(d (ptr Deps)) (node (slice u8))] (-> (Option i64))
+  (if (.ids-pending d)
+      (let [(mut found) (None [i64])]
+        (for i (range 0 (len (.texts d)))
+          (when (and (> (len (get (.prints d) i)) 0) (= (get (.texts d) i) node))
+            (set! found (Some i))))
+        found)
+      (get (.ids d) node)))
+
+(defn dep-ids-ready! [(d (ptr Deps))] (-> void)
+  (when (.ids-pending d)
+    (set! (.ids-pending d) false)
+    (HashMap::grow! (mut (.ids d)) (* 2 (len (.texts d))))
+    (for i (range 0 (len (.texts d)))
+      (let [t (get (.texts d) i)]
+        (when (> (len t) 0) (set! (mut (.ids d)) t i)))))
+  0)
+
+(defn dep-id! [(d (ptr Deps)) (node (slice u8))] (-> i64)
+  (dep-ids-ready! d)
+  (match (get (.ids d) node)
+    (Some [id] id)
+    (None []
+          (let [id (len (.texts d))
+                kept (rt/own-text node)]
+            ;; The graph keeps its own copy: `node` is a value, of whatever region made it.
+            (set! (mut (.ids d)) kept id)
+            (push! (mut (.texts d)) kept)
+            (push! (mut (.changed d)) 0)
+            (push! (mut (.verified d)) 0)
+            (push! (mut (.reads d)) (ArrayList::new [i64] (malloc-allocator)))
+            (push! (mut (.dep-heads d)) -1)
+            (push! (mut (.dirty d)) false)
+            (push! (mut (.prints d)) "")
+            (push! (mut (.stamps d)) "")
+            (push! (mut (.kinds d)) -1)
+            id))))
+
+;;; The bit a numbered node's id has.
+(defn numbered-tag [] (-> i64)
+  4611686018427387904)
+(defn numbered? [(id i64)] (-> bool)
+  (>= id (numbered-tag)))
+
+;;; The first edge of who read node `id`, -1 for none. Under the lock.
+(defn dep-head [(d (ptr Deps)) (id i64)] (-> i64)
+  (dep-edges-ready! d)
+  (if (numbered? id)
+      (get (.num-heads d) (- id (numbered-tag)))
+      (get (.dep-heads d) id)))
+
+;;; The revision node `id` last changed in. Under the lock.
+(defn dep-changed-at [(d (ptr Deps)) (id i64)] (-> i64)
+  (if (numbered? id)
+      (get (.num-changed d) (- id (numbered-tag)))
+      (get (.changed d) id)))
+
+;;; Node `to` read node `from`. Under the lock.
+(defn dep-edge! [(d (ptr Deps)) (from i64) (to i64)] (-> void)
+  (dep-edges-ready! d)
+  (push! (mut (.edge-to d)) to)
+  (push! (mut (.edge-next d)) (dep-head d from))
+  (if (numbered? from)
+      (set! (mut (.num-heads d))
+            (- from (numbered-tag))
+            (- (len (.edge-to d)) 1))
+      (set! (mut (.dep-heads d)) from (- (len (.edge-to d)) 1)))
+  0)
+
+;;; Who read each node, made from what each answer read, once something asks after the cache is
+;;; read: a run that changes nothing never does. Under the lock.
+(defn dep-edges-ready! [(d (ptr Deps))] (-> void)
+  (when (.edges-pending d)
+    (set! (.edges-pending d) false)
+    (let [(mut total) 0]
+      (for rs (.reads d) (set! total (+ total (len rs))))
+      (reserve! (mut (.edge-to d)) total)
+      (reserve! (mut (.edge-next d)) total))
+    (for me (range 0 (len (.reads d)))
+      (for read (get (.reads d) me) (dep-edge! d read me))))
+  0)
+
+;;; A numbered node, element `index` of `site`: no text, which only tracing makes. Under the lock.
+(defn dep-new-numbered! [(d (ptr Deps)) (site i64) (index i64)] (-> i64)
+  (let [n (len (.num-changed d))]
+    (push! (mut (.num-changed d)) 0)
+    (push! (mut (.num-heads d)) -1)
+    (push! (mut (.num-sites d)) site)
+    (push! (mut (.num-indexes d)) index)
+    (+ (numbered-tag) n)))
+
+;;; A node's text: its own, or a numbered one's made from its site. Under the lock.
+(defn dep-node-text [(d (ptr Deps)) (id i64)] (-> (slice u8))
+  (if (numbered? id)
+      (let [n (- id (numbered-tag))
+            site (get (.num-sites d) n)
+            index (get (.num-indexes d) n)
+            keys (get (.site-keys d) site)]
+        (rt/join (get (.sites d) site)
+              (rt/join (if (< index (len keys)) (get keys index) (rt/num-text index))
+                    (get (.site-suffixes d) site))))
+      (get (.texts d) id)))
+
+;;; Dependencies are tracked from here on, which only a program that builds more than once needs.
+;;; Before any memo has computed anything, since what it computed untracked could never be checked.
+;;; What core reads and hands to other threads is told to the functions here from now on.
+(defn dep-track! [] (-> void)
+  (let [d (deps)]
+    (when (> (atomic/read (field d untracked)) 0)
+      (panic "dependencies are tracked only from before any memo computes"))
+    (set! (.tracking d) true)
+    (rt/watch-with! (fnptr-of dep-input!)
+                 (fnptr-of dep-begin!)
+                 (fnptr-of dep-take-notes-into!)
+                 (fnptr-of dep-note-id!)
+                 (fnptr-of input-rewritten!))
+    (atomic/store (field (rt/tracking-switch) on) 1)
+    0))
+
+;;; What this worker read since its frame opened, into `out`: `dep-take-notes!` for a watcher.
+(defn dep-take-notes-into! [(out (ptr (ArrayList i64)))] (-> void)
+  (store! out (dep-take-notes!))
+  0)
+
+;;; A memo computed an answer while dependencies were not tracked.
+(defn dep-untracked! [] (-> void)
+  (let [d (deps)]
+    (unless (.tracking d) (atomic/add (field d untracked) 1))
+    0))
+(defn dep-revision [] (-> i64)
+  (atomic/read (field (deps) revision)))
+
+
+(defn dep-top [(d (ptr Deps)) (slot i64)] (-> i64)
+  (- (len (get (.stacks d) slot)) 1))
+
+;;; Node `id` was read by the memo this worker is computing.
+(defn dep-note-id! [(id i64)] (-> void)
+  (let [d (deps)
+        slot (rt/worker-slot)
+        top (dep-top d slot)]
+    (when (>= top 0)
+      (when (numbered? id)
+        (set! (.mixed (elem (mut (elem (mut (.stacks d)) slot)) top)) true))
+      (when (< (rt/int-get (mut (.seen (elem (mut (elem (mut (.stacks d)) slot))
+                                          top)))
+                        id)
+               0)
+        (rt/int-put! (mut (.seen (elem (mut (elem (mut (.stacks d)) slot)) top)))
+                  id
+                  1)
+        (push! (mut (.notes (elem (mut (elem (mut (.stacks d)) slot)) top))) id)
+        0)))
+  0)
+
+;;; `node` was read by the memo this worker is computing.
+(defn dep-note! [(node (slice u8))] (-> void)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [id (dep-id! d node)]
+      (deps-unlock! d)
+      (dep-note-id! id))))
+
+;;; The same, for a name given as a literal, whose address stands for it.
+(defn dep-note-literal! [(node (slice u8))] (-> void)
+  (let [d (deps)
+        slot (rt/worker-slot)
+        top (dep-top d slot)
+        at (primitive/cast i64 (data node))]
+    (when (>= top 0)
+      (let [(mut seen) false]
+        (for x (.literals (get (get (.stacks d) slot) top))
+          (when (= x at) (set! seen true)))
+        (unless seen
+          (push! (mut (.literals (elem (mut (elem (mut (.stacks d)) slot)) top)))
+                 at)
+          (dep-note! node)))))
+  0)
+
+;;; A site that reads elements of `setting` by index, through `prefix` (`#`, or `.field#`): its
+;;; number, kept where `cache` points, from the first time the site reads.
+(defn dep-site! [(cache (ptr i64))
+                 (setting (slice u8))
+                 (prefix (slice u8))
+                 (suffix (slice u8))] (-> i64)
+  (let [known (atomic/read cache)]
+    (if (> known 0)
+        (- known 1)
+        (let [d (deps)
+              key (site-key setting prefix suffix)]
+          (deps-lock! d)
+          (let [site
+                  (match (get (.site-ids d) key)
+                    (Some [known] known)
+                    (None [] (dep-new-site! d setting prefix suffix)))]
+            (deps-unlock! d)
+            (atomic/store cache (+ site 1))
+            site)))))
+
+;;; What names a site, where it is read and what it reads alike: the setting, the path before the
+;;; number and after. Two places in the program that read the same part share its nodes, and a
+;;; program run again finds the sites an earlier run kept.
+(defn site-key [(setting (slice u8)) (prefix (slice u8)) (suffix (slice u8))]
+  (-> (slice u8))
+  (rt/join setting (rt/join "\0" (rt/join prefix (rt/join "\0" suffix)))))
+
+;;; A new site. Under the lock.
+(defn dep-new-site! [(d (ptr Deps))
+                     (setting (slice u8))
+                     (prefix (slice u8))
+                     (suffix (slice u8))] (-> i64)
+  (let [site (len (.sites d))
+        setting-id (dep-id! d setting)]
+    (set! (mut (.site-ids d)) (site-key setting prefix suffix) site)
+    ;; The graph's own copies: these are values, of whatever region made them.
+    (push! (mut (.sites d)) (rt/own-text (rt/join setting prefix)))
+    (push! (mut (.site-settings d)) setting-id)
+    (push! (mut (.site-prefixes d)) (rt/own-text prefix))
+    (push! (mut (.site-suffixes d)) (rt/own-text suffix))
+    (push! (mut (.site-pages d))
+           (ArrayList::new [(ArrayList i64)] (malloc-allocator)))
+    (push! (mut (.site-keys d))
+           (ArrayList::new [(slice u8)] (malloc-allocator)))
+    (push! (mut (.site-key-ids d))
+           (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+    ;; `.rel(_,_,` is a query by one column: the relation and which column.
+    (let [open (rt/name-end-at prefix 40)
+          query
+            (and (> (len prefix) 0)
+                 (= (cast i64 (get prefix 0)) 46)
+                 (< open (len prefix)))]
+      (push! (mut (.site-rels d)) (if query (rt/own-text (subslice prefix 1 open)) ""))
+      (push! (mut (.site-cols d))
+             (if query (rt/count-byte prefix open (len prefix) 44) -1)))
+    (let [(mut sites)
+            (match (get (.setting-sites d) setting)
+              (Some [xs] xs)
+              (None [] (ArrayList::new [i64] (malloc-allocator))))]
+      (push! (mut sites) site)
+      (set! (mut (.setting-sites d)) setting sites))
+    site))
+
+;;; Element `index` of a setting was read, at a site (`dep-site!`), by the memo this worker is
+;;; computing. Numbers all the way: the element's node and its path's text are made only the first
+;;; time any memo reads it.
+(defn dep-note-element! [(cache (ptr i64))
+                         (setting (slice u8))
+                         (prefix (slice u8))
+                         (index i64)] (-> void)
+  (dep-note-numbered! cache setting prefix "" index))
+
+;;; The same for any part of a setting named by one number between a fixed `prefix` and `suffix`:
+;;; `@symbol-at(` 12 `)`, an accessor applied to it; `.live(` 7 `)`, a query by one column.
+(defn dep-note-numbered! [(cache (ptr i64))
+                          (setting (slice u8))
+                          (prefix (slice u8))
+                          (suffix (slice u8))
+                          (index i64)] (-> void)
+  (if (and (>= index 0) (< index 4294967296))
+      (dep-note-at! (dep-site! cache setting prefix suffix) index)
+      ;; A number no site numbers by: the part's path, as text.
+      (dep-note-path! setting (rt/join prefix (rt/join (rt/num-text index) suffix))))
+  0)
+
+;;; The same for a map by Text read at a key, `prefix` its path up to the key: the key numbered
+;;; by the site, which keeps its text for comparing the map's old and new values there.
+(defn dep-note-keyed! [(cache (ptr i64))
+                       (setting (slice u8))
+                       (prefix (slice u8))
+                       (key (slice u8))] (-> void)
+  (let [site (dep-site! cache setting prefix "")
+        d (deps)]
+    (when (>= (dep-top d (rt/worker-slot)) 0)
+      (deps-lock! d)
+      (let [index
+              (match (get (get (.site-key-ids d) site) key)
+                (Some [i] i)
+                (None []
+                      (let [i (len (get (.site-keys d) site))
+                            kept (rt/own-text key)]
+                        (push! (mut (elem (mut (.site-keys d)) site)) kept)
+                        (set! (mut (elem (mut (.site-key-ids d)) site)) kept i)
+                        i)))]
+        (deps-unlock! d)
+        (dep-note-at! site index))))
+  0)
+
+;;; The keys a keyed site has numbered, by number.
+(defn site-keys [(site i64)] (-> (ArrayList (slice u8)))
+  (let [d (deps)
+        (mut out) (ArrayList::new [(slice u8)] (rt/value-allocator))]
+    (deps-lock! d)
+    (for k (get (.site-keys d) site) (push! (mut out) k))
+    (deps-unlock! d)
+    out))
+
+;;; Element `index` of `site` was read by the memo this worker is computing.
+(defn dep-note-at! [(site i64) (index i64)] (-> void)
+  (let [d (deps)
+        slot (rt/worker-slot)
+        top (dep-top d slot)]
+    (when (>= top 0)
+      (let [key (+ (* site 4294967296) index)]
+        (when (< (rt/int-get (mut (.elements (elem (mut (elem (mut (.stacks d))
+                                                           slot))
+                                                top)))
+                          key)
+                 0)
+          (rt/int-put! (mut (.elements (elem (mut (elem (mut (.stacks d)) slot))
+                                          top)))
+                    key
+                    1)
+          (push! (mut (.notes (elem (mut (elem (mut (.stacks d)) slot)) top)))
+                 (- -1 (len (.pending (get (get (.stacks d) slot) top)))))
+          (push! (mut (.pending (elem (mut (elem (mut (.stacks d)) slot)) top)))
+                 key)
+          0))))
+  0)
+
+;;; Element `index` of `site`'s node, or -1 when none was read. Under the lock.
+(defn dep-element-at [(d (ptr Deps)) (site i64) (index i64)] (-> i64)
+  (let [page (/ index 1024)
+        pages (get (.site-pages d) site)]
+    (if (or (>= page (len pages)) (= (len (get pages page)) 0))
+        -1
+        (get (get pages page) (- index (* page 1024))))))
+
+;;; Element `index` of `site`'s node, made when it has none. Under the lock.
+(defn dep-element! [(d (ptr Deps)) (site i64) (index i64)] (-> i64)
+  (let [page (/ index 1024)
+        at (- index (* page 1024))]
+    (while (<= (len (get (.site-pages d) site)) page)
+      (push! (mut (elem (mut (.site-pages d)) site))
+             (ArrayList::new [i64] (malloc-allocator))))
+    (when (= (len (get (get (.site-pages d) site) page)) 0)
+      (for _ (range 0 1024)
+        (push! (mut (elem (mut (elem (mut (.site-pages d)) site)) page)) -1)))
+    (let [known (get (get (get (.site-pages d) site) page) at)]
+      (if (>= known 0)
+          known
+          (let [id (dep-new-numbered! d site index)]
+            (set! (mut (elem (mut (elem (mut (.site-pages d)) site)) page))
+                  at
+                  id)
+            id)))))
+
+;;; Whether a memo is computing on this worker, so a part of `setting` it reads is worth naming.
+(defn dep-wants-path? [(setting (slice u8))] (-> bool)
+  (let [d (deps)]
+    (>= (dep-top d (rt/worker-slot)) 0)))
+
+;;; Part of a setting was read by the memo this worker is computing: `setting` at `path`. The setting
+;;; keeps the paths read of it, so that binding it again can change just those that differ.
+(defn dep-note-path! [(setting (slice u8)) (path (slice u8))] (-> void)
+  (let [node (rt/join setting path)
+        d (deps)
+        slot (rt/worker-slot)
+        top (dep-top d slot)]
+    (when (>= top 0)
+      (deps-lock! d)
+      (dep-ids-ready! d)
+      (let [id
+              (match (get (.ids d) node)
+                (Some [i] i)
+                (None []
+                      (let [i (dep-id! d node)
+                            (mut paths)
+                              (match (get (.paths d) setting)
+                                (Some [ps] ps)
+                                (None []
+                                      (ArrayList::new [(slice u8)]
+                                                      (malloc-allocator))))]
+                        (push! (mut paths) (rt/own-text path))
+                        (set! (mut (.paths d)) setting paths)
+                        (query-index! d setting path i)
+                        i)))]
+        (deps-unlock! d)
+        (dep-note-id! id))))
+  0)
+
+;;; The same for a path fixed where it is read (`.linked.any-reexport`): its node found once, and
+;;; kept where `cache` points, since a node, once made, is for as long as the program runs.
+(defn dep-note-fixed! [(cache (ptr i64)) (setting (slice u8)) (path (slice u8))]
+  (-> void)
+  (let [d (deps)]
+    (when (>= (dep-top d (rt/worker-slot)) 0)
+      (let [known (atomic/read cache)]
+        (if (> known 0)
+            (dep-note-id! (- known 1))
+            (let [node (rt/join setting path)]
+              (deps-lock! d)
+              (dep-ids-ready! d)
+              (let [id
+                      (match (get (.ids d) node)
+                        (Some [i] i)
+                        (None []
+                              (let [i (dep-id! d node)
+                                    (mut paths)
+                                      (match (get (.paths d) setting)
+                                        (Some [ps] ps)
+                                        (None []
+                                              (ArrayList::new [(slice u8)]
+                                                              (malloc-allocator))))]
+                                (push! (mut paths) (rt/own-text path))
+                                (set! (mut (.paths d)) setting paths)
+                                (query-index! d setting path i)
+                                i)))]
+                (deps-unlock! d)
+                (atomic/store cache (+ id 1))
+                (dep-note-id! id)))))))
+  0)
+
+;;; The numbered sites memos have read a setting at, and each one's fixed text and (index, node) pairs.
+(defn dep-sites [(setting (slice u8))] (-> (ArrayList i64))
+  (let [d (deps)
+        (mut out) (ArrayList::new [i64] (rt/value-allocator))]
+    (deps-lock! d)
+    (match (get (.setting-sites d) setting)
+      (Some [xs] (for x xs (push! (mut out) x)))
+      (None [] 0))
+    (deps-unlock! d)
+    out))
+(defn site-prefix [(site i64)] (-> (slice u8))
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [p (get (.site-prefixes d) site)] (deps-unlock! d) p)))
+(defn site-suffix [(site i64)] (-> (slice u8))
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [p (get (.site-suffixes d) site)] (deps-unlock! d) p)))
+(defn site-nodes [(site i64)] (-> (ArrayList i64))
+  (let [d (deps)
+        (mut out) (ArrayList::new [i64] (rt/value-allocator))]
+    (deps-lock! d)
+    (let [pages (get (.site-pages d) site)]
+      (for p (range 0 (len pages))
+        (let [page (get pages p)]
+          (for j (range 0 (len page))
+            (let [id (get page j)]
+              (when (>= id 0)
+                (push! (mut out) (+ (* p 1024) j))
+                (push! (mut out) id)))))))
+    (deps-unlock! d)
+    out))
+
+;;; The same, for the elements from `lo` up to `hi` only: what a value that knows where it changed
+;;; (see `changes-T` in a foreign module) has looked at, and no more.
+(defn site-nodes-in [(site i64) (lo i64) (hi i64)] (-> (ArrayList i64))
+  (let [d (deps)
+        (mut out) (ArrayList::new [i64] (rt/value-allocator))]
+    (deps-lock! d)
+    (let [pages (get (.site-pages d) site)
+          from (if (< lo 0) 0 lo)]
+      (let [(mut at) from]
+        (while (< at hi)
+          (let [p (/ at 1024)]
+            (if (>= p (len pages))
+                (set! at hi)
+                (let [page (get pages p)
+                      page-end (* (+ p 1) 1024)
+                      stop (if (< hi page-end) hi page-end)]
+                  (when (> (len page) 0)
+                    (for k (range at stop)
+                      (let [id (get page (- k (* p 1024)))]
+                        (when (>= id 0)
+                          (push! (mut out) k)
+                          (push! (mut out) id)))))
+                  (set! at stop)))))))
+    (deps-unlock! d)
+    out))
+
+;;; The paths memos have read of a setting.
+(defn dep-paths [(setting (slice u8))] (-> (ArrayList (slice u8)))
+  (let [d (deps)
+        (mut out) (ArrayList::new [(slice u8)] (rt/value-allocator))]
+    (deps-lock! d)
+    (match (get (.paths d) setting)
+      (Some [ps] (for p ps (push! (mut out) p)))
+      (None [] 0))
+    (deps-unlock! d)
+    out))
+
+
+;;; An accessor call's path: `@name(args)`, its arguments as `memo-key-of` joins them.
+(defn call-path-text [(name (slice u8)) (parts (ArrayList (slice u8)))]
+  (-> (slice u8))
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut b) "@")
+    (push-str! (mut b) name)
+    (push-str! (mut b) "(")
+    (push-str! (mut b) (rt/memo-key-of parts))
+    (push-str! (mut b) ")")
+    (finish! (mut b))))
+
+;;; An accessor call's path when its arguments are numbers and truths: `@name(a,b)`.
+(defn call-path [(name (slice u8)) (parts (ArrayList (slice u8)))]
+  (-> (slice u8))
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut b) "@")
+    (push-str! (mut b) name)
+    (push-str! (mut b) "(")
+    (for i (range 0 (len parts))
+      (when (> i 0) (push-str! (mut b) ","))
+      (push-str! (mut b) (get parts i)))
+    (push-str! (mut b) ")")
+    (finish! (mut b))))
+
+;;; A query's path: `.rel(c0,c1,…)`, each column a value or `_`.
+(defn query-path [(rel (slice u8)) (parts (ArrayList (slice u8)))]
+  (-> (slice u8))
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut b) ".")
+    (push-str! (mut b) rel)
+    (push-str! (mut b) "(")
+    (for i (range 0 (len parts))
+      (when (> i 0) (push-str! (mut b) ","))
+      (push-str! (mut b) (get parts i)))
+    (push-str! (mut b) ")")
+    (finish! (mut b))))
+
+;;; A query path (`.rel(c0,c1,…)`) filed where a changed row of its relation finds it. Under the lock.
+(defn query-index! [(d (ptr Deps))
+                    (setting (slice u8))
+                    (path (slice u8))
+                    (id i64)] (-> void)
+  (when (and (> (len path) 0) (= (cast i64 (get path 0)) 46))
+    (let [open (rt/name-end-at path 40)]
+      (when (< open (len path))
+        (let [rel (subslice path 1 open)
+              cols (rt/split (subslice path (+ open 1) (- (len path) 1)) ",")
+              (mut first) -1]
+          (for c (range 0 (len cols))
+            (when (and (< first 0) (!= (get cols c) "_")) (set! first c)))
+          (let [key
+                  (if (>= first 0)
+                      (query-key setting rel first (rt/parse-int (get cols first)))
+                      (query-key setting rel -1 0))
+                (mut ids)
+                  (match (get (.queries d) key)
+                    (Some [xs] xs)
+                    (None [] (ArrayList::new [i64] (malloc-allocator))))]
+            (push! (mut ids) id)
+            (set! (mut (.queries d)) key ids))))))
+  0)
+(defn query-key [(setting (slice u8)) (rel (slice u8)) (col i64) (value i64)]
+  (-> (slice u8))
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut b) setting)
+    (push-str! (mut b) "|")
+    (push-str! (mut b) rel)
+    (push-str! (mut b) "|")
+    (push-str! (mut b) (rt/num-text col))
+    (push-str! (mut b) "|")
+    (push-str! (mut b) (rt/num-text value))
+    (finish! (mut b))))
+
+;;; Rows of `a` that `b` has not: each one's columns, `arity` to a row.
+(defn rel-minus [(a (mut hl-facts-rt/Rel)) (b (mut hl-facts-rt/Rel))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (rt/value-allocator))
+        n (.arity a)]
+    (for row (range 0 (.count a))
+      (when (hl-facts-rt/rel-live-row? (mut a) row)
+        (let [x0 (hl-facts-rt/rel-at (mut a) row 0)
+              x1 (if (> n 1) (hl-facts-rt/rel-at (mut a) row 1) 0)
+              x2 (if (> n 2) (hl-facts-rt/rel-at (mut a) row 2) 0)
+              x3 (if (> n 3) (hl-facts-rt/rel-at (mut a) row 3) 0)]
+          (unless (hl-facts-rt/rel-has? (mut b) x0 x1 x2 x3)
+            (for c (range 0 n) (push! (mut out) (hl-facts-rt/rel-at (mut a) row c)))))))
+    out))
+
+;;; Whether a query path's bound columns hold a row's values.
+(defn query-sees? [(path (slice u8)) (row (ArrayList i64)) (at i64)] (-> bool)
+  (let [open (rt/name-end-at path 40)
+        cols (rt/split (subslice path (+ open 1) (- (len path) 1)) ",")
+        (mut sees) true]
+    (for c (range 0 (len cols))
+      (when (and sees
+                 (!= (get cols c) "_")
+                 (!= (rt/parse-int (get cols c)) (get row (+ at c))))
+        (set! sees false)))
+    sees))
+
+;;; Relation `rel` of a database setting went from `a` to `b`: each query some memo made of it that
+;;; sees a row only one of them has is changed, and nothing else. What it costs is the relations'
+;;; size and what changed, not how much was read of them.
+(defn dep-rel-changed! [(setting (slice u8))
+                        (rel (slice u8))
+                        (a (mut hl-facts-rt/Rel))
+                        (b (mut hl-facts-rt/Rel))] (-> void)
+  (unless (and (hl-facts-rt/rel-current? (mut a)) (hl-facts-rt/rel-current? (mut b)))
+    (panic "the relation {} of {} was changed in place, and a value made before still reads it"
+           rel
+           setting))
+  (unless (and (= (primitive/cast i64 (data (slice (.data a))))
+                  (primitive/cast i64 (data (slice (.data b)))))
+               (= (.count a) (.count b))
+               (= (.gone a) (.gone b)))
+    (dep-rows-changed! setting rel (rel-minus (mut a) (mut b)) (rel-minus (mut b) (mut a)) (.arity a)))
+  0)
+
+;;; The same, given the rows the relation lost (`gone`) and gained (`come`), `n` columns to a row:
+;;; what a database brought up to date in place says changed. What it costs is what changed.
+(defn dep-rows-changed! [(setting (slice u8))
+                         (rel (slice u8))
+                         (gone (ArrayList i64))
+                         (come (ArrayList i64))
+                         (n i64)] (-> void)
+  (let [d (deps)
+        (mut hit) (ArrayList::new [i64] (malloc-allocator))]
+    (when (> (+ (len gone) (len come)) 0)
+      (deps-lock! d)
+      (match (get (.queries d) (query-key setting rel -1 0))
+        (Some [ids] (for id ids (push! (mut hit) id)))
+        (None [] 0))
+      ;; Queries by one column, numbered: the site and the row's value there name the node.
+      (match (get (.setting-sites d) setting)
+        (Some [sites]
+              (for site sites
+                (when (= (get (.site-rels d) site) rel)
+                  (let [col (get (.site-cols d) site)]
+                    (for rows [gone come]
+                      (for at (range 0 (/ (len rows) n))
+                        (let [v (get rows (+ (* at n) col))]
+                          (when (and (>= v 0) (< v 4294967296))
+                            (let [id (dep-element-at d site v)]
+                              (when (>= id 0) (push! (mut hit) id)))))))))))
+        (None [] 0))
+      (for rows [gone come]
+        (for at (range 0 (/ (len rows) n))
+          (for c (range 0 n)
+            (match (get (.queries d)
+                        (query-key setting rel c (get rows (+ (* at n) c))))
+              (Some [ids]
+                    (for id ids
+                      (when (query-sees? (subslice (get (.texts d) id)
+                                                   (len setting)
+                                                   (len (get (.texts d) id)))
+                                         rows
+                                         (* at n))
+                        (push! (mut hit) id))))
+              (None [] 0)))))
+      (deps-unlock! d)
+      (for id hit (dep-changed-id! id))
+      (free! (mut hit))))
+  0)
+
+;;; The rows of a relation a query sees, `spec` giving each column's value or `_` for any: every
+;;; column of each, in the order the relation holds them.
+(defn rel-matching [(r (mut hl-facts-rt/Rel)) (spec (slice u8))] (-> (ArrayList i64))
+  (let [cols (rt/split spec ",")
+        (mut out) (ArrayList::new [i64] (rt/value-allocator))
+        (mut first) -1]
+    (for i (range 0 (len cols))
+      (when (and (< first 0) (!= (get cols i) "_")) (set! first i)))
+    (if (>= first 0)
+        (for row (hl-facts-rt/rel-bucket (mut r) first (rt/parse-int (get cols first)))
+          (rel-matching-row! (mut r) cols row (mut out)))
+        (for row (range 0 (.count r))
+          (rel-matching-row! (mut r) cols row (mut out))))
+    out))
+
+;;; One row's columns added to `out`, when the row is in and fits what `cols` asks.
+(defn rel-matching-row! [(r (mut hl-facts-rt/Rel))
+                         (cols (ArrayList (slice u8)))
+                         (row i64)
+                         (out (mut (ArrayList i64)))] (-> void)
+  (let [(mut fits) (hl-facts-rt/rel-live-row? (mut r) row)]
+    (for c (range 0 (len cols))
+      (when (and fits
+                 (!= (get cols c) "_")
+                 (!= (hl-facts-rt/rel-at (mut r) row c) (rt/parse-int (get cols c))))
+        (set! fits false)))
+    (when fits
+      (for c (range 0 (.arity r))
+        (push! (mut out) (hl-facts-rt/rel-at (mut r) row c)))))
+  0)
+
+;;; Whether a query sees the same rows of two relations.
+(defn rel-rows-same? [(a (mut hl-facts-rt/Rel)) (b (mut hl-facts-rt/Rel)) (spec (slice u8))] (-> bool)
+  (let [x (rel-matching (mut a) spec)
+        y (rel-matching (mut b) spec)]
+    (and (= (len x) (len y))
+         (block :same
+           (for i (range 0 (len x))
+             (when (!= (get x i) (get y i)) (return-from :same false)))
+           true))))
+
+;;; Where a field's name ends in a path: at the next `.` or `#`, or the end.
+(defn name-end [(path (slice u8))] (-> i64)
+  (let [(mut i) 0]
+    (while (and (< i (len path))
+                (!= (get path i) (cast u8 46))
+                (!= (get path i) (cast u8 35)))
+      (set! i (+ i 1)))
+    i))
+
+;;; A memo answer, by its function's name and its key, was read by the memo this worker is computing.
+(defn dep-note-memo! [(name (slice u8)) (key (slice u8))] (-> void)
+  (dep-note! (memo-node name key)))
+
+;;; A memo can be asked for an answer by its key's text: what checking an answer that read it calls.
+(defn dep-ensurer! [(name (slice u8)) (f (fnptr (cc/C) [i64] i64)) (number i64)] (-> void)
+  (let [d (deps)]
+    (deps-lock! d)
+    (set! (mut (.ensurers d)) name f)
+    (set! (mut (.ensurer-numbers d)) name number)
+    (deps-unlock! d)
+    0))
+
+;;; A memo starts computing on this worker.
+(defn dep-begin! [] (-> void)
+  (let [d (deps)
+        slot (rt/worker-slot)]
+    (push! (mut (elem (mut (.stacks d)) slot))
+           (DepFrame
+             :notes (ArrayList::new [i64] (malloc-allocator))
+             :seen (rt/int-table 0)
+             :literals (ArrayList::new [i64] (malloc-allocator))
+             :elements (rt/int-table 0)
+             :pending (ArrayList::new [i64] (malloc-allocator))
+             :mixed false))
+    (rt/key-set! (rt/frame-depth-key)
+              (primitive/cast (ptr i8) (len (get (.stacks d) slot))))
+    0))
+
+;;; A memo answer's node id: made, with its text, the first time its store asks.
+(defn dep-memo-id! [(name (slice u8)) (key (slice u8))] (-> i64)
+  (let [d (deps)
+        node (memo-node name key)]
+    (deps-lock! d)
+    (let [id (dep-id! d node)]
+      (deps-unlock! d)
+      id)))
+
+;;; The memo this worker was computing is done, and is node `me`: it read what was noted, and is
+;;; current in this revision; changed in it unless its answer is the one it had (`same`).
+(defn dep-end-id! [(me i64) (same bool)] (-> void)
+  (dep-end-with! me same true true))
+
+;;; The same for an answer checked otherwise than by what it read (see `check` in the pipeline
+;;; language): it reads nothing, so nothing it read changes it; one kept while no input changes is
+;;; noted, so any change marks it.
+(defn dep-end-ignoring-reads! [(me i64) (same bool) (any-change bool)] (-> void)
+  (dep-end-with! me same false true)
+  (when any-change (dep-any-change-node! me))
+  0)
+
+;;; An answer checked by a function of its own (`check by`), whose version is the one it was made
+;;; with: current again, not made again, and so not counted as computed.
+(defn dep-end-same-version! [(me i64)] (-> void)
+  (dep-end-with! me true false false)
+  (dep-any-change-node! me)
+  0)
+(defstruct AnyChange
+  [(lock i64) (ready i64) (ids (ArrayList i64)) (seen (HashMap i64 bool))])
+(defn any-change-nodes [] (-> (ptr AnyChange))
+  (let [a (primitive/alloc-static AnyChange)]
+    (unless (rt/once-ready? (field a ready))
+      (rt/init-lock!)
+      (unless (rt/once-ready? (field a ready))
+        (set! (.seen a)
+              (HashMap::new [i64 bool] (malloc-allocator) (i64-keyops)))
+        (set! (.ids a) (ArrayList::new [i64] (malloc-allocator)))
+        (rt/once-made! (field a ready)))
+      (rt/init-unlock!))
+    a))
+(defn dep-any-change-node! [(id i64)] (-> void)
+  (let [a (any-change-nodes)]
+    (rt/spin-lock! (cast (ptr i64) a))
+    (match (get (.seen a) id)
+      (Some [_] 0)
+      (None [] (do (set! (mut (.seen a)) id true) (push! (mut (.ids a)) id) 0)))
+    (rt/spin-unlock! (cast (ptr i64) a))
+    0))
+(defn dep-end-with! [(me i64) (same bool) (keep-reads bool) (made bool)]
+  (-> void)
+  (let [d (deps)
+        slot (rt/worker-slot)
+        (mut frame)
+          (match (pop! (mut (elem (mut (.stacks d)) slot)))
+            (Some [f] f)
+            (None [] (panic "a memo finished that never started")))]
+    (rt/key-set! (rt/frame-depth-key)
+              (primitive/cast (ptr i8) (len (get (.stacks d) slot))))
+    (deps-lock! d)
+    (frame-resolve! d (mut frame))
+    (frame-free! (mut frame))
+    (unless keep-reads
+      (let [(mut read) (.notes frame)] (free! (mut read)))
+      (set! (.notes frame) (ArrayList::new [i64] (malloc-allocator))))
+    (let [now (atomic/read (field d revision))
+          before (get (.reads d) me)
+          ;; Read just what it read last time, in the same order: its edges are there already.
+          again
+            (and (= (len before) (len (.notes frame)))
+                 (block :again
+                   (for i (range 0 (len before))
+                     (when (!= (get before i) (get (.notes frame) i))
+                       (return-from :again false)))
+                   true))]
+      (set! (mut (.reads d)) me (.notes frame))
+      ;; A frame notes each read once, so its reads are each a new edge, but for those the answer's
+      ;; last computation read too, whose edges are there already.
+      (unless again
+        (if (= (len before) 0)
+            (for read (.notes frame) (dep-edge! d read me))
+            (let [(mut had) (rt/int-table (rt/int-capacity (len before)))]
+              (for read before (rt/int-put! (mut had) read 1))
+              (for read (.notes frame)
+                (when (< (rt/int-get (mut had) read) 0)
+                  (dep-edge! d read me)))
+              (free! (mut (.keys had)))
+              (free! (mut (.vals had)))
+              0)))
+      ;; Only the worker holding this answer's key reads its list, and that is this one.
+      (let [(mut old) before] (free! (mut old)))
+      (set! (mut (.dirty d)) me false)
+      (when (dep-tracing?)
+        (println "[deps] {} {}"
+                 (if made (if same "same" "changed") "same version")
+                 (dep-node-text d me)))
+      (set! (mut (.verified d)) me now)
+      (unless same (set! (mut (.changed d)) me now))
+      (when made (set! (.computed d) (+ (.computed d) 1))))
+    (deps-unlock! d)
+    0))
+
+;;; What this worker read since its frame opened, the frame closed: work a memo on another thread
+;;; handed it, whose reads are that memo's.
+(defn dep-take-notes! [] (-> (ArrayList i64))
+  (let [d (deps)
+        slot (rt/worker-slot)
+        (mut frame)
+          (match (pop! (mut (elem (mut (.stacks d)) slot)))
+            (Some [f] f)
+            (None [] (panic "work for a memo finished that never started")))]
+    (deps-lock! d)
+    (frame-resolve! d (mut frame))
+    (deps-unlock! d)
+    (frame-free! (mut frame))
+    (rt/key-set! (rt/frame-depth-key)
+              (primitive/cast (ptr i8) (len (get (.stacks d) slot))))
+    (.notes frame)))
+
+;;; An input was read: noted, with what it said, when a memo reads it. `stamp`: its size and time
+;;; (see `file-stamp`), taken before it was read, so a change while it was read changes the stamp
+;;; too; "" for an input no stamp settles.
+(defn dep-input! [(node (slice u8)) (print (slice u8)) (stamp0 (slice u8))]
+  (-> void)
+  (when (and (rt/dep-in-frame?) (not (trusted-path? (subslice node 2 (len node)))))
+    (dep-note! node)
+    (let [d (deps)]
+      (deps-lock! d)
+      (let [id (dep-id! d node)]
+        (when (= (len (get (.prints d) id)) 0)
+          (set! (mut (.changed d)) id (atomic/read (field d revision))))
+        (rt/stored-text-set! (elem (mut (.prints d)) id) print)
+        (rt/stored-text-set! (elem (mut (.stamps d)) id)
+                          (if (rechecked-path? (subslice node 2 (len node))) "" stamp0)))
+      (deps-unlock! d)))
+  0)
+
+;;; `node` changed: a new revision, which it changed in.
+(defn dep-changed! [(node (slice u8))] (-> void)
+  (let [d (deps)]
+    (when (.tracking d)
+      (deps-lock! d)
+      (let [id (dep-id! d node)]
+        (deps-unlock! d)
+        (dep-changed-id! id)))
+    0))
+(defn dep-changed-id! [(id i64)] (-> void)
+  (let [d (deps)]
+    (when (.tracking d)
+      (deps-lock! d)
+      (let [now (+ (atomic/read (field d revision)) 1)
+            (mut todo) (ArrayList::new [i64] (malloc-allocator))]
+        (atomic/store (field d revision) now)
+        (if (numbered? id)
+            (set! (mut (.num-changed d)) (- id (numbered-tag)) now)
+            (set! (mut (.changed d)) id now))
+        ;; Everything that read it, through any number of answers, may have changed.
+        (push! (mut todo) id)
+        (let [(mut marked) 0]
+          (while (> (len todo) 0)
+            (let [at (match (pop! (mut todo)) (Some [x] x) (None [] -1))]
+              (let [(mut e) (dep-head d at)]
+                (while (>= e 0)
+                  (let [out (get (.edge-to d) e)]
+                    (unless (get (.dirty d) out)
+                      (set! (mut (.dirty d)) out true)
+                      (set! marked (+ marked 1))
+                      (push! (mut todo) out)))
+                  (set! e (get (.edge-next d) e))))))
+          (when (and (dep-tracing-checks?) (> marked 0))
+            (println "[deps] {} changed: {} more may have" (dep-node-text d id) marked)))
+        (free! (mut todo)))
+      (deps-unlock! d)
+      (when (dep-tracing?) (println "[deps] changed {}" (dep-node-text d id))))
+    0))
+
+;;; Whether a memo's answer is known current: checked in this revision, or marked by no change
+;;; since it was (and so current now).
+;;; Whether an answer a worker kept near, of node `id` when it had last changed in revision `changed`,
+;;; is the answer now: the node current (or, checked `never`, always), and changed in no revision
+;;; since (see `rt/NearMark`). Then it is current now, as `dep-current-id?` makes it.
+(defn dep-near-current? [(id i64) (changed i64) (check i64)] (-> bool)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [now (atomic/read (field d revision))
+          current (or (= check 2) (= (get (.verified d) id) now) (not (get (.dirty d) id)))
+          out (and current (= (dep-changed-at d id) changed))]
+      (when (and out (!= check 2)) (set! (mut (.verified d)) id now))
+      (deps-unlock! d)
+      out)))
+
+;;; The revision node `id` last changed in.
+(defn dep-changed-revision [(id i64)] (-> i64)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [c (dep-changed-at d id)]
+      (deps-unlock! d)
+      c)))
+
+(defn dep-current-id? [(id i64)] (-> bool)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [now (atomic/read (field d revision))
+          out (or (= (get (.verified d) id) now) (not (get (.dirty d) id)))]
+      (when out (set! (mut (.verified d)) id now))
+      (deps-unlock! d)
+      out)))
+
+;;; Whether a memo's answer, computed in an earlier revision, is still what it would be: each node
+;;; it read brought up to date in turn, and none changed since it was last current. If so it is
+;;; current now. Called by the worker that has the answer's key to itself.
+;;; Reads are taken in two kinds. What no memo makes (inputs, and settings' parts), and answers
+;;; known current that are checked by what they read (nothing marked them since they were last
+;;; current), are settled by when they last changed: telling computes nothing, and one that changed
+;;; settles it. Only the answers left, those a change may have reached, are brought up to date, in
+;;; the order they were read.
+(defn dep-still-id? [(me i64)] (-> bool)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [since (get (.verified d) me)
+          reads (get (.reads d) me)
+          node (dep-node-text d me)
+          now (atomic/read (field d revision))
+          (mut later) (ArrayList::new [i64] (malloc-allocator))
+          (mut settled) -1]
+      (for read reads
+        (when (< settled 0)
+          (if (dep-settled? d read now)
+              (when (> (dep-changed-at d read) since) (set! settled read))
+              (push! (mut later) read))))
+      (deps-unlock! d)
+      (block :check
+        (when (>= settled 0)
+          (when (dep-tracing?)
+            (deps-lock! d)
+            (let [what (dep-node-text d settled)]
+              (deps-unlock! d)
+              (println "[deps] {} because {}" node what)))
+          (free! (mut later))
+          (return-from :check false))
+        (for read later
+          (let [changed (dep-bring-up! d read)]
+            (when (> changed since)
+              (when (dep-tracing?)
+                (deps-lock! d)
+                (let [what (dep-node-text d read)]
+                  (deps-unlock! d)
+                  (println "[deps] {} because {}" node what)))
+              (free! (mut later))
+              (return-from :check false))))
+        (free! (mut later))
+        (deps-lock! d)
+        (set! (mut (.verified d)) me (atomic/read (field d revision)))
+        (set! (mut (.dirty d)) me false)
+        (deps-unlock! d)
+        (when (dep-tracing-checks?)
+          (println "[deps] checked {}, {} reads" node (len reads)))
+        true))))
+
+;;; Whether a read is settled without bringing it up to date: a node no memo makes, or a memo's
+;;; answer checked by its reads that is current (see `dep-current-id?`). Under the lock.
+(defn dep-settled? [(d (ptr Deps)) (id i64) (now i64)] (-> bool)
+  (if (numbered? id)
+      true
+      (let [kind (dep-kind d id)]
+        (or (= kind 0)
+            (and (= kind 1)
+                 (or (= (get (.verified d) id) now) (not (get (.dirty d) id))))))))
+
+;;; What a node with text is: 0 none a memo makes; 1 a memo's answer checked by what it read
+;;; (`check reads`, or kept by no mechanism); 2 one checked otherwise, whose marks say nothing.
+;;; Known once asked, until its text changes. Under the lock.
+(defn dep-kind [(d (ptr Deps)) (id i64)] (-> i64)
+  (while (< (len (.kinds d)) (len (.texts d))) (push! (mut (.kinds d)) -1))
+  (let [known (get (.kinds d) id)]
+    (if (>= known 0)
+        known
+        (let [text (get (.texts d) id)
+              kind
+                (match (rt/index-of text "\0")
+                  (None [] 0)
+                  (Some [cut]
+                        (match (get (.ensurer-numbers d) (subslice text 0 cut))
+                          (Some [number]
+                                (if (or (< number 0) (= (kept-check number) 0)) 1 2))
+                          ;; A memo this run has not started: brought up, and asked again.
+                          (None [] 3))))]
+          (if (= kind 3)
+              2
+              (do (set! (mut (.kinds d)) id kind) kind))))))
+(defn dep-kind-forget! [(d (ptr Deps)) (id i64)] (-> void)
+  (when (< id (len (.kinds d))) (set! (mut (.kinds d)) id -1))
+  0)
+
+;;; Whether a memo's answer is an earlier run's (read with the cache) and all it read is unchanged:
+;;; then it is what it was, whether or not its value was saved. An answer kept only in memory is
+;;; not saved, and after a restart need not be made again for what read it to be current; made again
+;;; when its value is asked for, it is the same, and changes nothing that read it.
+(defn dep-earlier-current? [(me i64)] (-> bool)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [earlier (and (not (numbered? me)) (< me (.before d)))]
+      (deps-unlock! d)
+      (and earlier (dep-still-id? me)))))
+
+;;; Whether a node is a memo's answer, which bringing up to date may compute: one whose text names
+;;; its function and key.
+(defn dep-made? [(d (ptr Deps)) (id i64)] (-> bool)
+  (if (numbered? id)
+      false
+      (do
+        (deps-lock! d)
+        (let [made (match (rt/index-of (get (.texts d) id) "\0") (Some [_] true) (None [] false))]
+          (deps-unlock! d)
+          made))))
+
+;;; A node up to date, and the revision it last changed in: an input or setting as it stands, a
+;;; memo's answer through its memo.
+(defn dep-bring-up! [(d (ptr Deps)) (id i64)] (-> i64)
+  (deps-lock! d)
+  (if (numbered? id)
+      (let [c (dep-changed-at d id)] (deps-unlock! d) c)
+      (dep-bring-up-text! d id)))
+
+;;; The same for a node with text, under the lock, which it gives up.
+(defn dep-bring-up-text! [(d (ptr Deps)) (id i64)] (-> i64)
+  (let [text (get (.texts d) id)
+        cut (match (rt/index-of text "\0") (Some [i] i) (None [] -1))]
+    (if (< cut 0)
+        (let [c (get (.changed d) id)] (deps-unlock! d) c)
+        (let [name (subslice text 0 cut)
+              f
+                (match (get (.ensurers d) name)
+                  (Some [f] f)
+                  (None [] (panic "no memo named {} to ask for {}" name text)))]
+          (deps-unlock! d)
+          (f id)
+          (deps-lock! d)
+          (let [c (get (.changed d) id)] (deps-unlock! d) c)))))
+
+;;; A memo answer's node: its function's name, a NUL, its key.
+(defn memo-node [(name (slice u8)) (key (slice u8))] (-> (slice u8))
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut b) name)
+    (push-str! (mut b) "\0")
+    (push-str! (mut b) key)
+    (finish! (mut b))))
+
+;;; Whether HL_TRACE_CHECKS is set: each memo answer that might have changed, checked and found
+;;; current, is printed, with how many reads it checked.
+(defn dep-tracing-checks? [] (-> bool)
+  (let [t (primitive/alloc-static DepTrace)]
+    (when (rt/once-mine? (field t known))
+      (set! (.on t)
+            (if (= (primitive/cast i64
+                                   (os/getenv (str/to-cstr (malloc-allocator)
+                                                           "HL_TRACE_CHECKS")))
+                   0)
+                0
+                1))
+      (rt/once-made! (field t known)))
+    (= (.on t) 1)))
+
+;;; Whether HL_TRACE_DEPS is set: each memo answer computed is printed, and whether it changed.
+(defn dep-tracing? [] (-> bool)
+  (let [t (primitive/alloc-static DepTrace)]
+    (when (rt/once-mine? (field t known))
+      (set! (.on t)
+            (if (= (primitive/cast i64
+                                   (os/getenv (str/to-cstr (malloc-allocator)
+                                                           "HL_TRACE_DEPS")))
+                   0)
+                0
+                1))
+      (rt/once-made! (field t known)))
+    (= (.on t) 1)))
+(defstruct DepTrace [(known i64) (on i64)])
+
+;;; How many memo answers have been computed, ever.
+(defn dep-computed [] (-> i64)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [n (.computed d)]
+      (deps-unlock! d)
+      n)))
+
+;;; An input's stamp now, as its reader takes it; "" for one no stamp settles.
+(defn input-stamp [(node (slice u8))] (-> (slice u8))
+  (let [path (subslice node 2 (len node))
+        kind (cast i64 (get node 0))]
+    (cond (rechecked-path? path) ""
+          (= kind 102) (rt/file-stamp path)
+          (= kind 100) (rt/file-stamp (if (= (len path) 0) "." path))
+          (= kind 101) (rt/file-stamp path)
+          :else "")))
+
+;;; What an input says now, as `dep-input!` was told it.
+(defn input-print-now [(node (slice u8))] (-> (slice u8))
+  (let [path (subslice node 2 (len node))
+        kind (cast i64 (get node 0))]
+    ;; f, d, e, r
+    (cond (= kind 102) (rt/file-print path)
+          (= kind 100) (rt/print-of (rt/dir-listing-raw path))
+          (= kind 101) (if (rt/file-exists-raw? path) "1" "0")
+          (= kind 114) (rt/real-path-raw path)
+          :else (panic "{} is no input" node))))
+
+;;; The inputs memos have read that say something else now, each changed in a new revision. What
+;;; they say now is what they said, from here on.
+(defn dep-changed-inputs! [] (-> (ArrayList (slice u8)))
+  (let [d (deps)
+        ;; Where values go now: a watcher's turn, which lets it go.
+        (mut changed) (ArrayList::new [(slice u8)] (rt/value-allocator))
+        (mut nodes) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut ids) (ArrayList::new [i64] (malloc-allocator))
+        (mut prints) (ArrayList::new [(slice u8)] (malloc-allocator))
+        early (.early-stamped d)]
+    (deps-lock! d)
+    (let [(mut stamps) (ArrayList::new [(slice u8)] (malloc-allocator))]
+      (for i (range 0 (len (.texts d)))
+        (when (> (len (get (.prints d) i)) 0)
+          (push! (mut nodes) (get (.texts d) i))
+          (push! (mut ids) i)
+          (push! (mut prints) (get (.prints d) i))
+          (push! (mut stamps) (get (.stamps d) i))))
+      (deps-unlock! d)
+      (for i (range 0 (len nodes))
+        (let [node (get nodes i)
+              id (get ids i)
+              stamp (if (and early (< id (len (.early-stamps d))))
+                        (get (.early-stamps d) id)
+                        (input-stamp node))]
+          ;; An input whose size and time stand is not read again.
+          (unless (and (> (len stamp) 0) (= stamp (get stamps i)))
+            (let [now (input-print-now node)]
+              (deps-lock! d)
+              (rt/stored-text-set! (elem (mut (.stamps d)) id) stamp)
+              (deps-unlock! d)
+              (when (!= now (get prints i))
+                (push! (mut changed) node)
+                (deps-lock! d)
+                (rt/stored-text-set! (elem (mut (.prints d)) id) now)
+                (deps-unlock! d)
+                (dep-changed-id! id))))))
+      (free! (mut stamps)))
+    (when early
+      (set! (.early-stamped d) false)
+      (for t (.early-stamps d) (when (> (len t) 0) (free [u8] (malloc-allocator) t)))
+      (free! (mut (.early-stamps d)))
+      (set! (.early-stamps d) (ArrayList::new [(slice u8)] (malloc-allocator))))
+    (free! (mut nodes))
+    (free! (mut ids))
+    (free! (mut prints))
+    (when (> (len changed) 0) (dep-any-change-dirty!))
+    changed))
+
+;;; An input changed: every answer kept only while none does (see `check any-change`), and what read
+;;; those, through any number of answers, may have changed.
+(defn dep-any-change-dirty! [] (-> void)
+  (let [d (deps)
+        anys (any-change-nodes)
+        (mut todo) (ArrayList::new [i64] (malloc-allocator))]
+    (when (.tracking d)
+      (deps-lock! d)
+      (atomic/store (field d revision) (+ (atomic/read (field d revision)) 1))
+      (rt/spin-lock! (cast (ptr i64) anys))
+      (for a (.ids anys)
+        (unless (get (.dirty d) a)
+          (set! (mut (.dirty d)) a true)
+          (push! (mut todo) a)))
+      (rt/spin-unlock! (cast (ptr i64) anys))
+      (while (> (len todo) 0)
+        (let [at (match (pop! (mut todo)) (Some [x] x) (None [] -1))]
+          (let [(mut e) (dep-head d at)]
+            (while (>= e 0)
+              (let [out (get (.edge-to d) e)]
+                (unless (get (.dirty d) out)
+                  (set! (mut (.dirty d)) out true)
+                  (push! (mut todo) out)))
+              (set! e (get (.edge-next d) e))))))
+      (deps-unlock! d))
+    (free! (mut todo))
+    0))
+
+;;; How many inputs memos have read.
+(defn dep-inputs [] (-> i64)
+  (let [d (deps)
+        (mut n) 0]
+    (deps-lock! d)
+    (for p (.prints d) (when (> (len p) 0) (set! n (+ n 1))))
+    (deps-unlock! d)
+    n))
+
+;;; Wait until an input changes; the paths that changed. Where the system says when a file or a
+;;; directory changes (kqueue: macOS and the BSDs; inotify: Linux), each input and the directory it
+;;; is in are watched, and a change is looked for as soon as one says so; elsewhere, and for what cannot be
+;;; watched, every `ms` milliseconds. Either way what changed is what `dep-changed-inputs!` finds:
+;;; an event only says when to look.
+(defn wait-for-changes! [(ms i64)] (-> (ArrayList (slice u8)))
+  (cache-saved!)
+  (let [(mut out) (dep-changed-inputs!)]
+    (while (= (len out) 0)
+      (if (watch-events?)
+          (watch-wait! (watch-inputs!) ms)
+          (sleep (Duration :sec (/ ms 1000) :nsec (* (% ms 1000) 1000000))))
+      (set! out (dep-changed-inputs!)))
+    out))
+
+;;; What tells of changes, kqueue's or inotify's (`kind`: 0 none, 1 kqueue, 2 inotify), and what is
+;;; watched on it: each path's descriptor (kqueue) or watch (inotify), and each of those's path.
+(defstruct Watch
+  [(known i64)
+   (kind i64)
+   (kq i32)
+   (fds (HashMap (slice u8) i64))
+   (paths (HashMap i64 (slice u8)))])
+(defn watch-state [] (-> (ptr Watch))
+  (primitive/alloc-static Watch))
+(defn kqueue-fn [] (-> (ptr i8))
+  (os/dlsym-cached (primitive/alloc-static (ptr i8)) c"kqueue" (rt/rtld-default)))
+(defn kevent-fn [] (-> (ptr i8))
+  (os/dlsym-cached (primitive/alloc-static (ptr i8)) c"kevent" (rt/rtld-default)))
+
+;;; Whether the system tells of changes: kqueue, else inotify. The first time, one is made; for
+;;; kqueue, as many files may be open as the system allows (up to 10240), since each watched path
+;;; holds one.
+(defn watch-events? [] (-> bool)
+  (let [w (watch-state)]
+    (when (rt/once-mine? (field w known))
+      (set! (.kq w) (: -1 i32))
+      (set! (.fds w)
+            (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+      (set! (.paths w)
+            (HashMap::new [i64 (slice u8)] (malloc-allocator) (i64-keyops)))
+      (cond (and (!= (primitive/cast i64 (kqueue-fn)) 0)
+                 (!= (primitive/cast i64 (kevent-fn)) 0))
+              (do
+                (set! (.kq w)
+                      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i32)
+                                                          (kqueue-fn))))
+                (set! (.kind w) 1)
+                (raise-open-files!))
+            (and (!= (primitive/cast i64 (inotify-init-fn)) 0)
+                 (!= (primitive/cast i64 (inotify-add-fn)) 0))
+              ;; IN_NONBLOCK | IN_CLOEXEC
+              (do
+                (set! (.kq w)
+                      (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                                 [i32]
+                                                                 i32)
+                                                          (inotify-init-fn))
+                                          (: 526336 i32)))
+                (set! (.kind w) 2))
+            :else 0)
+      (rt/once-made! (field w known)))
+    (>= (.kq w) (: 0 i32))))
+(defn inotify-init-fn [] (-> (ptr i8))
+  (os/dlsym-cached (primitive/alloc-static (ptr i8))
+                   c"inotify_init1"
+                   (rt/rtld-default)))
+(defn inotify-add-fn [] (-> (ptr i8))
+  (os/dlsym-cached (primitive/alloc-static (ptr i8))
+                   c"inotify_add_watch"
+                   (rt/rtld-default)))
+
+;;; RLIMIT_NOFILE, 8 where kqueue is: the soft limit raised to the hard one, at most 10240.
+(defn raise-open-files! [] (-> void)
+  (let [lim (primitive/alloc-stack (array u8 16))
+        at (primitive/cast (ptr i8) lim)]
+    (when (= (getrlimit (: 8 i32) at) (: 0 i32))
+      (let [hard (load (primitive/cast (ptr i64) (primitive/index at 8)))
+            want (if (or (< hard 0) (> hard 10240)) 10240 hard)]
+        (when (> want (load (primitive/cast (ptr i64) at)))
+          (store! (primitive/cast (ptr i64) at) want)
+          (setrlimit (: 8 i32) at))))
+    0))
+
+;;; Each path an input reads, and the directory it is in (a file written whole elsewhere and moved
+;;; into place changes its directory, not the file it replaced), on the kqueue. How many could not
+;;; be opened: those only a timeout looks at again.
+(defn watch-inputs! [] (-> i64)
+  (let [d (deps)
+        (mut paths) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut missed) 0]
+    (deps-lock! d)
+    (for i (range 0 (len (.texts d)))
+      (when (> (len (get (.prints d) i)) 0)
+        (let [node (get (.texts d) i)
+              path (subslice node 2 (len node))
+              kind (cast i64 (get node 0))]
+          (if (= kind 100)
+              (push! (mut paths) (if (= (len path) 0) "." path))
+              (do
+                (push! (mut paths) path)
+                (push! (mut paths) (dir-of-path path)))))))
+    (deps-unlock! d)
+    (for p paths
+      (unless (watch-path! p) (set! missed (+ missed 1))))
+    (free! (mut paths))
+    missed))
+(defn dir-of-path [(path (slice u8))] (-> (slice u8))
+  (let [(mut cut) -1]
+    (for i (range 0 (len path)) (when (= (get path i) #\/) (set! cut i)))
+    (cond (< cut 0) "."
+          (= cut 0) "/"
+          :else (subslice path 0 cut))))
+
+;;; One path watched, once: for writes, growth, attributes, removal, renaming, links, and in a
+;;; directory, entries made and removed. False when it cannot be (it does not exist yet, say: its
+;;; directory is watched).
+(defn watch-path! [(path (slice u8))] (-> bool)
+  (let [w (watch-state)]
+    (match (get (.fds w) path)
+      (Some [_] true)
+      (None []
+            (if (= (.kind w) 2) (inotify-watch! w path) (kqueue-watch! w path))))))
+
+;;; IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE |
+;;; IN_DELETE_SELF | IN_MOVE_SELF
+(defn inotify-watch! [(w (ptr Watch)) (path (slice u8))] (-> bool)
+  (let [c (str/to-cstr (malloc-allocator) path)
+        wd
+          (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                     [i32 (ptr i8) u32]
+                                                     i32)
+                                              (inotify-add-fn))
+                              (.kq w)
+                              c
+                              (: 4046 u32))]
+    (primitive/free (primitive/cast (ptr i8) c))
+    (if (< wd (: 0 i32))
+        false
+        (do
+          (set! (mut (.fds w)) path (primitive/cast i64 wd))
+          (set! (mut (.paths w)) (primitive/cast i64 wd) (rt/own-text path))
+          true))))
+(defn kqueue-watch! [(w (ptr Watch)) (path (slice u8))] (-> bool)
+  ;; O_EVTONLY: open only to be told of events, which does not keep a volume busy.
+  (let [c (str/to-cstr (malloc-allocator) path)
+        fd (os/open c (: 32768 i32) 0)]
+    (primitive/free (primitive/cast (ptr i8) c))
+    (if (< fd (: 0 i32))
+        false
+        (let [event (primitive/alloc-stack (array u8 32))
+              e (primitive/cast (ptr i8) event)]
+          (store! (primitive/cast (ptr u64) e) (primitive/cast u64 fd))
+          ;; EVFILT_VNODE; EV_ADD | EV_CLEAR; NOTE_DELETE | WRITE | EXTEND | ATTRIB | LINK | RENAME | REVOKE
+          (store! (primitive/cast (ptr i16) (primitive/index e 8)) (: -4 i16))
+          (store! (primitive/cast (ptr u16) (primitive/index e 10)) (: 33 u16))
+          (store! (primitive/cast (ptr u32) (primitive/index e 12)) (: 127 u32))
+          (store! (primitive/cast (ptr i64) (primitive/index e 16)) 0)
+          (store! (primitive/cast (ptr i64) (primitive/index e 24)) 0)
+          (if (< (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                            [i32
+                                                             (ptr i8)
+                                                             i32
+                                                             (ptr i8)
+                                                             i32
+                                                             (ptr i8)]
+                                                            i32)
+                                                     (kevent-fn))
+                                     (.kq w)
+                                     e
+                                     (: 1 i32)
+                                     (primitive/cast (ptr i8) 0)
+                                     (: 0 i32)
+                                     (primitive/cast (ptr i8) 0))
+                 (: 0 i32))
+              (do (os/close fd) false)
+              (do
+                (set! (mut (.fds w)) path (primitive/cast i64 fd))
+                (set! (mut (.paths w)) (primitive/cast i64 fd) (rt/own-text path))
+                true))))))
+
+;;; Until something watched changes; at most `ms` milliseconds when some path could not be watched,
+;;; else a second, which only bounds how long a missed event could go unseen. A path that was
+;;; removed or renamed is let go, and watched again, as whatever is there, next time.
+(defn watch-wait! [(missed i64) (ms i64)] (-> void)
+  (if (= (.kind (watch-state)) 2)
+      (inotify-wait! (if (> missed 0) ms 1000))
+      (kqueue-wait! missed ms)))
+
+;;; Until inotify has something to say, or `wait` milliseconds: its events read, each watch whose
+;;; path went away (IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED) let go.
+(defn inotify-wait! [(wait i64)] (-> void)
+  (let [w (watch-state)
+        pfd (primitive/alloc-stack (array u8 8))
+        p (primitive/cast (ptr i8) pfd)]
+    (store! (primitive/cast (ptr i32) p) (.kq w))
+    ;; POLLIN
+    (store! (primitive/cast (ptr i16) (primitive/index p 4)) (: 1 i16))
+    (store! (primitive/cast (ptr i16) (primitive/index p 6)) (: 0 i16))
+    (when (> (poll p (: 1 u32) (primitive/cast i32 wait)) (: 0 i32))
+      (let [buf (primitive/alloc-stack (array u8 8192))
+            b (primitive/cast (ptr i8) buf)
+            (mut more) true]
+        (while more
+          (let [n (primitive/cast i64 (read (.kq w) b (: 8192 isize)))]
+            (if (<= n 0)
+                (set! more false)
+                (let [(mut at) 0]
+                  (while (< at n)
+                    (let [e (primitive/index b at)
+                          wd
+                            (primitive/cast i64
+                                            (load (primitive/cast (ptr i32) e)))
+                          mask
+                            (primitive/cast i64
+                                            (load (primitive/cast (ptr u32)
+                                                                  (primitive/index e
+                                                                                   4))))
+                          name-len
+                            (primitive/cast i64
+                                            (load (primitive/cast (ptr u32)
+                                                                  (primitive/index e
+                                                                                   12))))]
+                      (unless (= (& mask 35840) 0)
+                        (match (get (.paths w) wd)
+                          (Some [path]
+                                (do
+                                  (HashMap::remove! (mut (.fds w)) path)
+                                  (HashMap::remove! (mut (.paths w)) wd)
+                                  (free [u8] (malloc-allocator) path)
+                                  0))
+                          (None [] 0)))
+                      (set! at (+ at 16 name-len))))))))))
+    0))
+(defn kqueue-wait! [(missed i64) (ms i64)] (-> void)
+  (let [w (watch-state)
+        wait (if (> missed 0) ms 1000)
+        timeout (primitive/alloc-stack (array u8 16))
+        t (primitive/cast (ptr i8) timeout)
+        events (primitive/alloc-stack (array u8 2048))
+        es (primitive/cast (ptr i8) events)]
+    (store! (primitive/cast (ptr i64) t) (/ wait 1000))
+    (store! (primitive/cast (ptr i64) (primitive/index t 8))
+            (* (% wait 1000) 1000000))
+    (let [n
+            (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                       [i32
+                                                        (ptr i8)
+                                                        i32
+                                                        (ptr i8)
+                                                        i32
+                                                        (ptr i8)]
+                                                       i32)
+                                                (kevent-fn))
+                                (.kq w)
+                                (primitive/cast (ptr i8) 0)
+                                (: 0 i32)
+                                es
+                                (: 64 i32)
+                                t)]
+      (for i (range 0 (primitive/cast i64 n))
+        (let [e (primitive/index es (* i 32))
+              fd (primitive/cast i64 (load (primitive/cast (ptr u64) e)))
+              fflags
+                (primitive/cast i64
+                                (load (primitive/cast (ptr u32)
+                                                      (primitive/index e 12))))]
+          ;; NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE: the path names something else now, if anything.
+          (unless (= (& fflags 97) 0)
+            (match (get (.paths w) fd)
+              (Some [path]
+                    (do
+                      (HashMap::remove! (mut (.fds w)) path)
+                      (HashMap::remove! (mut (.paths w)) fd)
+                      (free [u8] (malloc-allocator) path)
+                      (os/close (primitive/cast i32 fd))
+                      0))
+              (None [] 0))))))
+    0))
+
+;;; The dependency graph, as `Deps` holds it. What is found by text is found again from the texts.
+;; ---------------------------------------------------------------- texts and functions
+
+(defn deps-encode! [(w (ptr rt/Writer)) (d (ptr Deps))] (-> void)
+  (rt/put-mark! w "deps")
+  (rt/put-int! w (atomic/read (field d revision)))
+  (rt/put-int! w (.computed d))
+  (rt/put-texts! w (.texts d))
+  (rt/put-ints! w (.changed d))
+  (rt/put-ints! w (.verified d))
+  ;; What each node read, with its length first: a reader decodes it on a thread of its own.
+  (let [rw (primitive/alloc-static ReadsWriter)]
+    (set! (.w rw) (rt/writer-new false))
+    (rt/put-int-lists! (field rw w) (.reads d))
+    (let [bytes (rt/written-bytes (field rw w))]
+      (rt/put-varint! w (len bytes))
+      (rt/put-raw! w bytes))
+    (free [u8] (rt/big-allocator) (.mem (field rw w))))
+  (rt/put-varint! w (len (.dirty d)))
+  (for x (.dirty d) (rt/put-bool! w x))
+  (rt/put-texts! w (.prints d))
+  (rt/put-texts! w (.stamps d))
+  (rt/put-text-ints-map! w (.queries d))
+  (rt/put-varint! w (len (.paths d)))
+  (for key (.paths d)
+    (rt/put-text! w key)
+    (match (get (.paths d) key)
+      (Some [xs] (rt/put-texts! w xs))
+      (None [] (panic "a map lost a key while it was written"))))
+  (rt/put-texts! w (.sites d))
+  (rt/put-ints! w (.site-settings d))
+  (rt/put-texts! w (.site-prefixes d))
+  (rt/put-texts! w (.site-suffixes d))
+  (rt/put-texts! w (.site-rels d))
+  (rt/put-ints! w (.site-cols d))
+  (rt/put-varint! w (len (.site-keys d)))
+  (for keys (.site-keys d) (rt/put-texts! w keys))
+  (rt/put-text-ints-map! w (.setting-sites d))
+  (rt/put-ints! w (.num-changed d))
+  (rt/put-ints! w (.num-sites d))
+  (rt/put-ints! w (.num-indexes d))
+  (rt/put-varint! w (len (.site-pages d)))
+  (for pages (.site-pages d) (rt/put-int-lists! w pages))
+  0)
+(defn deps-decode! [(r (ptr rt/Reader)) (d (ptr Deps))] (-> void)
+  (rt/take-mark! r "deps")
+  (atomic/store (field d revision) (rt/take-int r))
+  (set! (.computed d) (rt/take-int r))
+  (set! (.texts d) (rt/take-texts r))
+  (set! (.before d) (len (.texts d)))
+  (set! (.kinds d) (ArrayList::new [i64] (malloc-allocator)))
+  (set! (.changed d) (rt/take-ints r))
+  (set! (.verified d) (rt/take-ints r))
+  ;; What each node read, on a thread of its own meanwhile (see `reads-decoded!`).
+  (let [n (rt/take-varint r)
+        at (.at r)]
+    (reads-decode-later! (subslice (.bytes r) at (+ at n)))
+    (set! (.at r) (+ at n)))
+  ;; Who read what, made again from the reads when first asked (see `dep-edges-ready!`).
+  (let [(mut heads) (ArrayList::new [i64] (malloc-allocator))]
+    (reserve! (mut heads) (len (.texts d)))
+    (for _ (range 0 (len (.texts d))) (push! (mut heads) -1))
+    (set! (.dep-heads d) heads))
+  (set! (.edge-to d) (ArrayList::new [i64] (malloc-allocator)))
+  (set! (.edge-next d) (ArrayList::new [i64] (malloc-allocator)))
+  (set! (.edges-pending d) true)
+  (let [n (rt/take-varint r)
+        (mut dirty) (ArrayList::new [bool] (malloc-allocator))]
+    (for _ (range 0 n) (push! (mut dirty) (rt/take-bool r)))
+    (set! (.dirty d) dirty))
+  ;; Each the graph's own copy, as `stored-text-set!` replaces them.
+  (set! (.prints d) (rt/owned-texts (rt/take-texts r)))
+  (set! (.stamps d) (rt/owned-texts (rt/take-texts r)))
+  (set! (.queries d) (rt/take-text-ints-map r))
+  (let [n (rt/take-varint r)
+        (mut paths)
+          (HashMap::new [(slice u8) (ArrayList (slice u8))]
+                        (malloc-allocator)
+                        (rt/text-keyops))]
+    (for _ (range 0 n)
+      (let [key (rt/take-text r)]
+        (set! (mut paths) key (rt/take-texts r))))
+    (set! (.paths d) paths))
+  (set! (.sites d) (rt/take-texts r))
+  (set! (.site-settings d) (rt/take-ints r))
+  (set! (.site-prefixes d) (rt/take-texts r))
+  (set! (.site-suffixes d) (rt/take-texts r))
+  (set! (.site-rels d) (rt/take-texts r))
+  (set! (.site-cols d) (rt/take-ints r))
+  (let [n (rt/take-varint r)
+        (mut all) (ArrayList::new [(ArrayList (slice u8))] (malloc-allocator))
+        (mut ids) (ArrayList::new [(HashMap (slice u8) i64)] (malloc-allocator))]
+    (for _ (range 0 n)
+      (let [keys (rt/take-texts r)
+            (mut by)
+              (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops))]
+        (for i (range 0 (len keys)) (set! (mut by) (get keys i) i))
+        (push! (mut all) keys)
+        (push! (mut ids) by)))
+    (set! (.site-keys d) all)
+    (set! (.site-key-ids d) ids))
+  (set! (.setting-sites d) (rt/take-text-ints-map r))
+  (set! (.num-changed d) (rt/take-ints r))
+  (let [(mut heads) (ArrayList::new [i64] (malloc-allocator))]
+    (reserve! (mut heads) (len (.num-changed d)))
+    (for _ (range 0 (len (.num-changed d))) (push! (mut heads) -1))
+    (set! (.num-heads d) heads))
+  (set! (.num-sites d) (rt/take-ints r))
+  (set! (.num-indexes d) (rt/take-ints r))
+  (let [n (rt/take-varint r)
+        (mut all)
+          (ArrayList::new [(ArrayList (ArrayList i64))] (malloc-allocator))]
+    (for _ (range 0 n) (push! (mut all) (rt/take-int-lists r)))
+    (set! (.site-pages d) all))
+  ;; Found by text: nodes, when first looked for (see `dep-ids-ready!`), and sites.
+  (free! (mut (.ids d)))
+  (set! (.ids d) (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+  (set! (.ids-pending d) true)
+  (set! (.reads d) (reads-decoded!))
+  (let [(mut sites)
+          (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops))]
+    (HashMap::grow! (mut sites) (* 2 (len (.sites d))))
+    (for i (range 0 (len (.sites d)))
+      (set! (mut sites)
+            (site-key (get (.texts d) (get (.site-settings d) i))
+                      (get (.site-prefixes d) i)
+                      (get (.site-suffixes d) i))
+            i))
+    (set! (.site-ids d) sites))
+  0)
+
+;; ---- reading lazily
+
+;;; One lock for everything read from the log: a reader has one place it is at.
+(defstruct CacheLock [(word i64)])
+(defn cache-lock! [] (-> void)
+  (rt/spin-lock! (cast (ptr i64) (cache-lock-cell))))
+(defn cache-unlock! [] (-> void)
+  (rt/spin-unlock! (cast (ptr i64) (cache-lock-cell))))
+(defn cache-lock-cell [] (-> (ptr CacheLock))
+  (primitive/alloc-static CacheLock))
+
+;;; A memo answer's node, read: claimed by its store, with its text made again from its key as this
+;;; run makes it, since a key may hold where a tree is.
+(defn dep-retext! [(id i64) (text (slice u8))] (-> void)
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [old (get (.texts d) id)]
+      (when (!= old text)
+        (unless (.ids-pending d)
+          (match (get (.ids d) old)
+            (Some [x] (when (= x id) (HashMap::remove! (mut (.ids d)) old)))
+            (None [] 0)))
+        (let [kept (rt/own-text text)]
+          (set! (mut (.texts d)) id kept)
+          (unless (.ids-pending d) (set! (mut (.ids d)) kept id))
+          (dep-kind-forget! d id))))
+    (dep-claim-locked! d id)
+    (deps-unlock! d))
+  0)
+(defn dep-claim! [(id i64)] (-> void)
+  (let [d (deps)]
+    (deps-lock! d)
+    (dep-claim-locked! d id)
+    (deps-unlock! d))
+  0)
+(defn dep-claim-locked! [(d (ptr Deps)) (id i64)] (-> void)
+  (let [l (loading-state)]
+    (when (< id (len (.claimed l))) (set! (mut (.claimed l)) id true)))
+  0)
+
+;;; A memo answer's key, as its node's text has it now.
+(defn dep-memo-key [(id i64)] (-> (slice u8))
+  (let [d (deps)]
+    (deps-lock! d)
+    (let [t (get (.texts d) id)]
+      (deps-unlock! d)
+      (match (rt/index-of t "\0")
+        (Some [i] (subslice t (+ i 1) (len t)))
+        (None [] (panic "node {} is no memo answer's" id))))))
+
+;;; A memo whose answers are found by keys holding where trees are: its keys are made when it is
+;;; first used, so its nodes are claimed then, not when the log is read.
+(defn memo-pending-name! [(name (slice u8))] (-> void)
+  (set! (mut (.pending (loading-state))) name 1)
+  0)
+
+;;; Memo answers' nodes of `name` (or, with "", of every memo not pending) no store claimed, of a
+;;; memo whose arguments cannot be made again from its key: nothing finds them by text, and they
+;;; count as changed to whatever checks what read them, which nothing does unless something else it
+;;; read changed. A memo whose key is its one argument keeps its unclaimed nodes, what they read
+;;; and when they changed: an answer not saved (kept only in memory) is then current after a restart
+;;; while all it read is, and what read it with it (see `dep-earlier-current?`).
+(defn dep-unclaimed-of! [(name (slice u8))] (-> void)
+  (let [d (deps)
+        l (loading-state)]
+    (deps-lock! d)
+    (for i (range 0 (len (.texts d)))
+      (let [t (get (.texts d) i)]
+        (match (rt/index-of t "\0")
+          (Some [cut]
+                (let [owner (subslice t 0 cut)]
+                  (when (and (< i (len (.claimed l)))
+                             (not (get (.claimed l) i))
+                             (match (get (.by-argument l) owner) (Some [_] false) (None [] true))
+                             (if (= (len name) 0)
+                                 (match (get (.pending l) owner)
+                                   (Some [_] false)
+                                   (None [] true))
+                                 (= owner name)))
+                    (unless (.ids-pending d) (HashMap::remove! (mut (.ids d)) t))
+                    (set! (mut (.texts d)) i "")
+                    (dep-kind-forget! d i)
+                    (set! (mut (.changed d)) i 4611686018427387903))))
+          (None [] 0))))
+    (deps-unlock! d))
+  0)
+
+;;; While the log is read and after: which memo answers' nodes their stores have claimed, which
+;;; memos claim theirs when first used, and what the files on disk hold: the log's length and the
+;;; length it had when last written whole, and the revision and how many answers had been computed
+;;; when they were last written or read (while both stay, a save would write nothing new).
+(defstruct Loading
+  [(claimed (ArrayList bool))
+   (pending (HashMap (slice u8) i64))
+   ;; Memos whose key is their one argument, a number or text, as their nodes' texts write it: an
+   ;; answer's node no store claimed is still found by its text, and made again from it (see
+   ;; `dep-unclaimed-of!`).
+   (by-argument (HashMap (slice u8) i64))
+   (log-end i64)
+   (compacted i64)
+   (kept-revision i64)
+   (kept-computed i64)
+   (kept bool)
+   (ready i64)])
+(defn loading-state [] (-> (ptr Loading))
+  (let [l (primitive/alloc-static Loading)]
+    (when (rt/once-mine? (field l ready))
+      (set! (.claimed l) (ArrayList::new [bool] (malloc-allocator)))
+      (set! (.pending l)
+            (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+      (set! (.by-argument l)
+            (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+      (rt/once-made! (field l ready)))
+    l))
+
+;;; A memo whose key is its one argument, read from the cache: its answers' nodes are found by text,
+;;; and an answer not saved is made again from its key.
+(defn memo-keyed-by-argument! [(name (slice u8))] (-> void)
+  (set! (mut (.by-argument (loading-state))) name 1)
+  0)
+
+;;; What wrote the cache and what reads it must be the same build of the program: the executable,
+;;; by where it is and its size and time.
+(defn exe-path [] (-> (slice u8))
+  (let [a0 (rt/arg-at 0)]
+    (if (is-some-index? (rt/index-of a0 "/"))
+        (rt/real-path-raw a0)
+        (let [found (os/getenv (str/to-cstr (malloc-allocator) "PATH"))
+              (mut out) a0]
+          (unless (= (primitive/cast i64 found) 0)
+            (for dir (rt/split (str/from-cstr found) ":")
+              (let [p (rt/join dir (rt/join "/" a0))]
+                (when (and (= out a0) (rt/file-exists-raw? p))
+                  (set! out (rt/real-path-raw p))))))
+          out))))
+(defn is-some-index? [(o (Option i64))] (-> bool)
+  (match o (Some [_] true) (None [] false)))
+(defn exe-identity [] (-> (slice u8))
+  (let [p (exe-path)]
+    (rt/join p (rt/join "\0" (rt/file-stamp p)))))
+
+;;; What a program keeps: its main's functions that write and read every module's part, and that
+;;; read whatever is still unread, set as it starts.
+(defstruct PersistRoot
+  [(save (fnptr (cc/C) [(ptr rt/Writer) (ptr rt/Writer) bool] void))
+   (load (fnptr (cc/C) [(ptr rt/Reader)] void))
+   (force (fnptr (cc/C) [] void))
+   (set bool)])
+
+;;; The one cell of it (`alloc-static` makes one per place it is written).
+(defn persist-root-cell [] (-> (ptr PersistRoot))
+  (primitive/alloc-static PersistRoot))
+(defn persist-root! [(save (fnptr (cc/C) [(ptr rt/Writer) (ptr rt/Writer) bool] void))
+                     (load (fnptr (cc/C) [(ptr rt/Reader)] void))
+                     (force (fnptr (cc/C) [] void))] (-> void)
+  (let [root (persist-root-cell)]
+    (set! (.save root) save)
+    (set! (.load root) load)
+    (set! (.force root) force)
+    (set! (.set root) true))
+  0)
+(defn persist-root [] (-> (ptr PersistRoot))
+  (let [root (persist-root-cell)]
+    (unless (.set root)
+      (panic "nothing says what to keep: a program's main sets that, as it starts"))
+    root))
+
+;;; Each module's part, once in a pass that reads all that is unread.
+(defstruct ForceVisits [(seen (HashMap (slice u8) i64)) (ready i64)])
+(defn force-module! [(name (slice u8))] (-> bool)
+  (let [f (primitive/alloc-static ForceVisits)]
+    (when (rt/once-mine? (field f ready))
+      (set! (.seen f)
+            (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+      (rt/once-made! (field f ready)))
+    (match (get (.seen f) name)
+      (Some [_] false)
+      (None []
+            (set! (mut (.seen f)) name 1)
+            true))))
+(defn force-pass-start! [] (-> void)
+  (let [f (primitive/alloc-static ForceVisits)]
+    (when (rt/once-ready? (field f ready)) (HashMap::clear! (mut (.seen f)))))
+  (force-module! "")
+  0)
+(defn log-magic [] (-> (slice u8))
+  "hl.rt cache 2\n")
+(defn deps-magic [] (-> (slice u8))
+  "hl.rt deps 2\n")
+
+;;; Everything new since the files were last written, kept: only while no memo computes.
+(defn cache-save! [(path (slice u8))] (-> void)
+  (cache-saved!)
+  (cache-save-now! path)
+  0)
+(defn cache-save-now! [(path (slice u8))] (-> void)
+  (let [d (deps)
+        l (loading-state)]
+    (unless (.tracking d)
+      (panic "the cache keeps what tracked builds compute, and nothing is tracked"))
+    (unless (cache-current? d)
+      ;; HL_CACHE_WHOLE set: always whole, so what that does is seen without waiting for the log to grow.
+      (if (or (= (.log-end l) 0)
+              (> (.log-end l) (+ (* 2 (.compacted l)) 8388608))
+              (not (rt/file-exists-raw? path))
+              (!= (primitive/cast i64
+                                  (os/getenv (str/to-cstr (malloc-allocator)
+                                                          "HL_CACHE_WHOLE")))
+                  0))
+          (cache-write-whole! path d)
+          (cache-append! path d)))
+    0))
+
+;;; The log written again, whole: everything read first, then numbered afresh.
+(defn cache-write-whole! [(path (slice u8)) (d (ptr Deps))] (-> void)
+  (let [root (persist-root)
+        force (.force root)]
+    (force-pass-start!)
+    (force)
+    (let [c (rt/cells)]
+      (set! (.writer c) (rt/writer-new true)))
+    (let [w (rt/the-writer)
+          magic (log-magic)
+          id (exe-identity)
+          (mut head) (ArrayList::new [u8] (malloc-allocator))]
+      (for b magic (push! (mut head) b))
+      (let [hw (primitive/alloc-static HeadWriter)]
+        (set! (.w hw) (rt/writer-new false))
+        (rt/put-varint! (field hw w) (len id))
+        (rt/put-raw! (field hw w) id)
+        (for b (rt/written-bytes (field hw w)) (push! (mut head) b)))
+      (let [segment (segment-bytes (len head) true)
+            (mut all) head]
+        (ArrayList::extend! (mut all) (data segment) (len segment))
+        (let [tmp (rt/join path ".new")]
+          (rt/write-output tmp (slice all))
+          (match (fs/rename-file (malloc-allocator) tmp path)
+            (Ok [_] 0)
+            (Err [_] (panic "cannot move {} to {}" tmp path))))
+        (let [l (loading-state)]
+          (set! (.log-end l) (len all))
+          (set! (.compacted l) (len all)))
+        (deps-write! path d))))
+  0)
+(defstruct HeadWriter [(w rt/Writer)])
+
+;;; What changed since the last save, as a segment at the log's end.
+(defn cache-append! [(path (slice u8)) (d (ptr Deps))] (-> void)
+  (let [l (loading-state)
+        start (.log-end l)
+        segment (segment-bytes start false)]
+    (append-at! path start segment)
+    (set! (.log-end l) (+ start (len segment)))
+    (deps-write! path d))
+  0)
+
+;;; A segment starting at `start` in the log: its length, what is new (everything, when `whole`),
+;;; its index (the objects it defines, then each module's part), where the index starts, and a hash.
+(defn segment-bytes [(start i64) (whole bool)] (-> (slice u8))
+  (let [w (rt/the-writer)
+        x (primitive/alloc-static IndexWriter)
+        root (persist-root)
+        save (.save root)]
+    (rt/writer-restart! w (+ start 8))
+    (set! (.w x) (rt/writer-new false))
+    (save w (field x w) whole)
+    (rt/put-part! w "")
+    (let [index-at (rt/writer-at w)
+          defined (.defined w)]
+      (rt/put-varint! w (/ (len defined) 2))
+      (for v defined (rt/put-varint! w v))
+      (rt/put-raw! w (rt/written-bytes (field x w)))
+      (rt/put-word! w index-at)
+      (free [u8] (rt/big-allocator) (.mem (field x w)))
+      (let [body (rt/written-bytes w)
+            f (primitive/alloc-static FrameWriter)]
+        (set! (.w f) (rt/writer-new false))
+        (rt/put-word! (field f w) (len body))
+        (rt/put-raw! (field f w) body)
+        (rt/put-word! (field f w) (rt/bytes-hash body))
+        (rt/written-bytes (field f w))))))
+(defstruct IndexWriter [(w rt/Writer)])
+(defstruct FrameWriter [(w rt/Writer)])
+
+;;; `bytes` written at `at` in the file at `path`, which ends there: whatever was after it, part of
+;;; a segment a run stopped in the middle of, gone.
+(defn append-at! [(path (slice u8)) (at i64) (bytes (slice u8))] (-> void)
+  (let [fd
+          (os/open (str/to-cstr (malloc-allocator) path)
+                   (primitive/cast i32 (| fs/O_WRONLY fs/O_CLOEXEC))
+                   0)]
+    (when (< fd (: 0 i32)) (panic "cannot write {}" path))
+    (when (< (ftruncate fd at) (: 0 i32))
+      (panic "cannot cut {} to where it was whole" path))
+    (lseek fd at 0)
+    (let [(mut off) 0]
+      (while (< off (len bytes))
+        (let [n
+                (write fd
+                       (primitive/cast (ptr i8)
+                                       (primitive/index (data bytes) off))
+                       (primitive/cast isize (- (len bytes) off)))]
+          (when (<= (primitive/cast i64 n) 0) (panic "cannot write {}" path))
+          (set! off (+ off (primitive/cast i64 n))))))
+    (os/close fd))
+  0)
+
+;;; The dependency graph, beside the log: whole, with how long the log is that goes with it, moved
+;;; into place once written.
+(defn deps-write! [(path (slice u8)) (d (ptr Deps))] (-> void)
+  (let [hw (primitive/alloc-static DepsWriter)
+        l (loading-state)]
+    (set! (.w hw) (rt/writer-new false))
+    (let [w (field hw w)
+          id (exe-identity)]
+      (rt/put-raw! w (deps-magic))
+      (rt/put-varint! w (len id))
+      (rt/put-raw! w id)
+      (rt/put-int! w (.log-end l))
+      (rt/put-int! w (.compacted l))
+      (rt/put-part! w "dependencies")
+      (deps-encode! w d)
+      (rt/put-part! w "")
+      (rt/put-word! w (rt/bytes-hash (rt/written-bytes w)))
+      (let [tmp (rt/join path ".deps.new")
+            to (rt/join path ".deps")]
+        (rt/write-output tmp (rt/written-bytes w))
+        (match (fs/rename-file (malloc-allocator) tmp to)
+          (Ok [_] 0)
+          (Err [_] (panic "cannot move {} to {}" tmp to))))
+      (free [u8] (rt/big-allocator) (.mem w))))
+  (cache-kept! d)
+  0)
+(defstruct DepsWriter [(w rt/Writer)])
+(defstruct ReadsWriter [(w rt/Writer)])
+
+;;; The graph's reads decoded on a thread of its own, from `bytes`, which stay as they are.
+(defstruct ReadsDecoding [(thread Thread) (bytes (slice u8)) (r rt/Reader) (out (ArrayList (ArrayList i64)))])
+(defn reads-decoding [] (-> (ptr ReadsDecoding))
+  (primitive/alloc-static ReadsDecoding))
+(defn reads-decode-later! [(bytes (slice u8))] (-> void)
+  (let [x (reads-decoding)]
+    (set! (.bytes x) bytes)
+    (when (!= (Thread::spawn-configured (field x thread)
+                                        (fnptr-of reads-decoder-run)
+                                        (cast (ptr i8) 0)
+                                        (ThreadConfig :stack-size 67108864 :guard-size 0))
+              (: 0 i32))
+      (panic "could not start the thread that reads the cache's graph's reads")))
+  0)
+(defn reads-decoder-run [(arg (ptr i8))] (-> (ptr i8))
+  (let [x (reads-decoding)]
+    (set! (.r x) (rt/reader-new (.bytes x) false))
+    (set! (.out x) (rt/take-int-lists (field x r))))
+  arg)
+(defn reads-decoded! [] (-> (ArrayList (ArrayList i64)))
+  (let [x (reads-decoding)]
+    (join (field x thread))
+    (.out x)))
+
+;;; A save on a thread of its own (`cache-save-later!`).
+(defstruct Saving
+  [(running bool) (thread Thread) (path (slice u8)) (timing bool)])
+(defn saving [] (-> (ptr Saving))
+  (primitive/alloc-static Saving))
+
+;;; Everything kept, as `cache-save!` keeps it, on a thread of its own while this one goes on, which
+;;; must not change what builds computed until `cache-saved!`: a watcher saves while it waits for an
+;;; edit, and waits for the save before it looks. With `timing`, says when it is done.
+(defn cache-save-later! [(path (slice u8)) (timing bool)] (-> void)
+  (cache-saved!)
+  (let [s (saving)]
+    (if (cache-current? (deps))
+        (when timing (println "[cache] nothing new to save"))
+        (do
+          (set! (.path s) path)
+          (set! (.timing s) timing)
+          (set! (.running s) true)
+          ;; A tree is written as deep as it is: room for that, as a build has.
+          (when (!= (Thread::spawn-configured (field s thread)
+                                              (fnptr-of saver-run)
+                                              (cast (ptr i8) 0)
+                                              (ThreadConfig
+                                                :stack-size 1073741824
+                                                :guard-size 0))
+                    (: 0 i32))
+            (panic "could not start the thread that saves the cache"))
+          0)))
+  0)
+(defn saver-run [(arg (ptr i8))] (-> (ptr i8))
+  (let [s (saving)
+        start (rt/now-us)]
+    (cache-save-now! (.path s))
+    (when (.timing s)
+      (let [took (- (rt/now-us) start)]
+        (println "[cache] saved in {}.{} ms"
+                 (/ took 1000)
+                 (/ (% took 1000) 100)))))
+  arg)
+
+;;; A save on its own thread, finished.
+(defn cache-saved! [] (-> void)
+  (let [s (saving)]
+    (when (.running s)
+      (join (field s thread))
+      (set! (.running s) false)))
+  0)
+
+;;; Whether the files on disk hold what is here: nothing changed, and nothing was computed, since
+;;; they were read or written.
+(defn cache-current? [(d (ptr Deps))] (-> bool)
+  (let [l (loading-state)]
+    (and (.kept l)
+         (= (.kept-revision l) (atomic/read (field d revision)))
+         (= (.kept-computed l) (.computed d)))))
+(defn cache-kept! [(d (ptr Deps))] (-> void)
+  (let [l (loading-state)]
+    (set! (.kept l) true)
+    (set! (.kept-revision l) (atomic/read (field d revision)))
+    (set! (.kept-computed l) (.computed d)))
+  0)
+
+;;; A file's bytes when its header is `magic` and this program's identity and its last eight bytes
+;;; hash the rest: the rest, after the header. Otherwise none, and why.
+(defn checked-file [(path (slice u8)) (magic (slice u8)) (hashed bool)]
+  (-> (Option (slice u8)))
+  (let [bytes (rt/map-file path)
+        n (len bytes)
+        id (exe-identity)]
+    (cond (or (< n (+ (len magic) 8)) (!= (subslice bytes 0 (len magic)) magic))
+            (do
+              (println "[cache] {} is not a cache this program wrote; building from the start"
+                       path)
+              (None [(slice u8)]))
+          (and hashed
+               (!= (rt/bytes-hash (subslice bytes 0 (- n 8)))
+                   (rt/word-at bytes (- n 8))))
+            (do
+              (println "[cache] {} is damaged; building from the start" path)
+              (None [(slice u8)]))
+          :else
+            (let [r (primitive/alloc-static HeadReader)]
+              (set! (.r r) (rt/reader-new bytes false))
+              (set! (.at (field r r)) (len magic))
+              (let [found (rt/take-raw (field r r) (rt/take-varint (field r r)))]
+                (if (!= found id)
+                    (do
+                      (println "[cache] {} was written by another build of this program; building from the start"
+                               path)
+                      (None [(slice u8)]))
+                    (Some (subslice bytes 0 (if hashed (- n 8) n)))))))))
+(defstruct HeadReader [(r rt/Reader)])
+
+;;; The cache at `path` (the log, and the graph beside it), read when there is one this build wrote:
+;;; the graph whole, the log's indexes, and the states; answers and settings when first asked for.
+;;; True, with every input checked since, so what changed while nothing ran is changed now. False,
+;;; saying why when there is a cache it will not use, when there is none. Only before any memo
+;;; computes.
+(defn cache-load! [(path (slice u8))] (-> bool)
+  (let [d (deps)
+        deps-path (rt/join path ".deps")]
+    (unless (.tracking d)
+      (panic "a cache is loaded into tracked builds, and nothing is tracked"))
+    (when (> (len (.texts d)) 0)
+      (panic "a cache is loaded before anything is computed"))
+    (if (or (not (rt/file-exists-raw? path)) (not (rt/file-exists-raw? deps-path)))
+        false
+        (match (checked-file deps-path (deps-magic) true)
+          (None [] false)
+          (Some [graph]
+                (match (checked-file path (log-magic) false)
+                  (None [] false)
+                  (Some [log]
+                        (let [hr (primitive/alloc-static GraphReader)]
+                          (set! (.r hr) (rt/reader-new graph false))
+                          (let [g (field hr r)]
+                            (set! (.at g) (len (deps-magic)))
+                            (rt/take-raw g (rt/take-varint g))
+                            (let [log-end (rt/take-int g)
+                                  compacted (rt/take-int g)]
+                              (match (segments-of log log-end)
+                                (None []
+                                      ;; A segment whose hash is wrong, or one too few for the graph beside it.
+                                      (println "[cache] {} is damaged; building from the start"
+                                               path)
+                                      false)
+                                (Some [starts]
+                                      ;; The graph on a thread of its own while this one reads
+                                      ;; the log's indexes, which only claim nodes by number.
+                                      (deps-decode-later! graph (.at g))
+                                      (log-read! log starts d (graph-node-count graph (.at g)))
+                                      (deps-decoded!)
+                                      (let [l (loading-state)]
+                                        (set! (.log-end l) log-end)
+                                        (set! (.compacted l) compacted))
+                                      (cache-kept! d)
+                                      (dep-unclaimed-of! "")
+                                      (dep-changed-inputs!)
+                                      true))))))))))))
+(defstruct GraphReader [(r rt/Reader)])
+
+;;; How many nodes with text the graph at `at` in `bytes` holds, read ahead of the rest: what the
+;;; log's indexes claim are numbered below it.
+(defn graph-node-count [(bytes (slice u8)) (at i64)] (-> i64)
+  (let [hr (primitive/alloc-static CountReader)]
+    (set! (.r hr) (rt/reader-new bytes false))
+    (let [r (field hr r)]
+      (set! (.at r) at)
+      (rt/take-mark! r "deps")
+      (rt/take-int r)
+      (rt/take-int r)
+      (rt/take-varint r))))
+(defstruct CountReader [(r rt/Reader)])
+
+;;; The graph read into `deps` on a thread of its own (`deps-decoded!` waits for it), from `at` in
+;;; `bytes`, which stay as they are until then.
+(defstruct DepsDecoding [(thread Thread) (bytes (slice u8)) (at i64) (r rt/Reader)])
+(defn deps-decoding [] (-> (ptr DepsDecoding))
+  (primitive/alloc-static DepsDecoding))
+(defn deps-decode-later! [(bytes (slice u8)) (at i64)] (-> void)
+  (let [x (deps-decoding)]
+    (set! (.bytes x) bytes)
+    (set! (.at x) at)
+    (when (!= (Thread::spawn-configured (field x thread)
+                                        (fnptr-of deps-decoder-run)
+                                        (cast (ptr i8) 0)
+                                        (ThreadConfig :stack-size 67108864 :guard-size 0))
+              (: 0 i32))
+      (panic "could not start the thread that reads the cache's graph")))
+  0)
+(defn deps-decoder-run [(arg (ptr i8))] (-> (ptr i8))
+  (let [x (deps-decoding)
+        t0 (rt/now-us)]
+    (set! (.r x) (rt/reader-new (.bytes x) false))
+    (set! (.at (field x r)) (.at x))
+    (deps-decode! (field x r) (deps))
+    (when (= (.on (rt/size-notes)) 1)
+      (println "[cache] dependencies read in {} us" (- (rt/now-us) t0)))
+    ;; Then each input's stamp, which the first look for changes would take on the other thread:
+    ;; copies on malloc, for that thread to read.
+    (let [d (deps)
+          (mut st) (ArrayList::new [(slice u8)] (malloc-allocator))]
+      (reserve! (mut st) (len (.texts d)))
+      (for i (range 0 (len (.texts d)))
+        (push! (mut st)
+               (if (> (len (get (.prints d) i)) 0)
+                   (rt/own-text (input-stamp (get (.texts d) i)))
+                   "")))
+      (set! (.early-stamps d) st)
+      (set! (.early-stamped d) true)))
+  arg)
+(defn deps-decoded! [] (-> void)
+  (join (field (deps-decoding) thread))
+  0)
+
+;;; Where each whole segment of the log starts, up to `end`: none when one before it is not whole.
+(defn segments-of [(log (slice u8)) (end i64)] (-> (Option (ArrayList i64)))
+  (let [(mut at) (+ (len (log-magic)) 0)
+        (mut starts) (ArrayList::new [i64] (malloc-allocator))
+        (mut ok) true]
+    ;; Past the header: the identity, a length and its bytes.
+    (let [hr (primitive/alloc-static HeadReader)]
+      (set! (.r hr) (rt/reader-new log false))
+      (set! (.at (field hr r)) at)
+      (rt/take-raw (field hr r) (rt/take-varint (field hr r)))
+      (set! at (.at (field hr r))))
+    (while (and ok (< at end))
+      (if (> (+ at 16) (len log))
+          (set! ok false)
+          (let [n (rt/word-at log at)
+                body-at (+ at 8)]
+            (if (or (< n 0)
+                    (> (+ body-at n 8) (len log))
+                    (!= (rt/bytes-hash (subslice log body-at (+ body-at n)))
+                        (rt/word-at log (+ body-at n))))
+                (set! ok false)
+                (do
+                  (push! (mut starts) body-at)
+                  (push! (mut starts) n)
+                  (set! at (+ body-at n 8)))))))
+    (if (and ok (= at end)) (Some starts) (None [(ArrayList i64)]))))
+
+;;; The log's indexes, in order, each module reading its part of each: what is in which segment,
+;;; later ones over earlier ones.
+(defn log-read! [(log (slice u8)) (starts (ArrayList i64)) (d (ptr Deps)) (nodes i64)]
+  (-> void)
+  (let [c (rt/cells)
+        l (loading-state)
+        t0 (rt/now-us)]
+    (set! (.reader c) (rt/reader-new log true))
+    (set! (.writer c) (rt/writer-new true))
+    (let [(mut claimed) (ArrayList::new [bool] (malloc-allocator))]
+      (reserve! (mut claimed) nodes)
+      (for _ (range 0 nodes) (push! (mut claimed) false))
+      (set! (.claimed l) claimed))
+    (let [r (rt/the-reader)
+          w (rt/the-writer)
+          root (persist-root)
+          load-all (.load root)]
+      (for k (range 0 (/ (len starts) 2))
+        (let [body-at (get starts (* k 2))
+              n (get starts (+ (* k 2) 1))
+              index-at (rt/word-at log (- (+ body-at n) 8))]
+          (set! (.at r) index-at)
+          (let [count (rt/take-varint r)]
+            (for _ (range 0 count)
+              (let [id (rt/take-varint r)
+                    at (rt/take-varint r)]
+                (while (<= (len (.offsets r)) id) (push! (mut (.offsets r)) -1))
+                (set! (mut (.offsets r)) id at)
+                (when (>= id (.next-id w)) (set! (.next-id w) (+ id 1))))))
+          (HashMap::clear! (mut (.modules r)))
+          (load-all r))))
+    (when (= (.on (rt/size-notes)) 1)
+      (println "[cache] indexes and states read in {} us" (- (rt/now-us) t0))))
+  0)
+
+;; ---------------------------------------------------------------- forgetting, while nothing is tracked
+
+;; ---------------------------------------------------------------- contexts
+
+;;; The contexts a program builds in side by side (`contexts` in the pipeline language): a
+;;; framework's browser build and server build. One is entered by giving the setting that names it;
+;;; while it is, each setting a context has of its own holds that context's value, binding count and
+;;; last value (what its next binding is compared with), each context's kept apart (`slots`, by
+;;; context), so going back to a context finds its settings as it left them, and an answer that reads
+;;; none of them is the same in every context. Context 0 is none: a build outside any context.
+(defstruct ContextOwn
+  [(name (slice u8))
+   ;; The setting's state taken out, as a block of its own (panics if it is given just now); and a
+   ;; block put back (0: a context that never gave it: unbound, nothing held).
+   (save (fnptr (cc/C) [] (ptr u8)))
+   (load (fnptr (cc/C) [(ptr u8)] void))
+   (slots (ArrayList i64))])
+(defstruct ContextsState
+  [(ready i64)
+   (current i64)
+   (names (ArrayList (slice u8)))
+   (stack (ArrayList i64))
+   (owns (ArrayList ContextOwn))])
+(defn contexts [] (-> (ptr ContextsState))
+  (let [c (primitive/alloc-static ContextsState)]
+    (unless (rt/once-ready? (field c ready))
+      (rt/init-lock!)
+      (unless (rt/once-ready? (field c ready))
+        (set! (.names c) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (push! (mut (.names c)) "")
+        (set! (.stack c) (ArrayList::new [i64] (malloc-allocator)))
+        (set! (.owns c) (ArrayList::new [ContextOwn] (malloc-allocator)))
+        (rt/once-made! (field c ready)))
+      (rt/init-unlock!))
+    c))
+(defn context-active? [] (-> bool) (> (.current (contexts)) 0))
+(defn context-index [(name (slice u8))] (-> i64)
+  (let [c (contexts)
+        (mut at) -1]
+    (for i (range 0 (len (.names c))) (when (= (get (.names c) i) name) (set! at i)))
+    (when (< at 0)
+      (set! at (len (.names c)))
+      (when (>= at 64) (panic "more than 63 contexts: {}" name))
+      (push! (mut (.names c)) (rt/own-text name)))
+    at))
+
+;;; A context's own setting given while a context is entered: from now on it is swapped as contexts
+;;; change. Named once; a second module's helpers for the same setting are the same.
+(defn context-own-give! [(name (slice u8))
+                         (save (fnptr (cc/C) [] (ptr u8)))
+                         (load (fnptr (cc/C) [(ptr u8)] void))] (-> void)
+  (let [c (contexts)]
+    (when (and (> (.current c) 0) (not (rt/in-job?)))
+      (let [(mut known) false]
+        (for o (.owns c) (when (= (.name o) name) (set! known true)))
+        (unless known
+          (let [(mut slots) (ArrayList::new [i64] (malloc-allocator))]
+            (for i (range 0 64) (push! (mut slots) 0))
+            (push! (mut (.owns c)) (ContextOwn :name (rt/own-text name) :save save :load load :slots slots)))))))
+  0)
+(defn context-swap! [(from i64) (to i64)] (-> void)
+  (let [c (contexts)]
+    (for i (range 0 (len (.owns c)))
+      (let [o (get (.owns c) i)
+            out (primitive/call-ptr (.save o))
+            back (get (.slots o) to)]
+        (set! (mut (.slots (elem (mut (.owns c)) i))) from (primitive/cast i64 out))
+        (primitive/call-ptr (.load o) (primitive/cast (ptr u8) back))
+        (when (!= back 0) (primitive/free (primitive/cast (ptr i8) back)))
+        (set! (mut (.slots (elem (mut (.owns c)) i))) to 0))))
+  0)
+
+;;; The setting naming the context was given `name`: its own settings as that context left them.
+(defn context-enter! [(name (slice u8))] (-> void)
+  (when (rt/in-job?) (panic "a context is entered by the program's own thread, not a job's: {}" name))
+  (let [c (contexts)
+        to (if (= (len name) 0) 0 (context-index name))]
+    (push! (mut (.stack c)) (.current c))
+    (when (!= to (.current c)) (context-swap! (.current c) to))
+    (set! (.current c) to))
+  0)
+
+;;; And its binding ended: back to the context it was given in.
+(defn context-leave! [] (-> void)
+  (let [c (contexts)
+        back (match (pop! (mut (.stack c))) (Some [b] b) (None [] (panic "a context left that was never entered")))]
+    (when (!= back (.current c)) (context-swap! (.current c) back))
+    (set! (.current c) back))
+  0)
+
+;;; A context's own answer's key: its key and the context it is made in (none: the key itself).
+(defn context-int-key [(k i64)] (-> (slice u8))
+  (context-text-key (rt/num-text k)))
+
+;;; Length-prefixed fields distinguish every context and key, including the context outside any
+;;; named one. The complete integer is encoded too: reserving low bits would lose its high bits.
+(defn context-text-key [(k (slice u8))] (-> (slice u8))
+  (let [c (contexts)
+        (mut b) (rt/key-buf-new)]
+    (rt/key-text! (mut b) (get (.names c) (.current c)))
+    (rt/key-text! (mut b) k)
+    (rt/key-done! (mut b))))
+
+;;; While dependencies are not tracked, a setting given a new value has each kept answer that reads
+;;; it start over: each memo says, when its store is made, which settings it reads (as the compiler
+;;; worked out from the code), and how to forget.
+(defstruct Forgetting
+  [(lock i64)
+   (ready i64)
+   (by (HashMap (slice u8) (ArrayList (fnptr (cc/C) [] void))))])
+(defn forgetting [] (-> (ptr Forgetting))
+  (let [f (primitive/alloc-static Forgetting)]
+    (unless (rt/once-ready? (field f ready))
+      (rt/init-lock!)
+      (unless (rt/once-ready? (field f ready))
+        (set! (.by f)
+              (HashMap::new [(slice u8) (ArrayList (fnptr (cc/C) [] void))]
+                            (malloc-allocator)
+                            (rt/text-keyops)))
+        (rt/once-made! (field f ready)))
+      (rt/init-unlock!))
+    f))
+(defn forget-when! [(setting (slice u8)) (forget (fnptr (cc/C) [] void))]
+  (-> void)
+  (let [f (forgetting)]
+    (rt/spin-lock! (cast (ptr i64) f))
+    (let [(mut xs)
+            (match (get (.by f) setting)
+              (Some [xs] xs)
+              (None []
+                    (ArrayList::new [(fnptr (cc/C) [] void)] (malloc-allocator))))]
+      (push! (mut xs) forget)
+      (set! (mut (.by f)) setting xs))
+    (rt/spin-unlock! (cast (ptr i64) f)))
+  0)
+(defn forget-readers! [(setting (slice u8))] (-> void)
+  (let [f (forgetting)]
+    (rt/spin-lock! (cast (ptr i64) f))
+    (let [xs
+            (match (get (.by f) setting)
+              (Some [xs] xs)
+              (None []
+                    (ArrayList::new [(fnptr (cc/C) [] void)] (malloc-allocator))))]
+      (rt/spin-unlock! (cast (ptr i64) f))
+      ;; Given to one job among several at once, a setting is that job's own: an answer kept
+      ;; from it would be handed to the other jobs as theirs.
+      (when (and (rt/in-job?) (> (len xs) 0))
+        (panic "the setting {} is given to one of several jobs done at once, and this run keeps {} answers made from it"
+               setting
+               (len xs)))
+      (unless (rt/in-job?) (for forget xs (forget)))))
+  0)
+
+;;; Whether threads are running work at once now (`run-workers`).
+(defn in-parallel? [] (-> bool)
+  (.running (rt/pool)))
+
+;;; The worker slot whose own settings this thread reads where it has none of its own: the
+;;; thread it is helping; -1 while it helps no one.
+(defn settings-view :inline (Always) [] (-> i64)
+  (- (.settings-view (rt/thread-regions)) 1))
+
+;;; A job's own copy of a module's state, `size` bytes as they are at `from`, and its end.
+(defn own-state-new [(from (ptr u8)) (size i64)] (-> i64)
+  (let [p (malloc (primitive/cast isize size))]
+    (when (= (primitive/cast i64 p) 0) (panic "no memory for a job's own settings"))
+    (mem/copy [u8] (primitive/cast (ptr u8) p) from size)
+    (primitive/cast i64 p)))
+(defn own-state-free! [(p i64)] (-> void)
+  (primitive/free (primitive/cast (ptr i8) p))
+  0)
+
+;;; How many threads work whose jobs each give settings of their own may use: one, while what
+;;; answers were made from is tracked, since an answer kept there says nothing of which job's
+;;; settings it was made under.
+(defn own-threads [(n i64)] (-> i64)
+  (if (rt/dep-tracking?) 1 n))
+
+;; ---------------------------------------------------------------- which functions a run keeps
+
+;;; The strategy a run uses (see `strategy` in the pipeline language): for each function some
+;;; strategy keeps, by its number, whether this run keeps it. Until a run chooses, each function
+;;; is kept as the default strategy says, which its code knows.
+(defstruct Kept
+  [(chosen bool)
+   (on (ArrayList bool))
+   ;; How each is kept (see `mechanism` in the pipeline language): saved with the cache, and which
+   ;; of its `store … by` functions says which answers are (-1: none, all are); how a kept answer is
+   ;; checked (0 what it read, 1 that no input changed, 2 never, 3 + i by its i-th `check by`
+   ;; function); when an answer made again counts as the one it replaces (0 never, 1 when equal,
+   ;; 2 + i when its i-th `cutoff by` function says); at most how many answers (0: no bound); which
+   ;; of its `evict by` functions lets answers go after each build (-1: none).
+   (disk (ArrayList bool))
+   (store-by (ArrayList i64))
+   (check (ArrayList i64))
+   (cutoff (ArrayList i64))
+   (evict (ArrayList i64))
+   (evict-by (ArrayList i64))
+   ;; Which of its `update by` functions makes its answers from the last one (-1: none).
+   (update-by (ArrayList i64))
+   ;; Each kept function's sweep (`evict by`), by its name, once its answers are first kept.
+   (sweeps (HashMap (slice u8) (fnptr (cc/C) [] i64)))
+   (sweeps-ready bool)
+   ;; How many builds have ended (each sweeps once).
+   (swept i64)])
+(defn kept-state [] (-> (ptr Kept))
+  (primitive/alloc-static Kept))
+(defn keep-only! [(count i64) (on (ArrayList i64))] (-> void)
+  (let [s (kept-state)
+        (mut flags) (ArrayList::new [bool] (malloc-allocator))]
+    (when (.running (rt/pool))
+      (panic "a run's strategy is chosen before any work runs on many threads"))
+    (for _ (range 0 count) (push! (mut flags) false))
+    (for i on (set! (mut flags) i true))
+    (set! (.on s) flags)
+    (let [(mut disk) (ArrayList::new [bool] (malloc-allocator))
+          (mut store-by) (ArrayList::new [i64] (malloc-allocator))
+          (mut check) (ArrayList::new [i64] (malloc-allocator))
+          (mut cutoff) (ArrayList::new [i64] (malloc-allocator))
+          (mut evict) (ArrayList::new [i64] (malloc-allocator))
+          (mut evict-by) (ArrayList::new [i64] (malloc-allocator))
+          (mut update-by) (ArrayList::new [i64] (malloc-allocator))]
+      (for _ (range 0 count)
+        (push! (mut update-by) -1)
+        (push! (mut disk) true)
+        (push! (mut store-by) -1)
+        (push! (mut check) 0)
+        (push! (mut cutoff) 1)
+        (push! (mut evict) 0)
+        (push! (mut evict-by) -1))
+      (set! (.disk s) disk)
+      (set! (.store-by s) store-by)
+      (set! (.check s) check)
+      (set! (.cutoff s) cutoff)
+      (set! (.evict s) evict)
+      (set! (.evict-by s) evict-by)
+      (set! (.update-by s) update-by))
+    (set! (.chosen s) true)
+    0))
+
+;;; How function `index` is kept this run, as its strategy's mechanism for it says.
+(defn keep-policy! [(index i64)
+                    (disk bool)
+                    (store-by i64)
+                    (check i64)
+                    (cutoff i64)
+                    (evict i64)
+                    (evict-by i64)
+                    (update-by i64)] (-> void)
+  (let [s (kept-state)]
+    (set! (mut (.disk s)) index disk)
+    (set! (mut (.store-by s)) index store-by)
+    (set! (mut (.check s)) index check)
+    (set! (mut (.cutoff s)) index cutoff)
+    (set! (mut (.evict s)) index evict)
+    (set! (mut (.evict-by s)) index evict-by)
+    (set! (mut (.update-by s)) index update-by)
+    0))
+
+;;; Until a run chooses, every function is kept as the mechanism of old: saved, checked by what it
+;;; read, an answer made again the same changing nothing, no bound.
+(defn kept-disk? [(index i64)] (-> bool)
+  (let [s (kept-state)] (if (.chosen s) (get (.disk s) index) true)))
+(defn kept-check [(index i64)] (-> i64)
+  (let [s (kept-state)] (if (.chosen s) (get (.check s) index) 0)))
+(defn kept-store-by [(index i64)] (-> i64)
+  (let [s (kept-state)] (if (.chosen s) (get (.store-by s) index) -1)))
+(defn kept-cutoff [(index i64)] (-> i64)
+  (let [s (kept-state)] (if (.chosen s) (get (.cutoff s) index) 1)))
+(defn kept-evict [(index i64)] (-> i64)
+  (let [s (kept-state)] (if (.chosen s) (get (.evict s) index) 0)))
+(defn kept-evict-by [(index i64)] (-> i64)
+  (let [s (kept-state)] (if (.chosen s) (get (.evict-by s) index) -1)))
+(defn kept-update-by [(index i64)] (-> i64)
+  (let [s (kept-state)] (if (.chosen s) (get (.update-by s) index) -1)))
+
+;;; A strategy's functions (`… by F` in the pipeline language), by `module/function`: each as the bits
+;;; of its function value, registered by its module when a run picks its strategy, so the code it
+;;; serves calls it without importing its module (which may read anything the program has).
+(defstruct Hooks [(lock i64) (ready i64) (by (HashMap (slice u8) i64))])
+(defn hooks [] (-> (ptr Hooks))
+  (let [h (primitive/alloc-static Hooks)]
+    (unless (rt/once-ready? (field h ready))
+      (rt/init-lock!)
+      (unless (rt/once-ready? (field h ready))
+        (set! (.by h)
+              (HashMap::new [(slice u8) i64] (malloc-allocator) (rt/text-keyops)))
+        (rt/once-made! (field h ready)))
+      (rt/init-unlock!))
+    h))
+(defn hook-register! [(name (slice u8)) (bits i64)] (-> void)
+  (let [h (hooks)]
+    (rt/spin-lock! (cast (ptr i64) h))
+    (set! (mut (.by h)) name bits)
+    (rt/spin-unlock! (cast (ptr i64) h))
+    0))
+
+;;; Function `name`'s value, its bits in `cell` (a call site's own) from the first call on.
+(defn hook-cell [(name (slice u8)) (cell (ptr i64))] (-> (ptr i64))
+  (when (= (atomic/read cell) 0)
+    (let [h (hooks)]
+      (rt/spin-lock! (cast (ptr i64) h))
+      (let [found (get (.by h) name)]
+        (rt/spin-unlock! (cast (ptr i64) h))
+        (match found
+          (Some [bits] (atomic/store cell bits))
+          (None []
+                (panic "the strategy's function {} was never registered: its module's register-hooks! did not run"
+                       name))))))
+  cell)
+
+;;; Kept function `name` can let answers go after a build (`evict by`): `f` does it.
+(defn sweeper! [(name (slice u8)) (f (fnptr (cc/C) [] i64))] (-> void)
+  (let [s (kept-state)]
+    (rt/init-lock!)
+    (unless (.sweeps-ready s)
+      (set! (.sweeps s)
+            (HashMap::new [(slice u8) (fnptr (cc/C) [] i64)]
+                          (malloc-allocator)
+                          (rt/text-keyops)))
+      (set! (.sweeps-ready s) true))
+    (set! (mut (.sweeps s)) name f)
+    (rt/init-unlock!))
+  0)
+
+;;; After a build, with nothing running: each kept function's answers its `evict by` function says
+;;; to let go, let go; then the next build begins.
+(defn sweep-kept! [] (-> void)
+  (let [s (kept-state)]
+    (when (.sweeps-ready s)
+      (for name (.sweeps s)
+        (match (get (.sweeps s) name)
+          (Some [f] (f))
+          (None [] 0))))
+    (set! (.swept s) (+ (.swept s) 1)))
+  0)
+
+;;; How many builds have ended: the number of the one running.
+(defn builds-swept [] (-> i64)
+  (.swept (kept-state)))
+
+;; ---------------------------------------------------------------- inputs a run trusts
+
+;;; Paths a run's strategy trusts (read as they are, never what an answer is made from) and those it
+;;; compares by what they hold, never by size and time (see `trust` and `recheck` in the pipeline
+;;; language): patterns with `*` within a directory, `**` across directories.
+(defstruct InputPolicy
+  [(trust (ArrayList (slice u8))) (recheck (ArrayList (slice u8)))])
+(defn input-policy [] (-> (ptr InputPolicy))
+  (primitive/alloc-static InputPolicy))
+(defn trust-paths! [(patterns (ArrayList (slice u8)))] (-> void)
+  (set! (.trust (input-policy)) patterns)
+  0)
+(defn recheck-paths! [(patterns (ArrayList (slice u8)))] (-> void)
+  (set! (.recheck (input-policy)) patterns)
+  0)
+(defn matches-any? [(patterns (ArrayList (slice u8))) (path (slice u8))]
+  (-> bool)
+  (let [(mut hit) false]
+    (for p patterns (when (glob-match? p path) (set! hit true)))
+    hit))
+(defn trusted-path? [(path (slice u8))] (-> bool)
+  (matches-any? (.trust (input-policy)) path))
+(defn rechecked-path? [(path (slice u8))] (-> bool)
+  (matches-any? (.recheck (input-policy)) path))
+
+;;; Whether `path` matches `pattern`: `**` any run of characters, `*` any run without a `/`, `?`
+;;; one character but `/`, anything else itself.
+(defn glob-match? [(pattern (slice u8)) (path (slice u8))] (-> bool)
+  (glob-from? pattern 0 path 0))
+(defn glob-from? [(p (slice u8)) (i i64) (s (slice u8)) (j i64)] (-> bool)
+  (cond (= i (len p)) (= j (len s))
+        (and (= (get p i) #\*) (< (+ i 1) (len p)) (= (get p (+ i 1)) #\*))
+          ;; `**/` also matches nothing at all.
+          (let [next
+                  (if (and (< (+ i 2) (len p)) (= (get p (+ i 2)) #\/))
+                      (+ i 3)
+                      (+ i 2))
+                (mut k) j
+                (mut hit) false]
+            (when (and (> next (+ i 2)) (glob-from? p next s j))
+              (set! hit true))
+            (while (and (not hit) (<= k (len s)))
+              (when (glob-from? p (+ i 2) s k) (set! hit true))
+              (set! k (+ k 1)))
+            hit)
+        (= (get p i) #\*)
+          (let [(mut k) j
+                (mut hit) false
+                (mut going) true]
+            (while (and going (not hit) (<= k (len s)))
+              (when (glob-from? p (+ i 1) s k) (set! hit true))
+              (if (and (< k (len s)) (!= (get s k) #\/))
+                  (set! k (+ k 1))
+                  (set! going false)))
+            hit)
+        (= j (len s)) false
+        (= (get p i) #\?)
+          (and (!= (get s j) #\/) (glob-from? p (+ i 1) s (+ j 1)))
+        :else (and (= (get p i) (get s j)) (glob-from? p (+ i 1) s (+ j 1)))))
+(defn kept? [(index i64) (default bool)] (-> bool)
+  (let [s (kept-state)]
+    (if (.chosen s) (get (.on s) index) default)))
+
+;; ---------------------------------------------------------------- the memo audit
+
+;;; With HL_MEMO_AUDIT set, each function some strategy keeps but this run does not counts its
+;;; calls by their arguments, and the time they took: a function called again and again with the
+;;; same arguments, at a cost, is one this run's strategy should keep. Reported at the end
+;;; (`memo-audit-report!`).
+(defstruct AuditRow
+  [(calls i64)
+   (repeats i64)
+   (us i64)
+   (repeat-us i64)
+   (keys (HashMap (slice u8) i64))])
+
+;; (`us` and `repeat-us` are nanoseconds for an audited plain function's calls; see `audit-call-ns!`.)
+
+(defstruct Audit
+  [(lock i64)
+   (known i64)
+   (on i64)
+   (names (ArrayList (slice u8)))
+   (rows (HashMap (slice u8) AuditRow))])
+(defn audit-state [] (-> (ptr Audit))
+  (let [a (primitive/alloc-static Audit)]
+    (when (= (atomic/read (field a known)) 0)
+      (rt/init-lock!)
+      (when (= (atomic/read (field a known)) 0)
+        (set! (.on a)
+              (if (= (primitive/cast i64
+                                     (os/getenv (str/to-cstr (malloc-allocator)
+                                                             "HL_MEMO_AUDIT")))
+                     0)
+                  0
+                  1))
+        (set! (.names a) (ArrayList::new [(slice u8)] (malloc-allocator)))
+        (set! (.rows a)
+              (HashMap::new [(slice u8) AuditRow]
+                            (malloc-allocator)
+                            (rt/text-keyops)))
+        (atomic/store (field a known) 1))
+      (rt/init-unlock!))
+    a))
+(defn auditing? [] (-> bool)
+  (= (.on (audit-state)) 1))
+
+;;; A call of an audited plain function: its own time in nanoseconds, the audit's left out; kept
+;;; in the row as microseconds' worth, to the nearest.
+(defn audit-call-ns! [(name (slice u8)) (key (slice u8)) (ns i64)] (-> void)
+  (audit-call! name key (/ (+ ns 500) 1000))
+  0)
+(defn audit-call! [(name (slice u8)) (key (slice u8)) (us i64)] (-> void)
+  (let [a (audit-state)]
+    (rt/spin-lock! (cast (ptr i64) a))
+    (let [(mut row)
+            (match (get (.rows a) name)
+              (Some [r] r)
+              (None []
+                    (do
+                      (push! (mut (.names a)) name)
+                      (AuditRow
+                        :calls 0
+                        :repeats 0
+                        :us 0
+                        :repeat-us 0
+                        :keys
+                          (HashMap::new [(slice u8) i64]
+                                        (malloc-allocator)
+                                        (rt/text-keyops))))))
+          seen (match (get (.keys row) key) (Some [n] n) (None [] 0))]
+      (set! (.calls row) (+ (.calls row) 1))
+      (set! (.us row) (+ (.us row) us))
+      (when (> seen 0)
+        (set! (.repeats row) (+ (.repeats row) 1))
+        (set! (.repeat-us row) (+ (.repeat-us row) us)))
+      (set! (mut (.keys row)) key (+ seen 1))
+      (set! (mut (.rows a)) name row))
+    (rt/spin-unlock! (cast (ptr i64) a)))
+  0)
+(defn audit-spent [(a (ptr Audit)) (i i64)] (-> i64)
+  (match (get (.rows a) (get (.names a) i))
+    (Some [r] (.repeat-us r))
+    (None [] 0)))
+
+;;; What the audit saw, most time spent on repeats first: each function, its calls, how many had
+;;; arguments seen before, and the time those took (counting what they called).
+(defn lock-trace-report! [] (-> void)
+  (when (rt/env-on? "HL_LOCK_TRACE")
+    (eprintln "[locks] gave a core away {} times for a lock taken whole, {} to read beside others, {} for an answer being made"
+              (atomic/read (field (rt/yields) whole))
+              (atomic/read (field (rt/yields) beside))
+              (atomic/read (field (rt/yields) answer))))
+  0)
+(defn memo-audit-report! [] (-> void)
+  (lock-trace-report!)
+  (when (auditing?)
+    (let [a (audit-state)
+          (mut order) (ArrayList::new [i64] (malloc-allocator))]
+      ;; Most time in repeats first.
+      (for i (range 0 (len (.names a)))
+        (push! (mut order) i)
+        (let [(mut j) i]
+          (while (and (> j 0)
+                      (> (audit-spent a (get order j))
+                         (audit-spent a (get order (- j 1)))))
+            (let [t (get order j)]
+              (set! (mut order) j (get order (- j 1)))
+              (set! (mut order) (- j 1) t))
+            (set! j (- j 1)))))
+      (eprintln "[audit] function: calls, repeated (same arguments), time in repeats ms, time in all ms")
+      (for i order
+        (let [n (get (.names a) i)]
+          (match (get (.rows a) n)
+            (Some [r]
+                  (eprintln "[audit] {}: {}, {}, {}.{}, {}.{}"
+                            n
+                            (.calls r)
+                            (.repeats r)
+                            (/ (.repeat-us r) 1000)
+                            (/ (% (.repeat-us r) 1000) 100)
+                            (/ (.us r) 1000)
+                            (/ (% (.us r) 1000) 100)))
+            (None [] 0))))))
+  0)
+
+;; ---------------------------------------------------------------- versions of answers
+
+;;; What a `check by` function gave for an answer when it was made, by the answer's node (see
+;;; `check by` in the pipeline language): kept with the cache's index, so it is there to compare
+;;; with before the answer itself is read.
+(defstruct Versions [(lock i64) (ready i64) (by (HashMap i64 (slice u8)))])
+(defn versions [] (-> (ptr Versions))
+  (let [v (primitive/alloc-static Versions)]
+    (unless (rt/once-ready? (field v ready))
+      (rt/init-lock!)
+      (unless (rt/once-ready? (field v ready))
+        (set! (.by v)
+              (HashMap::new [i64 (slice u8)] (malloc-allocator) (i64-keyops)))
+        (rt/once-made! (field v ready)))
+      (rt/init-unlock!))
+    v))
+(defn version-of [(id i64)] (-> (slice u8))
+  (let [v (versions)]
+    (rt/spin-lock! (cast (ptr i64) v))
+    (let [out (match (get (.by v) id) (Some [t] t) (None [] ""))]
+      (rt/spin-unlock! (cast (ptr i64) v))
+      out)))
+(defn version-set! [(id i64) (text (slice u8))] (-> void)
+  (when (> (len text) 0)
+    (let [v (versions)]
+      (rt/spin-lock! (cast (ptr i64) v))
+      ;; Its own copy: the text is a value, of whatever region made it. The one it replaces let go.
+      (match (get (.by v) id)
+        (Some [old] (when (> (len old) 0) (free [u8] (malloc-allocator) old)))
+        (None [] 0))
+      (set! (mut (.by v)) id (rt/own-text text))
+      (rt/spin-unlock! (cast (ptr i64) v))))
+  0)

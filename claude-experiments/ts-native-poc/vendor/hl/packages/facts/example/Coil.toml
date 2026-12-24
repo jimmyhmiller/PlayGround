@@ -1,0 +1,14 @@
+# Datalog alone: a .facts file read as a database type and its solver, used from Coil.
+[package]
+name = "facts-example"
+entry = "main.coil"
+source-roots = ["."]
+
+[dependencies]
+hl-facts = { path = ".." }
+
+[readers]
+".facts" = "hl.facts"
+
+[modules]
+"reach" = "reach.facts"

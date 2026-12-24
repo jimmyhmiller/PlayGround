@@ -1,0 +1,141 @@
+(module rewrite.tests.cli_configuration)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.prebuilt_units" :use [PrebuiltUnit])
+(import "rewrite.cli_format" :as formatter)
+(import "rewrite.cli_io" :as cli-io)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [malloc-allocator free-bytes])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.reader" :as reader)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+
+(deftest cli-unit-module-selection-is-top-level-and-first
+  (let [a (malloc-allocator)
+        (mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) a)]
+    (for text ["(module unit.sample)"
+               "(defn f [] 1) (module unit.sample)"
+               "(module unit.sample extra) (module other)"]
+      (match (reader/read-all (allocator arena) text 0)
+        (Err [_] (assert false))
+        (Ok [forms]
+            (assert-eq (options/declared-module forms) (Some "unit.sample")))))
+    (for text [""
+               "[module unit.sample]"
+               "((module unit.sample))"
+               "(module) (module unit.sample)"
+               "(module 42) (module unit.sample)"]
+      (match (reader/read-all (allocator arena) text 0)
+        (Err [_] (assert false))
+        (Ok [forms]
+            (assert-eq (options/declared-module forms) (None [(slice u8)])))))
+    (ScratchArena::close! arena)))
+
+(deftest cli-reader-source-uses-longest-suffix-and-last-equals
+  (assert (formatter/reader-source? ".foo=reader" "src/a.foo"))
+  (assert (not (formatter/reader-source? ".foo=" "src/a.foo")))
+  (assert (not (formatter/reader-source? ".foo=reader\n.long.foo="
+                                         "src/a.long.foo")))
+  (assert (formatter/reader-source? ".foo=reader\n.long.foo=" "src/a.foo"))
+  (assert (not (formatter/reader-source? ".foo=\n.foo=reader" "src/a.foo")))
+  (assert (formatter/reader-source? ".foo=reader\n.foo=" "src/a.foo"))
+  (assert (not (formatter/reader-source? ".foo=module=reader" "src/a.foo")))
+  (assert (formatter/reader-source? ".foo=module=reader" "src/a.foo=module")))
+
+(deftest cli-exclusion-globs-follow-reference-path-rules
+  (assert (formatter/glob-match? "src/*" "src/nested/a.coil"))
+  (assert (formatter/glob-match? "src/?.coil" "src/a.coil"))
+  (assert (not (formatter/glob-match? "src/?.coil" "src/ab.coil")))
+  (assert (formatter/exclude-entry-matches? "src/skip" "src/skip/nested/a.coil"))
+  (assert (not (formatter/exclude-entry-matches? "src/skip"
+                                                 "src/skipper/a.coil"))))
+
+(deftest cli-argv-scans-preserve-reference-value-and-separator-rules
+  (let [a (malloc-allocator)
+        (mut args) (ArrayList::new [(ptr i8)] a)]
+    (for value [c"coil"
+                c"fmt"
+                c"--backend"
+                c"x86_64"
+                c"--"
+                c"--backend"
+                c"arm64"]
+      (push! (mut args) value))
+    (assert-eq (options/argv-option-count 7 (.data args)) (: 4 i32))
+    (assert-eq (options/argv-backend 7 (.data args) 1) 5)
+    (assert (options/argv-has-flag? 7 (.data args) "--backend"))
+    (free! (mut args))))
+
+(deftest cli-unit-registry-retains-source-and-link-metadata
+  (let [a (malloc-allocator)
+        (mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) a)
+        memory (allocator arena)
+        root
+          (match (temp/path "cli-unit")
+            (Ok [path] path)
+            (_ (do (assert false) "")))
+        iface (project/path-join memory root "interface.coil")
+        object (project/path-join memory root "unit.o")
+        key (project/path-join memory root "unit.key")
+        source "(module unit.sample)\n(defn f [] 42)\n"
+        (mut units) (ArrayList::new [PrebuiltUnit] memory)]
+    (match (fs/create-dir memory root 448) (Ok [_] 0) (_ (assert false)))
+    (match (fs/write-file memory iface source) (Ok [_] 0) (_ (assert false)))
+    (match (fs/write-file memory object "") (Ok [_] 0) (_ (assert false)))
+    (assert-eq (options/register-unit-dir! memory root (mut units) true 1) 1)
+    (assert-eq (len units) 1)
+    (let [unit (get units 0)]
+      (assert-eq (.module unit) "unit.sample")
+      (assert-eq (.object unit) object)
+      (assert-eq (.backend unit) 1)
+      (assert (.used unit))
+      (assert (not (.pending unit)))
+      (assert-eq (.text (.source unit)) source)
+      (assert-eq (.incdir (.source unit)) root)
+      (assert-eq (.disp (.source unit)) "<unit:unit.sample>"))
+    (match (fs/write-file memory
+                          key
+                          "compiler\narm64-macos\n2\nbackend arm64\n")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (options/register-unit-dir! memory root (mut units) false 1) 0)
+    (assert-eq (len units) 1)
+    (assert-eq (options/register-unit-dir! memory root (mut units) false 2) 1)
+    (assert-eq (len units) 2)
+    (assert (not (.used (get units 1))))
+    (temp/remove! root)
+    (temp/free root)
+    (ScratchArena::close! arena)))
+
+(deftest cli-guarded-write-refuses-stale-source
+  (let [a (malloc-allocator)
+        path
+          (match (temp/path "guarded.coil")
+            (Ok [path] path)
+            (_ (do (assert false) "")))]
+    (match (fs/write-file a path "concurrent edit")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (cli-io/d-rewrite-file a
+                                      "source changed"
+                                      path
+                                      "original source"
+                                      "replacement")
+               2)
+    (match (fs/read-file a path)
+      (Ok [actual] (assert-eq actual "concurrent edit") (free-bytes a actual 1))
+      (_ (assert false)))
+    (assert-eq (cli-io/d-rewrite-file a
+                                      "source changed"
+                                      path
+                                      "concurrent edit"
+                                      "replacement")
+               0)
+    (match (fs/read-file a path)
+      (Ok [actual] (assert-eq actual "replacement") (free-bytes a actual 1))
+      (_ (assert false)))
+    (temp/remove! path)
+    (temp/free path)))

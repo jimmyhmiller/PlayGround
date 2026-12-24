@@ -1,0 +1,225 @@
+(module rewrite.imports)
+(import "rewrite.syntax" :as s)
+(import "rewrite.names" :as names)
+(import "coil.reader" :as r)
+
+; Clause node IDs point into the retained tree. No per-import name arrays or
+; copied spelling strings: clauses are normalized to binding IDs during resolve.
+(defstruct Import
+  [(target u32)
+   (alias u32)
+   (file u32)
+   (node u32)
+   (use u32)
+   (exclude u32)
+   (rename u32)
+   (reexport bool)
+   (explicit-alias bool)])
+
+(defn at [(tree s/Tree) (id u32)] (-> s/Node)
+  (get (.nodes tree) (cast i64 id)))
+
+(defn next [(tree s/Tree) (id u32)] (-> u32)
+  (.next (at tree id)))
+
+(defn diagnostic [(tree s/Tree) (file u32) (form u32) (msg (slice u8))]
+  (-> r/Diag)
+  (let [node (at tree form)]
+    (r/mk-diag-src (cast i64 file)
+                   (cast i64 (.lo node))
+                   (cast i64 (.hi node))
+                   msg)))
+
+; The reference's located diagnostics drop their expansion context where they
+; name only a place (its derr-at-src): no "in expansion of macro" notes follow.
+(const PLAIN-CONTEXT -1)
+
+(defn plain-diagnostic [(tree s/Tree) (file u32) (form u32) (msg (slice u8))]
+  (-> r/Diag)
+  (let [(mut diag) (diagnostic tree file form msg)]
+    (set! (.ctxt diag) PLAIN-CONTEXT)
+    diag))
+
+;; A plain diagnostic spanning FIRST through LAST, sibling forms of one list.
+(defn plain-span-diagnostic [(tree s/Tree)
+                             (file u32)
+                             (first u32)
+                             (last u32)
+                             (msg (slice u8))]
+  (-> r/Diag)
+  (let [(mut diag)
+          (r/mk-diag-src (cast i64 file)
+                         (cast i64 (.lo (at tree first)))
+                         (cast i64 (.hi (at tree last)))
+                         msg)]
+    (set! (.ctxt diag) PLAIN-CONTEXT)
+    diag))
+
+(defn symbol-name [(tree s/Tree) (src (slice u8)) (id u32)] (-> (slice u8))
+  (s/text tree src (at tree id)))
+
+(defn symbols [(tree s/Tree) (vector u32)] (-> i64)
+  (let [(mut node) (.first (at tree vector))
+        (mut count) 0]
+    (loop (when (= node 0) (break))
+      (when (s/symbol? (at tree node)) (set! count (+ count 1)))
+      (set! node (next tree node)))
+    count))
+
+(defn rename-error [(tree s/Tree) (vector u32)] (-> (slice u8))
+  (let [(mut node) (.first (at tree vector))
+        (mut error) ""]
+    (loop (when (= node 0) (break))
+      (if (!= (.tag (at tree node)) 6)
+          (set! error
+                "import: :rename expects [[from to] …] — each entry is a two-symbol vector")
+          (when (!= (symbols tree node) 2)
+            (set! error
+                  "import: :rename expects [[from to] …] — each entry is exactly two symbols")))
+      (when (!= error "") (break))
+      (set! node (next tree node)))
+    error))
+
+(defn parse [(symbols (mut names/Names))
+             (tree s/Tree)
+             (src (slice u8))
+             (file u32)
+             (form u32)] (-> (Result Import r/Diag))
+  (let [head (.first (at tree form))
+        target (if (= head 0) 0 (next tree head))
+        generic "import: expected (import \"namespace\" [:as alias] [:use …])"
+        (mut error) ""
+        (mut alias) (: 0 u32)
+        (mut use) (: 0 u32)
+        (mut exclude) (: 0 u32)
+        (mut rename) (: 0 u32)
+        (mut reexport) false
+        (mut option) (if (= target 0) 0 (next tree target))]
+    (when (or (= target 0) (!= (.tag (at tree target)) 2)) (set! error generic))
+    ; Match the production wrapper's missing-value check before clause parsing.
+    (let [(mut scan) option]
+      (loop (when (= scan 0) (break))
+        (let [node (at tree scan)]
+          (when (= (.tag node) 10)
+            (let [key (s/text tree src node)]
+              (when (and (or (= key "as")
+                             (= key "use")
+                             (= key "exclude")
+                             (= key "rename"))
+                         (= (next tree scan) 0))
+                (set! error generic)))))
+        (set! scan (next tree scan))))
+    (loop (when (or (= option 0) (!= error "")) (break))
+      (let [node (at tree option)
+            value (next tree option)
+            key (if (= (.tag node) 10) (s/text tree src node) "")]
+        (cond (= key "reexport") (set! reexport true)
+              (= key "as")
+                (if (s/symbol? (at tree value))
+                    (set! alias value)
+                    (set! error "import: :as expects an alias symbol"))
+              (= key "use")
+                (if (or (= (.tag (at tree value)) 6)
+                        (and (s/symbol? (at tree value))
+                             (= (symbol-name tree src value) "*")))
+                    (set! use value)
+                    (set! error "import: :use expects * or [names]"))
+              (= key "exclude")
+                (if (= (.tag (at tree value)) 6)
+                    (set! exclude value)
+                    (set! error "import: :exclude expects [names]"))
+              (= key "rename")
+                (if (= (.tag (at tree value)) 6)
+                    (do
+                      (set! rename value)
+                      (set! error (rename-error tree value)))
+                    (set! error "import: :rename expects [[from to] …]"))
+              :else
+                (set! error
+                      "import: expected :as alias, :use *|[names], :exclude [names], :rename [[from to] …], or :reexport"))
+        (set! option
+              (if (= key "reexport") value (if (= value 0) 0 (next tree value))))))
+    (if (!= error "")
+        (Err (diagnostic tree file form error))
+        (match (names/intern! (mut symbols) (s/text tree src (at tree target)))
+          (None []
+                (Err (diagnostic tree
+                                 file
+                                 form
+                                 "import name storage exceeds 32-bit limit")))
+          (Some [target-id]
+                (let [alias-id
+                        (if (= alias 0)
+                            (Some target-id)
+                            (names/intern! (mut symbols)
+                                           (symbol-name tree src alias)))]
+                  (match alias-id
+                    (None []
+                          (Err (diagnostic tree
+                                           file
+                                           form
+                                           "import name storage exceeds 32-bit limit")))
+                    (Some [id]
+                          (Ok (Import
+                                :target target-id
+                                :alias id
+                                :file file
+                                :node form
+                                :use use
+                                :exclude exclude
+                                :rename rename
+                                :reexport reexport
+                                :explicit-alias (!= alias 0)))))))))))
+
+(defn contains? [(tree s/Tree) (src (slice u8)) (vector u32) (name (slice u8))]
+  (-> bool)
+  (let [(mut node) (if (= vector 0) 0 (.first (at tree vector)))
+        (mut found) false]
+    (loop (when (= node 0) (break))
+      (when (and (s/symbol? (at tree node))
+                 (= (symbol-name tree src node) name))
+        (set! found true)
+        (break))
+      (set! node (next tree node)))
+    found))
+
+;;; Answer which target export supplies a local name. A reexport with no :use
+;;; republishes all exports while adding no local refers. Renames are ordered
+;;; and override both selection and exclusion, matching the original resolver.
+(defn refers [(import Import)
+              (tree s/Tree)
+              (src (slice u8))
+              (name (slice u8))
+              (exported bool)] (-> (Option (slice u8)))
+  (if (or (and exported (not (.reexport import)))
+          (and (not exported) (= (.use import) 0)))
+      (None [(slice u8)])
+      (let [(mut pair)
+              (if (= (.rename import) 0) 0 (.first (at tree (.rename import))))
+            (mut settled) false
+            (mut answer) (None [(slice u8)])]
+        (loop (when (= pair 0) (break))
+          (let [(mut member) (.first (at tree pair))
+                (mut from) (: 0 u32)
+                (mut to) (: 0 u32)]
+            (loop (when (= member 0) (break))
+              (when (s/symbol? (at tree member))
+                (if (= from 0) (set! from member) (set! to member)))
+              (set! member (next tree member)))
+            (cond (= (symbol-name tree src to) name)
+                    (do
+                      (set! settled true)
+                      (set! answer (Some (symbol-name tree src from))))
+                  (= (symbol-name tree src from) name) (set! settled true)
+                  :else 0))
+          (when settled (break))
+          (set! pair (next tree pair)))
+        (if settled
+            answer
+            (if (contains? tree src (.exclude import) name)
+                (None [(slice u8)])
+                (if (or (= (.use import) 0)
+                        (= (.tag (at tree (.use import))) 1)
+                        (contains? tree src (.use import) name))
+                    (Some name)
+                    (None [(slice u8)])))))))

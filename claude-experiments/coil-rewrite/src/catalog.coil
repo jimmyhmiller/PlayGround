@@ -1,0 +1,689 @@
+(module rewrite.catalog)
+(import "rewrite.names" :as names)
+(import "rewrite.files" :as files)
+(import "rewrite.lexer" :as lexer)
+(import "rewrite.header_scan" :as scan)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.reader" :as r)
+(import "coil.fs" :as fs)
+(import "coil.io" :use [IoError Errno Reader read-some InvalidLimit])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.str" :use [StrBuf])
+(import "coil.slice" :use [subslice])
+
+(defsum Failure
+  (Io [(path u32) (error IoError)])
+  (Duplicate [(namespace u32) (first u32) (second u32)])
+  (Header [(diag r/Diag)])
+  (Workspace [(namespace u32) (path u32) (prefix u32)])
+  (Limit []))
+
+(defstruct Boundary [(prefix u32) (root u32)])
+
+(defstruct Catalog
+  [(by-name (HashMap u32 u32))
+   (indexed (HashMap u32 bool))
+   (conflicts (HashMap u32 (ArrayList u32)))
+   (mapped (HashMap u32 u32))
+   (boundaries (ArrayList Boundary))
+   (providers (HashMap u32 bool))
+   (strict bool)
+   ; Each namespace in the order its first path was registered: the
+   ; reference's namespace index order, which its import hints follow.
+   (order (ArrayList u32))
+   ; Borrowed texts that stand in for files on disk; null for none.
+   (overlay (ptr files/Overlay))])
+
+(defn new [(a (dyn Allocator))] (-> Catalog)
+  (Catalog
+    :by-name (HashMap::new-scalar [u32 u32] a)
+    :conflicts (HashMap::new-scalar [u32 (ArrayList u32)] a)
+    :providers (HashMap::new-scalar [u32 bool] a)
+    :mapped (HashMap::new-scalar [u32 u32] a)
+    :boundaries (ArrayList::new [Boundary] a)
+    :strict true
+    :overlay (p/cast (ptr files/Overlay) 0)
+    :indexed (HashMap::new-scalar [u32 bool] a)
+    :order (ArrayList::new [u32] a)))
+
+(defn free-catalog! [(catalog (mut Catalog))] (-> void)
+  (for name (.conflicts catalog)
+    (match (get (.conflicts catalog) name)
+      (Some [paths] (let [(mut paths) paths] (free! (mut paths))))
+      (_ 0)))
+  (free! (mut (.conflicts catalog)))
+  (free! (mut (.providers catalog)))
+  (free! (mut (.mapped catalog)))
+  (free! (mut (.boundaries catalog)))
+  (free! (mut (.by-name catalog)))
+  (free! (mut (.order catalog)))
+  (free! (mut (.indexed catalog))))
+
+; Workspace metadata is frozen by the command and interned into this session.
+; A line is prefix[!casefold-trigger]=directory; malformed lines are ignored.
+(defn configure-workspace! [(catalog (mut Catalog))
+                            (symbols (mut names/Names))
+                            (text (slice u8))]
+  (-> (Result i64 Failure))
+  (block :configure
+    (clear! (mut (.boundaries catalog)))
+    (let [(mut start) 0]
+      (for end (range 0 (+ (len text) 1))
+        (when (or (= end (len text)) (= (get text end) 10))
+          (let [line (subslice text start end)
+                (mut eq) -1
+                (mut stop) (len line)]
+            (for i (range 0 (len line))
+              (let [byte (get line i)]
+                (when (and (= byte 33) (= stop (len line))) (set! stop i))
+                (when (= byte 61)
+                  (set! eq i)
+                  (when (> stop i) (set! stop i))
+                  (break))))
+            (when (and (>= eq 0) (< (+ eq 1) (len line)))
+              (let [prefix
+                      (match (names/intern! (mut symbols)
+                                            (subslice line 0 stop))
+                        (Some [id] id)
+                        (_ (break :configure (Err (Limit)))))
+                    root
+                      (match (names/intern! (mut symbols)
+                                            (subslice line (+ eq 1) (len line)))
+                        (Some [id] id)
+                        (_ (break :configure (Err (Limit)))))]
+                (push! (mut (.boundaries catalog))
+                       (Boundary :prefix prefix :root root)))))
+          (set! start (+ end 1)))))
+    (Ok (len (.boundaries catalog)))))
+
+; Last matching metadata line owns the path. Directory and namespace matches
+; both require a segment boundary; a shared byte prefix alone does not own it.
+(defn admit! [(catalog Catalog)
+              (symbols names/Names)
+              (namespace u32)
+              (path u32)]
+  (-> (Result i64 Failure))
+  (let [file (names/spelling symbols path)
+        name (names/spelling symbols namespace)
+        (mut owner) (None [Boundary])]
+    (for boundary (.boundaries catalog)
+      (let [root (names/spelling symbols (.root boundary))
+            n (len root)]
+        (when (and (> n 0)
+                   (> (len file) n)
+                   (= (subslice file 0 n) root)
+                   (= (get file n) 47))
+          (set! owner (Some boundary)))))
+    (match owner
+      (Some [boundary]
+            (let [prefix (names/spelling symbols (.prefix boundary))
+                  n (len prefix)]
+              (if (and (> (len name) (+ n 1))
+                       (= (subslice name 0 n) prefix)
+                       (= (get name n) 46))
+                  (Ok 0)
+                  (Err (Workspace namespace path (.prefix boundary))))))
+      (_ (Ok 0)))))
+
+(defn lookup [(catalog Catalog) (namespace u32)] (-> u32)
+  (match (get (.by-name catalog) namespace) (Some [path] path) (None [] 0)))
+
+; Source discovery can retain ambiguity without rejecting an unrelated entry.
+; Strict inventory clients still report duplicates immediately; compilation
+; diagnoses a conflict when the namespace is actually requested.
+(defn resolve [(catalog Catalog) (namespace u32)] (-> (Result u32 Failure))
+  (match (get (.conflicts catalog) namespace)
+    (Some [paths] (Err (Duplicate namespace (get paths 0) (get paths 1))))
+    (_ (Ok (lookup catalog namespace)))))
+
+; A selected language library owns its namespace identities. Unrelated project
+; headers cannot replace those providers; ordinary project identities still
+; retain demand-time ambiguity. Both tables belong to this compilation only.
+(defn provide! [(catalog (mut Catalog)) (library Catalog)]
+  (-> (Result bool Failure))
+  (block :provide
+    (for name (.by-name library)
+      (let [path (lookup library name)
+            prior (lookup catalog name)]
+        (when (and (contains? (.providers catalog) name) (!= prior path))
+          (break :provide (Err (Duplicate name prior path))))
+        (match (get (.conflicts catalog) name)
+          (Some [paths]
+                (let [(mut paths) paths] (free! (mut paths)))
+                (remove! (mut (.conflicts catalog)) name))
+          (_ 0))
+        (when (= prior 0) (push! (mut (.order catalog)) name))
+        (set! (mut (.by-name catalog)) name path)
+        (set! (mut (.providers catalog)) name true)))
+    (for path (.indexed library) (set! (mut (.indexed catalog)) path true))
+    (Ok true)))
+
+;;; Discover the first top-level module without constructing syntax for bodies.
+;;; Strings, comments, character literals and quoted lists use the same lexical
+;;; rules as full reading; a fake '(module ...) inside data is not a declaration.
+(defstruct HeaderFound [(namespace (Option u32)) (terminal bool)])
+
+(defn header-state [(symbols (mut names/Names)) (src (slice u8))]
+  (-> (Result HeaderFound Failure))
+  (let [(mut scratch) (zeroed ScratchArena)
+        temporary (ScratchArena::init (mut scratch) (.alc (.bytes symbols)))
+        a (allocator temporary)
+        (mut cursor) (lexer/Cursor :pos 0)
+        (mut depth) 0
+        (mut phase) 0
+        (mut prefix) false
+        (mut answer) (None [u32])
+        (mut terminal) false
+        (mut limit) false
+        (mut failure) (None [r/Diag])]
+    (loop (match (lexer/next-token a src (r/default-reader-config) (mut cursor))
+            (Err [diag] (set! failure (Some diag)) (break))
+            (Ok [token]
+                (match token
+                  (None [] (break))
+                  (Some [token]
+                        (match (.kind token)
+                          (r/TOpen [c]
+                                   (when (= phase 2)
+                                     (set! terminal true)
+                                     (break))
+                                   (if (= depth 0)
+                                       (set! phase
+                                             (if (and (= c 40) (not prefix))
+                                                 1
+                                                 0))
+                                       (set! phase 0))
+                                   (set! depth (+ depth 1)))
+                          (r/TClose [_]
+                                    (when (= phase 2)
+                                      (set! terminal true)
+                                      (break))
+                                    (set! depth (- depth 1))
+                                    (set! phase 0)
+                                    (when (< depth 0)
+                                      (set! terminal true)
+                                      (break))
+                                    (when (= depth 0) (set! prefix false)))
+                          (r/TPrefix [_]
+                                     (when (= phase 2)
+                                       (set! terminal true)
+                                       (break))
+                                     (set! phase 0)
+                                     (when (= depth 0) (set! prefix true)))
+                          (r/TAtom [text]
+                                   (cond (= phase 1)
+                                           (set! phase
+                                                 (if (= text "module") 2 0))
+                                         (= phase 2)
+                                           (do
+                                             (set! terminal true)
+                                             (match (r/atom a text)
+                                               (r/KSym [_]
+                                                       (match (names/intern! (mut symbols)
+                                                                             text)
+                                                         (Some [id]
+                                                               (set! answer
+                                                                     (Some id)))
+                                                         (None []
+                                                               (set! limit true))))
+                                               (_ 0))
+                                             (break))
+                                         :else 0)
+                                   (when (= depth 0) (set! prefix false)))
+                          (_ (when (= phase 2) (set! terminal true) (break))
+                             (set! phase 0)
+                             (when (= depth 0) (set! prefix false))))))))
+      (recycle! temporary))
+    ; Lexer diagnostic messages are static in the reused helpers. Copy before
+    ; closing anyway, so the returned diagnostic owns its lifetime explicitly.
+    (let [result
+            (if limit
+                (Err [HeaderFound Failure] (Limit))
+                (match failure
+                  (Some [d]
+                        (Err [HeaderFound Failure]
+                             (Header (r/mk-diag (.lo d)
+                                                (.hi d)
+                                                (r/cat2 (.alc (.bytes symbols))
+                                                        ""
+                                                        (.msg d))))))
+                  (None []
+                        (Ok [HeaderFound Failure]
+                            (HeaderFound :namespace answer :terminal terminal)))))]
+      (close! temporary)
+      result)))
+
+(defn header [(symbols (mut names/Names)) (src (slice u8))]
+  (-> (Result (Option u32) Failure))
+  (match (header-state (mut symbols) src)
+    (Err [e] (Err e))
+    (Ok [found] (Ok (.namespace found)))))
+
+(defn shifted-header-error [(error Failure) (offset i64)] (-> Failure)
+  (match error
+    (Header [value]
+            (let [(mut diag) value]
+              (when (>= (.lo diag) 0) (set! (.lo diag) (+ (.lo diag) offset)))
+              (when (>= (.hi diag) 0) (set! (.hi diag) (+ (.hi diag) offset)))
+              (Header diag)))
+    (_ error)))
+
+(defstruct HeaderRead
+  [(namespace (Option u32)) (read-bytes i64) (prefix-peak i64)])
+
+;;; Read at most one chunk beyond the module header. Each completed top-level
+;;; prefix is lexed once, then discarded if it contains no module. No retries
+;;; rescan a growing prefix, and no source body buffer is retained by discovery.
+(defn file-header [(symbols (mut names/Names)) (path u32) (chunk i64)]
+  (-> (Result HeaderRead Failure))
+  (if (or (<= chunk 0) (> chunk 4096))
+      (Err (Io path (InvalidLimit)))
+      (let [a (.alc (.bytes symbols))]
+        (match (fs/open-file a (names/spelling symbols path) fs/O_RDONLY 0)
+          (Err [e] (Err (Io path e)))
+          (Ok [value]
+              (let [(mut file) value
+                    (mut reader) (zeroed Reader)
+                    input (fs/File::reader (mut reader) (mut file))
+                    (mut block) (zeroed (array u8 4096))
+                    (mut prefix) (ArrayList::new [u8] a)
+                    (mut scanner) (scan/new)
+                    (mut result)
+                      (Ok [HeaderRead Failure]
+                          (HeaderRead
+                            :namespace (None [u32])
+                            :read-bytes 0
+                            :prefix-peak 0))
+                    (mut done) false
+                    (mut read-bytes) 0
+                    (mut peak) 0
+                    (mut discarded) 0]
+                (loop (match (read-some input
+                                        (p/cast (ptr i8)
+                                                (data (: block (slice u8))))
+                                        chunk)
+                        (Err [e] (set! result (Err (Io path e))) (break))
+                        (Ok [count]
+                            (set! read-bytes (+ read-bytes count))
+                            (for i (range 0 count)
+                              (let [byte (get block i)]
+                                (push! (mut prefix) byte)
+                                (when (> (len prefix) peak)
+                                  (set! peak (len prefix)))
+                                (when (scan/feed! (mut scanner) byte)
+                                  (match (header-state (mut symbols)
+                                                       (slice prefix))
+                                    (Err [e]
+                                         (set! result
+                                               (Err (shifted-header-error e
+                                                                          discarded)))
+                                         (set! done true))
+                                    (Ok [found]
+                                        (match (.namespace found)
+                                          (None []
+                                                (if (.terminal found)
+                                                    (do
+                                                      (set! result
+                                                            (Ok (HeaderRead
+                                                                  :namespace
+                                                                    (None [u32])
+                                                                  :read-bytes
+                                                                    read-bytes
+                                                                  :prefix-peak
+                                                                    peak)))
+                                                      (set! done true))
+                                                    (do
+                                                      (set! discarded
+                                                            (+ discarded
+                                                               (len prefix)))
+                                                      (clear! (mut prefix)))))
+                                          (Some [name]
+                                                (set! result
+                                                      (Ok (HeaderRead
+                                                            :namespace
+                                                              (Some name)
+                                                            :read-bytes
+                                                              read-bytes
+                                                            :prefix-peak peak)))
+                                                (set! done true)))))))
+                              (when done (break)))
+                            (when done (break))
+                            (when (= count 0)
+                              (set! result
+                                    (match (header-state (mut symbols)
+                                                         (slice prefix))
+                                      (Err [e]
+                                           (Err [HeaderRead Failure]
+                                                (shifted-header-error e
+                                                                      discarded)))
+                                      (Ok [found]
+                                          (Ok [HeaderRead Failure]
+                                              (HeaderRead
+                                                :namespace (.namespace found)
+                                                :read-bytes read-bytes
+                                                :prefix-peak peak)))))
+                              (break)))))
+                (free! (mut prefix))
+                (match (close (mut file))
+                  (Ok [_] 0)
+                  (Err [e]
+                       (match result
+                         (Err [_] 0)
+                         (Ok [_] (set! result (Err (Io path e)))))))
+                result))))))
+
+; Guest syntax is opaque to namespace discovery. Only the first physical line
+; contributes its last coil-module: marker; no guest body is parsed or retained.
+(defn guest-header [(symbols (mut names/Names)) (path u32) (chunk i64)]
+  (-> (Result HeaderRead Failure))
+  (if (or (<= chunk 0) (> chunk 4096))
+      (Err (Io path (InvalidLimit)))
+      (let [a (.alc (.bytes symbols))]
+        (match (fs/open-file a (names/spelling symbols path) fs/O_RDONLY 0)
+          (Err [error] (Err (Io path error)))
+          (Ok [value]
+              (let [(mut file) value
+                    (mut reader) (zeroed Reader)
+                    input (fs/File::reader (mut reader) (mut file))
+                    (mut bytes) (zeroed (array u8 4096))
+                    (mut candidate) (ArrayList::new [u8] a)
+                    marker "coil-module:"
+                    (mut matched) 0
+                    (mut active) false
+                    (mut done) false
+                    (mut read-bytes) 0
+                    (mut peak) 0
+                    (mut failure) (None [Failure])]
+                (loop (match (read-some input
+                                        (p/cast (ptr i8)
+                                                (data (: bytes (slice u8))))
+                                        chunk)
+                        (Err [error]
+                             (set! failure (Some (Io path error)))
+                             (break))
+                        (Ok [count]
+                            (set! read-bytes (+ read-bytes count))
+                            (when (= count 0) (break))
+                            (for i (range 0 count)
+                              (let [byte (get bytes i)]
+                                (when (= byte 10) (set! done true) (break))
+                                (when active
+                                  (push! (mut candidate) byte)
+                                  (when (> (len candidate) peak)
+                                    (set! peak (len candidate))))
+                                (if (= byte (get marker matched))
+                                    (set! matched (+ matched 1))
+                                    (set! matched
+                                          (if (= byte (get marker 0)) 1 0)))
+                                (when (= matched (len marker))
+                                  (clear! (mut candidate))
+                                  (set! active true)
+                                  (set! matched 0))))
+                            (when done (break)))))
+                (match (close (mut file))
+                  (Err [error]
+                       (match failure
+                         (None [] (set! failure (Some (Io path error))))
+                         (_ 0)))
+                  (_ 0))
+                (let [(mut lo) 0
+                      (mut hi) (len candidate)
+                      (mut namespace) (None [u32])]
+                  (while (and (< lo hi)
+                              (or (= (get candidate lo) 32)
+                                  (= (get candidate lo) 9)))
+                    (set! lo (+ lo 1)))
+                  (while (and (> hi lo)
+                              (let [c (get candidate (- hi 1))]
+                                (or (= c 32) (= c 9) (= c 13))))
+                    (set! hi (- hi 1)))
+                  (when (< lo hi)
+                    (match (names/intern! (mut symbols)
+                                          (subslice (slice candidate) lo hi))
+                      (Some [name] (set! namespace (Some name)))
+                      (_ (set! failure (Some (Limit))))))
+                  (free! (mut candidate))
+                  (match failure
+                    (Some [error] (Err error))
+                    (_ (Ok (HeaderRead
+                             :namespace namespace
+                             :read-bytes read-bytes
+                             :prefix-peak peak)))))))))))
+
+(defn register! [(catalog (mut Catalog)) (name u32) (path u32)]
+  (-> (Result i64 Failure))
+  (let [prior (lookup catalog name)]
+    (if (contains? (.providers catalog) name)
+        (Ok 0)
+        (if (and (!= prior 0) (!= prior path))
+            (if (.strict catalog)
+                (Err (Duplicate name prior path))
+                (let [(mut paths)
+                        (match (get (.conflicts catalog) name)
+                          (Some [paths] paths)
+                          (_ (let [(mut paths)
+                                     (ArrayList::new [u32]
+                                                     (.alc (.indexed catalog)))]
+                               (push! (mut paths) prior)
+                               paths)))]
+                  (push! (mut paths) path)
+                  (set! (mut (.conflicts catalog)) name paths)
+                  (Ok 1)))
+            (do
+              (when (= prior 0) (push! (mut (.order catalog)) name))
+              (set! (mut (.by-name catalog)) name path)
+              (Ok (if (= prior path) 0 1)))))))
+
+; Explicit mappings select paths even outside discovered roots and suppress
+; header-derived index names for those paths. Declared identity is kept on load.
+(defn map-source! [(catalog (mut Catalog)) (name u32) (path u32)]
+  (-> (Result i64 Failure))
+  (let [result (register! (mut catalog) name path)]
+    (match result
+      (Ok [_]
+          (set! (mut (.mapped catalog)) path name)
+          (set! (mut (.indexed catalog)) path true))
+      (_ 0))
+    result))
+
+(defn add-source! [(catalog (mut Catalog))
+                   (symbols (mut names/Names))
+                   (path u32)
+                   (guest bool)]
+  (-> (Result i64 Failure))
+  (block :source
+    (match (get (.mapped catalog) path)
+      (Some [namespace]
+            (break
+              :source (admit! (load catalog) (load symbols) namespace path)))
+      (_ 0))
+    (if (contains? (.indexed catalog) path)
+        (Ok 0)
+        (let [found
+                (match (if guest
+                           (None [(slice u8)])
+                           (files/overlay-text (.overlay catalog)
+                                               (names/spelling symbols path)))
+                  (Some [text]
+                        (match (header (mut symbols) text)
+                          (Ok [namespace]
+                              (Ok [HeaderRead Failure]
+                                  (HeaderRead
+                                    :namespace namespace
+                                    :read-bytes (len text)
+                                    :prefix-peak (len text))))
+                          (Err [error] (Err [HeaderRead Failure] error))))
+                  (None []
+                        (if guest
+                            (guest-header (mut symbols) path 4096)
+                            (file-header (mut symbols) path 4096))))
+              (mut result) (Ok [i64 Failure] 0)]
+          (match found
+            (Err [error]
+                 (match error
+                   (Header [diag]
+                           (alloc/free [u8] (.alc (.bytes symbols)) (.msg diag)))
+                   (_ (set! result (Err error)))))
+            (Ok [read]
+                (match (.namespace read)
+                  (None [] 0)
+                  (Some [name]
+                        (set! result
+                              (match (admit! (load catalog)
+                                             (load symbols)
+                                             name
+                                             path)
+                                (Err [error] (Err [i64 Failure] error))
+                                (_ (register! (mut catalog) name path))))))))
+          (match result
+            (Ok [_] (set! (mut (.indexed catalog)) path true))
+            (Err [_] 0))
+          result))))
+
+(defn add-file! [(catalog (mut Catalog)) (symbols (mut names/Names)) (path u32)]
+  (-> (Result i64 Failure))
+  (add-source! (mut catalog) (mut symbols) path false))
+
+(defn coil-file? [(name (slice u8))] (-> bool)
+  (and (>= (len name) 5)
+       (= (subslice name (- (len name) 5) (len name)) ".coil")))
+
+(defn excluded? [(name (slice u8)) (exclusions (slice (slice u8)))] (-> bool)
+  (let [(mut found) false]
+    (for exclusion exclusions (when (= name exclusion) (set! found true)))
+    found))
+
+;;; Walk canonical directories depth first, in directory order, descending into
+;;; a directory where it is listed, as the reference's namespace index walks
+;;; them; an explicit stack holds the open directories. Directory entry names
+;;; are borrowed from readdir, so join/intern each before requesting the next.
+;;; Unknown entry types and symlinks are probed as directories; canonical IDs
+;;; stop cycles. Only ENOTDIR permits falling back to ordinary-file handling.
+(defstruct Walk [(directory fs/Directory) (path u32)])
+
+(defn discover! [(catalog (mut Catalog))
+                 (symbols (mut names/Names))
+                 (root (slice u8))
+                 (exclusions (slice (slice u8)))]
+  (-> (Result i64 Failure))
+  (let [a (.alc (.indexed catalog))
+        (mut open) (ArrayList::new [Walk] a)
+        (mut visited) (HashMap::new-scalar [u32 bool] a)
+        (mut count) 0
+        (mut failure) (None [Failure])]
+    (match (names/intern! (mut symbols) root)
+      (None [] (set! failure (Some (Limit))))
+      (Some [raw]
+            (match (files/canonical! (mut symbols) root)
+              (Err [e] (set! failure (Some (Io raw e))))
+              (Ok [path]
+                  (match (fs/Directory::open a (names/spelling symbols path))
+                    (Err [e]
+                         (match e
+                           (Errno [number]
+                                  (if (and (= number 20)
+                                           (coil-file? (names/spelling symbols
+                                                                       path)))
+                                      (match (add-file! (mut catalog)
+                                                        (mut symbols)
+                                                        path)
+                                        (Ok [added]
+                                            (set! count (+ count added)))
+                                        (Err [error]
+                                             (set! failure (Some error))))
+                                      (set! failure (Some (Io path e)))))
+                           (_ (set! failure (Some (Io path e))))))
+                    (Ok [directory]
+                        (set! (mut visited) path true)
+                        (push! (mut open)
+                               (Walk :directory directory :path path))))))))
+    (loop (when (or (= (len open) 0)
+                    (match failure (Some [_] true) (None [] false)))
+            (break))
+      (let [top (- (len open) 1)
+            frame (get open top)
+            path (.path frame)
+            (mut directory) (.directory frame)]
+        (match (next! (mut directory))
+          (Err [e] (set! failure (Some (Io path e))))
+          (Ok [(None [])]
+              (pop! (mut open))
+              (match (close! (mut directory))
+                (Ok [_] 0)
+                (Err [e] (set! failure (Some (Io path e))))))
+          (Ok [(Some [entry])]
+              (when (and (not (excluded? (.name entry) exclusions))
+                         (match (.kind entry)
+                           (fs/EntryOther [] false)
+                           (fs/EntryRegular [] (coil-file? (.name entry)))
+                           (_ true)))
+                (let [(mut joined) (StrBuf::new a)
+                      is-coil (coil-file? (.name entry))
+                      kind (.kind entry)]
+                  (push-str! (mut joined) (names/spelling symbols path))
+                  (push-str! (mut joined) "/")
+                  (push-str! (mut joined) (.name entry))
+                  (match (files/canonical! (mut symbols) (str joined))
+                    (Err [e] (set! failure (Some (Io path e))))
+                    (Ok [child]
+                        (let [(mut is-directory)
+                                (match kind
+                                  (fs/EntryDirectory [] true)
+                                  (_ false))
+                              unknown
+                                (match kind
+                                  (fs/EntryUnknown [] true)
+                                  (fs/EntrySymlink [] true)
+                                  (_ false))
+                              (mut opened) (None [fs/Directory])]
+                          (when (or is-directory unknown)
+                            (match (fs/Directory::open a
+                                                       (names/spelling symbols
+                                                                       child))
+                              (Ok [probe]
+                                  (set! is-directory true)
+                                  (set! opened (Some probe)))
+                              (Err [e]
+                                   (match e
+                                     (Errno [number]
+                                            (when (or (!= number 20)
+                                                      is-directory)
+                                              (set! failure (Some (Io child e)))))
+                                     (_ (set! failure (Some (Io child e))))))))
+                          (if is-directory
+                              (match opened
+                                (Some [child-directory]
+                                      (if (contains? visited child)
+                                          (let [(mut probe) child-directory]
+                                            (match (close! (mut probe))
+                                              (Ok [_] 0)
+                                              (Err [e]
+                                                   (set! failure
+                                                         (Some (Io child e))))))
+                                          (do
+                                            (set! (mut visited) child true)
+                                            (push! (mut open)
+                                                   (Walk
+                                                     :directory child-directory
+                                                     :path child)))))
+                                (_ 0))
+                              (when (and is-coil
+                                         (match failure
+                                           (None [] true)
+                                           (_ false)))
+                                (match (add-file! (mut catalog)
+                                                  (mut symbols)
+                                                  child)
+                                  (Err [e] (set! failure (Some e)))
+                                  (Ok [added] (set! count (+ count added)))))))))
+                  (free! (mut joined))))))))
+    ; A walk stopped by a failure closes what it left open.
+    (for frame open
+      (let [(mut directory) (.directory frame)]
+        (match (close! (mut directory)) (_ 0))))
+    (free! (mut open))
+    (free! (mut visited))
+    (match failure (Some [e] (Err e)) (None [] (Ok count)))))

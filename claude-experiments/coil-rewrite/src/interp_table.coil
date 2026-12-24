@@ -1,0 +1,353 @@
+(module rewrite.interp_table)
+(import "coil.primitive" :as p)
+(import "coil.mem" :use [bits->f64 f64-bits])
+(import "coil.cc" :as cc)
+(import "rewrite.interp_memory" :as mem)
+
+;; The built-in extern table, ported from the original compiler's extern-call:
+;; on a host without native calls (rewrite.interp_native/available? is false),
+;; or for a symbol dlsym cannot find, an interpreted program's call to one of
+;; these C functions is dispatched here by its link name, to the real libc
+;; function with its C signature. The arguments are the call's cells (integers
+;; canonical, floats as their bits); a result comes back as one word. qsort and
+;; pthread_create/pthread_join run interpreted code, so the interpreter handles
+;; them itself (owned?). An extern not in the table is the interpreter's hard
+;; error, never a silent stand-in.
+
+(extern tbl.putchar :as "putchar" :cc (cc/C) [i32] (-> i32))
+
+(extern tbl.write :as "write" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
+
+(extern tbl.puts :as "puts" :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern tbl.exit :as "exit" :cc (cc/C) [i32] (-> void))
+
+(extern tbl.abort :as "abort" :cc (cc/C) [] (-> never))
+
+(extern tbl.malloc :as "malloc" :cc (cc/C) [i64] (-> (ptr i8)))
+
+(extern tbl.free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern tbl.realloc :as "realloc" :cc (cc/C) [(ptr i8) i64] (-> (ptr i8)))
+
+(extern tbl.calloc :as "calloc" :cc (cc/C) [i64 i64] (-> (ptr i8)))
+
+(extern tbl.memcpy
+        :as
+        "memcpy"
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) i64]
+        (-> (ptr i8)))
+
+(extern tbl.memmove
+        :as
+        "memmove"
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) i64]
+        (-> (ptr i8)))
+
+(extern tbl.memset :as "memset" :cc (cc/C) [(ptr i8) i32 i64] (-> (ptr i8)))
+
+(extern tbl.memcmp :as "memcmp" :cc (cc/C) [(ptr i8) (ptr i8) i64] (-> i32))
+
+(extern tbl.strlen :as "strlen" :cc (cc/C) [(ptr i8)] (-> i64))
+
+(extern tbl.strcmp :as "strcmp" :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(extern tbl.read :as "read" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
+
+(extern tbl.printf :as "printf" :cc (cc/C) [(ptr i8) ...] (-> i32))
+
+(extern tbl.dprintf :as "dprintf" :cc (cc/C) [i32 (ptr i8) ...] (-> i32))
+
+(extern tbl.snprintf
+        :as
+        "snprintf"
+        :cc
+        (cc/C)
+        [(ptr i8) i64 (ptr i8) ...]
+        (-> i32))
+
+(extern tbl.sqrt :as "sqrt" :cc (cc/C) [f64] (-> f64))
+
+(extern tbl.sqrtf :as "sqrtf" :cc (cc/C) [f32] (-> f32))
+
+(extern tbl.floor :as "floor" :cc (cc/C) [f64] (-> f64))
+
+(extern tbl.floorf :as "floorf" :cc (cc/C) [f32] (-> f32))
+
+(extern tbl.ceil :as "ceil" :cc (cc/C) [f64] (-> f64))
+
+(extern tbl.ceilf :as "ceilf" :cc (cc/C) [f32] (-> f32))
+
+(extern tbl.trunc :as "trunc" :cc (cc/C) [f64] (-> f64))
+
+(extern tbl.truncf :as "truncf" :cc (cc/C) [f32] (-> f32))
+
+(extern tbl.fma :as "fma" :cc (cc/C) [f64 f64 f64] (-> f64))
+
+(extern tbl.fmaf :as "fmaf" :cc (cc/C) [f32 f32 f32] (-> f32))
+
+(extern tbl.pow :as "pow" :cc (cc/C) [f64 f64] (-> f64))
+
+(extern tbl.fabs :as "fabs" :cc (cc/C) [f64] (-> f64))
+
+(extern tbl.strtol
+        :as
+        "strtol"
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) i32]
+        (-> i64))
+
+(extern tbl.atoi :as "atoi" :cc (cc/C) [(ptr i8)] (-> i32))
+
+(const PUTCHAR 0)
+
+(const PUTC 1)
+
+(const WRITE 2)
+
+(const PUTS 3)
+
+(const EXIT 4)
+
+(const MALLOC 5)
+
+(const FREE 6)
+
+(const REALLOC 7)
+
+(const CALLOC 8)
+
+(const MEMCPY 9)
+
+(const MEMMOVE 10)
+
+(const MEMSET 11)
+
+(const MEMCMP 12)
+
+(const STRLEN 13)
+
+(const STRCMP 14)
+
+(const READ 15)
+
+(const ABORT 16)
+
+(const PRINTF 17)
+
+(const DPRINTF 18)
+
+(const SNPRINTF 19)
+
+(const DIV 20)
+
+(const QSORT 21)
+
+(const PTHREAD-CREATE 22)
+
+(const PTHREAD-JOIN 23)
+
+(const SQRT 24)
+
+(const SQRTF 25)
+
+(const FLOORF 26)
+
+(const CEILF 27)
+
+(const TRUNCF 28)
+
+(const TRUNC 29)
+
+(const FMAF 30)
+
+(const FMA 31)
+
+(const POW 32)
+
+(const FABS 33)
+
+(const FLOOR 34)
+
+(const CEIL 35)
+
+(const STRTOL 36)
+
+(const ATOI 37)
+
+(defn names [] (-> (array (slice u8) 38))
+  ["putchar"
+   "putc"
+   "write"
+   "puts"
+   "exit"
+   "malloc"
+   "free"
+   "realloc"
+   "calloc"
+   "memcpy"
+   "memmove"
+   "memset"
+   "memcmp"
+   "strlen"
+   "strcmp"
+   "read"
+   "abort"
+   "printf"
+   "dprintf"
+   "snprintf"
+   "div"
+   "qsort"
+   "pthread_create"
+   "pthread_join"
+   "sqrt"
+   "sqrtf"
+   "floorf"
+   "ceilf"
+   "truncf"
+   "trunc"
+   "fmaf"
+   "fma"
+   "pow"
+   "fabs"
+   "floor"
+   "ceil"
+   "strtol"
+   "atoi"])
+
+;; The table entry for C symbol `name`, or -1.
+(defn entry [(name (slice u8))] (-> i64)
+  (let [all (names)]
+    (block :found
+      (for i (range 0 38) (when (= (get all i) name) (break :found i)))
+      -1)))
+
+(defn name [(entry i64)] (-> (slice u8))
+  (get (names) entry))
+
+;; The entries whose work runs interpreted code: the interpreter performs them.
+(defn owned? [(entry i64)] (-> bool)
+  (or (= entry QSORT) (= entry PTHREAD-CREATE) (= entry PTHREAD-JOIN)))
+
+(defn arg [(args (ptr i64)) (i i64)] (-> i64)
+  (load (p/index args i)))
+
+(defn ptr-arg [(args (ptr i64)) (i i64)] (-> (ptr i8))
+  (p/cast (ptr i8) (arg args i)))
+
+(defn i32-arg [(args (ptr i64)) (i i64)] (-> i32)
+  (p/cast i32 (arg args i)))
+
+(defn f64-arg [(args (ptr i64)) (i i64)] (-> f64)
+  (bits->f64 (arg args i)))
+
+(defn f32-arg [(args (ptr i64)) (i i64)] (-> f32)
+  (mem/bits->f32 (arg args i)))
+
+(defn word [(x (ptr i8))] (-> i64)
+  (p/cast i64 x))
+
+(defn int [(x i32)] (-> i64)
+  (cast i64 x))
+
+(defn f32-word [(x f32)] (-> i64)
+  (mem/f32->bits x))
+
+;; Call table entry `entry` on the `n` argument words at `args`. div's div_t
+;; comes back packed as C returns it in one register: quot low, rem high.
+(defn call! [(entry i64) (given (ptr i64)) (n i64)] (-> i64)
+  ; a variadic entry reads a fixed run of words: the ones the call has no
+  ; argument for are zero
+  (when (> n 16)
+    (mem/idie2 "a built-in table call passes more than 16 arguments: "
+               (name entry)))
+  (let [(mut words) (zeroed (array i64 16))
+        args (p/cast (ptr i64) (mut words))]
+    (for i (range 0 n) (store! (p/index args i) (load (p/index given i))))
+    (dispatch entry args)))
+
+(defn dispatch [(entry i64) (args (ptr i64))] (-> i64)
+  (cond (or (= entry PUTCHAR) (= entry PUTC))
+          (int (tbl.putchar (i32-arg args 0)))
+        (= entry WRITE)
+          (tbl.write (i32-arg args 0) (ptr-arg args 1) (arg args 2))
+        (= entry PUTS) (int (tbl.puts (ptr-arg args 0)))
+        (= entry EXIT) (do (tbl.exit (i32-arg args 0)) 0)
+        (= entry MALLOC) (word (tbl.malloc (arg args 0)))
+        (= entry FREE) (do (tbl.free (ptr-arg args 0)) 0)
+        (= entry REALLOC) (word (tbl.realloc (ptr-arg args 0) (arg args 1)))
+        (= entry CALLOC) (word (tbl.calloc (arg args 0) (arg args 1)))
+        (= entry MEMCPY)
+          (word (tbl.memcpy (ptr-arg args 0) (ptr-arg args 1) (arg args 2)))
+        (= entry MEMMOVE)
+          (word (tbl.memmove (ptr-arg args 0) (ptr-arg args 1) (arg args 2)))
+        (= entry MEMSET)
+          (word (tbl.memset (ptr-arg args 0) (i32-arg args 1) (arg args 2)))
+        (= entry MEMCMP)
+          (int (tbl.memcmp (ptr-arg args 0) (ptr-arg args 1) (arg args 2)))
+        (= entry STRLEN) (tbl.strlen (ptr-arg args 0))
+        (= entry STRCMP) (int (tbl.strcmp (ptr-arg args 0) (ptr-arg args 1)))
+        (= entry READ) (tbl.read (i32-arg args 0) (ptr-arg args 1) (arg args 2))
+        (= entry ABORT) (tbl.abort)
+        ; the variadic tail goes as words, as the original passes it
+        (= entry PRINTF)
+          (int (tbl.printf (ptr-arg args 0)
+                           (arg args 1)
+                           (arg args 2)
+                           (arg args 3)
+                           (arg args 4)
+                           (arg args 5)
+                           (arg args 6)))
+        (= entry DPRINTF)
+          (int (tbl.dprintf (i32-arg args 0)
+                            (ptr-arg args 1)
+                            (arg args 2)
+                            (arg args 3)
+                            (arg args 4)
+                            (arg args 5)
+                            (arg args 6)
+                            (arg args 7)))
+        (= entry SNPRINTF)
+          (int (tbl.snprintf (ptr-arg args 0)
+                             (arg args 1)
+                             (ptr-arg args 2)
+                             (arg args 3)
+                             (arg args 4)
+                             (arg args 5)
+                             (arg args 6)
+                             (arg args 7)
+                             (arg args 8)))
+        (= entry DIV)
+          (let [x (arg args 0)
+                y (arg args 1)]
+            (p/ior (p/iand (mem/sdiv x y) 4294967295)
+                   (p/ishl (mem/srem x y) 32)))
+        (= entry SQRT) (f64-bits (tbl.sqrt (f64-arg args 0)))
+        (= entry SQRTF) (f32-word (tbl.sqrtf (f32-arg args 0)))
+        (= entry FLOORF) (f32-word (tbl.floorf (f32-arg args 0)))
+        (= entry CEILF) (f32-word (tbl.ceilf (f32-arg args 0)))
+        (= entry TRUNCF) (f32-word (tbl.truncf (f32-arg args 0)))
+        (= entry TRUNC) (f64-bits (tbl.trunc (f64-arg args 0)))
+        (= entry FMAF)
+          (f32-word (tbl.fmaf (f32-arg args 0)
+                              (f32-arg args 1)
+                              (f32-arg args 2)))
+        (= entry FMA)
+          (f64-bits (tbl.fma (f64-arg args 0) (f64-arg args 1) (f64-arg args 2)))
+        (= entry POW) (f64-bits (tbl.pow (f64-arg args 0) (f64-arg args 1)))
+        (= entry FABS) (f64-bits (tbl.fabs (f64-arg args 0)))
+        (= entry FLOOR) (f64-bits (tbl.floor (f64-arg args 0)))
+        (= entry CEIL) (f64-bits (tbl.ceil (f64-arg args 0)))
+        (= entry STRTOL)
+          (tbl.strtol (ptr-arg args 0)
+                      (p/cast (ptr (ptr i8)) (arg args 1))
+                      (i32-arg args 2))
+        (= entry ATOI) (int (tbl.atoi (ptr-arg args 0)))
+        :else
+          (mem/idie2 "the interpreter performs this built-in table entry itself (interpreter bug): "
+                     (name entry))))

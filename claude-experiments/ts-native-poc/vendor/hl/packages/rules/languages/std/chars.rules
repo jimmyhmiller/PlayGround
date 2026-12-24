@@ -1,0 +1,33 @@
+# The rules language's standard library: bytes, as the Ints text is made of (`s[i]`, `'a'`). ASCII's
+# classes and cases, a hex digit, and a byte read without leaving the text. Every `.rules` and
+# `.attrs` file calls these by name; a module's own function by the same name comes first.
+rules hl.chars
+
+# 0-9.
+fn digit?(c: Int) -> Bool = c >= '0' and c <= '9'
+# 0-9, a-f and A-F.
+fn hex-digit?(c: Int) -> Bool = digit?(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+fn lower?(c: Int) -> Bool = c >= 'a' and c <= 'z'
+fn upper?(c: Int) -> Bool = c >= 'A' and c <= 'Z'
+fn alpha?(c: Int) -> Bool = lower?(c) or upper?(c)
+fn alnum?(c: Int) -> Bool = alpha?(c) or digit?(c)
+
+# ASCII whitespace as the web's standards have it (HTML, CSS, URLs, Infra): tab, line feed, form
+# feed, carriage return and space.
+fn ascii-whitespace?(c: Int) -> Bool = c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12
+# C's `isspace`: those and the vertical tab.
+fn ascii-space?(c: Int) -> Bool = c == ' ' or (c >= 9 and c <= 13)
+
+# A byte in the other case where it is an ASCII letter, else itself.
+fn upper-byte(c: Int) -> Int = if lower?(c) then c - 32 else c
+fn lower-byte(c: Int) -> Int = if upper?(c) then c + 32 else c
+
+# The digit for 0 to 15, lower case.
+fn hex-char(d: Int) -> Int = match d {
+  _ if d < 0 or d > 15 => panic "hex-char: {} is not a hex digit's value", d
+  _ if d < 10 => '0' + d
+  _ => 'a' + d - 10
+}
+
+# The byte at `i`, or `outside` where `i` is not in the text.
+fn byte-or(s: Text, i: Int, outside: Int) -> Int = if i >= 0 and i < len(s) then s[i] else outside

@@ -1,0 +1,109 @@
+(module rewrite.code_source_names)
+(import "rewrite.code" :as code)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Names are IDs into movable owned storage. Never retain a spelling slice while
+; interning another name. This plan affects exported source, not compiler scopes.
+(defstruct Plan [(names names/Names) (changes (HashMap u64 u32))])
+
+(defn close! [(plan (mut Plan))] (-> void)
+  (names/free-names! (mut (.names plan)))
+  (free! (mut (.changes plan))))
+
+(defn spelling [(plan (ref Plan)) (node (ptr i8)) (fallback (slice u8))]
+  (-> (slice u8))
+  (match (get (.changes plan) (p/cast u64 node))
+    (Some [id] (names/spelling (.names plan) id))
+    (_ fallback)))
+
+(defn prepare! [(context (mut code/Context)) (root (ptr i8)) (limit u32)]
+  (-> (Result Plan code/Error))
+  (let [a (.alc (.regions context))
+        (mut plan)
+          (Plan :names (names/new a) :changes (HashMap::new-scalar [u64 u32] a))
+        (mut keys) (names/new a)
+        (mut renamed) (HashMap::new-scalar [u32 u32] a)
+        (mut work) (ArrayList::new [(ptr i8)] a)
+        (mut symbols) (ArrayList::new [(ptr i8)] a)
+        (mut seen) (HashMap::new-scalar [u64 bool] a)
+        (mut text) (StrBuf::new a)
+        result
+          (try
+            (push! (mut work) root)
+            (while (> (len work) 0)
+              (let [node (get work (- (len work) 1))
+                    key (p/cast u64 node)]
+                (pop! (mut work))
+                (when (contains? seen key) (continue))
+                (when (>= (len seen) (cast i64 limit))
+                  (break :try (Err (code/Capacity))))
+                (set! (mut seen) key true)
+                (let [tag (try! (code/tag context node))]
+                  (when (code/symbol? tag)
+                    (match (names/intern! (mut (.names plan))
+                                          (try! (code/text context node)))
+                      (None [] (break :try (Err (code/Capacity))))
+                      (_ 0))
+                    (push! (mut symbols) node))
+                  (when (code/list? tag)
+                    ; Reverse the child stack to preserve the public preorder minting
+                    ; order, including a fresh name's first use in another module.
+                    (let [n (try! (code/count! (mut context) node))]
+                      (for i (range 0 n)
+                        (push! (mut work)
+                               (try! (code/nth! (mut context)
+                                                node
+                                                (- (- n 1) i))))))))))
+            (for node symbols
+              (let [identity (code/effective-identity context node)]
+                (when (!= (.origin identity) code/FRESH) (continue))
+                (let [raw (try! (code/text context node))
+                      module (code/definition-module identity)]
+                  (set! (.len (.bytes text)) 0)
+                  (format! (mut text)
+                           "{}:{}{}:{}:{}"
+                           (len raw)
+                           raw
+                           (len module)
+                           module
+                           (.scope identity))
+                  (let [key
+                          (match (names/intern! (mut keys) (str text))
+                            (Some [key] key)
+                            (_ (break :try (Err (code/Capacity)))))
+                        target
+                          (match (get renamed key)
+                            (Some [id] id)
+                            (_ (let [(mut serial) (: 1 u64)]
+                                 (loop (set! (.len (.bytes text)) 0)
+                                   (format! (mut text) "{}__{}" raw serial)
+                                   (when (= (names/find (.names plan)
+                                                        (str text))
+                                            0)
+                                     (break))
+                                   (when (= serial 18446744073709551615)
+                                     (break :try (Err (code/Capacity))))
+                                   (set! serial (+ serial 1)))
+                                 (let [id
+                                         (match (names/intern! (mut (.names plan))
+                                                               (str text))
+                                           (Some [id] id)
+                                           (_ (break :try (Err (code/Capacity)))))]
+                                   (set! (mut renamed) key id)
+                                   id))))]
+                    (set! (mut (.changes plan)) (p/cast u64 node) target)))))
+            (Ok true))]
+    (names/free-names! (mut keys))
+    (free! (mut renamed))
+    (free! (mut work))
+    (free! (mut symbols))
+    (free! (mut seen))
+    (free! (mut text))
+    (match result
+      (Ok [_] (Ok plan))
+      (Err [error] (close! (mut plan)) (Err error)))))

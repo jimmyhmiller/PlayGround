@@ -1,0 +1,833 @@
+[
+  {
+    "name": "file-help",
+    "args": [
+      "--help"
+    ],
+    "files": {}
+  },
+  {
+    "name": "file-no-input",
+    "args": [],
+    "files": {}
+  },
+  {
+    "name": "file-missing",
+    "args": [
+      "missing.coil"
+    ],
+    "files": {}
+  },
+  {
+    "name": "file-plain",
+    "args": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-headerless",
+    "args": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-list",
+    "args": [
+      "a.coil",
+      "--list"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter",
+    "args": [
+      "a.coil",
+      "--filter",
+      "alpha"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-inline",
+    "args": [
+      "a.coil",
+      "--filter=alpha"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-or",
+    "args": [
+      "a.coil",
+      "--filter",
+      "alpha",
+      "--filter",
+      "beta"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-none",
+    "args": [
+      "a.coil",
+      "--filter",
+      "unmatched"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-empty",
+    "args": [
+      "a.coil",
+      "--filter",
+      ""
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-missing",
+    "args": [
+      "a.coil",
+      "--filter"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-flag-value",
+    "args": [
+      "a.coil",
+      "--filter",
+      "--list"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-filter-before-file",
+    "args": [
+      "--filter",
+      "alpha",
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-jobs",
+    "args": [
+      "a.coil",
+      "--jobs",
+      "2"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-jobs-inline",
+    "args": [
+      "a.coil",
+      "--jobs=2"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-jobs-zero",
+    "args": [
+      "a.coil",
+      "--jobs",
+      "0"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-jobs-missing",
+    "args": [
+      "a.coil",
+      "--jobs"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-no-run",
+    "args": [
+      "a.coil",
+      "--no-run"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-no-run-list",
+    "args": [
+      "a.coil",
+      "--no-run",
+      "--list"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-no-run-failing-test",
+    "args": [
+      "a.coil",
+      "--no-run"
+    ],
+    "files": {
+      "a.coil": "(deftest bad (assert false))"
+    }
+  },
+  {
+    "name": "file-failure",
+    "args": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(deftest bad (assert false))"
+    }
+  },
+  {
+    "name": "file-own-output",
+    "args": [
+      "a.coil",
+      "-o",
+      "program"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-own-output-missing",
+    "args": [
+      "a.coil",
+      "-o"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-unknown",
+    "args": [
+      "a.coil",
+      "--wat"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-no-tests",
+    "args": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn helper [] (-> i64) 42)"
+    }
+  },
+  {
+    "name": "file-main-and-tests",
+    "args": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n(defn main [] (-> i64) 99)"
+    }
+  },
+  {
+    "name": "file-verbose",
+    "args": [
+      "a.coil",
+      "--verbose"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-verbose-inline",
+    "args": [
+      "a.coil",
+      "--verbose=1"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-verbose-empty",
+    "args": [
+      "a.coil",
+      "--verbose="
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-verbose-word",
+    "args": [
+      "a.coil",
+      "--verbose=many"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-no-fork",
+    "args": [
+      "a.coil",
+      "--no-fork"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-separator",
+    "args": [
+      "a.coil",
+      "--",
+      "--filter",
+      "alpha"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-two-files",
+    "args": [
+      "a.coil",
+      "b.coil"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n",
+      "b.coil": "(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-optimization",
+    "args": [
+      "a.coil",
+      "-O2"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-inline-negative",
+    "args": [
+      "a.coil",
+      "--seed=-1"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "file-negative-value",
+    "args": [
+      "a.coil",
+      "--seed",
+      "-1"
+    ],
+    "files": {
+      "a.coil": "(module app.tests)\n(deftest alpha (assert true))\n(deftest beta (assert-eq 42 (+ 40 2)))\n"
+    }
+  },
+  {
+    "name": "project-list",
+    "args": [
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-run",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-no-run",
+    "args": [
+      "--no-run"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-filter",
+    "args": [
+      "--filter",
+      "alpha"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-selector",
+    "args": [
+      "a_test"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-selector-list",
+    "args": [
+      "a_test",
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-unmatched-selector",
+    "args": [
+      "absent"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-partially-unmatched",
+    "args": [
+      "a_test",
+      "absent"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-jobs-zero",
+    "args": [
+      "--jobs",
+      "0"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-jobs-missing",
+    "args": [
+      "--jobs"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-suite-missing",
+    "args": [
+      "--suite"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-unknown-suite",
+    "args": [
+      "--suite",
+      "absent"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-unknown-flag",
+    "args": [
+      "--wat"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-own-output",
+    "args": [
+      "-o",
+      "program"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-separator",
+    "args": [
+      "--",
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-empty",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)"
+    }
+  },
+  {
+    "name": "project-empty-list",
+    "args": [
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)"
+    }
+  },
+  {
+    "name": "project-headerless",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-explicit-roots-missing",
+    "args": [
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n[test]\nroots=[\"missing\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-named-list",
+    "args": [
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n[test.suites.fast]\nroots=[\"tests\"]\ndefault=true\n[test.suites.slow]\nroots=[\"slow\"]\ndefault=false\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))",
+      "slow/c_test.coil": "(module app.slow) (deftest slow (assert true))"
+    }
+  },
+  {
+    "name": "project-named-all-list",
+    "args": [
+      "--suite",
+      "all",
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n[test.suites.fast]\nroots=[\"tests\"]\ndefault=true\n[test.suites.slow]\nroots=[\"slow\"]\ndefault=false\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))",
+      "slow/c_test.coil": "(module app.slow) (deftest slow (assert true))"
+    }
+  },
+  {
+    "name": "project-named-opt-in",
+    "args": [
+      "--suite",
+      "slow",
+      "--no-run"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n[test.suites.fast]\nroots=[\"tests\"]\ndefault=true\n[test.suites.slow]\nroots=[\"slow\"]\ndefault=false\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))",
+      "slow/c_test.coil": "(module app.slow) (deftest slow (assert true))"
+    }
+  },
+  {
+    "name": "project-named-unknown",
+    "args": [
+      "--suite",
+      "absent"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n[test.suites.fast]\nroots=[\"tests\"]\ndefault=true\n[test.suites.slow]\nroots=[\"slow\"]\ndefault=false\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))",
+      "slow/c_test.coil": "(module app.slow) (deftest slow (assert true))"
+    }
+  },
+  {
+    "name": "project-two-headerless-roots",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(deftest alpha (assert true))",
+      "tests/b_test.coil": "(deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-duplicate-headerless-basename",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a/x_test.coil": "(deftest alpha (assert true))",
+      "tests/b/x_test.coil": "(deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-duplicate-declared-module",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.tests) (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.tests) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-imported-selected-root",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (import \"app.b\") (deftest alpha (assert true))",
+      "tests/b_test.coil": "(module app.b) (deftest beta (assert true))"
+    }
+  },
+  {
+    "name": "project-sanitized-headerless-root",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/9 odd.name_test.coil": "(deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "project-literal-headerless-root",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a ' ; $literal_test.coil": "(deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "project-unicode-headerless-root",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/\u03bb_test.coil": "(deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "project-hidden-test-roots",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/.hidden/a_test.coil": "(module app.hidden) (deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "project-overlapping-roots-list",
+    "args": [
+      "--list"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n[test]\nroots=[\"tests\",\"tests/sub\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/sub/a_test.coil": "(module app.a) (deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "project-overlapping-roots-run",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n[test]\nroots=[\"tests\",\"tests/sub\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/sub/a_test.coil": "(module app.a) (deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "project-failing-project-test",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a)\n(deftest alpha (assert false))"
+    }
+  },
+  {
+    "name": "project-directory-selector",
+    "args": [
+      "tests"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))"
+    }
+  },
+  {
+    "name": "directory-manifest-run",
+    "args": [
+      "inner"
+    ],
+    "files": {
+      "inner/Coil.toml": "[package]\nname=\"app\"\n",
+      "inner/tests/a_test.coil": "(module app.tests) (deftest alpha (assert true))\n"
+    }
+  },
+  {
+    "name": "directory-manifest-list",
+    "args": [
+      "inner",
+      "--list"
+    ],
+    "files": {
+      "inner/Coil.toml": "[package]\nname=\"app\"\n",
+      "inner/tests/a_test.coil": "(module app.tests) (deftest alpha (assert true))\n"
+    }
+  },
+  {
+    "name": "directory-manifest-no-run",
+    "args": [
+      "inner",
+      "--no-run"
+    ],
+    "files": {
+      "inner/Coil.toml": "[package]\nname=\"app\"\n",
+      "inner/tests/a_test.coil": "(module app.tests) (deftest alpha (assert true))\n"
+    }
+  },
+  {
+    "name": "project-duplicate-display-names",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "tests/a_test.coil": "(deftest same (assert true))",
+      "tests/b_test.coil": "(deftest same (assert false))"
+    }
+  },
+  {
+    "name": "project-implicit-root-import",
+    "args": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "tests/b_test.coil": "(defn answer [] (-> i64) 42) (deftest beta (assert true))",
+      "tests/z_test.coil": "(import \"b_test\" :as b) (deftest alpha (assert-eq 42 (b/answer)))"
+    }
+  },
+  {
+    "name": "project-empty-root-record",
+    "args": [
+      "--use",
+      "app.observe"
+    ],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\n",
+      "src/observer.coil": "(module app.observe) (import \"coil.primitive\" :as p) (import \"coil.phase\" :as phase)\n(defn inspect [(program Code)] (-> Code)\n (for i (range 0 (p/code-count program))\n  (let [record (p/code-nth program i) name (p/code-str (p/code-nth record 0))]\n   (when (or (= name \"empty_test\") (= name \"\")) (println \"empty-record:{}\" name)))) program)\n(transform inspect :phase (phase/AfterExpand))",
+      "tests/a_test.coil": "(module app.a) (deftest alpha (assert true))",
+      "tests/empty_test.coil": ""
+    }
+  }
+]

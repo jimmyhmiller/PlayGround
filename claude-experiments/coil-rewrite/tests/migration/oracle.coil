@@ -1,0 +1,150 @@
+(module rewrite.tests.migration.oracle)
+
+; Oracle for the rewrite's migration ports: the reference toolchain's own
+; coil.compiler.api_migration / generic_migration, run on files.
+; Build it with the pinned reference compiler, which bundles those modules as its
+; SDK; tests/migration/generate.py runs it to write tests/migration.coil.
+; usage: oracle ar FILE | oracle gm FILE LIBDIR [NS=PATH ...]
+(import "coil.alloc" :use [malloc-allocator Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader" :use [read-all Sexp])
+(import "coil.fs" :as fs)
+(import "coil.str" :as str)
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stdout write-all])
+(import "coil.args" :as args)
+(import "coil.compiler.api_migration"
+        :use
+        [ar-migrate ArResult ArEdit ArFinding])
+(import "coil.compiler.generic_migration"
+        :use
+        [GmFile GmEdit gm-read-file gm-imported-modules gm-edits])
+(import "coil.compiler.stdlib_manifest" :use [stdlib-file-for-namespace])
+
+(defn out [(s (slice u8))] (-> i64)
+  (print "{}" s)
+  0)
+
+(defn num [(a (dyn Allocator)) (n i64)] (-> i64)
+  (print "{}" n)
+  0)
+
+(defn text! [(a (dyn Allocator)) (t (slice u8))] (-> i64)
+  (num a (len t))
+  (out ":")
+  (out t)
+  (out "\n"))
+
+(defn slurp [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+  (match (fs/read-file a path)
+    (Ok [t] t)
+    (Err [_] (panic "cannot read {}" path))))
+
+(defn ar-mode [(a (dyn Allocator)) (src (slice u8))] (-> i64)
+  (match (read-all a src 0)
+    (Err [_] (out "unreadable\n"))
+    (Ok [forms]
+        (let [r (ar-migrate a forms src)
+              (mut applied) src]
+          (for e (load (.edits r))
+            (out "edit ")
+            (num a (.lo e))
+            (out " ")
+            (num a (.hi e))
+            (out " ")
+            (text! a (.text e))
+            (out "  note ")
+            (text! a (.note e))
+            0)
+          (set! applied src)
+          (for e (load (.edits r))
+            (let [x (str/concat a (subslice applied 0 (.lo e)) (.text e))
+                  x (match x (Some [v] v) (None [] (panic "oom")))
+                  y
+                    (match (str/concat a
+                                       x
+                                       (subslice applied (.hi e) (len applied)))
+                      (Some [v] v)
+                      (None [] (panic "oom")))]
+              (set! applied y)))
+          (for f (load (.findings r))
+            (out "finding ")
+            (num a (.lo f))
+            (out " ")
+            (text! a (.message f)))
+          (for f (load (.notes r))
+            (out "note ")
+            (num a (.lo f))
+            (out " ")
+            (text! a (.message f)))
+          (out "applied ")
+          (text! a applied)
+          0))))
+
+(defn gm-mode [(a (dyn Allocator)) (src (slice u8)) (libs (slice u8))] (-> i64)
+  (match (read-all a src 0)
+    (Err [_] (out "unreadable\n"))
+    (Ok [forms]
+        (let [files (box! a (ArrayList GmFile) (ArrayList::new [GmFile] a))]
+          (push! files (gm-read-file a forms))
+          (let [imported (gm-imported-modules a (elem files 0))]
+            (for name (load imported)
+              (let [bundled (stdlib-file-for-namespace name)
+                    (mut text) ""]
+                (if (> (len bundled) 0)
+                    (set! text
+                          (slurp a
+                                 (match (str/concat a libs bundled)
+                                   (Some [v] v)
+                                   (None [] (panic "oom")))))
+                    (for [i 4 (args/count)]
+                      (let [spec (args/nth i)
+                            (mut eq) -1]
+                        (for [k 0 (len spec)]
+                          (when (and (< eq 0) (= (get spec k) 61)) (set! eq k)))
+                        (when (and (> eq 0) (= (subslice spec 0 eq) name))
+                          (set! text
+                                (slurp a (subslice spec (+ eq 1) (len spec))))))))
+                (when (> (len text) 0)
+                  (match (read-all a text 0)
+                    (Ok [imported-forms]
+                        (push! files (gm-read-file a imported-forms)))
+                    (Err [_] 0))))))
+          (let [edits (gm-edits a files)
+                (mut applied) src]
+            (for e (load edits)
+              (out "gedit ")
+              (num a (.lo e))
+              (out " ")
+              (num a (.hi e))
+              (out " ")
+              (num a (.what e))
+              (out " ")
+              (text! a (.text e))
+              (let [x
+                      (match (str/concat a
+                                         (subslice applied 0 (.lo e))
+                                         (.text e))
+                        (Some [v] v)
+                        (None [] (panic "oom")))]
+                (set! applied
+                      (match (str/concat a
+                                         x
+                                         (subslice applied
+                                                   (.hi e)
+                                                   (len applied)))
+                        (Some [v] v)
+                        (None [] (panic "oom"))))))
+            (out "applied ")
+            (text! a applied)
+            0)))))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [a (malloc-allocator)
+        mode (args/nth 1)
+        src (slurp a (args/nth 2))]
+    (cond (= mode "ar") (ar-mode a src)
+          (= mode "gm") (gm-mode a src (args/nth 3))
+          :else (panic "unknown mode {}" mode))
+    0))

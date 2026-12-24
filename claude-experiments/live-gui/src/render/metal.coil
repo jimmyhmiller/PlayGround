@@ -1,0 +1,1007 @@
+(module gui.render.metal)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "coil.str" :use [from-cstr])
+(import "gui.api"
+        :use
+        [RenderCommands RenderEntry Clear Rect Sprite Light MAX-LIGHTS])
+(import "gui.math" :use [V2 V4])
+(import "gui.assert" :use [invalid-code-path])
+(import "gui.platform.objc" :use *)
+
+; The Metal backend: executes a RenderCommands buffer. It reads the commands
+; and nothing else; it never sees app state. Every RenderEntry variant must be
+; handled in `execute` (the match is exhaustive).
+;
+; Two passes per frame:
+;   1. canvas pass — every Rect/Sprite into a low-resolution canvas texture,
+;      lit entries shaded by ambient + the frame's lights, with the light
+;      quantized into bands and ordered-dithered (pixel-art lighting);
+;   2. present pass — the canvas scaled by an integer factor onto the target
+;      (the window's drawable, or an offscreen texture in capture mode) with
+;      nearest filtering, starting at the fractional `view-origin` so the
+;      camera scrolls smoothly while the art stays on its pixel grid.
+(extern MTLCreateSystemDefaultDevice :cc (cc/C) [] (-> (ptr i8)))
+
+(const PIXEL-FORMAT-RGBA8-UNORM i64 70)
+
+(const PIXEL-FORMAT-BGRA8-UNORM i64 80)
+
+(const LOAD-ACTION-CLEAR i64 2)
+
+(const STORE-ACTION-STORE i64 1)
+
+(const PRIMITIVE-TRIANGLE i64 3)
+
+(const PRIMITIVE-TRIANGLE-STRIP i64 4)
+
+(const BLEND-ONE i64 1)
+
+(const BLEND-SOURCE-ALPHA i64 4)
+
+(const BLEND-ONE-MINUS-SOURCE-ALPHA i64 5)
+
+(const RESOURCE-STORAGE-SHARED i64 0)
+
+(const STORAGE-MODE-SHARED i64 0)
+
+(const STORAGE-MODE-PRIVATE i64 2)
+
+(const USAGE-SHADER-READ i64 1)
+
+(const USAGE-RENDER-TARGET i64 4)
+
+(const VERTICES-PER-QUAD i64 6)
+
+;;; Matches `Vertex` in the shader: 10 floats, 40 bytes.
+(defstruct Vertex
+  [(x f32)
+   (y f32)
+   (u f32)
+   (v f32)
+   (r f32)
+   (g f32)
+   (b f32)
+   (a f32)
+   (lit f32)
+   (textured f32)])
+
+;;; Matches `GpuLight`: (x, y, radius, direction), color, (cone, 0, 0, 0).
+(defstruct GpuLight
+  [(x f32)
+   (y f32)
+   (radius f32)
+   (direction f32)
+   (r f32)
+   (g f32)
+   (b f32)
+   (intensity f32)
+   (cone f32)
+   (pad0 f32)
+   (pad1 f32)
+   (pad2 f32)])
+
+;;; Matches `CanvasUniforms`: 48 bytes.
+(defstruct CanvasUniforms
+  [(canvas-w f32)
+   (canvas-h f32)
+   (atlas-w f32)
+   (atlas-h f32)
+   (ambient-r f32)
+   (ambient-g f32)
+   (ambient-b f32)
+   (ambient-a f32)
+   (light-count i32)
+   (pad0 i32)
+   (pad1 i32)
+   (pad2 i32)])
+
+;;; Matches `PresentUniforms`: 32 bytes.
+(defstruct PresentUniforms
+  [(origin-x f32)
+   (origin-y f32)
+   (size-x f32)
+   (size-y f32)
+   (canvas-w f32)
+   (canvas-h f32)
+   (vignette f32)
+   (pad0 f32)])
+
+(defstruct ClearColor [(r f64) (g f64) (b f64) (a f64)])
+
+(defstruct MTLRegion [(x i64) (y i64) (z i64) (w i64) (h i64) (d i64)])
+
+(defstruct MetalRenderer
+  [(device (ptr i8))
+   (queue (ptr i8))
+   (canvas-pipeline (ptr i8))
+   (present-pipeline (ptr i8))
+   (layer (ptr i8))
+   (vertices (ptr i8))
+   (vertex-capacity i64)
+   (canvas (ptr i8))
+   (canvas-width i64)
+   (canvas-height i64)
+   (atlas (ptr i8))
+   (atlas-version i64)
+   (target (ptr i8))
+   (target-width i64)
+   (target-height i64)
+   (lights (array GpuLight 64))
+   (light-count i64)
+   (last-gpu-ms f64)])  ; GPU execution time of the last frame (not queueing)
+
+(defn shader-source [] (-> (ptr i8))
+  c"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Vertex { packed_float2 pos; packed_float2 uv; packed_float4 color; float lit; float textured; };
+struct GpuLight { float4 a; float4 color; float4 b; };
+struct CanvasUniforms { float2 canvas; float2 atlas; float4 ambient; int lightCount; int pad0; int pad1; int pad2; };
+struct PresentUniforms { float2 origin; float2 size; float2 canvas; float vignette; float pad; };
+
+struct CanvasFragment {
+  float4 pos [[position]];
+  float2 uv;
+  float4 color;
+  float lit;
+  float textured;
+};
+
+vertex CanvasFragment canvas_vs(uint id [[vertex_id]],
+                                device const Vertex *vertices [[buffer(0)]],
+                                constant CanvasUniforms &u [[buffer(1)]]) {
+  CanvasFragment out;
+  float2 p = float2(vertices[id].pos);
+  out.pos = float4(p.x / u.canvas.x * 2.0 - 1.0, 1.0 - p.y / u.canvas.y * 2.0, 0.0, 1.0);
+  out.uv = float2(vertices[id].uv) / u.atlas;
+  out.color = float4(vertices[id].color);
+  out.lit = vertices[id].lit;
+  out.textured = vertices[id].textured;
+  return out;
+}
+
+constant float BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+fragment float4 canvas_fs(CanvasFragment in [[stage_in]],
+                          texture2d<float> atlas [[texture(0)]],
+                          constant CanvasUniforms &u [[buffer(1)]],
+                          constant GpuLight *lights [[buffer(2)]]) {
+  constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+  float4 c = in.color;
+  if (in.textured > 0.5) { c *= atlas.sample(nearest, in.uv); }
+  if (c.a < 0.004) { discard_fragment(); }
+  if (in.lit > 0.5) {
+    float2 px = floor(in.pos.xy) + 0.5;
+    float3 light = u.ambient.rgb;
+    for (int i = 0; i < u.lightCount; i++) {
+      float2 d = px - lights[i].a.xy;
+      float dist = length(d);
+      float radius = lights[i].a.z;
+      if (dist >= radius) { continue; }
+      float att = 1.0 - dist / radius;
+      att = att * att;
+      float cone = lights[i].b.x;
+      if (cone < 3.1) {
+        float angle = atan2(d.y, d.x);
+        float diff = abs(fmod(angle - lights[i].a.w + 9.42477796, 6.28318531) - 3.14159265);
+        att *= clamp((cone - diff) / 0.15, 0.0, 1.0);
+      }
+      light += lights[i].color.rgb * lights[i].color.a * att;
+    }
+    // Quantize the light's brightness into bands, ordered-dithered on the
+    // canvas grid, keeping its hue.
+    uint2 ip = uint2(px) % 4;
+    float t = (BAYER[ip.y * 4 + ip.x] + 0.5) / 16.0;
+    float level = max(max(light.r, light.g), light.b);
+    float steps = 7.0;
+    float banded = floor(level * steps + t) / steps;
+    light = level > 0.0001 ? light * (banded / level) : float3(0.0);
+    c.rgb *= min(light, float3(1.35));
+  }
+  return c;
+}
+
+struct PresentFragment { float4 pos [[position]]; float2 uv; float2 screen; float vignette; };
+
+vertex PresentFragment present_vs(uint id [[vertex_id]],
+                                  constant PresentUniforms &u [[buffer(0)]]) {
+  float2 corner = float2(id & 1, id >> 1);
+  PresentFragment out;
+  out.pos = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+  out.uv = (u.origin + corner * u.size) / u.canvas;
+  out.screen = corner;
+  out.vignette = u.vignette;
+  return out;
+}
+
+fragment float4 present_fs(PresentFragment in [[stage_in]],
+                           texture2d<float> canvas [[texture(0)]]) {
+  constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+  float2 d = (in.screen - 0.5) * float2(1.25, 1.0);
+  float shade = 1.0 - in.vignette * smoothstep(0.35, 0.85, length(d));
+  return float4(canvas.sample(nearest, in.uv).rgb * shade, 1.0);
+}
+")
+
+(defn report-error [(what (slice u8)) (error (ptr i8))] (-> bool)
+  (if (nil? error)
+      (println "metal: {}" what)
+      (println "metal: {}: {}"
+               what
+               (from-cstr (cstring (msg (ptr i8)
+                                        error
+                                        (sel c"localizedDescription")
+                                        [])))))
+  false)
+
+(defn make-pipeline [(device (ptr i8))
+                     (library (ptr i8))
+                     (vertex-name (ptr i8))
+                     (fragment-name (ptr i8))
+                     (blend bool)
+                     (error-slot (ptr (ptr i8)))] (-> (ptr i8))
+  (let [desc
+          (msg (ptr i8)
+               (msg (ptr i8)
+                    (class c"MTLRenderPipelineDescriptor")
+                    (sel c"alloc")
+                    [])
+               (sel c"init")
+               [])
+        color
+          (msg (ptr i8)
+               (msg (ptr i8) desc (sel c"colorAttachments") [])
+               (sel c"objectAtIndexedSubscript:")
+               [i64]
+               0)]
+    (msg void
+         desc
+         (sel c"setVertexFunction:")
+         [(ptr i8)]
+         (msg (ptr i8)
+              library
+              (sel c"newFunctionWithName:")
+              [(ptr i8)]
+              (nsstring vertex-name)))
+    (msg void
+         desc
+         (sel c"setFragmentFunction:")
+         [(ptr i8)]
+         (msg (ptr i8)
+              library
+              (sel c"newFunctionWithName:")
+              [(ptr i8)]
+              (nsstring fragment-name)))
+    (msg void color (sel c"setPixelFormat:") [i64] PIXEL-FORMAT-BGRA8-UNORM)
+    (if blend
+        (do
+          (msg void color (sel c"setBlendingEnabled:") [bool] true)
+          (msg void
+               color
+               (sel c"setSourceRGBBlendFactor:")
+               [i64]
+               BLEND-SOURCE-ALPHA)
+          (msg void
+               color
+               (sel c"setDestinationRGBBlendFactor:")
+               [i64]
+               BLEND-ONE-MINUS-SOURCE-ALPHA)
+          (msg void color (sel c"setSourceAlphaBlendFactor:") [i64] BLEND-ONE)
+          (msg void
+               color
+               (sel c"setDestinationAlphaBlendFactor:")
+               [i64]
+               BLEND-ONE-MINUS-SOURCE-ALPHA)
+          0)
+        0)
+    (let [pipeline
+            (msg (ptr i8)
+                 device
+                 (sel c"newRenderPipelineStateWithDescriptor:error:")
+                 [(ptr i8) (ptr (ptr i8))]
+                 desc
+                 error-slot)]
+      (if (nil? pipeline)
+          (do (report-error "pipeline creation failed" (load error-slot)) (nil))
+          pipeline))))
+
+(defn make-texture [(device (ptr i8))
+                    (format i64)
+                    (width i64)
+                    (height i64)
+                    (usage i64)
+                    (storage i64)] (-> (ptr i8))
+  (let [desc
+          (msg (ptr i8)
+               (class c"MTLTextureDescriptor")
+               (sel c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+               [i64 i64 i64 bool]
+               format
+               width
+               height
+               false)]
+    (msg void desc (sel c"setUsage:") [i64] usage)
+    (msg void desc (sel c"setStorageMode:") [i64] storage)
+    (msg (ptr i8) device (sel c"newTextureWithDescriptor:") [(ptr i8)] desc)))
+
+;;; Record how long the GPU actually spent on a finished command buffer.
+(defn record-gpu-time [(renderer (ptr MetalRenderer)) (buffer (ptr i8))]
+  (-> i64)
+  (set! (.last-gpu-ms renderer)
+        (* 1000.0
+           (- (msg f64 buffer (sel c"GPUEndTime") [])
+              (msg f64 buffer (sel c"GPUStartTime") []))))
+  0)
+
+(defn release [(object (ptr i8))] (-> i64)
+  (if (nil? object) 0 (do (msg void object (sel c"release") []) 0)))
+
+;;; Create the device, queue, pipelines and buffers. `max-entries` sizes the
+;;; vertex buffer to match the RenderCommands capacity. Returns false (after
+;;; printing why) if Metal is unavailable.
+(defn metal-init [(renderer (mut MetalRenderer)) (max-entries i64)] (-> bool)
+  (let [device (MTLCreateSystemDefaultDevice)
+        error-slot (primitive/alloc-stack (ptr i8))]
+    (set! error-slot (nil))
+    (if (nil? device)
+        (report-error "no Metal device" (nil))
+        (let [library
+                (msg (ptr i8)
+                     device
+                     (sel c"newLibraryWithSource:options:error:")
+                     [(ptr i8) (ptr i8) (ptr (ptr i8))]
+                     (nsstring (shader-source))
+                     (nil)
+                     error-slot)]
+          (if (nil? library)
+              (report-error "shader compile failed" (load error-slot))
+              (let [canvas-pipeline
+                      (make-pipeline device
+                                     library
+                                     c"canvas_vs"
+                                     c"canvas_fs"
+                                     true
+                                     error-slot)
+                    present-pipeline
+                      (make-pipeline device
+                                     library
+                                     c"present_vs"
+                                     c"present_fs"
+                                     false
+                                     error-slot)
+                    capacity (* max-entries VERTICES-PER-QUAD)
+                    white
+                      (make-texture device
+                                    PIXEL-FORMAT-RGBA8-UNORM
+                                    1
+                                    1
+                                    USAGE-SHADER-READ
+                                    STORAGE-MODE-SHARED)
+                    white-pixel (primitive/alloc-stack (array u8 4))]
+                (for [i 0 4]
+                  (set! (primitive/index (primitive/cast (ptr u8) white-pixel)
+                                         i)
+                        (: 255 u8)))
+                (msg void
+                     white
+                     (sel c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+                     [MTLRegion i64 (ptr u8) i64]
+                     (MTLRegion
+                       :x 0
+                       :y 0
+                       :z 0
+                       :w 1
+                       :h 1
+                       :d 1)
+                     0
+                     (primitive/cast (ptr u8) white-pixel)
+                     4)
+                (set! (.device renderer) device)
+                (set! (.queue renderer)
+                      (msg (ptr i8) device (sel c"newCommandQueue") []))
+                (set! (.canvas-pipeline renderer) canvas-pipeline)
+                (set! (.present-pipeline renderer) present-pipeline)
+                (set! (.vertex-capacity renderer) capacity)
+                (set! (.vertices renderer)
+                      (msg (ptr i8)
+                           device
+                           (sel c"newBufferWithLength:options:")
+                           [i64 i64]
+                           (* capacity (primitive/sizeof Vertex))
+                           RESOURCE-STORAGE-SHARED))
+                ; a 1x1 white atlas until the app supplies one
+                (set! (.atlas renderer) white)
+                (set! (.atlas-version renderer) -1)
+                (and (not (nil? canvas-pipeline)) (not (nil? present-pipeline)))))))))
+
+;;; Back `view` with a CAMetalLayer the renderer presents into.
+(defn metal-attach-view [(renderer (mut MetalRenderer)) (view (ptr i8))]
+  (-> i64)
+  (let [layer (msg (ptr i8) (class c"CAMetalLayer") (sel c"layer") [])]
+    (msg void layer (sel c"setDevice:") [(ptr i8)] (.device renderer))
+    (msg void layer (sel c"setPixelFormat:") [i64] PIXEL-FORMAT-BGRA8-UNORM)
+    (msg void layer (sel c"setFramebufferOnly:") [bool] true)
+    ; layer-hosting view: set the layer first, then ask for it to be used
+    (msg void view (sel c"setLayer:") [(ptr i8)] layer)
+    (msg void view (sel c"setWantsLayer:") [bool] true)
+    (set! (.layer renderer) layer)
+    0))
+
+; ---------------------------------------------------------------- resources
+(defn sync-atlas [(renderer (ptr MetalRenderer))
+                  (commands (ptr RenderCommands))] (-> i64)
+  (if (or (= (primitive/cast i64 (.atlas commands)) 0)
+          (= (.atlas-version commands) (.atlas-version renderer)))
+      0
+      (let [texture
+              (make-texture (.device renderer)
+                            PIXEL-FORMAT-RGBA8-UNORM
+                            (.atlas-width commands)
+                            (.atlas-height commands)
+                            USAGE-SHADER-READ
+                            STORAGE-MODE-SHARED)]
+        (msg void
+             texture
+             (sel c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+             [MTLRegion i64 (ptr u8) i64]
+             (MTLRegion
+               :x 0
+               :y 0
+               :z 0
+               :w (.atlas-width commands)
+               :h (.atlas-height commands)
+               :d 1)
+             0
+             (.atlas commands)
+             (* 4 (.atlas-width commands)))
+        (release (.atlas renderer))
+        (set! (.atlas renderer) texture)
+        (set! (.atlas-version renderer) (.atlas-version commands))
+        0)))
+
+(defn sync-canvas [(renderer (ptr MetalRenderer))
+                   (commands (ptr RenderCommands))] (-> i64)
+  (if (or (< (.canvas-width commands) 1) (< (.canvas-height commands) 1))
+      (invalid-code-path "the app did not set a canvas size")
+      0)
+  (if (and (= (.canvas-width commands) (.canvas-width renderer))
+           (= (.canvas-height commands) (.canvas-height renderer)))
+      0
+      (do
+        (release (.canvas renderer))
+        (set! (.canvas renderer)
+              (make-texture (.device renderer)
+                            PIXEL-FORMAT-BGRA8-UNORM
+                            (.canvas-width commands)
+                            (.canvas-height commands)
+                            (primitive/ior USAGE-SHADER-READ
+                                           USAGE-RENDER-TARGET)
+                            STORAGE-MODE-PRIVATE))
+        (set! (.canvas-width renderer) (.canvas-width commands))
+        (set! (.canvas-height renderer) (.canvas-height commands))
+        0)))
+
+; ---------------------------------------------------------------- commands -> vertices
+(defn put-vertex [(out (ptr Vertex))
+                  (x f32)
+                  (y f32)
+                  (u f32)
+                  (v f32)
+                  (color V4)
+                  (lit f32)
+                  (textured f32)] (-> i64)
+  (set! out
+        (Vertex
+          :x x
+          :y y
+          :u u
+          :v v
+          :r (.x color)
+          :g (.y color)
+          :b (.z color)
+          :a (.w color)
+          :lit lit
+          :textured textured))
+  0)
+
+(defn put-quad [(out (ptr Vertex))
+                (lo V2)
+                (hi V2)
+                (uv-lo V2)
+                (uv-hi V2)
+                (color V4)
+                (lit f32)
+                (textured f32)] (-> i64)
+  (put-vertex (primitive/index out 0)
+              (.x lo)
+              (.y lo)
+              (.x uv-lo)
+              (.y uv-lo)
+              color
+              lit
+              textured)
+  (put-vertex (primitive/index out 1)
+              (.x hi)
+              (.y lo)
+              (.x uv-hi)
+              (.y uv-lo)
+              color
+              lit
+              textured)
+  (put-vertex (primitive/index out 2)
+              (.x hi)
+              (.y hi)
+              (.x uv-hi)
+              (.y uv-hi)
+              color
+              lit
+              textured)
+  (put-vertex (primitive/index out 3)
+              (.x lo)
+              (.y lo)
+              (.x uv-lo)
+              (.y uv-lo)
+              color
+              lit
+              textured)
+  (put-vertex (primitive/index out 4)
+              (.x hi)
+              (.y hi)
+              (.x uv-hi)
+              (.y uv-hi)
+              color
+              lit
+              textured)
+  (put-vertex (primitive/index out 5)
+              (.x lo)
+              (.y hi)
+              (.x uv-lo)
+              (.y uv-hi)
+              color
+              lit
+              textured)
+  0)
+
+(defn flag [(b bool)] (-> f32)
+  (if b 1.0 0.0))
+
+(defn reserve-quad [(renderer (ptr MetalRenderer)) (count i64)] (-> i64)
+  (if (> (+ count VERTICES-PER-QUAD) (.vertex-capacity renderer))
+      (invalid-code-path "metal vertex buffer smaller than the command buffer")
+      0))
+
+;;; Walk entries [from, to) into the vertex buffer starting at vertex `base`,
+;;; and lights into the light table. A Clear discards everything drawn before
+;;; it in this range and becomes the clear color. Returns the vertex count.
+(defn execute [(renderer (ptr MetalRenderer))
+               (commands (ptr RenderCommands))
+               (from i64)
+               (to i64)
+               (base i64)
+               (clear (ptr ClearColor))] (-> i64)
+  (let [out
+          (primitive/index (primitive/cast (ptr Vertex)
+                                           (msg (ptr i8)
+                                                (.vertices renderer)
+                                                (sel c"contents")
+                                                []))
+                           base)
+        lights (primitive/cast (ptr GpuLight) (field renderer lights))
+        (mut count) 0]
+    (for [i from to]
+      (match (load (primitive/index (.entries commands) i))
+        (Clear [color]
+               (let [c color]
+                 (set! clear
+                       (ClearColor
+                         :r (primitive/cast f64 (.x c))
+                         :g (primitive/cast f64 (.y c))
+                         :b (primitive/cast f64 (.z c))
+                         :a 1.0)))
+               (set! count 0)
+               0)
+        (Rect [lo hi color lit]
+              (reserve-quad renderer (+ base (load count)))
+              (put-quad (primitive/index out (load count))
+                        lo
+                        hi
+                        lo
+                        hi
+                        color
+                        (flag lit)
+                        0.0)
+              (set! count (+ (load count) VERTICES-PER-QUAD))
+              0)
+        (Sprite [lo hi uv-lo uv-hi color lit]
+                (reserve-quad renderer (+ base (load count)))
+                (put-quad (primitive/index out (load count))
+                          lo
+                          hi
+                          uv-lo
+                          uv-hi
+                          color
+                          (flag lit)
+                          1.0)
+                (set! count (+ (load count) VERTICES-PER-QUAD))
+                0)
+        (Light [p radius color direction cone]
+               (if (>= (.light-count renderer) MAX-LIGHTS)
+                   (invalid-code-path "more than MAX-LIGHTS lights in one frame")
+                   0)
+               (set! (primitive/index lights (.light-count renderer))
+                     (GpuLight
+                       :x (.x p)
+                       :y (.y p)
+                       :radius radius
+                       :direction direction
+                       :r (.x color)
+                       :g (.y color)
+                       :b (.z color)
+                       :intensity (.w color)
+                       :cone cone
+                       :pad0 0.0
+                       :pad1 0.0
+                       :pad2 0.0))
+               (set! (.light-count renderer) (+ (.light-count renderer) 1))
+               0)))
+    (load count)))
+
+; ---------------------------------------------------------------- passes
+(defn color-attachment [(pass (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8)
+       (msg (ptr i8) pass (sel c"colorAttachments") [])
+       (sel c"objectAtIndexedSubscript:")
+       [i64]
+       0))
+
+;;; Index of the first UI entry, validated.
+(defn ui-start [(commands (ptr RenderCommands))] (-> i64)
+  (if (or (< (.ui-start commands) 0)
+          (> (.ui-start commands) (.count commands)))
+      (invalid-code-path "ui-start outside the command buffer")
+      0)
+  (.ui-start commands))
+
+(defn encode-canvas [(renderer (ptr MetalRenderer))
+                     (commands (ptr RenderCommands))
+                     (buffer (ptr i8))] (-> i64)
+  (let [clear (primitive/alloc-stack ClearColor)
+        uniforms (primitive/alloc-stack CanvasUniforms)]
+    (set! clear
+          (ClearColor
+            :r 0.0
+            :g 0.0
+            :b 0.0
+            :a 1.0))
+    (set! (.light-count renderer) 0)
+    (let [vertex-count (execute renderer commands 0 (ui-start commands) 0 clear)
+          ambient (.ambient commands)
+          pass
+            (msg (ptr i8)
+                 (class c"MTLRenderPassDescriptor")
+                 (sel c"renderPassDescriptor")
+                 [])
+          target (color-attachment pass)]
+      (set! uniforms
+            (CanvasUniforms
+              :canvas-w (primitive/cast f32 (.canvas-width commands))
+              :canvas-h (primitive/cast f32 (.canvas-height commands))
+              :atlas-w
+                (primitive/cast f32
+                                (msg i64 (.atlas renderer) (sel c"width") []))
+              :atlas-h
+                (primitive/cast f32
+                                (msg i64 (.atlas renderer) (sel c"height") []))
+              :ambient-r (.x ambient)
+              :ambient-g (.y ambient)
+              :ambient-b (.z ambient)
+              :ambient-a 1.0
+              :light-count (primitive/cast i32 (.light-count renderer))
+              :pad0 (: 0 i32)
+              :pad1 (: 0 i32)
+              :pad2 (: 0 i32)))
+      (msg void target (sel c"setTexture:") [(ptr i8)] (.canvas renderer))
+      (msg void target (sel c"setLoadAction:") [i64] LOAD-ACTION-CLEAR)
+      (msg void target (sel c"setStoreAction:") [i64] STORE-ACTION-STORE)
+      (msg void target (sel c"setClearColor:") [ClearColor] (load clear))
+      (let [encoder
+              (msg (ptr i8)
+                   buffer
+                   (sel c"renderCommandEncoderWithDescriptor:")
+                   [(ptr i8)]
+                   pass)]
+        (msg void
+             encoder
+             (sel c"setRenderPipelineState:")
+             [(ptr i8)]
+             (.canvas-pipeline renderer))
+        (msg void
+             encoder
+             (sel c"setVertexBuffer:offset:atIndex:")
+             [(ptr i8) i64 i64]
+             (.vertices renderer)
+             0
+             0)
+        (msg void
+             encoder
+             (sel c"setVertexBytes:length:atIndex:")
+             [(ptr i8) i64 i64]
+             (primitive/cast (ptr i8) uniforms)
+             (primitive/sizeof CanvasUniforms)
+             1)
+        (msg void
+             encoder
+             (sel c"setFragmentBytes:length:atIndex:")
+             [(ptr i8) i64 i64]
+             (primitive/cast (ptr i8) uniforms)
+             (primitive/sizeof CanvasUniforms)
+             1)
+        ; Metal rejects zero-length bytes; always bind the full table
+        (msg void
+             encoder
+             (sel c"setFragmentBytes:length:atIndex:")
+             [(ptr i8) i64 i64]
+             (primitive/cast (ptr i8) (field renderer lights))
+             (* MAX-LIGHTS (primitive/sizeof GpuLight))
+             2)
+        (msg void
+             encoder
+             (sel c"setFragmentTexture:atIndex:")
+             [(ptr i8) i64]
+             (.atlas renderer)
+             0)
+        (if (> vertex-count 0)
+            (do
+              (msg void
+                   encoder
+                   (sel c"drawPrimitives:vertexStart:vertexCount:")
+                   [i64 i64 i64]
+                   PRIMITIVE-TRIANGLE
+                   0
+                   vertex-count)
+              0)
+            0)
+        (msg void encoder (sel c"endEncoding") [])
+        vertex-count))))
+
+(defn encode-present [(renderer (ptr MetalRenderer))
+                      (commands (ptr RenderCommands))
+                      (buffer (ptr i8))
+                      (target-texture (ptr i8))
+                      (ui-base i64)] (-> i64)
+  (let [uniforms (primitive/alloc-stack PresentUniforms)
+        ui-uniforms (primitive/alloc-stack CanvasUniforms)
+        ui-clear (primitive/alloc-stack ClearColor)
+        pass
+          (msg (ptr i8)
+               (class c"MTLRenderPassDescriptor")
+               (sel c"renderPassDescriptor")
+               [])
+        target (color-attachment pass)
+        scale (primitive/cast f32 (.pixel-scale commands))
+        ui-scale (primitive/cast f32 (.ui-scale commands))
+        origin (.view-origin commands)]
+    (if (< (.pixel-scale commands) 1)
+        (invalid-code-path "the app did not set pixel-scale")
+        0)
+    (if (< (.ui-scale commands) 1)
+        (invalid-code-path "the app did not set ui-scale")
+        0)
+    (set! uniforms
+          (PresentUniforms
+            :origin-x (.x origin)
+            :origin-y (.y origin)
+            :size-x (/ (primitive/cast f32 (.width commands)) scale)
+            :size-y (/ (primitive/cast f32 (.height commands)) scale)
+            :canvas-w (primitive/cast f32 (.canvas-width commands))
+            :canvas-h (primitive/cast f32 (.canvas-height commands))
+            :vignette (.vignette commands)
+            :pad0 0.0))
+    (msg void target (sel c"setTexture:") [(ptr i8)] target-texture)
+    (msg void target (sel c"setLoadAction:") [i64] LOAD-ACTION-CLEAR)
+    (msg void target (sel c"setStoreAction:") [i64] STORE-ACTION-STORE)
+    (msg void
+         target
+         (sel c"setClearColor:")
+         [ClearColor]
+         (ClearColor
+           :r 0.0
+           :g 0.0
+           :b 0.0
+           :a 1.0))
+    (let [encoder
+            (msg (ptr i8)
+                 buffer
+                 (sel c"renderCommandEncoderWithDescriptor:")
+                 [(ptr i8)]
+                 pass)]
+      (msg void
+           encoder
+           (sel c"setRenderPipelineState:")
+           [(ptr i8)]
+           (.present-pipeline renderer))
+      (msg void
+           encoder
+           (sel c"setVertexBytes:length:atIndex:")
+           [(ptr i8) i64 i64]
+           (primitive/cast (ptr i8) uniforms)
+           (primitive/sizeof PresentUniforms)
+           0)
+      (msg void
+           encoder
+           (sel c"setFragmentTexture:atIndex:")
+           [(ptr i8) i64]
+           (.canvas renderer)
+           0)
+      (msg void
+           encoder
+           (sel c"drawPrimitives:vertexStart:vertexCount:")
+           [i64 i64 i64]
+           PRIMITIVE-TRIANGLE-STRIP
+           0
+           4)
+      ; UI: UI-pixel coordinates over the whole target, never scrolled
+      (let [ui-count
+              (execute renderer
+                       commands
+                       (ui-start commands)
+                       (.count commands)
+                       ui-base
+                       ui-clear)]
+        (set! ui-uniforms
+              (CanvasUniforms
+                :canvas-w (/ (primitive/cast f32 (.width commands)) ui-scale)
+                :canvas-h (/ (primitive/cast f32 (.height commands)) ui-scale)
+                :atlas-w
+                  (primitive/cast f32
+                                  (msg i64
+                                       (.atlas renderer)
+                                       (sel c"width")
+                                       []))
+                :atlas-h
+                  (primitive/cast f32
+                                  (msg i64
+                                       (.atlas renderer)
+                                       (sel c"height")
+                                       []))
+                :ambient-r 1.0
+                :ambient-g 1.0
+                :ambient-b 1.0
+                :ambient-a 1.0
+                :light-count (: 0 i32)
+                :pad0 (: 0 i32)
+                :pad1 (: 0 i32)
+                :pad2 (: 0 i32)))
+        (if (> ui-count 0)
+            (do
+              (msg void
+                   encoder
+                   (sel c"setRenderPipelineState:")
+                   [(ptr i8)]
+                   (.canvas-pipeline renderer))
+              (msg void
+                   encoder
+                   (sel c"setVertexBuffer:offset:atIndex:")
+                   [(ptr i8) i64 i64]
+                   (.vertices renderer)
+                   0
+                   0)
+              (msg void
+                   encoder
+                   (sel c"setVertexBytes:length:atIndex:")
+                   [(ptr i8) i64 i64]
+                   (primitive/cast (ptr i8) ui-uniforms)
+                   (primitive/sizeof CanvasUniforms)
+                   1)
+              (msg void
+                   encoder
+                   (sel c"setFragmentBytes:length:atIndex:")
+                   [(ptr i8) i64 i64]
+                   (primitive/cast (ptr i8) ui-uniforms)
+                   (primitive/sizeof CanvasUniforms)
+                   1)
+              (msg void
+                   encoder
+                   (sel c"setFragmentBytes:length:atIndex:")
+                   [(ptr i8) i64 i64]
+                   (primitive/cast (ptr i8) (field renderer lights))
+                   (* MAX-LIGHTS (primitive/sizeof GpuLight))
+                   2)
+              (msg void
+                   encoder
+                   (sel c"setFragmentTexture:atIndex:")
+                   [(ptr i8) i64]
+                   (.atlas renderer)
+                   0)
+              (msg void
+                   encoder
+                   (sel c"drawPrimitives:vertexStart:vertexCount:")
+                   [i64 i64 i64]
+                   PRIMITIVE-TRIANGLE
+                   ui-base
+                   ui-count)
+              0)
+            0))
+      (msg void encoder (sel c"endEncoding") [])
+      0)))
+
+;;; Draw one frame into the window. Blocks until the GPU has finished, so the
+;;; single vertex buffer can be rewritten next frame.
+(defn metal-render [(renderer (ptr MetalRenderer))
+                    (commands (ptr RenderCommands))] (-> i64)
+  (let [drawable (msg (ptr i8) (.layer renderer) (sel c"nextDrawable") [])]
+    (if (nil? drawable)
+        0  ; no drawable available this frame (e.g. window fully hidden): skip drawing
+        (let [buffer (msg (ptr i8) (.queue renderer) (sel c"commandBuffer") [])]
+          (sync-atlas renderer commands)
+          (sync-canvas renderer commands)
+          (let [world-vertices (encode-canvas renderer commands buffer)]
+            (encode-present renderer
+                            commands
+                            buffer
+                            (msg (ptr i8) drawable (sel c"texture") [])
+                            world-vertices))
+          (msg void buffer (sel c"presentDrawable:") [(ptr i8)] drawable)
+          (msg void buffer (sel c"commit") [])
+          (msg void buffer (sel c"waitUntilCompleted") [])
+          (record-gpu-time renderer buffer)
+          0))))
+
+;;; Draw one frame offscreen at the commands' width x height, waiting for the
+;;; GPU to finish. Used by capture mode and by the stress tests' timing.
+(defn metal-render-offscreen [(renderer (ptr MetalRenderer))
+                              (commands (ptr RenderCommands))] (-> i64)
+  (if (or (!= (.width commands) (.target-width renderer))
+          (!= (.height commands) (.target-height renderer)))
+      (do
+        (release (.target renderer))
+        (set! (.target renderer)
+              (make-texture (.device renderer)
+                            PIXEL-FORMAT-BGRA8-UNORM
+                            (.width commands)
+                            (.height commands)
+                            (primitive/ior USAGE-SHADER-READ
+                                           USAGE-RENDER-TARGET)
+                            STORAGE-MODE-SHARED))
+        (set! (.target-width renderer) (.width commands))
+        (set! (.target-height renderer) (.height commands))
+        0)
+      0)
+  (let [buffer (msg (ptr i8) (.queue renderer) (sel c"commandBuffer") [])]
+    (sync-atlas renderer commands)
+    (sync-canvas renderer commands)
+    (let [world-vertices (encode-canvas renderer commands buffer)]
+      (encode-present renderer
+                      commands
+                      buffer
+                      (.target renderer)
+                      world-vertices))
+    (msg void buffer (sel c"commit") [])
+    (msg void buffer (sel c"waitUntilCompleted") [])
+    (record-gpu-time renderer buffer)
+    0))
+
+;;; Draw one frame offscreen and copy it into `pixels` (BGRA8, width*4 bytes
+;;; per row).
+(defn metal-render-to-pixels [(renderer (ptr MetalRenderer))
+                              (commands (ptr RenderCommands))
+                              (pixels (ptr u8))] (-> i64)
+  (metal-render-offscreen renderer commands)
+  (do
+    (msg void
+         (.target renderer)
+         (sel c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+         [(ptr u8) i64 MTLRegion i64]
+         pixels
+         (* 4 (.width commands))
+         (MTLRegion
+           :x 0
+           :y 0
+           :z 0
+           :w (.width commands)
+           :h (.height commands)
+           :d 1)
+         0)
+    0))

@@ -1,0 +1,13 @@
+(import "coil.cc" :as cc)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive sub :isub)
+
+(extern exit :cc (cc/C) [i32] (-> never))
+
+(defn descend :cc (cc/Tail) [(n i64)] (-> never)
+  (if (same n 0) (exit 42) (descend (sub n 1))))
+
+(defn main [] (-> i64)
+  (descend 1000000))

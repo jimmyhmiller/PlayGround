@@ -1,0 +1,200 @@
+(module rewrite.code_entry)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.fs" :as fs)
+(import "coil.reader" :as reader)
+
+(defstruct Registration [(name (slice u8)) (checker bool)])
+
+(defstruct Reader [(module (slice u8)) (name (slice u8))])
+
+(defsum Selection
+  (Main [(parameters u32)])
+  (Registered [(entries (ArrayList Registration)) (reader (Option Reader))])
+  (Invalid [(message (slice u8))]))
+
+; Public run dispatch recognizes the written Code signature before expansion.
+; The checked signature is still authoritative for invocation. Borrow the entry's
+; existing tree; classification allocates nothing and never parses its body.
+(defn symbol? [(tree syntax/Tree)
+               (text (slice u8))
+               (node u32)
+               (name (slice u8))] (-> bool)
+  (and (!= node 0)
+       (syntax/symbol? (s/at tree node))
+       (= (s/symbol-name tree text node) name)))
+
+(defn code-parameter? [(tree syntax/Tree) (text (slice u8)) (node u32)]
+  (-> bool)
+  (if (symbol? tree text node "&")
+      true
+      (if (!= (.tag (s/at tree node)) 5)
+          false
+          (let [first (.first (s/at tree node))
+                binder
+                  (if (and (= (.tag (s/at tree first)) 10)
+                           (= (s/symbol-name tree text first) "positional"))
+                      (s/next tree first)
+                      first)
+                type (s/next tree binder)]
+            (and (!= binder 0)
+                 (symbol? tree text type "Code")
+                 (= (s/next tree type) 0))))))
+
+(defn main-arity [(tree syntax/Tree) (text (slice u8)) (form u32)]
+  (-> (Option u32))
+  (block :signature
+    (when (!= (.tag (s/at tree form)) 5) (break :signature (None [u32])))
+    (let [head (.first (s/at tree form))
+          name (s/next tree head)
+          parameters (s/next tree name)
+          result (s/next tree parameters)]
+      (when (not (and (or (symbol? tree text head "defn")
+                          (symbol? tree text head "defn*"))
+                      (symbol? tree text name "main")
+                      (= (.tag (s/at tree parameters)) 6)
+                      (= (.tag (s/at tree result)) 5)))
+        (break :signature (None [u32])))
+      (let [arrow (.first (s/at tree result))
+            type (s/next tree arrow)
+            (mut parameter) (.first (s/at tree parameters))
+            (mut count) (: 0 u32)]
+        (when (not (and (symbol? tree text arrow "->")
+                        (symbol? tree text type "Code")
+                        (= (s/next tree type) 0)))
+          (break :signature (None [u32])))
+        (while (!= parameter 0)
+          (when (not (code-parameter? tree text parameter))
+            (break :signature (None [u32])))
+          (set! count (+ count 1))
+          (set! parameter (s/next tree parameter)))
+        (Some count)))))
+
+; Return the actual declaration node, not a guessed owner or a qualified name.
+; Duplicate declarations and invalid checked signatures remain frontend errors.
+(defn find-main [(tree syntax/Tree) (text (slice u8))] (-> u32)
+  (let [(mut form) (.first (s/at tree 0))
+        (mut found) (: 0 u32)]
+    (while (!= form 0)
+      (match (main-arity tree text form) (Some [_] (set! found form)) (_ 0))
+      (set! form (s/next tree form)))
+    found))
+
+(defn provider-mode [(a (dyn Allocator))
+                     (tree syntax/Tree)
+                     (text (slice u8))
+                     (entry bool)]
+  (-> (Result (Option Reader) (slice u8)))
+  (let [(mut provider) (None [Reader])
+        (mut readers) 0
+        (mut form) (.first (s/at tree 0))]
+    (while (!= form 0)
+      (let [head (.first (s/at tree form))
+            function (s/next tree head)
+            name (s/symbol-name tree text head)
+            (mut count) 0
+            (mut child) head]
+        (while (!= child 0)
+          (set! count (+ count 1))
+          (set! child (s/next tree child)))
+        (when (and (= (.tag (s/at tree form)) 5)
+                   (= count 3)
+                   (= name "reader-provider"))
+          (set! readers (+ readers 1))
+          (let [function-name (s/next tree function)]
+            (when (and (= (.tag (s/at tree function)) 2)
+                       (syntax/symbol? (s/at tree function-name)))
+              (set! provider
+                    (Some (Reader
+                            :module
+                              (reader/cat2 a
+                                           (s/symbol-name tree text function)
+                                           "")
+                            :name
+                              (reader/cat2 a
+                                           (s/symbol-name tree
+                                                          text
+                                                          function-name)
+                                           ""))))))))
+      (set! form (s/next tree form)))
+    (if (and entry (> readers 1) (match provider (Some [_] true) (_ false)))
+        (Err "reader-provider: this file declares more than one reader provider")
+        (Ok provider))))
+
+(defn provider [(a (dyn Allocator)) (tree syntax/Tree) (text (slice u8))]
+  (-> (Result (Option Reader) (slice u8)))
+  (provider-mode a tree text true))
+
+; A failed pre-scan leaves ordinary frontend diagnostics authoritative. The
+; command owns only the arity; no temporary source or syntax escapes detection.
+(defn select! [(a (dyn Allocator)) (tree syntax/Tree) (text (slice u8))]
+  (-> (Option Selection))
+  (block
+    :select
+      (let [provider
+              (match (provider a tree text)
+                (Ok [value] value)
+                (Err [message] (break :select (Some (Invalid message)))))]
+        (let [main (find-main tree text)]
+          (when (!= main 0)
+            (match (main-arity tree text main)
+              (Some [n] (break :select (Some (Main n))))
+              (_ 0))))
+        ; Any ordinary main suppresses registrations-as-entry, even when invalid.
+        (let [(mut form) (.first (s/at tree 0))]
+          (while (!= form 0)
+            (let [head (.first (s/at tree form))
+                  name (s/next tree head)]
+              (when (and (= (.tag (s/at tree form)) 5)
+                         (or (symbol? tree text head "defn")
+                             (symbol? tree text head "defn*"))
+                         (symbol? tree text name "main"))
+                (break :select (None [Selection]))))
+            (set! form (s/next tree form))))
+        (let [(mut entries) (ArrayList::new [Registration] a)
+              (mut form) (.first (s/at tree 0))]
+          (while (!= form 0)
+            (let [head (.first (s/at tree form))
+                  function (s/next tree head)
+                  name (s/symbol-name tree text head)
+                  (mut count) 0
+                  (mut child) head]
+              (while (!= child 0)
+                (set! count (+ count 1))
+                (set! child (s/next tree child)))
+              (when (and (= (.tag (s/at tree form)) 5)
+                         (or (= count 2) (= count 4))
+                         (or (= name "transform")
+                             (= name "transform-once")
+                             (= name "checker")))
+                ; The command allocator owns the spelling after this scan's tree closes.
+                (let [spelling (s/symbol-name tree text function)]
+                  (push! (mut entries)
+                         (Registration
+                           :name (reader/cat2 a spelling "")
+                           :checker (= name "checker"))))))
+            (set! form (s/next tree form)))
+          (if (and (= (len entries) 0)
+                   (match provider (None [] true) (_ false)))
+              (do (free! (mut entries)) (None [Selection]))
+              (Some (Registered entries provider)))))))
+
+(defn detect [(a (dyn Allocator)) (path (slice u8))] (-> (Option Selection))
+  (match (fs/read-file a path)
+    (Err [_] (None [Selection]))
+    (Ok [bytes]
+        (let [result
+                (match (syntax/read-source a
+                                           a
+                                           bytes
+                                           (reader/default-reader-config))
+                  (Err [_] (None [Selection]))
+                  (Ok [tree]
+                      (let [(mut tree) tree
+                            result (select! a tree bytes)]
+                        (syntax/free-tree! (mut tree))
+                        result)))]
+          (alloc/free [u8] a bytes)
+          result))))

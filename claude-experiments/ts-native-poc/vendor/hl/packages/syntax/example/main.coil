@@ -1,0 +1,18 @@
+;;; A program in the grammar of let.syntax parsed into its tree, the tree shown kind by kind, and
+;;; the tree printed back as text.
+(module main)
+(import "let.grammar" :as g)
+
+(defn show [(n g/Node) (depth i64)] (-> void)
+  (for _ (range 0 depth) (print "  "))
+  (if (= (len (.kids n)) 0)
+      (println "{} {}" (g/kind-name (.kind n)) (.text n))
+      (println "{}" (g/kind-name (.kind n))))
+  (for kid (.kids n) (show kid (+ depth 1)))
+  0)
+
+(defn main [] (-> i64)
+  (let [tree (g/parse "let y = 1 in { let z = y + 2; z + y }" "example")]
+    (show tree 0)
+    (println "{}" (g/render tree false))
+    0))

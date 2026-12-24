@@ -1,0 +1,242 @@
+(module rewrite.layout_queries)
+(import "rewrite.type_reflection" :as reflection)
+(import "rewrite.field_reflection" :as field-reflection)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as s)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.try" :use [try])
+
+(defsum Error
+  (Layout [(site u32) (error layout/Error)])
+  (Invalid [(site u32)])
+  (Reflection [(site u32)])
+  (Storage [(error types/Error)]))
+
+(defstruct Patch [(node u32) (value u32)])
+
+(defn validate-index! [(model types/Table)
+                       (source fields/Table)
+                       (session loader/Session)
+                       (index declarations/Index)
+                       (owner u32)
+                       (body bodies/Body)] (-> (Result bool Error))
+  (try (let [decl (get (.declarations index) (cast i64 owner))
+             file (get (.files (.store session)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break :try (Err (Invalid 0)))))]
+         (for node (.nodes body)
+           (when (bodies/layout-query? (.kind node))
+             (let [field
+                     (s/next tree
+                             (s/next tree (.first (s/at tree (.site node)))))]
+               (when (not (bodies/valid-query? model
+                                               source
+                                               index
+                                               (.symbols session)
+                                               tree
+                                               (slice (.bytes file))
+                                               (.kind node)
+                                               (.payload node)
+                                               field
+                                               true))
+                 (break :try (Err (Invalid (.site node))))))))
+         (Ok true))))
+
+; Query payloads and place types have been substituted through their instance.
+; Prepare concrete storage and stage integer query patches atomically. No operand
+; is evaluated and no runtime layout operation or extra retained pool is needed.
+(defn resolve-index! [(layouts (mut layout/Table))
+                      (source fields/Table)
+                      (parameters kinds/Table)
+                      (session loader/Session)
+                      (index declarations/Index)
+                      (owner u32)
+                      (body (mut bodies/Body))] (-> (Result bool Error))
+  (let [model (.model (.llvm layouts))
+        a (.alc (.nodes model))
+        (mut patches) (ArrayList::new [Patch] a)
+        (mut metadata) (ArrayList::new [u32] a)
+        (mut failure) (None [Error])]
+    (for id (range 1 (len (.nodes body)))
+      (when (match failure (Some [_] true) (None [] false)) (break))
+      (let [node (get (.nodes body) id)]
+        (when (bodies/aggregate? (load model) (.type node))
+          (match (layout/get! (mut layouts)
+                              source
+                              index
+                              parameters
+                              (.type node))
+            (Err [error] (set! failure (Some (Layout (.site node) error))))
+            (Ok [_] 0)))
+        (when (or (= (.kind node) bodies/FIELD)
+                  (= (.kind node) bodies/INDEX)
+                  (= (.kind node) bodies/ALLOC)
+                  (= (.kind node) bodies/STATIC)
+                  (= (.kind node) bodies/HEAP)
+                  (= (.kind node) bodies/BIT-GET)
+                  (= (.kind node) bodies/BIT-SET)
+                  (= (.kind node) bodies/MATCH))
+          (let [type
+                  (if (or (= (.kind node) bodies/ALLOC)
+                          (= (.kind node) bodies/STATIC)
+                          (= (.kind node) bodies/HEAP))
+                      (.type node)
+                      (.type (get (.nodes body)
+                                  (cast i64
+                                        (get (.operands body)
+                                             (cast i64 (.start node)))))))
+                parent (bodies/pointee (load model) type)]
+            (when (!= parent 0)
+              (match (layout/get! (mut layouts) source index parameters parent)
+                (Err [error] (set! failure (Some (Layout (.site node) error))))
+                (Ok [_] 0)))))
+        (when (bodies/field-query? (.kind node))
+          (match (field-reflection/prepare! (mut metadata)
+                                            (cast u64 (len (.operands body)))
+                                            (mut (.bound layouts))
+                                            source
+                                            (mut model)
+                                            parameters
+                                            index
+                                            (.symbols session)
+                                            (.payload node)
+                                            (- (.kind node) bodies/FIELD-QUERY))
+            (Ok [offset]
+                (push! (mut patches) (Patch :node (cast u32 id) :value offset)))
+            (Err [error]
+                 (set! failure
+                       (Some (match error
+                               (field-reflection/Storage [(bodies/Storage [error])]
+                                                         (Storage error))
+                               (_ (Reflection (.site node)))))))))
+        (when (bodies/reflection? (.kind node))
+          (let [op (- (.kind node) bodies/TYPE-QUERY)]
+            (match (reflection/query (load model)
+                                     source
+                                     index
+                                     parameters
+                                     op
+                                     (.payload node)
+                                     true)
+              (Err [_] (set! failure (Some (Reflection (.site node)))))
+              (Ok [value]
+                  (if (< op 2)
+                      (match (types/intern! model k/INTEGER-CONSTANT value [])
+                        (Err [error] (set! failure (Some (Storage error))))
+                        (Ok [key]
+                            (push! (mut patches)
+                                   (Patch :node (cast u32 id) :value key))))
+                      (push! (mut patches)
+                             (Patch :node (cast u32 id) :value (cast u32 value))))))))
+        (when (bodies/layout-query? (.kind node))
+          (match (layout/get! (mut layouts)
+                              source
+                              index
+                              parameters
+                              (.payload node))
+            (Err [error] (set! failure (Some (Layout (.site node) error))))
+            (Ok [record]
+                (let [(mut value)
+                        (if (= (.kind node) bodies/SIZEOF)
+                            (.size record)
+                            (cast u64 (.alignment record)))]
+                  (when (= (.kind node) bodies/OFFSETOF)
+                    (let [type (get (.nodes model) (cast i64 (.payload node)))
+                          decl-id (cast u32 (.identity type))
+                          decl (get (.declarations index) (cast i64 owner))
+                          file
+                            (get (.files (.store session))
+                                 (cast i64 (.file decl)))]
+                      (if (or (not (or (= (.kind type) k/NOMINAL)
+                                       (= (.kind type) k/APPLICATION)))
+                              (= decl-id 0)
+                              (>= (cast i64 decl-id)
+                                  (len (.declarations index)))
+                              (contains? (.bits source) decl-id)
+                              (!= (.kind (get (.declarations index)
+                                              (cast i64 decl-id)))
+                                  4))
+                          (set! failure (Some (Invalid (.site node))))
+                          (match (.tree file)
+                            (None []
+                                  (set! failure (Some (Invalid (.site node)))))
+                            (Some [tree]
+                                  (let [field
+                                          (s/next tree
+                                                  (s/next tree
+                                                          (.first (s/at tree
+                                                                        (.site node)))))
+                                        name
+                                          (names/find (.symbols session)
+                                                      (s/symbol-name tree
+                                                                     (slice (.bytes file))
+                                                                     field))
+                                        definition
+                                          (match (get (.definitions source)
+                                                      decl-id)
+                                            (Some [definition] definition)
+                                            (_ (zeroed fields/Definition)))
+                                        variant
+                                          (get (.variants source)
+                                               (cast i64 (.start definition)))
+                                        (mut found) false]
+                                    (for i (range 0 (cast i64 (.count variant)))
+                                      (when (= (.name (get (fields/fields source
+                                                                          variant)
+                                                           i))
+                                               name)
+                                        (set! value
+                                              (get (.offsets layouts)
+                                                   (+ (cast i64 (.start record))
+                                                      i)))
+                                        (set! found true)
+                                        (break)))
+                                    (when (not found)
+                                      (set! failure
+                                            (Some (Invalid (.site node)))))))))))
+                  (when (match failure (Some [_] false) (None [] true))
+                    (match (types/intern! model k/INTEGER-CONSTANT value [])
+                      (Err [error] (set! failure (Some (Storage error))))
+                      (Ok [key]
+                          (push! (mut patches)
+                                 (Patch :node (cast u32 id) :value key)))))))))))
+    (when (match failure (Some [_] false) (None [] true))
+      (for word metadata (push! (mut (.operands body)) word))
+      (for patch patches
+        (set! (.kind (elem (mut (.nodes body)) (cast i64 (.node patch))))
+              (let [kind (.kind (get (.nodes body) (cast i64 (.node patch))))]
+                (cond (bodies/field-query? kind)
+                        (+ bodies/FIELD-TABLE (- kind bodies/FIELD-QUERY))
+                      (and (bodies/reflection? kind)
+                           (>= kind (+ bodies/TYPE-QUERY 2)))
+                        bodies/BOOLEAN
+                      :else bodies/INTEGER)))
+        (set! (.payload (elem (mut (.nodes body)) (cast i64 (.node patch))))
+              (.value patch))))
+    (free! (mut metadata))
+    (free! (mut patches))
+    (match failure (Some [error] (Err error)) (None [] (Ok true)))))
+
+(defn resolve! [(layouts (mut layout/Table))
+                (source fields/Table)
+                (parameters kinds/Table)
+                (session loader/Session)
+                (owner u32)
+                (body (mut bodies/Body))] (-> (Result bool Error))
+  (resolve-index! (mut layouts)
+                  source
+                  parameters
+                  session
+                  (.index session)
+                  owner
+                  (mut body)))

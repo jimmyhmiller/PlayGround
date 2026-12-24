@@ -1,0 +1,115 @@
+(module rewrite.code_provenance)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; What a macro expansion produced. As the original stamps an expansion, every
+; node the expansion synthesized (one with no location of its own) is located
+; at the call and remembers the macro; template literals and the caller's own
+; code keep theirs. The result also records the macros whose expansions
+; produced it at the call's position, outermost first, whatever it holds.
+(defn symbol! [(context (mut code/Context)) (text (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (match (storage/atom! (mut (.generated context))
+                        (None [sources/Site])
+                        (p/ior (: 1 u32) storage/LEXICAL)
+                        text)
+    (Some [value] (Ok value))
+    (_ (Err (code/Capacity)))))
+
+(defn stamp! [(context (mut code/Context))
+              (call (ptr i8))
+              (fallback sources/Site)
+              (macro (slice u8))
+              (result (ptr i8))]
+  (-> (Result bool code/Error))
+  (try (let [origin
+               (match (try! (code/origin-of context call))
+                 (Some [site] site)
+                 (_ fallback))
+             name (try! (symbol! (mut context) macro))
+             a (.alc (.regions context))
+             (mut chain) (ArrayList::new [(ptr i8)] a)
+             (mut work) (ArrayList::new [(ptr i8)] a)
+             (mut seen) (HashMap::new-scalar [u64 bool] a)
+             outcome
+               (try
+                 (match (get (.calls context) (p/cast u64 call))
+                   (Some [prior]
+                         (let [(mut cursor)
+                                 (try! (code/cursor (mut context) prior))]
+                           (loop (match (code/next! context (mut cursor))
+                                   (Some [item] (push! (mut chain) item))
+                                   (_ (break))))))
+                   (_ 0))
+                 (push! (mut chain) name)
+                 (set! (mut (.calls context))
+                       (p/cast u64 result)
+                       (try! (code/arguments! (mut context) (slice chain))))
+                 (push! (mut work) result)
+                 (loop (when (= (len work) 0) (break))
+                   (let [handle (get work (- (len work) 1))]
+                     (pop! (mut work))
+                     (when (contains? seen (p/cast u64 handle)) (continue))
+                     (set! (mut seen) (p/cast u64 handle) true)
+                     ; Source trees hold only located nodes.
+                     (match (storage/code-node (.generated context) handle)
+                       (Some [node]
+                             (when (match (storage/node-origin (load node))
+                                     (None [] true)
+                                     (_ false))
+                               (set! (.origin node) origin)
+                               (set! (.tag node)
+                                     (p/iand (.tag node)
+                                             (p/ixor storage/UNLOCATED
+                                                     (: 4294967295 u32))))
+                               (when (not (contains? (.expansions context)
+                                                     (p/cast u64 handle)))
+                                 (set! (mut (.expansions context))
+                                       (p/cast u64 handle)
+                                       name)))
+                             (when (code/list? (try! (code/tag context handle)))
+                               (let [(mut cursor)
+                                       (try! (code/cursor (mut context) handle))]
+                                 (loop (match (code/next! context (mut cursor))
+                                         (Some [item] (push! (mut work) item))
+                                         (_ (break)))))))
+                       (_ 0))))
+                 (Ok true))]
+         (free! (mut chain))
+         (free! (mut work))
+         (free! (mut seen))
+         outcome)))
+
+; Carry a handle's provenance onto the generated tree node NODE that
+; materializes it.
+(defn transfer! [(context (mut code/Context))
+                 (handle (ptr i8))
+                 (table (ptr lexical/Table))
+                 (node u32)] (-> (Result bool code/Error))
+  (try
+    (match (get (.expansions context) (p/cast u64 handle))
+      (Some [name]
+            (when (not (lexical/expansion! table
+                                           node
+                                           (try! (code/text context name))))
+              (break :try (Err (code/Capacity)))))
+      (_ 0))
+    (match (get (.calls context) (p/cast u64 handle))
+      (Some [chain]
+            (let [(mut cursor) (try! (code/cursor (mut context) chain))]
+              (loop (match (code/next! context (mut cursor))
+                      (Some [name]
+                            (when (not (lexical/call! table
+                                                      node
+                                                      (try! (code/text context
+                                                                       name))))
+                              (break :try (Err (code/Capacity)))))
+                      (_ (break))))))
+      (_ 0))
+    (Ok true)))

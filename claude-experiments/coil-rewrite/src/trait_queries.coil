@@ -1,0 +1,554 @@
+(module rewrite.trait_queries)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.impl_selection" :as select)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defsum Answer
+  (Assumed)
+  (No)
+  (Selected [(id u32)])
+  (Ambiguous [(first u32) (second u32)])
+  (Pending))
+
+(defsum Error
+  (PendingObligation)
+  (InvalidTrait)
+  (Inference [(error infer/Error)])
+  (Selection [(error select/Error)]))
+
+(defstruct Obligation [(trait u32) (actual u32) (pending bool)])
+
+; phase 0 scans candidates, 1 checks obligations, 2 resumes a child query.
+(defstruct Frame
+  [(trait u32)
+   (actual u32)
+   (holds bool)
+   (cursor u32)
+   (candidate u32)
+   (start i64)
+   (obligations i64)
+   (next-bound i64)
+   (phase u32)
+   (finishing bool)
+   (pending bool)])
+
+(defstruct Work
+  [(stack (ArrayList Frame))
+   (eligible (ArrayList u32))
+   (obligations (ArrayList Obligation))
+   (active (HashMap u64 u32))
+   (closed (HashMap u32 bool))
+   (types (ArrayList types/Work))
+   (solver infer/Solver)
+   (last Answer)
+   (symbolic bool)
+   (assumptions u32)
+   (associated-pending bool)])
+
+(defn new [(a (dyn Allocator))] (-> Work)
+  (Work
+    :stack (ArrayList::new [Frame] a)
+    :eligible (ArrayList::new [u32] a)
+    :obligations (ArrayList::new [Obligation] a)
+    :active (HashMap::new-scalar [u64 u32] a)
+    :closed (HashMap::new-scalar [u32 bool] a)
+    :types (ArrayList::new [types/Work] a)
+    :solver (infer/new a 0)
+    :last (No)
+    :symbolic false
+    :assumptions 0
+    :associated-pending false))
+
+(defn free-work! [(work (mut Work))] (-> void)
+  (free! (mut (.stack work)))
+  (free! (mut (.eligible work)))
+  (free! (mut (.obligations work)))
+  (free! (mut (.active work)))
+  (free! (mut (.closed work)))
+  (free! (mut (.types work)))
+  (infer/free-solver! (mut (.solver work))))
+
+; Memoize type readiness, not proof results: a proof can depend on which cyclic
+; blanket obligations are active. Symbolic mode is fixed before first use and
+; admits rigid generic parameters only for declaration pattern validation.
+; Ordinary queries require closed types. Both modes use explicit query stacks.
+(defn closed! [(work (mut Work)) (model types/Table) (root u32)]
+  (-> (Result bool Error))
+  (try
+    (clear! (mut (.types work)))
+    (push! (mut (.types work)) (types/Work :id root :cursor 0))
+    (loop (when (= (len (.types work)) 0) (break))
+      (let [position (- (len (.types work)) 1)
+            frame (get (.types work) position)
+            id (.id frame)]
+        (when (or (= id 0) (>= (cast i64 id) (len (.nodes model))))
+          (break :try (Err (Inference (infer/Invalid id)))))
+        (when (contains? (.closed work) id)
+          (pop! (mut (.types work)))
+          (continue))
+        (let [node (get (.nodes model) (cast i64 id))
+              kind (.kind node)]
+          (when (not (infer/shape? node))
+            (break :try (Err (Inference (infer/Invalid id)))))
+          (if (< (.cursor frame) (.count node))
+              (do
+                (set! (.cursor (elem (mut (.types work)) position))
+                      (+ (.cursor frame) 1))
+                (push! (mut (.types work))
+                       (types/Work
+                         :id
+                           (get (types/arguments model id)
+                                (cast i64 (.cursor frame)))
+                         :cursor 0)))
+              (let [(mut ready)
+                      (not (or (= kind k/INFERENCE-SCOPE)
+                               (= kind k/INFERENCE)
+                               (= kind k/ERROR)
+                               (and (not (.symbolic work))
+                                    (or (= kind k/PARAMETER)
+                                        (= kind k/PARAMETER-APPLICATION)))
+                               (and (not (.symbolic work)) (= kind k/PACK))
+                               (= kind k/UNRESOLVED-TYPE)
+                               (= kind k/UNRESOLVED-APPLICATION)
+                               (= kind k/UNRESOLVED-CONSTANT)
+                               (= kind k/CONSTANT-REFERENCE)
+                               (= kind k/WRITTEN-CONVENTION-NAME)
+                               (= kind k/WRITTEN-CONVENTION-VALUE)))]
+                (for child (types/arguments model id)
+                  (match (get (.closed work) child)
+                    (Some [yes] (when (not yes) (set! ready false)))
+                    (_ (set! ready false))))
+                (set! (mut (.closed work)) id ready)
+                (pop! (mut (.types work))))))))
+    (Ok (match (get (.closed work) root) (Some [ready] ready) (_ false)))))
+
+(defn capable? [(kind u32)] (-> bool)
+  (or (= kind k/SIGNED)
+      (= kind k/UNSIGNED)
+      (= kind k/FLOAT)
+      (= kind k/BOOL)
+      (= kind k/POINTER)
+      (= kind k/SLICE)
+      (= kind k/ARRAY)
+      (= kind k/VECTOR)
+      (= kind k/FUNCTION)
+      (= kind k/NOMINAL)
+      (= kind k/APPLICATION)
+      (= kind k/CODE)
+      (= kind k/CODE-BUILDER)
+      (= kind k/DYNAMIC-TRAIT)))
+
+(defn push-query! [(work (mut Work))
+                   (model types/Table)
+                   (table impl/Table)
+                   (source bounds/Table)
+                   (trait u32)
+                   (actual u32)
+                   (holds bool)]
+  (-> (Result bool Error))
+  (try
+    (when (not (try! (closed! (mut work) model actual)))
+      (set! (.last work) (Pending))
+      (break :try (Ok false)))
+    (when (not (let [kind (.kind (get (.nodes model) (cast i64 actual)))]
+                 (or (capable? kind)
+                     (and (.symbolic work)
+                          (or (= kind k/PARAMETER)
+                              (= kind k/PARAMETER-APPLICATION))))))
+      (set! (.last work) (No))
+      (break :try (Ok false)))
+    ; Caller bounds are proof assumptions only, never implementation IDs. They
+    ; also discharge a blanket candidate's obligations during selection, but a
+    ; selection query itself never answers with an assumption.
+    (let [node (get (.nodes model) (cast i64 actual))]
+      (when (and (.symbolic work)
+                 (or holds (> (len (.stack work)) 0))
+                 (!= (.assumptions work) 0)
+                 (= (.kind node) k/PARAMETER)
+                 (= (p/udiv (.identity node) 4294967296)
+                    (cast u64 (.assumptions work)))
+                 (bounds/implies? source
+                                  (.assumptions work)
+                                  (cast u32 (.identity node))
+                                  trait))
+        (set! (.last work) (Assumed))
+        (break :try (Ok false))))
+    (let [key (declarations/key trait actual)
+          flag (if holds (: 2 u32) (: 1 u32))
+          active
+            (match (get (.active work) key) (Some [flags] flags) (_ (: 0 u32)))]
+      (when (!= (p/iand active flag) 0)
+        (set! (.last work) (No))
+        (break :try (Ok false)))
+      (set! (mut (.active work)) key (p/ior active flag))
+      (push! (mut (.stack work))
+             (Frame
+               :trait trait
+               :actual actual
+               :holds holds
+               :cursor
+                 (match (get (.first table) trait) (Some [id] id) (_ (: 0 u32)))
+               :candidate 0
+               :start (len (.eligible work))
+               :obligations (len (.obligations work))
+               :next-bound 0
+               :phase 0
+               :finishing false
+               :pending false))
+      (Ok true))))
+
+(defn finish! [(work (mut Work)) (answer Answer)] (-> void)
+  (let [frame (get (.stack work) (- (len (.stack work)) 1))
+        key (declarations/key (.trait frame) (.actual frame))
+        flag (if (.holds frame) (: 2 u32) (: 1 u32))
+        active
+          (match (get (.active work) key) (Some [flags] flags) (_ (: 0 u32)))
+        flags (p/ixor active flag)]
+    (if (= flags 0)
+        (remove! (mut (.active work)) key)
+        (set! (mut (.active work)) key flags))
+    (loop (when (<= (len (.eligible work)) (.start frame)) (break))
+      (pop! (mut (.eligible work))))
+    (loop (when (<= (len (.obligations work)) (.obligations frame)) (break))
+      (pop! (mut (.obligations work))))
+    (pop! (mut (.stack work)))
+    (set! (.last work) answer)))
+
+(defn blanket? [(model types/Table) (definition impl/Definition)] (-> bool)
+  (let [node (get (.nodes model) (cast i64 (.target definition)))]
+    (and (= (.kind node) k/PARAMETER)
+         (= (p/udiv (.identity node) 4294967296) (cast u64 (.owner definition))))))
+
+(defn obligations! [(work (mut Work))
+                    (model types/Table)
+                    (source bounds/Table)
+                    (definition impl/Definition)
+                    (only u32)] (-> void)
+  ; Only parameters bound by Self participate here. Method-only parameters are
+  ; checked when method call arguments determine them, as in impl-holds?.
+  (for parameter (.bindings (.solver work))
+    (let [position
+            (cast u32 (.identity (get (.nodes model) (cast i64 parameter))))]
+      (when (and (!= only 4294967295) (!= position only)) (continue))
+      (match (get (.bindings (.solver work)) parameter)
+        (Some [actual]
+              (let [items (bounds/traits source (.owner definition) position)]
+                (for i (range 0 (len items))
+                  (push! (mut (.obligations work))
+                         (Obligation
+                           :trait (get items i)
+                           :actual actual
+                           :pending
+                             (bounds/applied? source
+                                              (.owner definition)
+                                              position
+                                              (cast u32 i)))))))
+        (_ 0)))))
+
+(defn run-core! [(work (mut Work))
+                 (initial types/Table)
+                 (storage (ptr types/Table))
+                 (table impl/Table)
+                 (source bounds/Table)
+                 (trait u32)
+                 (actual u32)
+                 (holds bool)] (-> (Result Answer Error))
+  (let [(mut model) (if (= (p/cast u64 storage) 0) initial (load storage))]
+    (set! (.associated-pending work) false)
+    (try
+      (try! (push-query! (mut work) model table source trait actual holds))
+      (loop (when (= (len (.stack work)) 0) (break))
+        (let [position (- (len (.stack work)) 1)
+              frame (get (.stack work) position)]
+          (cond (= (.phase frame) 0)
+                  (if (!= (.cursor frame) 0)
+                      (let [id (.cursor frame)
+                            definition (get (.definitions table) (cast i64 id))]
+                        (set! (.cursor (elem (mut (.stack work)) position))
+                              (.next definition))
+                        (let [same
+                                (match (select/accepts-core! (mut (.solver work))
+                                                             model
+                                                             storage
+                                                             definition
+                                                             (.actual frame))
+                                  (Ok [same] same)
+                                  (Err [error]
+                                       (break :try (Err (Selection error)))))
+                              _fresh
+                                (when (!= (p/cast u64 storage) 0)
+                                  (set! model (load storage)))]
+                          (when same
+                            (if (blanket? model definition)
+                                (do
+                                  (obligations! (mut work)
+                                                model
+                                                source
+                                                definition
+                                                (cast u32
+                                                      (.identity (get (.nodes model)
+                                                                      (cast i64
+                                                                            (.target definition))))))
+                                  (set! (.candidate (elem (mut (.stack work))
+                                                          position))
+                                        id)
+                                  (set! (.next-bound (elem (mut (.stack work))
+                                                           position))
+                                        (.obligations frame))
+                                  (set! (.phase (elem (mut (.stack work))
+                                                      position))
+                                        1))
+                                (push! (mut (.eligible work)) id)))))
+                      (if (.pending frame)
+                          (finish! (mut work) (Pending))
+                          (let [choice
+                                  (match (select/choose-core! (mut (.solver work))
+                                                              model
+                                                              storage
+                                                              table
+                                                              (subslice (slice (.eligible work))
+                                                                        (.start frame)
+                                                                        (len (.eligible work))))
+                                    (Ok [choice] choice)
+                                    (Err [error]
+                                         (break :try (Err (Selection error)))))
+                                _fresh
+                                  (when (!= (p/cast u64 storage) 0)
+                                    (set! model (load storage)))]
+                            (match choice
+                              (select/None [] (finish! (mut work) (No)))
+                              (select/Ambiguous [first second]
+                                                (finish! (mut work)
+                                                         (Ambiguous first
+                                                                    second)))
+                              (select/Winner [id]
+                                             (let [definition
+                                                     (get (.definitions table)
+                                                          (cast i64 id))]
+                                               (if (or (not (.holds frame))
+                                                       (blanket? model
+                                                                 definition))
+                                                   (finish! (mut work)
+                                                            (Selected id))
+                                                   (let [same
+                                                           (match (select/accepts-core! (mut (.solver work))
+                                                                                        model
+                                                                                        storage
+                                                                                        definition
+                                                                                        (.actual frame))
+                                                             (Ok [same] same)
+                                                             (Err [error]
+                                                                  (break
+                                                                    :try
+                                                                      (Err (Selection error)))))
+                                                         _fresh
+                                                           (when (!= (p/cast u64
+                                                                             storage)
+                                                                     0)
+                                                             (set! model
+                                                                   (load storage)))]
+                                                     (if (not same)
+                                                         (finish! (mut work)
+                                                                  (No))
+                                                         (do
+                                                           (obligations! (mut work)
+                                                                         model
+                                                                         source
+                                                                         definition
+                                                                         4294967295)
+                                                           (set! (.candidate (elem (mut (.stack work))
+                                                                                   position))
+                                                                 id)
+                                                           (set! (.next-bound (elem (mut (.stack work))
+                                                                                    position))
+                                                                 (.obligations frame))
+                                                           (set! (.finishing (elem (mut (.stack work))
+                                                                                   position))
+                                                                 true)
+                                                           (set! (.phase (elem (mut (.stack work))
+                                                                               position))
+                                                                 1)))))))))))
+                (= (.phase frame) 1)
+                  (if (>= (.next-bound frame) (len (.obligations work)))
+                      (if (.finishing frame)
+                          (finish! (mut work) (Selected (.candidate frame)))
+                          (do
+                            (push! (mut (.eligible work)) (.candidate frame))
+                            (loop (when (<= (len (.obligations work))
+                                            (.obligations frame))
+                                    (break))
+                              (pop! (mut (.obligations work))))
+                            (set! (.phase (elem (mut (.stack work)) position))
+                                  0)))
+                      (let [bound (get (.obligations work) (.next-bound frame))]
+                        (set! (.phase (elem (mut (.stack work)) position)) 2)
+                        (if (.pending bound)
+                            (do
+                              (set! (.associated-pending work) true)
+                              (set! (.last work) (Pending)))
+                            (try! (push-query! (mut work)
+                                               model
+                                               table
+                                               source
+                                               (.trait bound)
+                                               (.actual bound)
+                                               (.finishing frame))))))
+                :else
+                  (let [pending (match (.last work) (Pending [] true) (_ false))
+                        accepted
+                          (match (.last work)
+                            (Assumed [] true)
+                            (Selected [_] true)
+                            (Ambiguous [_ _] (not (.finishing frame)))
+                            (_ false))]
+                    (cond pending
+                            (if (.finishing frame)
+                                (finish! (mut work) (Pending))
+                                (do
+                                  (set! (.pending (elem (mut (.stack work))
+                                                        position))
+                                        true)
+                                  (loop (when (<= (len (.obligations work))
+                                                  (.obligations frame))
+                                          (break))
+                                    (pop! (mut (.obligations work))))
+                                  (set! (.phase (elem (mut (.stack work))
+                                                      position))
+                                        0)))
+                          accepted
+                            (do
+                              (set! (.next-bound (elem (mut (.stack work))
+                                                       position))
+                                    (+ (.next-bound frame) 1))
+                              (set! (.phase (elem (mut (.stack work)) position))
+                                    1))
+                          (.finishing frame) (finish! (mut work) (No))
+                          :else
+                            (do
+                              (loop (when (<= (len (.obligations work))
+                                              (.obligations frame))
+                                      (break))
+                                (pop! (mut (.obligations work))))
+                              (set! (.phase (elem (mut (.stack work)) position))
+                                    0)))))))
+      (Ok (.last work)))))
+
+; Query storage is local, never an artifact cache. Selection and bound proof have
+; distinct modes matching the reference; neither validates contracts/visibility.
+(defn query! [(model types/Table)
+              (table impl/Table)
+              (source bounds/Table)
+              (trait u32)
+              (actual u32)
+              (holds bool)]
+  (-> (Result Answer Error))
+  (if (= trait 0)
+      (Err (InvalidTrait))
+      (let [(mut work) (new (.alc (.nodes model)))
+            result (run! (mut work) model table source trait actual holds)]
+        (free-work! (mut work))
+        result)))
+
+; Reflection asks each distinct trait in implementation source order. Reuse one
+; proof workspace for the entire enumeration; retain no proof cache afterwards.
+; The caller owns the output and receives it only when every query succeeds.
+(defn implemented-core! [(out (mut (ArrayList u32)))
+                         (model types/Table)
+                         (storage (ptr types/Table))
+                         (table impl/Table)
+                         (source bounds/Table)
+                         (actual u32)] (-> (Result bool Error))
+  (let [(mut work) (new (.alc (.nodes model)))
+        (mut seen) (HashMap::new-scalar [u32 bool] (.alc (.nodes model)))
+        mark (len out)
+        result
+          (try
+            (for i (range 1 (len (.definitions table)))
+              (let [trait (.trait (get (.definitions table) i))]
+                (when (or (= trait 0) (contains? seen trait)) (continue))
+                (set! (mut seen) trait true)
+                (match (try! (run-core! (mut work)
+                                        model
+                                        storage
+                                        table
+                                        source
+                                        trait
+                                        actual
+                                        true))
+                  (Selected [_] (push! (mut out) trait))
+                  (Pending []
+                           (when (.associated-pending work)
+                             (break :try (Err [bool Error] (PendingObligation)))))
+                  (_ 0))))
+            (Ok true))]
+    (when (match result (Err [_] true) (_ false))
+      (loop (when (= (len out) mark) (break)) (pop! (mut out))))
+    (free! (mut seen))
+    (free-work! (mut work))
+    result))
+
+(defn run! [(work (mut Work))
+            (model types/Table)
+            (table impl/Table)
+            (source bounds/Table)
+            (trait u32)
+            (actual u32)
+            (holds bool)] (-> (Result Answer Error))
+  (run-core! (mut work)
+             model
+             (p/cast (ptr types/Table) 0)
+             table
+             source
+             trait
+             actual
+             holds))
+
+(defn run-expanded! [(work (mut Work))
+                     (model (mut types/Table))
+                     (table impl/Table)
+                     (source bounds/Table)
+                     (trait u32)
+                     (actual u32)
+                     (holds bool)] (-> (Result Answer Error))
+  (run-core! (mut work)
+             (load model)
+             (p/cast (ptr types/Table) model)
+             table
+             source
+             trait
+             actual
+             holds))
+
+(defn implemented! [(out (mut (ArrayList u32)))
+                    (model types/Table)
+                    (table impl/Table)
+                    (source bounds/Table)
+                    (actual u32)] (-> (Result bool Error))
+  (implemented-core! (mut out)
+                     model
+                     (p/cast (ptr types/Table) 0)
+                     table
+                     source
+                     actual))
+
+(defn implemented-expanded! [(out (mut (ArrayList u32)))
+                             (model (mut types/Table))
+                             (table impl/Table)
+                             (source bounds/Table)
+                             (actual u32)] (-> (Result bool Error))
+  (implemented-core! (mut out)
+                     (load model)
+                     (p/cast (ptr types/Table) model)
+                     table
+                     source
+                     actual))

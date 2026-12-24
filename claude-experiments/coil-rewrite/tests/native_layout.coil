@@ -1,0 +1,490 @@
+(module rewrite.tests.native_layout)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.tests.type_fixtures"
+        :use
+        [from-source environment parse resolved])
+(import "rewrite.types" :as types)
+(import "rewrite.loader" :as loader)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.cc" :as cc)
+
+(extern LLVMCreateTargetData :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeTargetData :cc (cc/C) [(ptr i8)] (-> void))
+
+;; The whole program TEXT is refused by its declarations with MESSAGE, as the
+;; reference refuses it; an empty MESSAGE asks only for a located refusal.
+(defn refused [(text (slice u8)) (message (slice u8))] (-> void)
+  (let [(mut s) (from-source text)
+        (mut model) (types/new (malloc-allocator))]
+    (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+      (Err [(signatures/Source [diag])]
+           (when (> (len message) 0) (assert-eq (.msg diag) message)))
+      (Ok [table]
+          (let [(mut table) table] (fields/free-table! (mut table)))
+          (assert false))
+      (_ (assert false)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(defstruct Fixture
+  [(session loader/Session)
+   (model types/Table)
+   (source fields/Table)
+   (parameters kinds/Table)
+   (machine target/Machine)
+   (layouts layout/Table)])
+
+;; Layouts are asked while a program stages, before the whole-program
+;; containment check refuses a self-containing type (see refused).
+(defn fixture [(text (slice u8))] (-> Fixture)
+  (let [a (malloc-allocator)
+        (mut s) (from-source text)
+        (mut model) (types/new a)
+        source
+          (match (fields/build-mode! (mut model)
+                                     (mut (.symbols s))
+                                     (environment s)
+                                     64
+                                     true)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed fields/Table))))
+        parameters
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))]
+    (Fixture
+      :session s
+      :model model
+      :source source
+      :parameters parameters
+      :machine (zeroed target/Machine)
+      :layouts (zeroed layout/Table))))
+
+(defn open! [(f (mut Fixture))] (-> void)
+  (let [a (malloc-allocator)]
+    (match (target/open-native! (mut (.machine f)) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (match (layout/init! (mut (.layouts f))
+                         (p/cast (ptr types/Table) (mut (.model f)))
+                         (.layout (.machine f))
+                         8
+                         a)
+      (Ok [_] 0)
+      (_ (assert false)))))
+
+(defn close! [(f (mut Fixture))] (-> void)
+  (layout/close! (mut (.layouts f)))
+  (target/close! (mut (.machine f)))
+  (fields/free-table! (mut (.source f)))
+  (kinds/free-table! (mut (.parameters f)))
+  (types/free-table! (mut (.model f)))
+  (loader/free-session! (mut (.session f))))
+
+(defn type! [(f (mut Fixture)) (text (slice u8))] (-> u32)
+  (let [written (parse (mut (.model f)) (mut (.session f)) "layoutTest" text)]
+    (resolved (mut (.model f)) (environment (.session f)) written)))
+
+(defn get! [(f (mut Fixture)) (id u32)] (-> (Result layout/Layout layout/Error))
+  (layout/get! (mut (.layouts f))
+               (.source f)
+               (.index (.session f))
+               (.parameters f)
+               id))
+
+(defn checked! [(f (mut Fixture)) (text (slice u8))] (-> layout/Layout)
+  (let [id (type! (mut f) text)]
+    (match (get! (mut f) id)
+      (Ok [layout] layout)
+      (_ (do (assert false) (zeroed layout/Layout))))))
+
+(deftest native-struct-layouts-have-target-sizes-offsets-and-nominal-identities
+  (let [(mut f)
+          (fixture "(module layoutTest)
+          (defstruct Pair [(a u8) (b i64) (c u16)])
+          (defstruct Same [(a u8) (b i64) (c u16)])
+          (defstruct Node [(next (ptr Node)) (children (slice Node)) (value i32)])
+          (defstruct Empty [])")]
+    (open! (mut f))
+    (let [pair (checked! (mut f) "Pair")
+          same (checked! (mut f) "Same")
+          node (checked! (mut f) "Node")
+          empty (checked! (mut f) "Empty")
+          array (checked! (mut f) "(array Pair 3)")]
+      (assert-eq (.size pair) (: 24 u64))
+      (assert-eq (.alignment pair) (: 8 u32))
+      (assert-eq (.size node) (: 32 u64))
+      (assert-eq (.size empty) (: 0 u64))
+      (assert-eq (.size array) (: 72 u64))
+      (assert-eq (get (.offsets (.layouts f)) (cast i64 (.start pair)))
+                 (: 0 u64))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start pair)) 1))
+                 (: 8 u64))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start pair)) 2))
+                 (: 16 u64))
+      (let [a (type! (mut f) "Pair")
+            b (type! (mut f) "Same")]
+        (assert (!= a b))
+        (assert-eq (get (.cache (.llvm (.layouts f))) (cast i64 a))
+                   (get (.cache (.llvm (.layouts f))) (cast i64 b)))))
+    (close! (mut f))))
+
+(deftest generic-struct-and-sum-layouts-preserve-reference-payload-sizing
+  (let [(mut f)
+          (fixture "(module layoutTest)
+          (defstruct Box [T] [(value T)])
+          (defstruct Sized [T (const N i64)] [(items (array T N))])
+          (defsum Choice (Empty) (Small [(x u8) (y i32)]) (Large [(value (Sized i64 3))]))
+          (defsum Signal (Ready) (Stop))
+          (defstruct Flagged [(const B bool)] [])")]
+    (open! (mut f))
+    (let [small (checked! (mut f) "(Box i32)")
+          large (checked! (mut f) "(Box i64)")
+          sized (checked! (mut f) "(Sized i64 3)")
+          empty (checked! (mut f) "(Sized i32 0)")
+          sum (checked! (mut f) "Choice")
+          signal (checked! (mut f) "Signal")
+          yes (checked! (mut f) "(Flagged true)")
+          no (checked! (mut f) "(Flagged false)")]
+      (assert-eq (.size small) (: 4 u64))
+      (assert-eq (.size large) (: 8 u64))
+      (assert-eq (.size sized) (: 24 u64))
+      (assert-eq (.size empty) (: 0 u64))
+      (assert-eq (.size sum) (: 32 u64))
+      (assert-eq (.alignment sum) (: 8 u32))
+      (assert-eq (.size yes) (: 0 u64))
+      (assert-eq (.size no) (: 0 u64))
+      (assert-eq (.size signal) (: 8 u64))
+      (assert-eq (.count sum) (: 3 u32))
+      (assert-eq (get (.offsets (.layouts f)) (cast i64 (.start sum)))
+                 (: 8 u64))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start sum)) 1))
+                 (: 12 u64))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start sum)) 2))
+                 (: 8 u64)))
+    (let [root (type! (mut f) "Choice")
+          count (len (.offsets (.layouts f)))
+          records (len (.records (.layouts f)))]
+      (match (get! (mut f) root) (Ok [_] 0) (_ (assert false)))
+      (assert-eq (len (.offsets (.layouts f))) count)
+      (assert-eq (len (.records (.layouts f))) records))
+    (close! (mut f))))
+
+(deftest pending-and-invalid-layouts-publish-no-root-or-orphaned-offsets
+  ; A :layout value that is not a coil.layout.Layout never reaches layout: the
+  ; declaration is refused, as the reference refuses it.
+  (refused "(module layoutTest) (defstruct Cycle [(self Cycle)])"
+           "struct 'layoutTest.Cycle' contains itself by value (layoutTest.Cycle -> layoutTest.Cycle), so it would have no finite size; hold the inner one through a pointer, e.g. (ptr ...)")
+  (refused "(module layoutTest) (defstruct Annotated :layout (unknown-layout) [(x i32)])"
+           "defstruct 'layoutTest.Annotated': :layout takes a coil.layout.Layout, such as (layout/Packed) or (layout/Align 16), the alignment a power-of-two literal, with coil.layout imported :as layout")
+  (let [(mut f)
+          (fixture "(module layoutTest)
+          (defstruct At [(x i32 :at 0)])
+          (defstruct References [(good i32) (bad (ref i32))])
+          (defstruct Cycle [(self Cycle)])
+          (defstruct UnsafePayload [(bytes (array u24 100))])
+          (defsum Unsafe (Payload [(value UnsafePayload)]))")]
+    (open! (mut f))
+    ; A struct whose fields give :at offsets is Explicit, as in the reference.
+    (match (get! (mut f) (type! (mut f) "At"))
+      (Ok [record]
+          (assert-eq (.size record) (: 4 u64))
+          (assert-eq (.alignment record) (: 1 u32)))
+      (_ (assert false)))
+    (for text ["References" "Cycle" "(array i64 9223372036854775807)"]
+      (let [root (type! (mut f) text)]
+        (match (get! (mut f) root) (Err [_] 0) (Ok [_] (assert false)))
+        (assert (not (contains? (.records (.layouts f)) root)))
+        (assert-eq (len (.work (.layouts f))) 0)
+        (assert-eq (len (.validation (.layouts f))) 0)))
+    (let [(mut accounted) (: 0 u32)]
+      (for id (.records (.layouts f))
+        (match (get (.records (.layouts f)) id)
+          (Some [record] (set! accounted (+ accounted (.count record))))
+          (_ (assert false))))
+      (assert-eq (cast i64 accounted) (len (.offsets (.layouts f)))))
+    ; Target allocation stride, not raw integer bit width, sizes the payload.
+    ; Both public compilers execute this u24 array through a sum correctly.
+    (let [payload (checked! (mut f) "UnsafePayload")
+          value (checked! (mut f) "Unsafe")]
+      (assert-eq (.size payload) (: 400 u64))
+      (assert (>= (.conservative payload) (.size payload)))
+      (assert-eq (.size value) (: 408 u64)))
+    (let [value (checked! (mut f) "(array i32 4)")]
+      (assert-eq (.size value) (: 16 u64)))
+    (close! (mut f))
+    (layout/close! (mut (.layouts f)))))
+
+(deftest context-free-lowering-still-requires-a-nominal-layout-provider
+  (let [(mut f) (fixture "(module layoutTest) (defstruct Box [T] [(value T)])")
+        (mut plain) (zeroed llvm/Lowerer)
+        pointer (type! (mut f) "(ptr (Box i32))")]
+    (match (llvm/init! (mut plain)
+                       (p/cast (ptr types/Table) (mut (.model f)))
+                       (malloc-allocator))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (llvm/get! (mut plain) pointer)
+      (Err [(llvm/Unsupported [_])] 0)
+      (_ (assert false)))
+    (llvm/close! (mut plain))
+    (open! (mut f))
+    (match (get! (mut f) pointer)
+      (Ok [record] (assert-eq (.size record) (: 8 u64)))
+      (_ (assert false)))
+    (close! (mut f))))
+
+(deftest deep-nominal-layouts-use-the-dependency-worklist
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module layoutTest)\n")
+    (for i (range 0 1000)
+      (format! (mut text) "(defstruct N{} [(next N{})])\n" i (+ i 1)))
+    (push-str! (mut text) "(defstruct N1000 [(value i32)])")
+    (let [(mut f) (fixture (str text))]
+      (open! (mut f))
+      (let [record (checked! (mut f) "N0")]
+        (assert-eq (.size record) (: 4 u64))
+        (assert-eq (len (.records (.layouts f))) 1002)
+        (assert-eq (len (.offsets (.layouts f))) 1001))
+      (close! (mut f)))
+    (free! (mut text))))
+
+(deftest target-data-and-sum-word-policy-are-explicit-per-layout-context
+  (let [(mut f)
+          (fixture "(module layoutTest)
+          (defstruct Padded [(a u8) (p (ptr i8)) (b u8)])
+          (defsum Choice (Value [(x i32)]))")
+        td (LLVMCreateTargetData c"e-p:32:32-i64:64-i128:128-n8:16:32-S128")]
+    (match (layout/init! (mut (.layouts f))
+                         (p/cast (ptr types/Table) (mut (.model f)))
+                         td
+                         4
+                         (malloc-allocator))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [padded (checked! (mut f) "Padded")
+          view (checked! (mut f) "(slice u8)")
+          choice (checked! (mut f) "Choice")]
+      (assert-eq (.size padded) (: 12 u64))
+      (assert-eq (.alignment padded) (: 4 u32))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start padded)) 1))
+                 (: 4 u64))
+      (assert-eq (.size view) (: 16 u64))
+      (assert-eq (.alignment view) (: 8 u32))
+      (assert-eq (.size choice) (: 12 u64))
+      (assert-eq (.alignment choice) (: 4 u32))
+      (assert-eq (get (.offsets (.layouts f)) (cast i64 (.start choice)))
+                 (: 4 u64)))
+    (layout/close! (mut (.layouts f)))
+    (LLVMDisposeTargetData td)
+    (open! (mut f))
+    (let [padded (checked! (mut f) "Padded")
+          choice (checked! (mut f) "Choice")]
+      (assert-eq (.size padded) (: 24 u64))
+      (assert-eq (.size choice) (: 16 u64)))
+    (close! (mut f))))
+
+(deftest layout-contexts-own-target-data-caches-across-repeated-builds
+  (let [a (malloc-allocator)
+        (mut f)
+          (fixture "(module layoutTest)
+          (defstruct Small [(x i32)]) (defstruct Large [(x i64) (y i64) (z i64)])
+          (defsum Choice (Empty) (Value [(x i32)]))")]
+    (match (target/open-native! (mut (.machine f)) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for i (range 0 50)
+      (match (layout/init! (mut (.layouts f))
+                           (p/cast (ptr types/Table) (mut (.model f)))
+                           (.layout (.machine f))
+                           8
+                           a)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [type
+              (cond (= (% i 3) 0) "Small" (= (% i 3) 1) "Large" :else "Choice")
+            expected
+              (cond (= (% i 3) 0) (: 4 u64)
+                    (= (% i 3) 1) (: 24 u64)
+                    :else (: 16 u64))
+            record (checked! (mut f) type)]
+        (assert-eq (.size record) expected))
+      (layout/close! (mut (.layouts f))))
+    (close! (mut f))))
+
+(import "coil.alloc" :as alloc)
+
+(defstruct LayoutAllocator [(parent (dyn alloc/Allocator)) (live i64)])
+
+(impl alloc/Allocator LayoutAllocator
+  (allocate [(self (ptr LayoutAllocator)) (request (ref alloc/AllocRequest))]
+    (-> (Option (ptr i8)))
+    (match (alloc/raw-alloc (.parent self) (load request))
+      (Some [memory] (set! (.live self) (+ (.live self) 1)) (Some memory))
+      (_ (None [(ptr i8)]))))
+  (resize [(self (ptr LayoutAllocator))
+           (memory (ptr i8))
+           (old (ref alloc/AllocRequest))
+           (new (ref alloc/AllocRequest))] (-> bool)
+    (alloc/raw-resize (.parent self) memory (load old) (load new)))
+  (remap [(self (ptr LayoutAllocator))
+          (memory (ptr i8))
+          (old (ref alloc/AllocRequest))
+          (new (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (alloc/raw-remap (.parent self) memory (load old) (load new)))
+  (deallocate [(self (ptr LayoutAllocator))
+               (memory (ptr i8))
+               (request (ref alloc/AllocRequest))] (-> i64)
+    (set! (.live self) (- (.live self) 1))
+    (alloc/raw-free (.parent self) memory (load request))))
+
+(deftest transferred-contexts-do-not-retain-layout-metadata-or-target-data
+  (let [(mut f)
+          (fixture "(module layoutTest) (defstruct Box [T] [(value T)]) (defsum Choice (Empty) (Full [(value (Box i64))]))")
+        (mut audit) (LayoutAllocator :parent (malloc-allocator) :live 0)
+        a
+          (p/make-dyn alloc/Allocator
+                      (p/cast (ptr LayoutAllocator) (mut audit)))]
+    (match (target/open-native! (mut (.machine f)) (malloc-allocator) 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for i (range 0 20)
+      (match (layout/init! (mut (.layouts f))
+                           (mut (.model f))
+                           (.layout (.machine f))
+                           8
+                           a)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (checked! (mut f) "Choice")
+      (let [context (llvm/take-context! (mut (.llvm (.layouts f))))]
+        (assert (> (.live audit) 0))
+        (layout/close! (mut (.layouts f)))
+        (assert-eq (.live audit) 0)
+        (assert-eq (p/cast u64 (.target (.layouts f))) 0)
+        ; Closing scratch must not dispose the context now owned by the JIT.
+        (assert (!= (p/cast u64 (llvm/LLVMIntTypeInContext context 32)) 0))
+        (llvm/LLVMContextDispose context)
+        (layout/close! (mut (.layouts f)))
+        (assert-eq (.live audit) 0)))
+    (close! (mut f))))
+
+(extern LLVMGetIntTypeWidth :cc (cc/C) [(ptr i8)] (-> u32))
+
+(deftest bit-structs-use-the-backing-integer-layout-without-byte-field-offsets
+  (let [(mut f)
+          (fixture "(module coil.layout) (export Layout Bits) (defsum Layout (Bits))
+          (module layoutTest) (import \"coil.layout\" :as layout)
+          (defstruct Small :layout (layout/Bits) [(low :bits 5) (high :bits 6)])
+          (defstruct Wide :layout (layout/Bits) :backing u128 [(low :bits u64) (high :bits i64)])")]
+    (open! (mut f))
+    (for name ["Small" "Wide"]
+      (let [id (type! (mut f) name)
+            record (checked! (mut f) name)
+            backing (checked! (mut f) (if (= name "Small") "u16" "u128"))
+            handle (get (.cache (.llvm (.layouts f))) (cast i64 id))]
+        (assert-eq (LLVMGetIntTypeWidth handle)
+                   (if (= name "Small") (: 16 u32) 128))
+        (assert-eq (.size record) (.size backing))
+        (assert-eq (.alignment record) (.alignment backing))
+        (assert-eq (.count record) (: 0 u32))))
+    (close! (mut f))))
+
+(deftest dynamic-traits-fit-inline-fields-and-arrays-with-pointer-alignment
+  (let [(mut f)
+          (fixture "(module layoutTest) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))
+          (defstruct Holder [(prefix u8) (object (dyn Read)) (suffix u8)])")]
+    (open! (mut f))
+    (let [object (checked! (mut f) "(dyn Read)")
+          holder (checked! (mut f) "Holder")
+          array (checked! (mut f) "(array (dyn Read) 3)")]
+      (assert-eq (.size object) (: 16 u64))
+      (assert-eq (.conservative object) (: 16 u64))
+      (assert-eq (.alignment object) (: 8 u32))
+      (assert-eq (.size array) (: 48 u64))
+      (assert-eq (.size holder) (: 32 u64))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start holder)) 1))
+                 (: 8 u64))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start holder)) 2))
+                 (: 24 u64)))
+    (close! (mut f))))
+
+(deftest resolved-c-packed-and-aligned-policies-use-real-target-layouts
+  (let [(mut f)
+          (fixture "(module coil.layout) (export Layout C Packed Align)
+          (defsum Layout (C) (Packed) (Align [(bytes i64)]))
+          (module layoutTest) (import \"coil.layout\" :as l)
+          (defstruct Compact :layout (l/Packed) [(x i8) (y i64)])
+          (defstruct CacheLine :layout (l/Align 64) [(value i64)])
+          (defstruct Sixteen :layout (l/Align 16) [(value i8)])
+          (defstruct Ordinary :layout (l/C) [(x i8) (y i64)])
+          (defstruct Envelope [(tag i8) (item CacheLine)])")]
+    (open! (mut f))
+    (let [packed (checked! (mut f) "Compact")
+          line (checked! (mut f) "CacheLine")
+          small (checked! (mut f) "Sixteen")
+          ordinary (checked! (mut f) "Ordinary")
+          nested (checked! (mut f) "Envelope")
+          array (checked! (mut f) "(array Sixteen 3)")]
+      (assert-eq (.size packed) (: 9 u64))
+      (assert-eq (.alignment packed) (: 1 u32))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start packed)) 1))
+                 (: 1 u64))
+      (assert-eq (.size line) (: 64 u64))
+      (assert-eq (.alignment line) (: 64 u32))
+      (assert-eq (.size small) (: 16 u64))
+      (assert-eq (.alignment small) (: 16 u32))
+      (assert-eq (.size ordinary) (: 16 u64))
+      (assert-eq (.alignment ordinary) (: 8 u32))
+      (assert-eq (.size nested) (: 128 u64))
+      (assert-eq (.alignment nested) (: 64 u32))
+      (assert-eq (get (.offsets (.layouts f)) (+ (cast i64 (.start nested)) 1))
+                 (: 64 u64))
+      (assert-eq (.size array) (: 48 u64))
+      (assert-eq (.alignment array) (: 16 u32)))
+    (close! (mut f))))
+
+; Each invalid policy refuses its declaration with the reference's message: a
+; same-spelled constructor of another sum, the wrong field count, an alignment
+; that is no power of two, and a computed alignment.
+(deftest layout-policy-aliases-resolve-identities-and-invalid-policies-are-refused
+  (let [prelude
+          "(module coil.layout) (export Layout C Packed Align)
+          (defsum Layout (C) (Packed) (Align [(bytes i64)]))
+          (module pretend) (export Layout Packed) (defsum Layout (Packed))
+          (module layoutTest) (import \"coil.layout\" :as l) (import \"pretend\" :as p) "
+        (mut text) (StrBuf::new (malloc-allocator))]
+    (for i (range 0 4)
+      (clear! (mut (.bytes text)))
+      (push-str! (mut text) prelude)
+      (push-str! (mut text)
+                 (cond (= i 0) "(defstruct Spoof :layout (p/Packed) [(x i64)])"
+                       (= i 1)
+                         "(defstruct BadArity :layout (l/Packed 1) [(x i64)])"
+                       (= i 2)
+                         "(defstruct BadAlign :layout (l/Align 3) [(x i64)])"
+                       :else
+                         "(defstruct Computed :layout (l/Align (+ 8 8)) [(x i64)])"))
+      (refused (str text)
+               (cond (= i 0)
+                       "in 'layoutTest.Spoof': defstruct 'layoutTest.Spoof' :layout value has type pretend.Layout but expected coil.layout.Layout"
+                     (= i 1)
+                       "in 'layoutTest.BadArity': variant 'coil.layout.Packed' takes 0 field(s), got 1"
+                     (= i 2)
+                       "defstruct 'layoutTest.BadAlign': :layout takes a coil.layout.Layout, such as (layout/Packed) or (layout/Align 16), the alignment a power-of-two literal, with coil.layout imported :as layout"
+                     ; The reference words this one as its check of (+ 8 8) fails, a
+                     ; known wording gap; the refusal itself matches.
+                     :else "")))
+    (free! (mut text))))

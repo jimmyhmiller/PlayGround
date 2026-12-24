@@ -1,0 +1,22 @@
+(deftrait Key [Self] (key-code [(k Self)] (-> i64)))
+
+(impl [(T Hash Eq)] Key T
+  (key-code [(k T)] (-> i64)
+    (% (hash k) 1000)))
+
+(defstruct Badge [(id i64)])
+
+(impl Key Badge
+  (key-code [(b Badge)] (-> i64)
+    (.id b)))
+
+(defn code-of [(K Key)] [(k K)] (-> i64)
+  (key-code k))
+
+(defn code-via-hash [(K Hash Eq)] [(k K)] (-> i64)
+  (key-code k))
+
+(defn main [] (-> i64)
+  (+ (key-code (Badge :id 7))
+     (code-of (Badge :id 8))
+     (if (= (code-via-hash 5) (% (hash 5) 1000)) 100 0)))

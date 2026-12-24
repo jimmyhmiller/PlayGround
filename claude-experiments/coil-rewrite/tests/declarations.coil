@@ -1,0 +1,226 @@
+(module rewrite.tests.declarations)
+(import "rewrite.declarations" :as decl)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as reader)
+(import "coil.alloc" :use [Allocator arena-new arena-view arena-release!])
+
+(defn intern [(symbols (mut names/Names)) (text (slice u8))] (-> u32)
+  (match (names/intern! (mut symbols) text)
+    (Some [id] id)
+    (None [] (do (assert false) 0))))
+
+(defn collect [(a (dyn Allocator))
+               (index (mut decl/Index))
+               (symbols (mut names/Names))
+               (module u32)
+               (file u32)
+               (src (slice u8))] (-> i64)
+  (match (syntax/read-source a a src (reader/default-reader-config))
+    (Err [_] (do (assert false) 0))
+    (Ok [tree]
+        (match (decl/collect! (mut index) (mut symbols) module file tree src)
+          (Err [_] (do (assert false) 0))
+          (Ok [count] count)))))
+
+(deftest module-isolation-forward-candidates-and-deferred-forms
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        (mut symbols) (names/new a)
+        (mut index) (decl/new a)
+        module-a (intern (mut symbols) "a")
+        module-b (intern (mut symbols) "b")]
+    (assert-eq (collect a
+                        (mut index)
+                        (mut symbols)
+                        module-a
+                        0
+                        "(module a) (defn f [] (-> i64) 1) (declare f [] (-> i64)) (defstruct T [(x i64)]) (generate more)")
+               3)
+    (assert-eq (collect a
+                        (mut index)
+                        (mut symbols)
+                        module-b
+                        1
+                        "(module b) (defn f [] (-> i64) 2) (extern foreign [] (-> i64)) (impl Trait T) (import \"a\")")
+               3)
+    (let [f (names/find symbols "f")
+          type (names/find symbols "T")
+          a-head (decl/lookup index module-a f)
+          b-head (decl/lookup index module-b f)
+          newer (get (.declarations index) (cast i64 a-head))
+          older (get (.declarations index) (cast i64 (.next newer)))]
+      (assert (!= a-head b-head))
+      (assert-eq (.kind newer) 2)
+      (assert-eq (.kind older) 1)
+      (assert-eq (.next older) 0)
+      (assert-eq (.file older) 0)
+      (assert-eq (.file (get (.declarations index) (cast i64 b-head))) 1)
+      (assert (!= (decl/lookup index module-a type) 0))
+      (assert-eq (decl/lookup index module-b type) 0))
+    (assert-eq (len (.declarations index)) 7)
+    (assert-eq (len (.deferred index)) 4)
+    (assert-eq (.file (get (.deferred index) 0)) 0)
+    (assert-eq (.file (get (.deferred index) 3)) 1)
+    (arena-release! ar)))
+
+(deftest all-source-forms-remain-accounted-for
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        (mut symbols) (names/new a)
+        (mut index) (decl/new a)]
+    (assert-eq (collect a
+                        (mut index)
+                        (mut symbols)
+                        1
+                        0
+                        "(defn 42 []) (defn) () 42 'literal (unknown x) (do (defn nested [] 1)) (def x 3) (const y 4) (defalias Z i64)")
+               3)
+    (assert-eq (+ (- (len (.declarations index)) 1) (len (.deferred index))) 10)
+    (assert-eq (names/find symbols "nested") 0)
+    (assert-eq (decl/key 1 0) (: 4294967296 u64))
+    (assert-eq (decl/key 0 1) (: 1 u64))
+    (assert-eq (decl/key 4294967295 4294967295) (: 18446744073709551615 u64))
+    (arena-release! ar)))
+
+(deftest sum-variants-have-callable-identities-with-owner-and-source-ordinals
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        (mut symbols) (names/new a)
+        (mut index) (decl/new a)
+        module (intern (mut symbols) "m")]
+    (assert-eq (collect a
+                        (mut index)
+                        (mut symbols)
+                        module
+                        0
+                        "(defsum Choice [T] (Absent) (Present [(value T)])) (defsum Token (Token [(number i64)]))")
+               2)
+    (let [choice (decl/lookup index module (names/find symbols "Choice"))
+          absent (decl/lookup index module (names/find symbols "Absent"))
+          present (decl/lookup index module (names/find symbols "Present"))
+          token (decl/lookup index module (names/find symbols "Token"))
+          same (get (.declarations index) (cast i64 token))]
+      (assert-eq (.kind same) (: 14 u32))
+      (assert-eq (.kind (get (.declarations index) (cast i64 (.next same))))
+                 (: 5 u32))
+      (for id [absent present]
+        (assert-eq (.module (get (.declarations index) (cast i64 id))) module))
+      (match (get (.members index) absent)
+        (Some [key] (assert-eq key (decl/key choice 0)))
+        (_ (assert false)))
+      (match (get (.members index) present)
+        (Some [key] (assert-eq key (decl/key choice 1)))
+        (_ (assert false)))
+      (match (get (.members index) token)
+        (Some [key] (assert-eq key (decl/key (.next same) 0)))
+        (_ (assert false))))
+    (arena-release! ar)))
+
+(deftest trait-methods-preserve-overload-owners-and-source-order
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        (mut symbols) (names/new a)
+        (mut index) (decl/new a)
+        module (intern (mut symbols) "m")]
+    (assert-eq (collect a
+                        (mut index)
+                        (mut symbols)
+                        module
+                        7
+                        "(deftrait Base [Self])
+       (deftrait First [Self] :requires [Base]
+         (read [(x Self)] (-> i64)) (write [(x Self)] (-> void)))
+       (deftrait Second [Self] (read [(x Self)] (-> i64)))
+       (defn read [] (-> i64) 42)")
+               4)
+    (let [first (decl/lookup index module (names/find symbols "First"))
+          second (decl/lookup index module (names/find symbols "Second"))
+          ordinary (decl/lookup index module (names/find symbols "read"))
+          second-read (.next (get (.declarations index) (cast i64 ordinary)))
+          first-read (.next (get (.declarations index) (cast i64 second-read)))
+          write (decl/lookup index module (names/find symbols "write"))]
+      (assert-eq (.kind (get (.declarations index) (cast i64 ordinary)))
+                 (: 1 u32))
+      (assert-eq (.next (get (.declarations index) (cast i64 first-read)))
+                 (: 0 u32))
+      (assert-eq (len (.members index)) 3)
+      (for id [first-read second-read write]
+        (let [entry (get (.declarations index) (cast i64 id))]
+          (assert-eq (.kind entry) (: 15 u32))
+          (assert-eq (.module entry) module)
+          (assert-eq (.file entry) (: 7 u32))
+          (assert (!= (.node entry) 0))))
+      (match (get (.members index) first-read)
+        (Some [key] (assert-eq key (decl/key first 0)))
+        (_ (assert false)))
+      (match (get (.members index) write)
+        (Some [key] (assert-eq key (decl/key first 1)))
+        (_ (assert false)))
+      (match (get (.members index) second-read)
+        (Some [key] (assert-eq key (decl/key second 0)))
+        (_ (assert false))))
+    (arena-release! ar)))
+
+(deftest annotation-keywords-have-their-own-global-declaration-namespace
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        (mut symbols) (names/new a)
+        (mut index) (decl/new a)]
+    (assert-eq (collect a
+                        (mut index)
+                        (mut symbols)
+                        1
+                        0
+                        "(defannotation :flag bool) (defn flag [] (-> i64) 42)")
+               2)
+    (let [key (names/find symbols "flag")
+          annotation
+            (match (get (.annotations index) key)
+              (Some [id] id)
+              (_ (do (assert false) (: 0 u32))))]
+      (assert-eq (.kind (get (.declarations index) (cast i64 annotation)))
+                 (: 10 u32))
+      (assert-eq (.kind (get (.declarations index)
+                             (cast i64 (decl/lookup index 1 key))))
+                 (: 1 u32)))
+    ; A second definition of the key is the program's registration error;
+    ; collection keeps the first.
+    (let [src "(defannotation :flag i64)"
+          tree
+            (match (syntax/read-source a a src (reader/default-reader-config))
+              (Ok [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))
+          first
+            (match (get (.annotations index) (names/find symbols "flag"))
+              (Some [id] id)
+              (_ (: 0 u32)))]
+      (match (decl/collect! (mut index) (mut symbols) 2 1 tree src)
+        (Ok [count] (assert-eq count 0))
+        (_ (assert false)))
+      (match (get (.annotations index) (names/find symbols "flag"))
+        (Some [id] (assert-eq id first))
+        (_ (assert false))))
+    (arena-release! ar)))
+
+; The program's parse reports a malformed schema, and its registration one
+; of a compiler key; until then such a schema defines nothing.
+(deftest malformed-and-compiler-owned-annotation-schemas-define-nothing
+  (for src ["(defannotation flag bool)"
+            "(defannotation :flag)"
+            "(defannotation :flag bool extra)"
+            "(defannotation :inline bool)"
+            "(defannotation :params i64)"]
+    (let [ar (arena-new 1048576)
+          a (arena-view ar)
+          (mut symbols) (names/new a)
+          (mut index) (decl/new a)
+          tree
+            (match (syntax/read-source a a src (reader/default-reader-config))
+              (Ok [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))]
+      (match (decl/collect! (mut index) (mut symbols) 1 0 tree src)
+        (Ok [count] (assert-eq count 0))
+        (_ (assert false)))
+      (assert-eq (len (.annotations index)) 0)
+      (arena-release! ar))))

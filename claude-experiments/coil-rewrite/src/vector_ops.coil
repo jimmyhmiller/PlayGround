@@ -1,0 +1,693 @@
+(module rewrite.vector_ops)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.try" :use [try try!])
+
+;; The `primitive/vector-*` operations: their opcodes, and one semantic
+;; signature checker used both before specialization (generic, where lanes and
+;; widths may still be parameters) and on concrete instances, with the
+;; reference's messages.
+(const ZERO (: 1 u32))
+
+(const WIDEN-LOW (: 2 u32))
+
+(const WIDEN-HIGH (: 3 u32))
+
+(const NARROW (: 4 u32))
+
+(const NARROW-SAT (: 5 u32))
+
+(const COMPRESS (: 6 u32))
+
+(const COMPRESS-STORE (: 7 u32))
+
+(const EXPAND-LOAD (: 8 u32))
+
+(const SCAN-ADD (: 9 u32))
+
+(const SCAN-XOR (: 10 u32))
+
+(const SCAN-OR (: 11 u32))
+
+(const SCAN-MAX (: 12 u32))
+
+(const IOTA (: 13 u32))
+
+(const MASK-LOW (: 14 u32))
+
+(const SPLAT (: 15 u32))
+
+(const EXTRACT (: 16 u32))
+
+(const INSERT (: 17 u32))
+
+(const LANES (: 18 u32))
+
+(const LOAD (: 19 u32))
+
+(const STORE (: 20 u32))
+
+(const LOAD-ALIGNED (: 21 u32))
+
+(const STORE-ALIGNED (: 22 u32))
+
+(const ADD (: 23 u32))
+
+(const SUB (: 24 u32))
+
+(const MUL (: 25 u32))
+
+(const DIV (: 26 u32))
+
+(const AND (: 27 u32))
+
+(const OR (: 28 u32))
+
+(const XOR (: 29 u32))
+
+(const NOT (: 30 u32))
+
+(const SHL (: 31 u32))
+
+(const SHR (: 32 u32))
+
+(const ASHR (: 33 u32))
+
+(const EQ (: 34 u32))
+
+(const NE (: 35 u32))
+
+(const LT (: 36 u32))
+
+(const LE (: 37 u32))
+
+(const GT (: 38 u32))
+
+(const GE (: 39 u32))
+
+(const SELECT (: 40 u32))
+
+(const MASK-BITS (: 41 u32))
+
+(const BITS-MASK (: 42 u32))
+
+(const BITCAST (: 43 u32))
+
+(const CONVERT (: 44 u32))
+
+(const SHUFFLE (: 45 u32))
+
+(const TABLE (: 46 u32))
+
+(const REDUCE-ADD (: 47 u32))
+
+(const REDUCE-OR (: 48 u32))
+
+(const REDUCE-AND (: 49 u32))
+
+(const REDUCE-XOR (: 50 u32))
+
+(const REDUCE-MIN (: 51 u32))
+
+(const REDUCE-MAX (: 52 u32))
+
+(const POPCOUNT (: 53 u32))
+
+(const CLZ (: 54 u32))
+
+(const CTZ (: 55 u32))
+
+(const BSWAP (: 56 u32))
+
+(const BIT-REVERSE (: 57 u32))
+
+(const ADD-SAT (: 58 u32))
+
+(const SUB-SAT (: 59 u32))
+
+(const MIN (: 60 u32))
+
+(const MAX (: 61 u32))
+
+(const ABS (: 62 u32))
+
+(const NEG (: 63 u32))
+
+(const ROTL (: 64 u32))
+
+(const ROTR (: 65 u32))
+
+(const MASKED-LOAD (: 66 u32))
+
+(const MASKED-STORE (: 67 u32))
+
+(const GATHER (: 68 u32))
+
+(const SCATTER (: 69 u32))
+
+(const FMA (: 70 u32))
+
+(const SQRT (: 71 u32))
+
+(const FLOOR (: 72 u32))
+
+(const CEIL (: 73 u32))
+
+(const TRUNC (: 74 u32))
+
+(const ROUND (: 75 u32))
+
+(const IS-NAN (: 76 u32))
+
+(const IS-FINITE (: 77 u32))
+
+; Opcode N is the Nth name.
+(def NAMES ["vector-zero"
+            "vector-widen-low"
+            "vector-widen-high"
+            "vector-narrow"
+            "vector-narrow-saturating"
+            "vector-compress"
+            "vector-compress-store"
+            "vector-expand-load"
+            "vector-scan-add"
+            "vector-scan-xor"
+            "vector-scan-or"
+            "vector-scan-max"
+            "vector-iota"
+            "vector-mask-low"
+            "vector-splat"
+            "vector-extract"
+            "vector-insert"
+            "vector-lanes"
+            "vector-load"
+            "vector-store"
+            "vector-load-aligned"
+            "vector-store-aligned"
+            "vector-add"
+            "vector-sub"
+            "vector-mul"
+            "vector-div"
+            "vector-and"
+            "vector-or"
+            "vector-xor"
+            "vector-not"
+            "vector-shl"
+            "vector-shr"
+            "vector-ashr"
+            "vector-eq"
+            "vector-ne"
+            "vector-lt"
+            "vector-le"
+            "vector-gt"
+            "vector-ge"
+            "vector-select"
+            "vector-mask-bits"
+            "vector-bits-mask"
+            "vector-bitcast"
+            "vector-convert"
+            "vector-shuffle"
+            "vector-table"
+            "vector-reduce-add"
+            "vector-reduce-or"
+            "vector-reduce-and"
+            "vector-reduce-xor"
+            "vector-reduce-min"
+            "vector-reduce-max"
+            "vector-popcount"
+            "vector-clz"
+            "vector-ctz"
+            "vector-bswap"
+            "vector-bit-reverse"
+            "vector-add-saturating"
+            "vector-sub-saturating"
+            "vector-min"
+            "vector-max"
+            "vector-abs"
+            "vector-neg"
+            "vector-rotate-left"
+            "vector-rotate-right"
+            "vector-load-masked"
+            "vector-store-masked"
+            "vector-gather"
+            "vector-scatter"
+            "vector-fma"
+            "vector-sqrt"
+            "vector-floor"
+            "vector-ceil"
+            "vector-trunc"
+            "vector-round"
+            "vector-is-nan"
+            "vector-is-finite"])
+
+(defn names [] (-> (slice (slice u8)))
+  NAMES)
+
+;; The opcode a primitive's lowering keyword names, or 0.
+(defn read [(name (slice u8))] (-> u32)
+  (block :found
+    (let [all (names)]
+      (for i (range 0 (len all))
+        (when (= (get all i) name) (break :found (cast u32 (+ i 1))))))
+    0))
+
+(defn name [(op u32)] (-> (slice u8))
+  (get (names) (- (cast i64 op) 1)))
+
+(defn among? [(op u32) (ops (slice u32))] (-> bool)
+  (block :among (for x ops (when (= x op) (break :among true))) false))
+
+(defn requires-integer? [(op u32)] (-> bool)
+  (among? op
+          [SCAN-XOR SCAN-OR AND OR XOR NOT SHL SHR ASHR POPCOUNT CLZ CTZ BSWAP
+           BIT-REVERSE ADD-SAT SUB-SAT ROTL ROTR REDUCE-OR REDUCE-AND REDUCE-XOR]))
+
+(defn unary? [(op u32)] (-> bool)
+  (among? op
+          [SCAN-ADD SCAN-XOR SCAN-OR SCAN-MAX NOT POPCOUNT CLZ CTZ BSWAP
+           BIT-REVERSE ABS NEG SQRT FLOOR CEIL TRUNC ROUND IS-NAN IS-FINITE
+           REDUCE-ADD REDUCE-OR REDUCE-AND REDUCE-XOR REDUCE-MIN REDUCE-MAX]))
+
+(defn requires-float? [(op u32)] (-> bool)
+  (among? op [DIV FMA SQRT FLOOR CEIL TRUNC ROUND IS-NAN IS-FINITE]))
+
+(defn boolean-op? [(op u32)] (-> bool)
+  (among? op
+          [SCAN-XOR SCAN-OR AND OR XOR NOT EQ NE REDUCE-AND REDUCE-OR REDUCE-XOR]))
+
+(defn comparison? [(op u32)] (-> bool)
+  (among? op [EQ NE LT LE GT GE IS-NAN IS-FINITE]))
+
+(defn reduction? [(op u32)] (-> bool)
+  (among? op [REDUCE-ADD REDUCE-OR REDUCE-AND REDUCE-XOR REDUCE-MIN REDUCE-MAX]))
+
+(defn memory? [(op u32)] (-> bool)
+  (among? op
+          [COMPRESS-STORE EXPAND-LOAD LOAD STORE LOAD-ALIGNED STORE-ALIGNED
+           MASKED-LOAD MASKED-STORE GATHER SCATTER]))
+
+(defn memory-store? [(op u32)] (-> bool)
+  (among? op [COMPRESS-STORE STORE STORE-ALIGNED MASKED-STORE SCATTER]))
+
+(defn memory-indexed? [(op u32)] (-> bool)
+  (among? op [GATHER SCATTER]))
+
+(defn memory-masked? [(op u32)] (-> bool)
+  (among? op
+          [COMPRESS-STORE EXPAND-LOAD MASKED-LOAD MASKED-STORE GATHER SCATTER]))
+
+(defn widening? [(op u32)] (-> bool)
+  (among? op [WIDEN-LOW WIDEN-HIGH]))
+
+(defn scan? [(op u32)] (-> bool)
+  (among? op [SCAN-ADD SCAN-XOR SCAN-OR SCAN-MAX]))
+
+;; The type an operation's explicit `[(vec T N)]` leaves unwritten.
+(const NONE (: 0 u32))
+
+;; Type queries over interned IDs: equal types are one ID.
+(defn kind [(model types/Table) (t u32)] (-> u32)
+  (.kind (get (.nodes model) (cast i64 t))))
+
+(defn lane [(model types/Table) (v u32)] (-> u32)
+  (get (types/arguments model v) 0))
+
+(defn extent [(model types/Table) (v u32)] (-> u32)
+  (get (types/arguments model v) 1))
+
+(defn fixed? [(model types/Table) (v u32)] (-> bool)
+  (= (kind model (extent model v)) k/INTEGER-CONSTANT))
+
+(defn lanes [(model types/Table) (v u32)] (-> i64)
+  (cast i64 (.identity (get (.nodes model) (cast i64 (extent model v))))))
+
+(defn integer? [(model types/Table) (t u32)] (-> bool)
+  (or (= (kind model t) k/SIGNED) (= (kind model t) k/UNSIGNED)))
+
+(defn float? [(model types/Table) (t u32)] (-> bool)
+  (= (kind model t) k/FLOAT))
+
+(defn bool? [(model types/Table) (t u32)] (-> bool)
+  (= (kind model t) k/BOOL))
+
+(defn signed? [(model types/Table) (t u32)] (-> bool)
+  (= (kind model t) k/SIGNED))
+
+;; A lane type not yet known: a type parameter of the function being checked.
+(defn open? [(model types/Table) (t u32)] (-> bool)
+  (= (kind model t) k/PARAMETER))
+
+(defn bits [(model types/Table) (t u32)] (-> i64)
+  (cond (or (integer? model t) (float? model t))
+          (cast i64 (.identity (get (.nodes model) (cast i64 t))))
+        (bool? model t) 1
+        :else 0))
+
+(defn numeric-lane? [(model types/Table) (t u32) (generic bool)] (-> bool)
+  (cond (integer? model t)
+          (let [b (bits model t)] (or (= b 8) (= b 16) (= b 32) (= b 64)))
+        (float? model t) (let [b (bits model t)] (or (= b 32) (= b 64)))
+        :else (and generic (open? model t))))
+
+(defn integer-lane? [(model types/Table) (t u32) (generic bool)] (-> bool)
+  (cond (integer? model t) (numeric-lane? model t generic)
+        :else (and generic (open? model t))))
+
+(defn same-width? [(model types/Table) (a u32) (b u32)] (-> bool)
+  (= (extent model a) (extent model b)))
+
+(defn mask-type! [(model (mut types/Table)) (v u32)]
+  (-> (Result u32 types/Error))
+  (try (let [boolean (try! (types/intern! (mut model) k/BOOL 0 []))]
+         (types/intern! (mut model)
+                        k/VECTOR
+                        0
+                        [boolean (extent (load model) v)]))))
+
+(defn with-lane! [(model (mut types/Table)) (element u32) (v u32)]
+  (-> (Result u32 types/Error))
+  (types/intern! (mut model) k/VECTOR 0 [element (extent (load model) v)]))
+
+(defn integer! [(model (mut types/Table)) (signed bool) (size u64)]
+  (-> (Result u32 types/Error))
+  (types/intern! (mut model) (if signed k/SIGNED k/UNSIGNED) size []))
+
+(defn pointer! [(model (mut types/Table)) (pointee u32)]
+  (-> (Result u32 types/Error))
+  (types/intern! (mut model) k/POINTER 0 [pointee]))
+
+(defsum Error (Message [(text (slice u8))]) (Storage [(error types/Error)]))
+
+(defn stored [T] [(value (Result T types/Error))] (-> (Result T Error))
+  (match value (Ok [v] (Ok v)) (Err [e] (Err (Storage e)))))
+
+(defn fail [T] [(text (slice u8))] (-> (Result T Error))
+  (Err (Message text)))
+
+(defn arity [(types (slice u32)) (n i64)] (-> (Result bool Error))
+  (if (= (len types) n)
+      (Ok true)
+      (fail [bool] "vector operation has the wrong number of operands")))
+
+(defn check-type [(model types/Table) (t u32) (generic bool)]
+  (-> (Result bool Error))
+  (if (!= (kind model t) k/VECTOR)
+      (fail [bool] "vector operation requires a vector type")
+      (let [element (lane model t)]
+        (if (and (or (numeric-lane? model element generic)
+                     (bool? model element))
+                 (if (fixed? model t) (> (lanes model t) 0) generic))
+            (Ok true)
+            (fail [bool]
+                  "vector operation requires integer, float, or boolean lanes and a positive width")))))
+
+(defn same [(left u32) (right u32)] (-> (Result bool Error))
+  (if (= left right)
+      (Ok true)
+      (fail [bool] "vector operands must have the same lane type and width")))
+
+(defn conversion [(model (mut types/Table))
+                  (op u32)
+                  (requested u32)
+                  (types (slice u32))
+                  (generic bool)] (-> (Result u32 Error))
+  (try
+    (try! (arity types 1))
+    (try! (check-type (load model) requested generic))
+    (let [source (get types 0)
+          m (load model)]
+      (try! (check-type m source generic))
+      (when (not (and (numeric-lane? m (lane m source) generic)
+                      (numeric-lane? m (lane m requested) generic)))
+        (break :try (fail [u32] "vector conversions require numeric lanes")))
+      (if (= op BITCAST)
+          (when (and (not generic)
+                     (!= (* (lanes m source) (bits m (lane m source)))
+                         (* (lanes m requested) (bits m (lane m requested)))))
+            (break
+              :try (fail [u32] "vector bitcast requires equal total bit sizes")))
+          (when (not (same-width? m source requested))
+            (break
+              :try (fail [u32] "numeric vector conversion preserves lane count"))))
+      (Ok requested))))
+
+(defn resize [(model (mut types/Table))
+              (op u32)
+              (requested u32)
+              (types (slice u32))
+              (generic bool)] (-> (Result u32 Error))
+  (try (let [widen (widening? op)]
+         (try! (arity types (if widen 1 2)))
+         (try! (check-type (load model) requested generic))
+         (let [m (load model)
+               src (get types 0)
+               dst (lane m requested)]
+           (try! (check-type m src generic))
+           (when (not widen) (try! (same src (get types 1))))
+           (when (not (and (numeric-lane? m (lane m src) generic)
+                           (numeric-lane? m dst generic)))
+             (break
+               :try (fail [u32] "widening and narrowing require numeric lanes")))
+           (when (not generic)
+             (let [sb (bits m (lane m src))
+                   db (bits m dst)]
+               (when (not (and (= (float? m (lane m src)) (float? m dst))
+                               (if widen (= db (* sb 2)) (= sb (* db 2)))
+                               (if widen
+                                   (= (lanes m src) (* (lanes m requested) 2))
+                                   (= (lanes m requested) (* (lanes m src) 2)))))
+                 (break
+                   :try
+                     (fail [u32]
+                           "widen/narrow must double/halve lane bits and halve/double lane count, preserving integer or float kind")))
+               (when (and (= op NARROW-SAT) (float? m dst))
+                 (break
+                   :try
+                     (fail [u32] "saturating narrowing requires integer lanes")))))
+           (Ok requested)))))
+
+(defn permute [(model (mut types/Table))
+               (op u32)
+               (types (slice u32))
+               (generic bool)] (-> (Result u32 Error))
+  (try (let [table (= op TABLE)]
+         (try! (arity types (if table 2 3)))
+         (let [m (load model)
+               v (get types 0)
+               indices (get types (if table 1 2))]
+           (try! (check-type m v generic))
+           (try! (check-type m indices generic))
+           (when (not (integer-lane? m (lane m indices) generic))
+             (break
+               :try
+                 (fail [u32] "vector permutation indices must be integer lanes")))
+           (if table
+               (try! (same (lane m v)
+                           (try! (stored (integer! (mut model) false 8)))))
+               (try! (same v (get types 1))))
+           (stored (types/intern! (mut model)
+                                  k/VECTOR
+                                  0
+                                  [(lane (load model) v)
+                                   (extent (load model) indices)]))))))
+
+(defn memory [(model (mut types/Table))
+              (op u32)
+              (requested u32)
+              (types (slice u32))
+              (generic bool)] (-> (Result u32 Error))
+  (try (let [writing (memory-store? op)
+             masked (memory-masked? op)
+             indexed (memory-indexed? op)
+             count (if indexed 4 (if masked 3 (if writing 2 1)))]
+         (try! (arity types count))
+         (let [v (if (or writing masked) (get types (- count 1)) requested)
+               m (load model)]
+           (try! (check-type m v generic))
+           (when (not (numeric-lane? m (lane m v) generic))
+             (break
+               :try
+                 (fail [u32]
+                       "vector memory operations require numeric lanes; masks have no packed-memory ABI")))
+           (try! (same (get types 0)
+                       (try! (stored (pointer! (mut model)
+                                               (lane (load model) v))))))
+           (when masked
+             (try! (same (get types (if indexed 2 1))
+                         (try! (stored (mask-type! (mut model) v))))))
+           (when indexed
+             (let [indices (get types 1)
+                   m (load model)]
+               (try! (check-type m indices generic))
+               (when (not (and (integer-lane? m (lane m indices) generic)
+                               (same-width? m v indices)))
+                 (break
+                   :try
+                     (fail [u32]
+                           "gather/scatter indices must be integer lanes with the value vector's width")))))
+           (if writing (stored (integer! (mut model) true 64)) (Ok v))))))
+
+;; The result type of OP over operands TYPES, against REQUESTED when written.
+(defn signature [(model (mut types/Table))
+                 (op u32)
+                 (requested u32)
+                 (types (slice u32))
+                 (generic bool)] (-> (Result u32 Error))
+  (try (let [result (try! (infer (mut model) op requested types generic))]
+         (when (!= requested NONE) (try! (same requested result)))
+         (Ok result))))
+
+(defn infer [(model (mut types/Table))
+             (op u32)
+             (requested u32)
+             (types (slice u32))
+             (generic bool)] (-> (Result u32 Error))
+  (try
+    (when (memory? op)
+      (break :try (memory (mut model) op requested types generic)))
+    (when (or (= op BITCAST) (= op CONVERT))
+      (break :try (conversion (mut model) op requested types generic)))
+    (when (or (= op WIDEN-LOW)
+              (= op WIDEN-HIGH)
+              (= op NARROW)
+              (= op NARROW-SAT))
+      (break :try (resize (mut model) op requested types generic)))
+    (when (or (= op SHUFFLE) (= op TABLE))
+      (break :try (permute (mut model) op types generic)))
+    (let [m (load model)]
+      (cond (= op COMPRESS)
+              (do
+                (try! (arity types 3))
+                (let [v (get types 0)]
+                  (try! (check-type m v generic))
+                  (try! (same v (get types 2)))
+                  (try! (same (try! (stored (mask-type! (mut model) v)))
+                              (get types 1)))
+                  (Ok v)))
+            (= op IOTA)
+              (do
+                (try! (arity types 0))
+                (try! (check-type m requested generic))
+                (when (not (integer-lane? m (lane m requested) generic))
+                  (break :try (fail [u32] "iota requires integer lanes")))
+                (Ok requested))
+            (= op MASK-LOW)
+              (do
+                (try! (arity types 1))
+                (try! (check-type m requested generic))
+                (when (not (bool? m (lane m requested)))
+                  (break
+                    :try
+                      (fail [u32] "mask-low requires a boolean vector result")))
+                (try! (same (get types 0)
+                            (try! (stored (integer! (mut model) true 64)))))
+                (Ok requested))
+            (= op MASK-BITS)
+              (do
+                (try! (arity types 1))
+                (let [mask (get types 0)]
+                  (try! (check-type m mask generic))
+                  (when (not (bool? m (lane m mask)))
+                    (break
+                      :try (fail [u32] "mask->bits requires a boolean vector")))
+                  (when (and (fixed? m mask) (> (lanes m mask) 64))
+                    (break
+                      :try (fail [u32] "mask->bits supports at most 64 lanes")))
+                  (stored (integer! (mut model) false 64))))
+            (= op BITS-MASK)
+              (do
+                (try! (arity types 1))
+                (try! (check-type m requested generic))
+                (when (not (bool? m (lane m requested)))
+                  (break
+                    :try
+                      (fail [u32] "bits->mask requires a boolean vector result")))
+                (let [wide (and (fixed? m requested) (> (lanes m requested) 64))]
+                  (try! (same (get types 0)
+                              (try! (stored (integer! (mut model) false 64)))))
+                  (when wide
+                    (break
+                      :try (fail [u32] "bits->mask supports at most 64 lanes"))))
+                (Ok requested))
+            (= op ZERO)
+              (do
+                (try! (arity types 0))
+                (try! (check-type m requested generic))
+                (Ok requested))
+            (= op SPLAT)
+              (do
+                (try! (arity types 1))
+                (try! (check-type m requested generic))
+                (try! (same (lane m requested) (get types 0)))
+                (Ok requested))
+            (= op LANES)
+              (do
+                (try! (arity types 1))
+                (try! (check-type m (get types 0) generic))
+                (stored (integer! (mut model) true 64)))
+            (= op EXTRACT)
+              (do
+                (try! (arity types 2))
+                (let [v (get types 0)]
+                  (try! (check-type m v generic))
+                  (when (not (integer? m (get types 1)))
+                    (break
+                      :try (fail [u32] "vector lane index must be an integer")))
+                  (Ok (lane m v))))
+            (= op INSERT)
+              (do
+                (try! (arity types 3))
+                (let [v (get types 0)]
+                  (try! (check-type m v generic))
+                  (when (not (integer? m (get types 1)))
+                    (break
+                      :try (fail [u32] "vector lane index must be an integer")))
+                  (try! (same (lane m v) (get types 2)))
+                  (Ok v)))
+            (= op SELECT)
+              (do
+                (try! (arity types 3))
+                (let [v (get types 1)]
+                  (try! (check-type m v generic))
+                  (try! (same v (get types 2)))
+                  (try! (same (try! (stored (mask-type! (mut model) v)))
+                              (get types 0)))
+                  (Ok v)))
+            (= op FMA)
+              (do
+                (try! (arity types 3))
+                (let [v (get types 0)]
+                  (try! (check-type m v generic))
+                  (try! (same v (get types 1)))
+                  (try! (same v (get types 2)))
+                  (when (not (or (float? m (lane m v))
+                                 (and generic (open? m (lane m v)))))
+                    (break
+                      :try
+                        (fail [u32] "vector fma requires floating-point lanes")))
+                  (Ok v)))
+            :else
+              (do
+                (try! (arity types (if (unary? op) 1 2)))
+                (let [v (get types 0)]
+                  (try! (check-type m v generic))
+                  (when (not (unary? op)) (try! (same v (get types 1))))
+                  (let [element (lane m v)
+                        allowed
+                          (cond (requires-float? op)
+                                  (or (float? m element)
+                                      (and generic (open? m element)))
+                                (requires-integer? op)
+                                  (or (integer-lane? m element generic)
+                                      (and (bool? m element) (boolean-op? op)))
+                                :else
+                                  (or (numeric-lane? m element generic)
+                                      (and (bool? m element) (boolean-op? op))))]
+                    (when (not allowed)
+                      (break
+                        :try
+                          (fail [u32]
+                                "vector operation is not defined for this lane type")))
+                    (cond (comparison? op) (stored (mask-type! (mut model) v))
+                          (reduction? op) (Ok element)
+                          :else (Ok v)))))))))

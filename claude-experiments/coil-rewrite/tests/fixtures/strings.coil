@@ -1,0 +1,38 @@
+(defprimitive same :icmp-eq)
+
+(defprimitive convert :cast)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(extern strlen [(ptr i8)] (-> usize))
+
+(extern strcmp [(ptr i8) (ptr i8)] (-> i32))
+
+(extern write [i32 (ptr i8) usize] (-> isize))
+
+(defn forward [(value (slice u8))] (-> (slice u8))
+  value)
+
+(defn text [(flag bool)] (-> (slice u8))
+  (forward (if flag "a\0b" "other")))
+
+(defn accept [(value (slice u8))] (-> bool)
+  true)
+
+(defn ctext [(flag bool)] (-> (ptr i8))
+  (let [text (if flag c"native \"Coil\"" c"bad")] text))
+
+(defn main [] (-> i64)
+  (if (and (literal-identity?)
+           (accept (text true))
+           (accept (loop (break "loop")))
+           (same (strlen c"") 0)
+           (same (strlen c"a\0b") 1)
+           (same (strcmp (ctext true) c"native \"Coil\"") 0))
+      (do (puts (ctext true)) (write 1 c"A\0B" 3) 42)
+      2))
+
+(defn literal-identity? [] (-> bool)
+  (let [text c"same"]
+    (and (same (convert usize text) (convert usize text))
+         (not (same (convert usize c"same") (convert usize c"same"))))))

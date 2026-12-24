@@ -1,0 +1,182 @@
+(module rewrite.code_trait_methods)
+(import "rewrite.code" :as code)
+(import "rewrite.code_fields" :as fields)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; The trait reflection primitives a macro asks about a `deftrait`:
+;   22 code-trait-method-count TRAIT          the number of methods
+;   23 code-trait-method-name  TRAIT M        method M's name
+;   24 code-trait-arity        TRAIT M        how many parameters it takes
+;   25 code-trait-param-name   TRAIT M P      parameter P's name
+;   26 code-trait-param-type   TRAIT M P      parameter P's type, as written
+;   27 code-trait-ret-type     TRAIT M        its result type, as written
+; A method is `(name [:key value]... [(param type)...] (-> result))`. The
+; declaration is read in source order; nothing is cached between queries.
+(defn op? [(op u32)] (-> bool)
+  (and (>= op 22) (<= op 27)))
+
+(defn kind-mask [] (-> u32)
+  (: 64 u32))
+
+;; The method form at ORDINAL among the trait declaration's children after its
+;; name and type parameters, or 0 past the end; COUNT receives how many there are.
+(defn methods [(tree syntax/Tree) (form u32) (ordinal i64) (count (mut i64))]
+  (-> u32)
+  (let [nodes (.nodes tree)
+        head (.first (get nodes (cast i64 form)))
+        name (if (= head 0) (: 0 u32) (.next (get nodes (cast i64 head))))
+        (mut child)
+          (if (= name 0) (: 0 u32) (.next (get nodes (cast i64 name))))
+        (mut selected) (: 0 u32)
+        (mut seen) (: 0 i64)]
+    ; the type-parameter vector
+    (when (and (!= child 0) (= (.tag (get nodes (cast i64 child))) 6))
+      (set! child (.next (get nodes (cast i64 child)))))
+    (loop (when (= child 0) (break))
+      (let [node (get nodes (cast i64 child))]
+        (cond (= (.tag node) 10)
+                (do
+                  (set! child (.next node))
+                  (when (!= child 0)
+                    (set! child (.next (get nodes (cast i64 child))))))
+              (= (.tag node) 5)
+                (do
+                  (when (= seen ordinal) (set! selected child))
+                  (set! seen (+ seen 1))
+                  (set! child (.next node)))
+              :else (set! child (.next node)))))
+    (set! count seen)
+    selected))
+
+;; The parameter vector and result form of METHOD: after its name and any
+;; keyword annotations.
+(defstruct Signature [(name u32) (parameters u32) (result u32)])
+
+(defn signature [(tree syntax/Tree) (method u32)] (-> Signature)
+  (let [nodes (.nodes tree)
+        name (.first (get nodes (cast i64 method)))
+        (mut at) (if (= name 0) (: 0 u32) (.next (get nodes (cast i64 name))))]
+    (loop (when (or (= at 0) (!= (.tag (get nodes (cast i64 at))) 10)) (break))
+      (set! at (.next (get nodes (cast i64 at))))
+      (when (!= at 0) (set! at (.next (get nodes (cast i64 at))))))
+    (let [parameters
+            (if (and (!= at 0) (= (.tag (get nodes (cast i64 at))) 6))
+                at
+                (: 0 u32))
+          result
+            (if (= parameters 0)
+                (: 0 u32)
+                (.next (get nodes (cast i64 parameters))))]
+      (Signature
+        :name name
+        :parameters parameters
+        :result result))))
+
+(defn symbol! [(context (mut code/Context)) (text (slice u8))]
+  (-> (Result u64 code/Error))
+  (match (storage/atom! (mut (.generated context))
+                        (None [sources/Site])
+                        (p/ior (: 1 u32) storage/LEXICAL)
+                        text)
+    (Some [value] (Ok (p/cast u64 value)))
+    (_ (Err (code/Capacity)))))
+
+;; The authored syntax at NODE of FILE, as a Code value of CONTEXT.
+(defn written! [(context (mut code/Context))
+                (source (ptr loader/Session))
+                (file u32)
+                (node u32)] (-> (Result u64 code/Error))
+  (try
+    (when (!= (p/cast u64 (.store context))
+              (p/cast u64 (p/cast (ptr sources/Store) (mut (.store source)))))
+      (break :try (Err (code/MissingSource))))
+    (try! (code/admit! (mut context) file))
+    (Ok (p/cast u64 (code/pointer context (sources/Site :file file :node node))))))
+
+(defn query! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (node (ptr i8))
+              (caller u32)
+              (op u32)
+              (method i64)
+              (parameter i64)] (-> (Result u64 code/Error))
+  (try (let [head (try! (fields/head! (mut context) node))
+             owner
+               (try! (fields/resolve-head-mask! context
+                                                source
+                                                head
+                                                caller
+                                                (kind-mask)))
+             decl (get (.declarations (.index source)) (cast i64 owner))
+             _trait
+               (when (!= (.kind decl) 6)
+                 (break
+                   :try
+                     (Err (code/Expected (try! (code/origin-of context node))))))
+             file (get (.files (.store source)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break :try (Err (code/MissingSource)))))
+             src (slice (.bytes file))
+             nodes (.nodes tree)
+             (mut count) (: 0 i64)
+             selected (methods tree (.node decl) method (mut count))]
+         (when (= op 22) (break :try (Ok (cast u64 count))))
+         (when (or (< method 0) (>= method count) (= selected 0))
+           (break :try (Err (code/ReflectionIndex method (cast u32 count)))))
+         (let [shape (signature tree selected)]
+           (when (or (= (.name shape) 0)
+                     (= (.parameters shape) 0)
+                     (= (.result shape) 0))
+             (break
+               :try (Err (code/Expected (try! (code/origin-of context node))))))
+           (when (= op 23)
+             (break
+               :try
+                 (symbol! (mut context)
+                          (syntax/text tree
+                                       src
+                                       (get nodes (cast i64 (.name shape)))))))
+           (when (= op 27)
+             ; (-> RESULT)
+             (let [arrow (.first (get nodes (cast i64 (.result shape))))
+                   result
+                     (if (= arrow 0)
+                         (: 0 u32)
+                         (.next (get nodes (cast i64 arrow))))]
+               (when (= result 0)
+                 (break
+                   :try
+                     (Err (code/Expected (try! (code/origin-of context node))))))
+               (break :try (written! (mut context) source (.file decl) result))))
+           (let [(mut entry) (.first (get nodes (cast i64 (.parameters shape))))
+                 (mut total) (: 0 i64)
+                 (mut chosen) (: 0 u32)]
+             (loop (when (= entry 0) (break))
+               (when (= total parameter) (set! chosen entry))
+               (set! total (+ total 1))
+               (set! entry (.next (get nodes (cast i64 entry)))))
+             (when (= op 24) (break :try (Ok (cast u64 total))))
+             (when (or (< parameter 0) (>= parameter total))
+               (break
+                 :try (Err (code/ReflectionIndex parameter (cast u32 total)))))
+             (let [pair (get nodes (cast i64 chosen))
+                   name (.first pair)
+                   type
+                     (if (= name 0)
+                         (: 0 u32)
+                         (.next (get nodes (cast i64 name))))]
+               (when (or (!= (.tag pair) 5) (= name 0) (= type 0))
+                 (break
+                   :try
+                     (Err (code/Expected (try! (code/origin-of context node))))))
+               (if (= op 25)
+                   (symbol! (mut context)
+                            (syntax/text tree src (get nodes (cast i64 name))))
+                   (written! (mut context) source (.file decl) type))))))))

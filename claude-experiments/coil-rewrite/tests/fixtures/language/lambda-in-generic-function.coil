@@ -1,0 +1,14 @@
+(import "coil.cc" :as cc)
+
+(defn twice-hash [(K Hash)] [(k K)] (-> i64)
+  (let [f (: (fn [x] (hash x)) (fnptr (cc/C) [K] i64))]
+    (+ (f k) (call-ptr f k))))
+
+(defn apply [T R] [(f (fnptr (cc/C) [T] R)) (x T)] (-> R)
+  (f x))
+
+(defn wrap [T] [(x T)] (-> T)
+  (apply (fn [y] y) x))
+
+(defn main [] (-> i64)
+  (if (= (twice-hash 7) (* 2 (hash 7))) (wrap 5) 0))

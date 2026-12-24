@@ -1,0 +1,1371 @@
+(module rewrite.declaration_setup)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as prim)
+
+; Once the program parses, the reference registers its declarations before it
+; checks any of them, and a declaration that cannot be registered is the
+; program's only diagnostic. In the order the reference meets them: an alias
+; bound twice, a defannotation of a compiler key or of a key already defined,
+; a variant two sums declare, a trait method with no Self parameter, a
+; function defined twice, a constant defined twice, then a struct, sum or
+; trait defined twice, and an extern or constant sharing a function's name.
+
+(defn unplaced [(message (slice u8))] (-> r/Diag)
+  (r/mk-diag-src -1 0 0 message))
+
+(defn text [(a (dyn Allocator)) (parts (slice (slice u8)))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (for part parts (push-str! (mut out) part))
+    (str out)))
+
+(defn qualified [(env resolver/Environment)
+                 (a (dyn Allocator))
+                 (decl declarations/Declaration)] (-> (slice u8))
+  (text a
+        [(modules/definition-name (.graph env)
+                                  (.symbols env)
+                                  (.store env)
+                                  (.module decl)
+                                  (.file decl))
+         "."
+         (names/spelling (.symbols env) (.name decl))]))
+
+(defn tree-of [(env resolver/Environment) (decl declarations/Declaration)]
+  (-> (Option syntax/Tree))
+  (.tree (get (.files (.store env)) (cast i64 (.file decl)))))
+
+(defn source-of [(env resolver/Environment) (decl declarations/Declaration)]
+  (-> (slice u8))
+  (slice (.bytes (get (.files (.store env)) (cast i64 (.file decl))))))
+
+;; A declaration's qualified name as a key: the reference compares qualified
+;; names, so two files declaring one module share them.
+(defn qualified-key [(env resolver/Environment) (decl declarations/Declaration)]
+  (-> u64)
+  (let [module
+          (names/find (.symbols env)
+                      (modules/definition-name (.graph env)
+                                               (.symbols env)
+                                               (.store env)
+                                               (.module decl)
+                                               (.file decl)))]
+    (declarations/key (if (= module 0) (.module decl) module) (.name decl))))
+
+;; The first declaration of a kind KINDS accepts whose module and name an
+;; earlier one of those kinds already has, or 0.
+(defn repeated [(env resolver/Environment)
+                (a (dyn Allocator))
+                (kinds (slice u32))] (-> u32)
+  (let [(mut seen) (HashMap::new-scalar [u64 bool] a)
+        found
+          (block :found
+            (for id (range 1 (len (.declarations (.index env))))
+              (let [decl (get (.declarations (.index env)) id)]
+                (when (and (!= (.name decl) 0)
+                           (block :kind
+                             (for k kinds
+                               (when (= k (.kind decl)) (break :kind true)))
+                             false))
+                  (let [key (qualified-key env decl)]
+                    (when (contains? seen key) (break :found (cast u32 id)))
+                    (set! (mut seen) key true)))))
+            (: 0 u32))]
+    (free! (mut seen))
+    found))
+
+;; Each defannotation form of the program, in order, inside declaration bundles too.
+(defn annotation-keys! [(env resolver/Environment) (out (mut (ArrayList u64)))]
+  (-> void)
+  (for form (.forms (.graph env))
+    (match (.tree (get (.files (.store env)) (cast i64 (.file form))))
+      (Some [tree]
+            (let [src
+                    (slice (.bytes (get (.files (.store env))
+                                        (cast i64 (.file form)))))
+                  (mut pending) (ArrayList::new [u32] (.alc out))]
+              (push! (mut pending) (.node form))
+              (loop (when (= (len pending) 0) (break))
+                (let [node (get pending (- (len pending) 1))
+                      _pop (pop! (mut pending))
+                      head
+                        (if (= (.tag (s/at tree node)) 5)
+                            (.first (s/at tree node))
+                            (: 0 u32))]
+                  (when (and (!= head 0) (syntax/symbol? (s/at tree head)))
+                    (let [name (s/symbol-name tree src head)]
+                      (cond (= name "do")
+                              ; Later siblings go first, so the bundle reads in order.
+                              (let [(mut children)
+                                      (ArrayList::new [u32] (.alc out))
+                                    (mut at) (s/next tree head)]
+                                (loop (when (= at 0) (break))
+                                  (push! (mut children) at)
+                                  (set! at (s/next tree at)))
+                                (for i (range 0 (len children))
+                                  (push! (mut pending)
+                                         (get children
+                                              (- (- (len children) 1) i))))
+                                (free! (mut children)))
+                            (= name "defannotation")
+                              (let [key (s/next tree head)]
+                                (when (and (!= key 0)
+                                           (= (.tag (s/at tree key)) 10))
+                                  (push! (mut out)
+                                         (prim/ior (prim/ishl (cast u64
+                                                                    (.file form))
+                                                              32)
+                                                   (cast u64 key)))))
+                            :else 0)))))
+              (free! (mut pending))))
+      (_ 0))))
+
+(defn annotation-error [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Option r/Diag))
+  (let [(mut keys) (ArrayList::new [u64] a)
+        (mut seen) (ArrayList::new [(slice u8)] a)]
+    (annotation-keys! env (mut keys))
+    (let [found
+            (block :found
+              (for entry keys
+                (let [file (cast u32 (prim/ishr entry 32))
+                      node (cast u32 (prim/iand entry 4294967295))
+                      source (get (.files (.store env)) (cast i64 file))
+                      key
+                        (match (.tree source)
+                          (Some [tree]
+                                (syntax/text tree
+                                             (slice (.bytes source))
+                                             (s/at tree node)))
+                          (_ ""))]
+                  (when (or (= key "inline") (= key "params"))
+                    (break
+                      :found
+                        (Some (unplaced (text a
+                                              ["annotation ':"
+                                               key
+                                               "' is compiler-defined and cannot be redefined"])))))
+                  (when (block :dup
+                          (for k seen (when (= k key) (break :dup true)))
+                          false)
+                    (break
+                      :found
+                        (Some (unplaced (text a
+                                              ["duplicate annotation definition ':"
+                                               key
+                                               "'"])))))
+                  (push! (mut seen) key)))
+              (None [r/Diag]))]
+      (free! (mut keys))
+      (free! (mut seen))
+      found)))
+
+;; Does the type written at ID mention NAME, as the reference's type-mentions
+;; reads the parsed type? A generic application is searched in its arguments.
+(defn mentions? [(tree syntax/Tree) (src (slice u8)) (id u32) (name (slice u8))]
+  (-> bool)
+  (let [node (s/at tree id)]
+    (cond (= id 0) false
+          (syntax/symbol? node) (= (s/symbol-name tree src id) name)
+          (= (.tag node) 5)
+            (let [head (.first node)
+                  a1 (s/next tree head)
+                  a2 (s/next tree a1)
+                  h
+                    (if (and (!= head 0) (syntax/symbol? (s/at tree head)))
+                        (s/symbol-name tree src head)
+                        "")]
+              (cond (= h "") false
+                    (or (= h "const") (= h "struct") (= h "dyn")) false
+                    (= h "mask")
+                      (and (!= a1 0)
+                           (syntax/symbol? (s/at tree a1))
+                           (= (s/symbol-name tree src a1) name))
+                    (or (= h "mut") (= h "ref") (= h "slice") (= h "ptr"))
+                      (mentions? tree src a1 name)
+                    (or (= h "array") (= h "vec"))
+                      (or (mentions? tree src a1 name)
+                          (and (!= a2 0)
+                               (syntax/symbol? (s/at tree a2))
+                               (= (s/symbol-name tree src a2) name)))
+                    (= h "fnptr")
+                      (or (block :params
+                            (let [(mut at)
+                                    (if (= a2 0)
+                                        (: 0 u32)
+                                        (.first (s/at tree a2)))]
+                              (loop (when (= at 0) (break))
+                                (when (mentions? tree src at name)
+                                  (break :params true))
+                                (set! at (s/next tree at))))
+                            false)
+                          (mentions? tree src (s/next tree a2) name))
+                    :else
+                      (block :arguments
+                        (let [(mut at) a1]
+                          (loop (when (= at 0) (break))
+                            (when (mentions? tree src at name)
+                              (break :arguments true))
+                            (set! at (s/next tree at))))
+                        false)))
+          :else false)))
+
+;; The first trait method of the program with no parameter of its trait's Self type.
+(defn self-error [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Option r/Diag))
+  (block :found
+    (for id (range 1 (len (.declarations (.index env))))
+      (let [decl (get (.declarations (.index env)) id)]
+        (when (= (.kind decl) 6)
+          (match (tree-of env decl)
+            (Some [tree]
+                  (let [src (source-of env decl)
+                        head (.first (s/at tree (.node decl)))
+                        name (s/next tree head)
+                        vector (s/next tree name)
+                        self
+                          (if (and (!= vector 0)
+                                   (= (.tag (s/at tree vector)) 6))
+                              (.first (s/at tree vector))
+                              (: 0 u32))]
+                    (when (and (!= self 0) (syntax/symbol? (s/at tree self)))
+                      (let [self-name (s/symbol-name tree src self)
+                            (mut at) (s/next tree vector)]
+                        (when (and (!= at 0)
+                                   (= (.tag (s/at tree at)) 10)
+                                   (= (s/symbol-name tree src at) "requires"))
+                          (set! at (s/next tree (s/next tree at))))
+                        (loop (when (= at 0) (break))
+                          (let [method-head (.first (s/at tree at))
+                                (mut cursor) (s/next tree method-head)]
+                            (loop (when (or (= cursor 0)
+                                            (!= (.tag (s/at tree cursor)) 10))
+                                    (break))
+                              (set! cursor (s/next tree (s/next tree cursor))))
+                            (let [found
+                                    (block :param
+                                      (let [(mut p)
+                                              (if (= cursor 0)
+                                                  (: 0 u32)
+                                                  (.first (s/at tree cursor)))]
+                                        (loop (when (= p 0) (break))
+                                          (when (and (= (.tag (s/at tree p)) 5)
+                                                     (mentions? tree
+                                                                src
+                                                                (s/next tree
+                                                                        (.first (s/at tree
+                                                                                      p)))
+                                                                self-name))
+                                            (break :param true))
+                                          (set! p (s/next tree p))))
+                                      false)]
+                              (when (not found)
+                                (break
+                                  :found
+                                    (Some (unplaced (text a
+                                                          ["trait '"
+                                                           (qualified env
+                                                                      a
+                                                                      decl)
+                                                           "' method '"
+                                                           (s/symbol-name tree
+                                                                          src
+                                                                          method-head)
+                                                           "': needs a "
+                                                           self-name
+                                                           " (Self) parameter"])))))))
+                          (set! at (s/next tree at)))))))
+            (_ 0)))))
+    (None [r/Diag])))
+
+;; The span of an extern's parameter vector through its result type.
+(defn extern-span [(env resolver/Environment)
+                   (decl declarations/Declaration)
+                   (message (slice u8))] (-> r/Diag)
+  (match (tree-of env decl)
+    (Some [tree]
+          (let [src (source-of env decl)
+                (mut at)
+                  (s/next tree (s/next tree (.first (s/at tree (.node decl)))))]
+            (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+              (set! at (s/next tree (s/next tree at))))
+            (let [returns (s/next tree at)]
+              (if (or (= at 0) (= returns 0))
+                  (s/plain-diagnostic tree (.file decl) (.node decl) message)
+                  (let [result (s/next tree (.first (s/at tree returns)))]
+                    (s/plain-span-diagnostic tree
+                                             (.file decl)
+                                             at
+                                             (if (= result 0) returns result)
+                                             message))))))
+    (_ (unplaced message))))
+
+;; The value a constant declaration writes: its last form.
+(defn constant-value [(tree syntax/Tree) (decl declarations/Declaration)]
+  (-> u32)
+  (let [(mut at) (.first (s/at tree (.node decl)))]
+    (loop (when (or (= at 0) (= (s/next tree at) 0)) (break))
+      (set! at (s/next tree at)))
+    at))
+
+;; NOUN 'NAME' defined twice, for the first repeated declaration of KIND.
+(defn twice [(env resolver/Environment)
+             (a (dyn Allocator))
+             (kind u32)
+             (noun (slice u8))] (-> (Option r/Diag))
+  (let [id (repeated env a [kind])]
+    (if (= id 0)
+        (None [r/Diag])
+        (Some (unplaced (text a
+                              [noun
+                               " '"
+                               (qualified env
+                                          a
+                                          (get (.declarations (.index env))
+                                               (cast i64 id)))
+                               "' defined twice"]))))))
+
+(defn function? [(kind u32)] (-> bool)
+  (or (= kind 1) (= kind 2)))
+
+(defn constant? [(kind u32)] (-> bool)
+  (or (= kind 8) (= kind 9) (= kind 12)))
+
+(defn first-error [(env resolver/Environment)] (-> (Option r/Diag))
+  (let [a (.alc (.files (.store env)))
+        decls (.declarations (.index env))]
+    (block :error
+      (let [alias (repeated env a [(: 7 u32)])]
+        (when (!= alias 0)
+          (break
+            :error
+              (Some (unplaced (text a
+                                    ["alias '"
+                                     (qualified env
+                                                a
+                                                (get decls (cast i64 alias)))
+                                     "' defined twice in one submission"]))))))
+      (match (unknown-trait-error env a)
+        (Some [diag] (break :error (Some diag)))
+        (_ 0))
+      (match (annotation-error env a)
+        (Some [diag] (break :error (Some diag)))
+        (_ 0))
+      (let [variant (repeated env a [(: 14 u32)])]
+        (when (!= variant 0)
+          (break
+            :error
+              (Some (unplaced (text a
+                                    ["variant '"
+                                     (qualified env
+                                                a
+                                                (get decls (cast i64 variant)))
+                                     "' is declared in two sum types"]))))))
+      (match (self-error env a) (Some [diag] (break :error (Some diag))) (_ 0))
+      (let [function (repeated env a [(: 1 u32) (: 2 u32)])]
+        (when (!= function 0)
+          (let [decl (get decls (cast i64 function))]
+            (break
+              :error
+                (Some (match (tree-of env decl)
+                        (Some [tree]
+                              (s/diagnostic tree
+                                            (.file decl)
+                                            (.node decl)
+                                            (text a
+                                                  ["function '"
+                                                   (qualified env a decl)
+                                                   "' is defined twice in this module"])))
+                        (_ (unplaced "function declaration source is unavailable"))))))))
+      (let [constant (repeated env a [(: 8 u32) (: 9 u32) (: 12 u32)])]
+        (when (!= constant 0)
+          (break
+            :error
+              (Some (unplaced (text a
+                                    ["const '"
+                                     (qualified env
+                                                a
+                                                (get decls (cast i64 constant)))
+                                     "' defined more than once"]))))))
+      (match (twice env a 4 "struct")
+        (Some [diag] (break :error (Some diag)))
+        (_ 0))
+      (match (twice env a 5 "sum")
+        (Some [diag] (break :error (Some diag)))
+        (_ 0))
+      (match (twice env a 6 "trait")
+        (Some [diag] (break :error (Some diag)))
+        (_ 0))
+      (match (impl-error env a) (Some [diag] (break :error (Some diag))) (_ 0))
+      ; An extern, then a constant, of a function's name.
+      (let [(mut callables) (HashMap::new-scalar [u64 u32] a)]
+        (for id (range 1 (len decls))
+          (let [decl (get decls id)]
+            (when (or (function? (.kind decl)) (= (.kind decl) 3))
+              (let [key (qualified-key env decl)
+                    bits (if (= (.kind decl) 3) (: 2 u32) (: 1 u32))]
+                (set! (mut callables)
+                      key
+                      (prim/ior bits
+                                (match (get callables key)
+                                  (Some [b] b)
+                                  (_ (: 0 u32)))))))))
+        (let [found
+                (block :clash
+                  (for pass [(: 3 u32) (: 8 u32)]
+                    (for id (range 1 (len decls))
+                      (let [decl (get decls id)]
+                        (when (if (= pass 3)
+                                  (= (.kind decl) 3)
+                                  (constant? (.kind decl)))
+                          (let [bits
+                                  (match (get callables
+                                              (qualified-key env decl))
+                                    (Some [b] b)
+                                    (_ (: 0 u32)))
+                                ; an extern clashes with a function, a constant with either
+                                clash
+                                  (!= (prim/iand bits
+                                                 (if (= pass 3)
+                                                     (: 1 u32)
+                                                     (: 3 u32)))
+                                      0)]
+                            (when clash
+                              (let [message
+                                      (text a
+                                            ["'"
+                                             (qualified env a decl)
+                                             "' is declared more than once"])]
+                                (break
+                                  :clash
+                                    (Some (if (= pass 3)
+                                              (extern-span env decl message)
+                                              (match (tree-of env decl)
+                                                (Some [tree]
+                                                      (s/plain-diagnostic tree
+                                                                          (.file decl)
+                                                                          (constant-value tree
+                                                                                          decl)
+                                                                          message))
+                                                (_ (unplaced message)))))))))))))
+                  (None [r/Diag]))]
+          (free! (mut callables))
+          (match found (Some [diag] (break :error (Some diag))) (_ 0))))
+      (match (literal-type-error env a)
+        (Some [diag] (break :error (Some diag)))
+        (_ 0))
+      (None [r/Diag]))))
+
+;; Does the syntax at OUTER enclose the syntax at INNER?
+(defn encloses? [(tree syntax/Tree) (outer u32) (inner u32)] (-> bool)
+  (and (!= outer 0)
+       (!= inner 0)
+       (<= (.lo (s/at tree outer)) (.lo (s/at tree inner)))
+       (>= (.hi (s/at tree outer)) (.hi (s/at tree inner)))))
+
+;; Is SITE the head of a type application written within OUTER?
+(defn applied-head? [(tree syntax/Tree) (outer u32) (site u32)] (-> bool)
+  (let [(mut work) (ArrayList::new [u32] (.alc (.nodes tree)))
+        (mut found) false]
+    (push! (mut work) outer)
+    (loop (when (or found (= (len work) 0)) (break))
+      (let [at (get work (- (len work) 1))
+            node (s/at tree at)]
+        (pop! (mut work))
+        (when (= (.tag node) 5)
+          (when (= (.first node) site) (set! found true))
+          (let [(mut child) (.first node)]
+            (loop (when (= child 0) (break))
+              (push! (mut work) child)
+              (set! child (s/next tree child)))))))
+    (free! (mut work))
+    found))
+
+;; The type of a parameter or field entry: `(name type)`, or `(:positional name type)`.
+(defn entry-type [(tree syntax/Tree) (src (slice u8)) (entry u32)] (-> u32)
+  (let [node (s/at tree entry)
+        first (if (= (.tag node) 5) (.first node) (: 0 u32))
+        second (if (= first 0) (: 0 u32) (s/next tree first))
+        third (if (= second 0) (: 0 u32) (s/next tree second))
+        positional
+          (and (!= third 0)
+               (= (.tag (s/at tree first)) 10)
+               (= (s/symbol-name tree src first) "positional"))]
+    (if positional third second)))
+
+(defn entry-name [(tree syntax/Tree) (src (slice u8)) (entry u32)]
+  (-> (slice u8))
+  (let [node (s/at tree entry)
+        first (if (= (.tag node) 5) (.first node) (: 0 u32))
+        second (if (= first 0) (: 0 u32) (s/next tree first))
+        third (if (= second 0) (: 0 u32) (s/next tree second))
+        positional
+          (and (!= third 0)
+               (= (.tag (s/at tree first)) 10)
+               (= (s/symbol-name tree src first) "positional"))
+        name (if positional second first)]
+    (if (and (!= name 0) (syntax/symbol? (s/at tree name)))
+        (s/symbol-name tree src name)
+        "pattern")))
+
+;; The entry of the vector at VECTOR whose type encloses SITE, or 0.
+(defn entry-at [(tree syntax/Tree) (src (slice u8)) (vector u32) (site u32)]
+  (-> u32)
+  (block :found
+    (let [(mut entry) (if (= vector 0) (: 0 u32) (.first (s/at tree vector)))]
+      (loop (when (= entry 0) (break))
+        (when (encloses? tree (entry-type tree src entry) site)
+          (break :found entry))
+        (set! entry (s/next tree entry))))
+    (: 0 u32)))
+
+;; A declaration's type naming NAME, which names nothing, as the reference's
+;; validate-type reports it for that declaration, or None.
+(defn unknown-type-diagnostic [(env resolver/Environment)
+                               (owner u32)
+                               (site u32)
+                               (name u32)] (-> (Option r/Diag))
+  (block
+    :diagnostic
+      (let [a (.alc (.files (.store env)))
+            decl (get (.declarations (.index env)) (cast i64 owner))
+            file (get (.files (.store env)) (cast i64 (.file decl)))
+            tree
+              (match (.tree file)
+                (Some [tree] tree)
+                (_ (break :diagnostic (None))))
+            src (slice (.bytes file))
+            header
+              (match (headers/scoped (.store env) tree src (.index env) owner)
+                (Ok [header] header)
+                (_ (break :diagnostic (None))))
+            what
+              (text a
+                    [(if (or (= (.tag (s/at tree site)) 5)
+                             (applied-head? tree (.node decl) site))
+                         "unknown generic type '"
+                         "unknown type '")
+                     (names/spelling (.symbols env) name)
+                     "'"])
+            (mut out) (StrBuf::new a)]
+        (cond (or (= (.kind decl) 1) (= (.kind decl) 2) (= (.kind decl) 17))
+                (let [vector (.body header)
+                      entry (entry-at tree src vector site)
+                      returns (if (= vector 0) (: 0 u32) (s/next tree vector))
+                      result
+                        (if (and (!= returns 0)
+                                 (= (.tag (s/at tree returns)) 5))
+                            (s/next tree (.first (s/at tree returns)))
+                            (: 0 u32))]
+                  (when (and (= entry 0) (not (encloses? tree result site)))
+                    (break :diagnostic (None)))
+                  (push-str! (mut out) "function '")
+                  (match (artifact-names/diagnostic! (mut out) env owner)
+                    (Err [_] (break :diagnostic (None)))
+                    (_ 0))
+                  (if (!= entry 0)
+                      (do
+                        (push-str! (mut out) "' param '")
+                        (push-str! (mut out) (entry-name tree src entry))
+                        (push-str! (mut out) "': "))
+                      (push-str! (mut out) "' return type: "))
+                  (push-str! (mut out) what)
+                  (Some (s/plain-diagnostic tree
+                                            (.file decl)
+                                            (.node decl)
+                                            (str out))))
+              (= (.kind decl) 4)
+                (let [entry (entry-at tree src (.body header) site)]
+                  (when (= entry 0) (break :diagnostic (None)))
+                  (push-str! (mut out) "struct '")
+                  (match (artifact-names/qualified! (mut out) env owner)
+                    (Err [_] (break :diagnostic (None)))
+                    (_ 0))
+                  (push-str! (mut out) "' field '")
+                  (push-str! (mut out) (entry-name tree src entry))
+                  (push-str! (mut out) "': ")
+                  (push-str! (mut out) what)
+                  (Some (s/plain-diagnostic tree
+                                            (.file decl)
+                                            (.node decl)
+                                            (str out))))
+              (= (.kind decl) 5)
+                (let [(mut variant) (.body header)
+                      (mut entry) (: 0 u32)]
+                  (loop (when (or (= variant 0) (!= entry 0)) (break))
+                    (let [node (s/at tree variant)
+                          head (if (= (.tag node) 5) (.first node) (: 0 u32))]
+                      (when (!= head 0)
+                        (set! entry (entry-at tree src (s/next tree head) site))
+                        (when (!= entry 0)
+                          (push-str! (mut out) "sum '")
+                          (match (artifact-names/qualified! (mut out) env owner)
+                            (Err [_] (break :diagnostic (None)))
+                            (_ 0))
+                          (push-str! (mut out) "' variant '")
+                          (push-str! (mut out)
+                                     (modules/definition-name (.graph env)
+                                                              (.symbols env)
+                                                              (.store env)
+                                                              (.module decl)
+                                                              (.file decl)))
+                          (push-str! (mut out) ".")
+                          (push-str! (mut out) (s/symbol-name tree src head))
+                          (push-str! (mut out) "' field '")
+                          (push-str! (mut out) (entry-name tree src entry))
+                          (push-str! (mut out) "': ")
+                          (push-str! (mut out) what)
+                          (break
+                            :diagnostic
+                              (Some (s/plain-diagnostic tree
+                                                        (.file decl)
+                                                        (.node decl)
+                                                        (str out)))))))
+                    (set! variant (s/next tree variant)))
+                  (None [r/Diag]))
+              (= (.kind decl) 3)
+                (let [(mut at)
+                        (s/next tree
+                                (s/next tree (.first (s/at tree (.node decl)))))]
+                  (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10))
+                          (break))
+                    (set! at (s/next tree (s/next tree at))))
+                  (let [returns (s/next tree at)
+                        result
+                          (if (and (!= returns 0)
+                                   (= (.tag (s/at tree returns)) 5))
+                              (s/next tree (.first (s/at tree returns)))
+                              (: 0 u32))]
+                    (if (or (= at 0) (= result 0))
+                        (None [r/Diag])
+                        (Some (s/plain-span-diagnostic tree
+                                                       (.file decl)
+                                                       at
+                                                       result
+                                                       what)))))
+              :else (None [r/Diag])))))
+
+;; How the reference names an impl in its diagnostics: "impl TRAIT for KEY: ",
+;; KEY the impl's dispatch key (impl-base-name). FULL writes the implementing
+;; type itself, as ty-str does, in place of its key.
+(defn impl-heading! [(out (mut StrBuf))
+                     (env resolver/Environment)
+                     (owner u32)
+                     (full bool)] (-> void)
+  (let [decl (get (.declarations (.index env)) (cast i64 owner))
+        file (get (.files (.store env)) (cast i64 (.file decl)))]
+    (match (.tree file)
+      (Some [tree]
+            (let [src (slice (.bytes file))
+                  header
+                    (declarations/implementation-header tree src (.node decl))]
+              (push-str! (mut out) "impl ")
+              (type-name! (mut out)
+                          env
+                          decl
+                          tree
+                          src
+                          (.trait header)
+                          (: 64 u32))
+              (push-str! (mut out) " for ")
+              (impl-key! (mut out) env decl tree src (.target header) full)
+              (push-str! (mut out) ": ")))
+      (_ (push-str! (mut out) "impl : ")))))
+
+;; The declaration a name in a type position names, qualified, or as written.
+(defn type-name! [(out (mut StrBuf))
+                  (env resolver/Environment)
+                  (decl declarations/Declaration)
+                  (tree syntax/Tree)
+                  (src (slice u8))
+                  (site u32)
+                  (mask u32)] (-> void)
+  (let [found (resolver/lookup-site env (.module decl) tree src site mask)]
+    (if (and (!= (.first found) 0) (= (.second found) 0))
+        (match (artifact-names/qualified! (mut out) env (.first found))
+          (Err [_] (push-str! (mut out) (s/symbol-name tree src site)))
+          (_ 0))
+        (push-str! (mut out) (s/symbol-name tree src site)))))
+
+(defn impl-key! [(out (mut StrBuf))
+                 (env resolver/Environment)
+                 (decl declarations/Declaration)
+                 (tree syntax/Tree)
+                 (src (slice u8))
+                 (target u32)
+                 (full bool)] (-> void)
+  (let [node (s/at tree target)]
+    (if (syntax/symbol? node)
+        (let [written (s/symbol-name tree src target)]
+          (cond (or (= written "usize") (= written "isize"))
+                  (push-str! (mut out) (if (= written "usize") "u64" "i64"))
+                (or (= written "bool")
+                    (= written "f32")
+                    (= written "f64")
+                    (= written "Code")
+                    (= written "CodeBuilder")
+                    (and (> (len written) 1)
+                         (or (= (get written 0) 105) (= (get written 0) 117))
+                         (block :digits
+                           (for i (range 1 (len written))
+                             (when (or (< (get written i) 48)
+                                       (> (get written i) 57))
+                               (break :digits false)))
+                           true)))
+                  (push-str! (mut out)
+                             (cond (= written "Code") "code"
+                                   (= written "CodeBuilder") "codebuilder"
+                                   :else written))
+                :else (type-name! (mut out) env decl tree src target (: 48 u32))))
+        (let [head (if (= (.tag node) 5) (.first node) (: 0 u32))
+              written
+                (if (and (!= head 0) (syntax/symbol? (s/at tree head)))
+                    (s/symbol-name tree src head)
+                    "")]
+          (cond (= written "ptr") (push-str! (mut out) "ptr")
+                (= written "slice") (push-str! (mut out) "slice")
+                (= written "array") (push-str! (mut out) "array")
+                (or (= written "vec") (= written "mask"))
+                  (push-str! (mut out) "vec")
+                (= written "fnptr") (push-str! (mut out) "fn")
+                full
+                  (do
+                    (push-str! (mut out) "(")
+                    (type-name! (mut out) env decl tree src head (: 48 u32))
+                    (let [(mut at) (s/next tree head)]
+                      (loop (when (= at 0) (break))
+                        (push-str! (mut out) " ")
+                        (if (syntax/symbol? (s/at tree at))
+                            (impl-key! (mut out) env decl tree src at true)
+                            (push-str! (mut out)
+                                       (subslice src
+                                                 (cast i64 (.lo (s/at tree at)))
+                                                 (cast i64 (.hi (s/at tree at))))))
+                        (set! at (s/next tree at))))
+                    (push-str! (mut out) ")"))
+                :else (type-name! (mut out) env decl tree src head (: 48 u32)))))))
+
+;; The type written at NODE as a pattern key: the impl's type parameters
+;; numbered by first appearance in PARAMS, nominal names by declaration, so
+;; two patterns that each match the other write the same key.
+(defn pattern-key! [(out (mut StrBuf))
+                    (env resolver/Environment)
+                    (decl declarations/Declaration)
+                    (tree syntax/Tree)
+                    (src (slice u8))
+                    (node u32)
+                    (declared u32)
+                    (params (mut (ArrayList (slice u8))))] (-> void)
+  (let [shape (s/at tree node)]
+    (cond (syntax/symbol? shape)
+            (let [written (s/symbol-name tree src node)
+                  parameter
+                    (block :parameter
+                      (let [(mut at)
+                              (if (= declared 0)
+                                  (: 0 u32)
+                                  (.first (s/at tree declared)))]
+                        (loop (when (= at 0) (break))
+                          (let [name-node
+                                  (if (= (.tag (s/at tree at)) 5)
+                                      (.first (s/at tree at))
+                                      at)]
+                            (when (and (syntax/symbol? (s/at tree name-node))
+                                       (= (s/symbol-name tree src name-node)
+                                          written))
+                              (break :parameter true)))
+                          (set! at (s/next tree at))))
+                      false)]
+              (if parameter
+                  (let [index
+                          (block :index
+                            (for i (range 0 (len params))
+                              (when (= (get params i) written) (break :index i)))
+                            (push! (mut params) written)
+                            (- (len params) 1))]
+                    (format! (mut out) "${}" index))
+                  (cond (= written "usize") (push-str! (mut out) "u64")
+                        (= written "isize") (push-str! (mut out) "i64")
+                        :else
+                          (let [found
+                                  (resolver/lookup-site env
+                                                        (.module decl)
+                                                        tree
+                                                        src
+                                                        node
+                                                        (: 48 u32))]
+                            (if (and (!= (.first found) 0)
+                                     (= (.second found) 0))
+                                (format! (mut out) "#{}" (.first found))
+                                (push-str! (mut out) written))))))
+          (= (.tag shape) 5)
+            (let [head (.first shape)
+                  h
+                    (if (and (!= head 0) (syntax/symbol? (s/at tree head)))
+                        (s/symbol-name tree src head)
+                        "")]
+              (push-str! (mut out) "(")
+              (if (or (= h "ptr")
+                      (= h "slice")
+                      (= h "array")
+                      (= h "vec")
+                      (= h "mask")
+                      (= h "mut")
+                      (= h "ref")
+                      (= h "fnptr")
+                      (= h "const")
+                      (= h "struct")
+                      (= h "dyn"))
+                  (push-str! (mut out) h)
+                  (pattern-key! (mut out)
+                                env
+                                decl
+                                tree
+                                src
+                                head
+                                declared
+                                (mut params)))
+              (let [(mut at) (s/next tree head)]
+                (loop (when (= at 0) (break))
+                  (push-str! (mut out) " ")
+                  (pattern-key! (mut out)
+                                env
+                                decl
+                                tree
+                                src
+                                at
+                                declared
+                                (mut params))
+                  (set! at (s/next tree at))))
+              (push-str! (mut out) ")"))
+          (= (.tag shape) 6)
+            (do
+              (push-str! (mut out) "[")
+              (let [(mut at) (.first shape)]
+                (loop (when (= at 0) (break))
+                  (push-str! (mut out) " ")
+                  (pattern-key! (mut out)
+                                env
+                                decl
+                                tree
+                                src
+                                at
+                                declared
+                                (mut params))
+                  (set! at (s/next tree at))))
+              (push-str! (mut out) "]"))
+          :else
+            (push-str! (mut out)
+                       (subslice src
+                                 (cast i64 (.lo shape))
+                                 (cast i64 (.hi shape)))))))
+
+(defstruct ImplKey
+  [(owner u32) (trait u32) (key (slice u8)) (target (slice u8)) (blanket bool)])
+
+(defn impl-key [(env resolver/Environment) (a (dyn Allocator)) (owner u32)]
+  (-> (Option ImplKey))
+  (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+    (match (tree-of env decl)
+      (Some [tree]
+            (let [src (source-of env decl)
+                  header
+                    (declarations/implementation-header tree src (.node decl))
+                  (mut out) (StrBuf::new a)
+                  (mut params) (ArrayList::new [(slice u8)] a)
+                  (mut key) (StrBuf::new a)
+                  trait
+                    (if (= (.trait header) 0)
+                        (: 0 u32)
+                        (let [found
+                                (resolver/lookup-site env
+                                                      (.module decl)
+                                                      tree
+                                                      src
+                                                      (.trait header)
+                                                      (: 64 u32))]
+                          (if (= (.second found) 0) (.first found) (: 0 u32))))]
+              (pattern-key! (mut out)
+                            env
+                            decl
+                            tree
+                            src
+                            (.target header)
+                            (.parameters header)
+                            (mut params))
+              (impl-key! (mut key) env decl tree src (.target header) false)
+              (free! (mut params))
+              (Some (ImplKey
+                      :owner owner
+                      :trait trait
+                      :key (str out)
+                      :target (str key)
+                      :blanket (and (= (len (str out)) 2) (= (str out) "$0"))))))
+      (_ (None)))))
+
+;; The first impl the reference's setup-impls refuses: a trait implemented
+;; twice for one pattern, or an inherent method defined twice for one type.
+(defn impl-error [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Option r/Diag))
+  (let [decls (.declarations (.index env))
+        (mut seen) (ArrayList::new [ImplKey] a)]
+    (block :error
+      (for id (range 1 (len decls))
+        (when (= (.kind (get decls id)) 16)
+          (match (impl-key env a (cast u32 id))
+            (Some [current]
+                  (let [decl (get decls id)
+                        tree
+                          (match (tree-of env decl)
+                            (Some [tree] tree)
+                            (_ (continue)))
+                        src (source-of env decl)]
+                    (if (!= (.trait current) 0)
+                        (when (block :dup
+                                (for prior seen
+                                  (when (and (= (.trait prior) (.trait current))
+                                             (= (.key prior) (.key current)))
+                                    (break :dup true)))
+                                false)
+                          (let [(mut out) (StrBuf::new a)]
+                            (push-str! (mut out) "duplicate impl of '")
+                            (match (artifact-names/qualified! (mut out)
+                                                              env
+                                                              (.trait current))
+                              (_ 0))
+                            (push-str! (mut out) "' for '")
+                            (impl-key! (mut out)
+                                       env
+                                       decl
+                                       tree
+                                       src
+                                       (.target (declarations/implementation-header tree
+                                                                                    src
+                                                                                    (.node decl)))
+                                       true)
+                            (push-str! (mut out)
+                                       (if (.blanket current)
+                                           "': a trait has at most one blanket impl, or a type could get it two ways"
+                                           "'"))
+                            (break
+                              :error
+                                (Some (s/diagnostic tree
+                                                    (.file decl)
+                                                    (.node decl)
+                                                    (str out))))))
+                        ; an inherent impl's methods, against its own and earlier impls'
+                        (let [(mut method)
+                                (.body (declarations/implementation-header tree
+                                                                           src
+                                                                           (.node decl)))]
+                          (loop (when (= method 0) (break))
+                            (let [name-node (.first (s/at tree method))
+                                  name
+                                    (if (and (!= name-node 0)
+                                             (syntax/symbol? (s/at tree
+                                                                   name-node)))
+                                        (s/symbol-name tree src name-node)
+                                        "")
+                                  receiver
+                                    (receiver? env
+                                               a
+                                               decl
+                                               tree
+                                               src
+                                               method
+                                               (.key current))]
+                              (when (!= name "")
+                                (let [(mut prior-method)
+                                        (.body (declarations/implementation-header tree
+                                                                                   src
+                                                                                   (.node decl)))]
+                                  (loop (when (= prior-method method) (break))
+                                    (when (= (s/symbol-name tree
+                                                            src
+                                                            (.first (s/at tree
+                                                                          prior-method)))
+                                             name)
+                                      (let [(mut out) (StrBuf::new a)]
+                                        (format! (mut out)
+                                                 "duplicate inherent method '{}' in one impl"
+                                                 name)
+                                        (break
+                                          :error
+                                            (Some (s/diagnostic tree
+                                                                (.file decl)
+                                                                (.node decl)
+                                                                (str out))))))
+                                    (set! prior-method
+                                          (s/next tree prior-method))))
+                                (for prior seen
+                                  (when (and (= (.trait prior) 0)
+                                             (= (.target prior)
+                                                (.target current)))
+                                    (let [other
+                                            (get decls
+                                                 (cast i64 (.owner prior)))
+                                          other-tree
+                                            (match (tree-of env other)
+                                              (Some [t] t)
+                                              (_ (continue)))
+                                          other-src (source-of env other)
+                                          (mut at)
+                                            (.body (declarations/implementation-header other-tree
+                                                                                       other-src
+                                                                                       (.node other)))
+                                          found
+                                            (block :found
+                                              (loop (when (= at 0) (break))
+                                                (when (= (s/symbol-name other-tree
+                                                                        other-src
+                                                                        (.first (s/at other-tree
+                                                                                      at)))
+                                                         name)
+                                                  (break :found at))
+                                                (set! at (s/next other-tree at)))
+                                              (: 0 u32))]
+                                      (when (and (!= found 0)
+                                                 (or (= (.key prior)
+                                                        (.key current))
+                                                     (and (not receiver)
+                                                          (not (receiver? env
+                                                                          a
+                                                                          other
+                                                                          other-tree
+                                                                          other-src
+                                                                          found
+                                                                          (.key prior))))))
+                                        (let [(mut out) (StrBuf::new a)]
+                                          (format! (mut out)
+                                                   "duplicate inherent method '{}' for '"
+                                                   name)
+                                          (impl-key! (mut out)
+                                                     env
+                                                     decl
+                                                     tree
+                                                     src
+                                                     (.target (declarations/implementation-header tree
+                                                                                                  src
+                                                                                                  (.node decl)))
+                                                     true)
+                                          (push-str! (mut out) "'")
+                                          (break
+                                            :error
+                                              (Some (s/diagnostic tree
+                                                                  (.file decl)
+                                                                  (.node decl)
+                                                                  (str out))))))))))
+                              (set! method (s/next tree method))))))
+                    (push! (mut seen) current)))
+            (_ 0))))
+      (None [r/Diag]))))
+
+;; Does the impl method at METHOD take its impl's type, KEY, as its receiver:
+;; its first parameter's type, past a reference or pointer?
+(defn receiver? [(env resolver/Environment)
+                 (a (dyn Allocator))
+                 (decl declarations/Declaration)
+                 (tree syntax/Tree)
+                 (src (slice u8))
+                 (method u32)
+                 (key (slice u8))] (-> bool)
+  (let [header (declarations/implementation-header tree src (.node decl))
+        name (.first (s/at tree method))
+        (mut at) (s/next tree name)]
+    (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+      (set! at (s/next tree (s/next tree at))))
+    (let [first
+            (if (and (!= at 0) (= (.tag (s/at tree at)) 6))
+                (.first (s/at tree at))
+                (: 0 u32))
+          type (if (= first 0) (: 0 u32) (entry-type tree src first))]
+      (if (= type 0)
+          false
+          (let [(mut params) (ArrayList::new [(slice u8)] a)
+                (mut out) (StrBuf::new a)
+                node (s/at tree type)
+                head (if (= (.tag node) 5) (.first node) (: 0 u32))
+                peeled
+                  (if (and (!= head 0)
+                           (syntax/symbol? (s/at tree head))
+                           (let [h (s/symbol-name tree src head)]
+                             (or (= h "ref") (= h "mut") (= h "ptr"))))
+                      (s/next tree head)
+                      type)]
+            (pattern-key! (mut out)
+                          env
+                          decl
+                          tree
+                          src
+                          type
+                          (.parameters header)
+                          (mut params))
+            (let [direct (= (str out) key)
+                  (mut base) (StrBuf::new a)]
+              (clear! (mut params))
+              (pattern-key! (mut base)
+                            env
+                            decl
+                            tree
+                            src
+                            peeled
+                            (.parameters header)
+                            (mut params))
+              (free! (mut params))
+              (or direct (= (str base) key))))))))
+
+;; A constant's literal value against the type it declares, as the reference's
+;; const-entry checks it: an integer of an integer type that holds it, a float
+;; of a float type, a boolean of bool.
+(defn literal-type-error [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Option r/Diag))
+  (let [decls (.declarations (.index env))]
+    (block :error
+      (for id (range 1 (len decls))
+        (let [decl (get decls id)]
+          (when (or (= (.kind decl) 8) (= (.kind decl) 9))
+            (match (literal-error env a decl)
+              (Some [diag] (break :error (Some diag)))
+              (_ 0)))))
+      (None [r/Diag]))))
+
+(defn literal-error [(env resolver/Environment)
+                     (a (dyn Allocator))
+                     (decl declarations/Declaration)] (-> (Option r/Diag))
+  (block
+    :literal
+      (let [tree
+              (match (tree-of env decl)
+                (Some [tree] tree)
+                (_ (break :literal (None))))
+            src (source-of env decl)
+            name (s/next tree (.first (s/at tree (.node decl))))
+            (mut at) (s/next tree name)]
+        ; a def's annotation pairs precede its type and value
+        (when (= (.kind decl) 9)
+          (loop (when (or (= at 0)
+                          (!= (.tag (s/at tree at)) 10)
+                          (= (s/next tree at) 0)
+                          (= (s/next tree (s/next tree at)) 0))
+                  (break))
+            (set! at (s/next tree (s/next tree at)))))
+        (when (or (= at 0)
+                  (= (s/next tree at) 0)
+                  (!= (s/next tree (s/next tree at)) 0))
+          (break :literal (None)))
+        (let [type at
+              value (s/next tree at)
+              vt (.tag (s/at tree value))
+              literal
+                (cond (= vt 8) "integer"
+                      (= vt 9) "float"
+                      (and (syntax/symbol? (s/at tree value))
+                           (or (= (s/symbol-name tree src value) "true")
+                               (= (s/symbol-name tree src value) "false")))
+                        "boolean"
+                      :else "")
+              written
+                (if (syntax/symbol? (s/at tree type))
+                    (s/symbol-name tree src type)
+                    "")
+              bits (int-bits written)
+              (mut out) (StrBuf::new a)]
+          (when (= (len literal) 0) (break :literal (None)))
+          (push-str! (mut out) "const '")
+          (push-str! (mut out) (qualified env a decl))
+          (push-str! (mut out) "': ")
+          (cond (not (cond (= literal "integer") (> bits 0)
+                           (= literal "float")
+                             (or (= written "f32") (= written "f64"))
+                           :else (= written "bool")))
+                  (do
+                    (format! (mut out) "{} value cannot have type " literal)
+                    (type-text! (mut out) env decl tree src type)
+                    (Some (s/plain-diagnostic tree (.file decl) value (str out))))
+                (and (= literal "integer")
+                     (not (fits? (syntax/number tree (s/at tree value))
+                                 bits
+                                 (= (get written 0) 105))))
+                  (do
+                    (format! (mut out)
+                             "literal {} does not fit in {}"
+                             (syntax/number tree (s/at tree value))
+                             written)
+                    (Some (s/plain-diagnostic tree (.file decl) value (str out))))
+                :else (None))))))
+
+;; The width of the integer type WRITTEN, or 0 when it names none.
+(defn int-bits [(written (slice u8))] (-> i64)
+  (cond (or (= written "usize") (= written "isize")) 64
+        (and (> (len written) 1)
+             (or (= (get written 0) 105) (= (get written 0) 117)))
+          (block
+            :bits
+              (let [(mut bits) 0]
+                (for i (range 1 (len written))
+                  (let [c (cast i64 (get written i))]
+                    (when (or (< c 48) (> c 57)) (break :bits 0))
+                    (set! bits (+ (* bits 10) (- c 48)))
+                    (when (> bits 65535) (break :bits 0))))
+                bits))
+        :else 0))
+
+(defn fits? [(n i64) (bits i64) (signed bool)] (-> bool)
+  (cond (>= bits 64) (or signed true)
+        signed
+          (let [limit (prim/ishl 1 (- bits 1))]
+            (and (>= n (- 0 limit)) (< n limit)))
+        :else (and (>= n 0) (< n (prim/ishl 1 bits)))))
+
+;; A written type as the reference's ty-str spells it: declarations qualified.
+(defn type-text! [(out (mut StrBuf))
+                  (env resolver/Environment)
+                  (decl declarations/Declaration)
+                  (tree syntax/Tree)
+                  (src (slice u8))
+                  (type u32)] (-> void)
+  (let [node (s/at tree type)]
+    (cond (syntax/symbol? node)
+            (type-name! (mut out) env decl tree src type (: 48 u32))
+          (= (.tag node) 5)
+            (do
+              (push-str! (mut out) "(")
+              (let [(mut at) (.first node)
+                    (mut first) true]
+                (loop (when (= at 0) (break))
+                  (when (not first) (push-str! (mut out) " "))
+                  (if first
+                      (push-str! (mut out) (s/symbol-name tree src at))
+                      (type-text! (mut out) env decl tree src at))
+                  (set! first false)
+                  (set! at (s/next tree at))))
+              (push-str! (mut out) ")"))
+          :else
+            (push-str! (mut out)
+                       (subslice src
+                                 (cast i64 (.lo node))
+                                 (cast i64 (.hi node)))))))
+
+;; The first trait a bound, an impl or a :requires clause names that names no
+;; trait, as the reference's bound resolution reports it.
+(defn unknown-trait-error [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Option r/Diag))
+  (let [decls (.declarations (.index env))]
+    (block :error
+      (for id (range 1 (len decls))
+        (let [decl (get decls id)
+              kind (.kind decl)]
+          (when (or (= kind 1)
+                    (= kind 2)
+                    (= kind 4)
+                    (= kind 5)
+                    (= kind 6)
+                    (= kind 16))
+            (match (tree-of env decl)
+              (Some [tree]
+                    (let [src (source-of env decl)
+                          (mut sites) (ArrayList::new [u32] a)]
+                      (bound-sites! env tree src decl (mut sites))
+                      (for site sites
+                        (let [found
+                                (resolver/lookup-site env
+                                                      (.module decl)
+                                                      tree
+                                                      src
+                                                      site
+                                                      (: 64 u32))]
+                          (when (= (.first found) 0)
+                            (free! (mut sites))
+                            (break
+                              :error
+                                (Some (unplaced (text a
+                                                      ["unknown trait '"
+                                                       (s/symbol-name tree
+                                                                      src
+                                                                      site)
+                                                       "' in bound"])))))))
+                      (free! (mut sites))))
+              (_ 0)))))
+      (None [r/Diag]))))
+
+;; The trait names DECL writes: an impl's trait, then each bound of its type
+;; parameters, and a trait's supertraits.
+(defn bound-sites! [(env resolver/Environment)
+                    (tree syntax/Tree)
+                    (src (slice u8))
+                    (decl declarations/Declaration)
+                    (out (mut (ArrayList u32)))] (-> void)
+  (let [head (.first (s/at tree (.node decl)))
+        name (s/next tree head)
+        kind (.kind decl)]
+    (cond (= kind 16)
+            (let [header
+                    (declarations/implementation-header tree src (.node decl))]
+              (when (and (!= (.trait header) 0)
+                         (syntax/symbol? (s/at tree (.trait header))))
+                (push! (mut out) (.trait header)))
+              (parameter-bounds! tree src (.parameters header) (mut out)))
+          (= kind 6)
+            (let [self (s/next tree name)
+                  requires (s/next tree self)]
+              (when (and (!= requires 0)
+                         (= (.tag (s/at tree requires)) 10)
+                         (= (s/symbol-name tree src requires) "requires"))
+                (let [bases (s/next tree requires)]
+                  (when (and (!= bases 0) (= (.tag (s/at tree bases)) 6))
+                    (let [(mut at) (.first (s/at tree bases))]
+                      (loop (when (= at 0) (break))
+                        (when (syntax/symbol? (s/at tree at))
+                          (push! (mut out) at))
+                        (set! at (s/next tree at))))))))
+          :else
+            (let [(mut at) (s/next tree name)]
+              (when (and (or (= kind 1) (= kind 2))
+                         (!= at 0)
+                         (= (.tag (s/at tree at)) 10)
+                         (= (s/symbol-name tree src at) "cc"))
+                (set! at (s/next tree (s/next tree at))))
+              (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+                (set! at (s/next tree (s/next tree at))))
+              (when (and (!= at 0)
+                         (= (.tag (s/at tree at)) 6)
+                         (or (= kind 5)
+                             (let [next (s/next tree at)]
+                               (and (!= next 0) (= (.tag (s/at tree next)) 6)))))
+                (parameter-bounds! tree src at (mut out)))))))
+
+(defn parameter-bounds! [(tree syntax/Tree)
+                         (src (slice u8))
+                         (vector u32)
+                         (out (mut (ArrayList u32)))] (-> void)
+  (let [(mut entry) (if (= vector 0) (: 0 u32) (.first (s/at tree vector)))]
+    (loop (when (= entry 0) (break))
+      (let [node (s/at tree entry)
+            first (if (= (.tag node) 5) (.first node) (: 0 u32))]
+        ; `(const N T)` declares a value parameter, not a bound
+        (when (and (!= first 0)
+                   (not (and (syntax/symbol? (s/at tree first))
+                             (= (s/symbol-name tree src first) "const"))))
+          (let [(mut bound) (s/next tree first)]
+            (loop (when (= bound 0) (break))
+              (let [b (s/at tree bound)]
+                (cond (syntax/symbol? b) (push! (mut out) bound)
+                      (and (= (.tag b) 5)
+                           (!= (.first b) 0)
+                           (syntax/symbol? (s/at tree (.first b))))
+                        (push! (mut out) (.first b))
+                      :else 0))
+              (set! bound (s/next tree bound))))))
+      (set! entry (s/next tree entry)))))

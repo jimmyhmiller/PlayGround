@@ -1,0 +1,99 @@
+(module rewrite.cli_io)
+
+; Shared command I/O and checked writes, extracted from pinned c228dd539b4d.
+(import "rewrite.project_manifest" :as project :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.io" :use *)
+(import "coil.cc" :as cc)
+
+(extern fopen :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern fwrite :cc (cc/C) [(ptr i8) i64 i64 (ptr i8)] (-> i64))
+
+(extern fclose :cc (cc/C) [(ptr i8)] (-> i32))
+
+(defn read-file-disk [(a (dyn Allocator)) (path (ptr i8))] (-> (slice u8))
+  (project/read-file a path))
+
+(defn is-flag? [(arg (slice u8))] (-> bool)
+  (and (>= (len arg) 1)
+       (= (get arg 0) (: 45 u8))))
+
+(defn d-write-file [(a (dyn Allocator)) (path (slice u8)) (content (slice u8))]
+  (-> i64)
+  (let [f (fopen (to-cstr a path) (to-cstr a "wb"))]
+    (if (= (primitive/cast i64 f) 0)
+        (do
+          (ps (stderr) "error: cannot write ")
+          (ps (stderr) path)
+          (wb (stderr) 10)
+          1)
+        (let [written
+                (fwrite (primitive/cast (ptr i8) (data content))
+                        1
+                        (len content)
+                        f)
+              closed (fclose f)]
+          (if (and (= written (len content)) (= closed 0))
+              0
+              (do
+                (ps (stderr) "error: incomplete write to ")
+                (ps (stderr) path)
+                (wb (stderr) 10)
+                1))))))
+
+(defn d-rewrite-file [(a (dyn Allocator))
+                      (what (slice u8))
+                      (path (slice u8))
+                      (expected (slice u8))
+                      (content (slice u8))] (-> i64)
+  (if (= (read-file-disk a (to-cstr a path)) expected)
+      (d-write-file a path content)
+      (let [w (stderr)]
+        (ps w "error: ")
+        (ps w what)
+        (ps w "; left untouched: ")
+        (ps w path)
+        (wb w 10)
+        2)))
+
+(defn read-stdin-all [(a (dyn Allocator))] (-> (slice u8))
+  (match (read-to-end a (stdin))
+    (Ok [bytes] (OwnedBytes::slice bytes))
+    (Err [e]
+         (do
+           (ps (stderr) "error: cannot read standard input: ")
+           (match e
+             (Errno [code] (do (write-os-error (stderr) code) 0))
+             (_ (ps (stderr) "out of memory")))
+           (wb (stderr) 10)
+           (exit 1)
+           ""))))
+
+(defn write-stdout-all [(text (slice u8))] (-> i64)
+  (match (print-str (stdout) text)
+    (Ok [_] 0)
+    (Err [e]
+         (do
+           (ps (stderr) "error: cannot write standard output: ")
+           (match e
+             (Errno [code] (do (write-os-error (stderr) code) 0))
+             (_ (ps (stderr) "the write accepted no bytes")))
+           (wb (stderr) 10)
+           1))))
+
+(defn wants-help? [(argc i32) (argv (ptr (ptr i8)))] (-> bool)
+  (let [(mut i) 2
+        (mut r) false]
+    (loop (if (>= (load i) (primitive/cast i64 argc))
+              (break)
+              (let [arg (from-cstr (load (index argv (load i))))]
+                (if (= arg "--")
+                    (break)
+                    (if (or (= arg "--help") (= arg "-h"))
+                        (do (set! r true) (break))
+                        (do (set! i (primitive/iadd (load i) 1)) 0))))))
+    (load r)))

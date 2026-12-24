@@ -1,0 +1,134 @@
+(module rewrite.tests.nominal_headers)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.tests.type_fixtures" :use [session environment parse resolved])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))]
+  (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn header-table [(s loader/Session)] (-> headers/Table)
+  (match (headers/build (malloc-allocator) (.index s) (.store s))
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed headers/Table)))))
+
+(deftest struct-and-sum-header-shapes-borrow-source-nodes
+  (let [(mut s) (session)
+        (mut table) (header-table s)
+        origin
+          (modules/lookup (.graph s)
+                          (names/find (.symbols s) "rewriteAliasOrigin"))]
+    (for name ["Hidden" "Box" "Choice" "Signal" "Sized" "Marked"]
+      (let [id
+              (declarations/lookup (.index s)
+                                   origin
+                                   (names/find (.symbols s) name))]
+        (match (get (.headers table) id)
+          (None [] (assert false))
+          (Some [header]
+                (assert (!= (.body header) 0))
+                (assert-eq (.arity header)
+                           (if (or (= name "Hidden") (= name "Signal")) 0 1))
+                (assert-eq (= (.parameters header) 0) (= (.arity header) 0))))))
+    (headers/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest nominal-arity-checks-use-resolved-target-headers
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (header-table s)]
+    (for text ["Visible"
+               "(facade/BoxPublic Visible)"
+               "(rewriteAliasOrigin.Choice i64)"
+               "rewriteAliasOrigin.Signal"
+               "(rewriteAliasOrigin.Sized 4)"
+               "(rewriteAliasOrigin.Marked i64)"]
+      (let [root (parse (mut model) (mut s) "rewriteAliasApp" text)
+            bound (resolved (mut model) (environment s) root)]
+        (match (headers/check-arity table model bound)
+          (Ok [complete] (assert complete))
+          (Err [_] (assert false)))))
+    (for text ["facade/BoxPublic"
+               "(Visible i64)"
+               "(facade/BoxPublic i64 i32)"
+               "rewriteAliasOrigin.Choice"
+               "(rewriteAliasOrigin.Signal i64)"
+               "rewriteAliasOrigin.Sized"]
+      (let [root (parse (mut model) (mut s) "rewriteAliasApp" text)
+            bound (resolved (mut model) (environment s) root)]
+        (match (headers/check-arity table model bound)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (headers/Arity [type _ expected actual]
+                                (assert-eq type bound)
+                                (assert (!= expected actual)))
+                 (_ (assert false)))))))
+    (types/free-table! (mut model))
+    (headers/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest unresolved-and-pack-dependent-arities-are-pending
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (header-table s)
+        bare (parse (mut model) (mut s) "rewriteAliasApp" "Visible")
+        parameter (key (mut model) k/PARAMETER 4294967296 [])
+        pack (key (mut model) k/PACK 0 [parameter])
+        origin
+          (modules/lookup (.graph s)
+                          (names/find (.symbols s) "rewriteAliasOrigin"))
+        box
+          (declarations/lookup (.index s)
+                               origin
+                               (names/find (.symbols s) "Box"))
+        packed (key (mut model) k/APPLICATION (cast u64 box) [pack])]
+    ; The pack's size awaits substitution; arity cannot be decided yet.
+    (for root [bare packed]
+      (match (headers/check-arity table model root)
+        (Ok [complete] (assert (not complete)))
+        (Err [_] (assert false))))
+    (types/free-table! (mut model))
+    (headers/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest arity-checks-handle-deep-graphs-and-invalid-identities
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (header-table s)
+        written (parse (mut model) (mut s) "rewriteAliasApp" "Visible")
+        (mut root) (resolved (mut model) (environment s) written)]
+    (for _ (range 0 10000)
+      (set! root (key (mut model) k/POINTER 0 [root])))
+    (match (headers/check-arity table model root)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (let [missing (key (mut model) k/NOMINAL 4294967296 [])]
+      (match (headers/check-arity table model missing)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (headers/MissingHeader [type decl]
+                                      (assert-eq type missing)
+                                      (assert-eq decl 4294967296))
+               (_ (assert false))))))
+    (match (headers/check-arity table model 0)
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error
+             (headers/Invalid [id] (assert-eq id 0))
+             (_ (assert false)))))
+    (types/free-table! (mut model))
+    (headers/free-table! (mut table))
+    (loader/free-session! (mut s))))

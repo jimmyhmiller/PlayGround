@@ -1,0 +1,85 @@
+(module rewrite.tests.macro_constants)
+(import "rewrite.reporting" :as cli)
+(import "coil.io" :use [stderr])
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(deftest prepared-macro-bodies-resolve-scalar-constant-dependencies
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for accepted [true false]
+        (for text (if accepted
+                      ["(const target 42) (defn stage [] (-> Code) `(do ~target)) (defn main [] (-> i64) (stage))"
+                       "(defn stage [] (-> Code) `(do ~target)) (const target 42) (defn main [] (-> i64) (stage))"
+                       "(const target 42) (defalias alias target) (defn stage [] (-> Code) `(do ~alias)) (defn main [] (-> i64) (stage))"
+                       "(const target 42) (defn helper [T] [(x T)] (-> i64) target) (defn stage [] (-> Code) `(do ~(helper true))) (defn main [] (-> i64) (stage))"
+                       "(const target true) (defn stage [] (-> Code) (if target '42 '0)) (defn main [] (-> i64) (stage))"
+                       "(const target \"abc\") (defn stage [] (-> Code) `(do ~target)) (defn main [] (-> i64) (do (stage) 42))"
+                       "(defprimitive same :icmp-eq) (const target (: 18446744073709551616 u128)) (defn stage [] (-> Code) (if (same target (: 18446744073709551616 u128)) '42 '0)) (defn main [] (-> i64) (stage))"]
+                      ["(const target target) (defn stage [] (-> Code) `(do ~target)) (defn main [] (-> i64) (stage))"
+                       "(const first second) (const second first) (defn stage [] (-> Code) `(do ~first)) (defn main [] (-> i64) (stage))"
+                       "(const target (helper)) (defn helper [] (-> i64) target) (defn stage [] (-> Code) `(do ~target)) (defn main [] (-> i64) (stage))"
+                       "(const target (missing)) (defn stage [] (-> Code) `(do ~target)) (defn main [] (-> i64) (stage))"
+                       "(const target absent) (defn stage [] (-> Code) `(do ~target)) (defn main [] (-> i64) (stage))"
+                       "(const target true) (defn stage [] (-> Code) target) (defn main [] (-> i64) (stage))"
+                       "(const target 42) (defn stage [] (-> Code) (target)) (defn main [] (-> i64) (stage))"])
+          (let [(mut session) (from-source text)]
+            (match (expand/session! (mut session) machine 100)
+              (Ok [_]
+                  (assert accepted)
+                  (match (compiler/object! (mut session) 0 machine)
+                    (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+                    (Err [error] (compiler/free-error! a error) (assert false))))
+              (Err [error]
+                   (when accepted
+                     (fmt (stderr) "source: {}\n" text)
+                     (cli/expansion-error session error))
+                   (expand/free-error! a error)
+                   (assert (not accepted))))
+            (loader/free-session! (mut session)))))
+      (target/close! (mut machine)))))
+
+(extern constant-env-get :as "getenv" [(ptr i8)] (-> (ptr i8)))
+
+(extern constant-env-unset :as "unsetenv" [(ptr i8)] (-> i32))
+
+(deftest a-computed-constant-executes-once-per-matching-reference-phase
+  (for level [(: 0 u32) 2]
+    (constant-env-unset c"COIL_REWRITE_CONSTANT_PHASE")
+    (let [a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)
+          (mut session)
+            (from-source "(defprimitive cast :cast)
+            (extern lookup :as \"getenv\" [(ptr i8)] (-> (ptr i8)))
+            (extern setenv [(ptr i8) (ptr i8) i32] (-> i32)) (extern abort [] (-> never))
+            (defn init [] (-> i64)
+              (if (cast u64 (lookup c\"COIL_REWRITE_CONSTANT_PHASE\")) (abort)
+                (setenv c\"COIL_REWRITE_CONSTANT_PHASE\" c\"1\" 1)) 42)
+            (const target (init)) (defn stage [] (-> Code) `(do ~target))
+            (defn main [] (-> i64) (do (stage) (stage)))")]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (expand/session! (mut session) machine 100)
+        (Ok [_] 0)
+        (Err [error] (expand/free-error! a error) (assert false)))
+      (assert (!= (p/cast u64 (constant-env-get c"COIL_REWRITE_CONSTANT_PHASE"))
+                  0))
+      (constant-env-unset c"COIL_REWRITE_CONSTANT_PHASE")
+      (match (compiler/object! (mut session) 0 machine)
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (assert (!= (p/cast u64 (constant-env-get c"COIL_REWRITE_CONSTANT_PHASE"))
+                  0))
+      (target/close! (mut machine))
+      (loader/free-session! (mut session)))
+    (constant-env-unset c"COIL_REWRITE_CONSTANT_PHASE")))

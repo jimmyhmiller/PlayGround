@@ -1,0 +1,71 @@
+(module rewrite.annotation_values)
+(import "rewrite.constant_values" :as values)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader" :as r)
+
+; IDs belong only to this declaration generation. The complete use list is
+; validated before evaluation starts. Folded values are an ordered prefix, so
+; publication needs no sparse map, optional-value tag, or source declaration.
+(defstruct Use
+  [(owner u32)
+   (scope u32)
+   (file u32)
+   (key u32)
+   (site u32)
+   (value u32)
+   (schema u32)])
+
+; FAILURES: a whole program's annotation values that do not check, each its
+; declaration's own diagnostic; that declaration's uses are left out.
+(defstruct Failure [(owner u32) (diag r/Diag)])
+
+(defstruct Table
+  [(uses (ArrayList Use))
+   (values (ArrayList values/Value))
+   (failures (ArrayList Failure))])
+
+(defsum Error (Complete) (Invalid) (Publication [(expected u32) (actual u32)]))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :uses (ArrayList::new [Use] a)
+    :values (ArrayList::new [values/Value] a)
+    :failures (ArrayList::new [Failure] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.uses table)))
+  (free! (mut (.values table)))
+  (free! (mut (.failures table))))
+
+(defn failed? [(table (ptr Table)) (owner u32)] (-> bool)
+  (and (!= (cast u64 table) 0)
+       (block :found
+         (for failure (.failures table)
+           (when (= (.owner failure) owner) (break :found true)))
+         false)))
+
+(defn publish! [(table (mut Table)) (id u32) (value values/Value)]
+  (-> (Result u32 Error))
+  (cond (or (= id 0) (> (cast i64 id) (len (.uses table))) (= (.type value) 0))
+          (Err (Invalid))
+        (= (len (.values table)) (len (.uses table))) (Err (Complete))
+        (!= (cast i64 id) (+ (len (.values table)) 1))
+          (Err (Publication (cast u32 (+ (len (.values table)) 1)) id))
+        :else (do (push! (mut (.values table)) value) (Ok id))))
+
+(defn value [(table Table) (id u32)] (-> (Option values/Value))
+  (if (or (= id 0) (> (cast i64 id) (len (.values table))))
+      (None)
+      (Some (get (.values table) (- (cast i64 id) 1)))))
+
+; Move publication atomically after all values have been checked and folded.
+; IDs stay stable because the use array moves together with its value prefix.
+(defn complete? [(table Table)] (-> bool)
+  (= (len (.uses table)) (len (.values table))))
+
+(defn take! [(table (mut Table))] (-> Table)
+  (let [value (load table)
+        a (.alc (.uses table))]
+    (set! (mut table) (new a))
+    value))

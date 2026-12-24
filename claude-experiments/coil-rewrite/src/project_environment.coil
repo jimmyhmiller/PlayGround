@@ -1,0 +1,288 @@
+(module rewrite.project_environment)
+(import "rewrite.project_manifest" :as project :use *)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.toolchain_layout" :use [dirname])
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.os" :as os)
+(import "coil.str" :use *)
+(import "coil.slice" :use *)
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+(import "coil.primitive" :as primitive)
+
+(defstruct Entry [(key (slice u8)) (previous (Option os/OwnedString))])
+
+(defstruct Scope [(entries (ArrayList Entry))])
+
+(defn new [(a (dyn Allocator))] (-> Scope)
+  (Scope :entries (ArrayList::new [Entry] a)))
+
+(defn inherited? [] (-> bool)
+  (!= (p/cast u64 (os/getenv c"COIL_NAMESPACE_ROOTS")) 0))
+
+(defn remember! [(scope (mut Scope)) (key (slice u8))]
+  (-> (Result bool (slice u8)))
+  (block :remember
+    (for entry (.entries scope)
+      (when (= (.key entry) key) (break :remember (Ok true))))
+    (let [a (.alc (.entries scope))
+          previous
+            (match (os/get-env a key)
+              (Ok [value] value)
+              (_ (break :remember (Err "cannot save project environment"))))
+          owned
+            (match (concat a key "")
+              (Some [value] value)
+              (_ (match previous
+                   (Some [value]
+                         (let [(mut value) value]
+                           (os/OwnedString::free! a (mut value))))
+                   (_ 0))
+                 (break :remember (Err "cannot save project environment name"))))]
+      (push! (mut (.entries scope)) (Entry :key owned :previous previous))
+      (Ok true))))
+
+(defn put! [(scope (mut Scope)) (key (slice u8)) (value (slice u8))]
+  (-> (Result bool (slice u8)))
+  (try
+    (try! (remember! (mut scope) key))
+    (match (os/set-env! (.alc (.entries scope)) key value true)
+      (Ok [_] (Ok true))
+      (_ (Err "cannot publish project environment")))))
+
+(defn default! [(scope (mut Scope)) (key (slice u8)) (value (slice u8))]
+  (-> (Result bool (slice u8)))
+  (let [a (.alc (.entries scope))
+        keyc (to-cstr a key)
+        exists (!= (p/cast u64 (os/getenv keyc)) 0)]
+    (free-cstr a keyc)
+    (if exists (Ok true) (put! (mut scope) key value))))
+
+; Restore only keys owned by this command, preserving absent versus empty.
+(defn close! [(scope (mut Scope))] (-> bool)
+  (let [a (.alc (.entries scope))
+        (mut ok) true]
+    (for step (range 0 (len (.entries scope)))
+      (let [entry (get (.entries scope) (- (- (len (.entries scope)) 1) step))]
+        (match (.previous entry)
+          (Some [value]
+                (let [(mut value) value]
+                  (match (os/set-env! a
+                                      (.key entry)
+                                      (os/OwnedString::slice value)
+                                      true)
+                    (Err [_] (set! ok false))
+                    (_ 0))
+                  (os/OwnedString::free! a (mut value))))
+          (_ (match (os/unset-env! a (.key entry))
+               (Err [_] (set! ok false))
+               (_ 0))))
+        (alloc/free [u8] a (.key entry))))
+    (free! (mut (.entries scope)))
+    ok))
+
+(defn m-namespace-roots [(a (dyn Allocator)) (m (ptr Manifest))] (-> (slice u8))
+  (let [deps (load (field m deps))
+        n (len (load deps))
+        configured (m-configured-roots a m)
+        (mut roots) (StrBuf::new a)
+        (mut emitted) 0
+        (mut i) 0]
+    (let [(mut r) 0]
+      (loop (if (>= (load r) (len configured))
+                (break)
+                (do
+                  (let [root (get configured (load r))]
+                    (when (= (primitive/cast i64 (access (to-cstr a root) 0))
+                             0)
+                      (when (> (load emitted) 0)
+                        (push-str! (mut roots) ":")
+                        0)
+                      ; Namespace roots are directories. m-effective-roots also
+                      ; carries an uncovered package entry as a file so fmt/lint
+                      ; discovery can name it directly; aggregate lint uses a
+                      ; synthetic /tmp entry, so its namespace index must receive
+                      ; the real entry's directory explicitly.
+                      (push-str! (mut roots)
+                                 (if (dir? (to-cstr a root))
+                                     root
+                                     (dirname root)))
+                      (set! emitted (primitive/iadd (load emitted) 1))
+                      0))
+                  (set! r (primitive/iadd (load r) 1))))))
+    (loop (if (>= (load i) n)
+              (break)
+              (let [d (elem deps (load i))
+                    dr (.roots d)]
+                (for [j 0 (len (load dr))]
+                  (when (> (load emitted) 0) (push-str! (mut roots) ":") 0)
+                  (let [root (get (load dr) j)]
+                    (push-str! (mut roots)
+                               (if (dir? (to-cstr a root))
+                                   root
+                                   (dirname root))))
+                  (set! emitted (primitive/iadd (load emitted) 1))
+                  0)
+                (set! i (primitive/iadd (load i) 1)))))
+    (str (load roots))))
+
+(defn m-roots-with-deps [(a (dyn Allocator))
+                         (roots (slice u8))
+                         (m (ptr Manifest))] (-> (slice u8))
+  (let [deps (load (field m deps))
+        (mut have) (ArrayList::new [(slice u8)] a)
+        (mut out) (StrBuf::new a)]
+    (for part (split a roots ":")
+      (when (> (len part) 0) (push! (mut have) part) 0))
+    (push-str! (mut out) roots)
+    (for [i 0 (len (load deps))]
+      (let [dr (.roots (get (load deps) i))]
+        (for [j 0 (len (load dr))]
+          (let [root0 (get (load dr) j)
+                root (if (dir? (to-cstr a root0)) root0 (dirname root0))]
+            (unless (block :held
+                      (for [k 0 (len have)]
+                        (when (= (get have k) root) (break :held true)))
+                      false)
+              (when (> (len (str (load out))) 0) (push-str! (mut out) ":") 0)
+              (push-str! (mut out) root)
+              (push! (mut have) root)
+              0)))))
+    (str (load out))))
+
+(defn m-name-list-env [(a (dyn Allocator)) (xs (ptr (ArrayList (slice u8))))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        n (len (load xs))
+        (mut i) 0]
+    (loop (if (>= (load i) n)
+              (break)
+              (do
+                (when (> (load i) 0)
+                  (push! (mut out) (: 10 u8))
+                  0)
+                (push-str! (mut out) (get (load xs) (load i)))
+                (set! i (primitive/iadd (load i) 1)))))
+    (str (load out))))
+
+(defn m-mappings-env [(a (dyn Allocator))
+                      (xs (ptr (ArrayList ManifestMapping)))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new a)]
+    (for [i 0 (len (load xs))]
+      (let [x (elem xs i)]
+        (push-str! (mut b) (.key x))
+        (push! (mut b) (: 61 u8))
+        (push-str! (mut b) (.value x))
+        (push! (mut b) (: 10 u8)))
+      0)
+    (str (load b))))
+
+(defn m-absolute-entries [(a (dyn Allocator))
+                          (root (slice u8))
+                          (text (slice u8))
+                          (sep u8)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        n (len text)
+        (mut lo) 0]
+    (for i (range 0 (+ n 1))
+      (when (or (= i n) (= (get text i) sep))
+        (let [entry (subslice text lo i)]
+          (when (> lo 0) (push! (mut out) sep))
+          (if (or (= (len entry) 0) (= (get entry 0) #\/))
+              (push-str! (mut out) entry)
+              (push-str! (mut out) (sconcat3 a root "/" entry))))
+        (set! lo (+ i 1))))
+    (str out)))
+
+(defn publish! [(scope (mut Scope))
+                (manifest (ptr Manifest))
+                (child bool)
+                (base (slice u8))]
+  (-> (Result bool (slice u8)))
+  (try (let [a (.alc (.entries scope))
+             inherited (os/getenv c"COIL_NAMESPACE_ROOTS")
+             roots
+               (if (and child (!= (p/cast u64 inherited) 0))
+                   (m-roots-with-deps a (from-cstr inherited) manifest)
+                   (m-namespace-roots a manifest))
+             roots
+               (if (= (len base) 0) roots (m-absolute-entries a base roots #\:))
+             exclusions (m-excludes-env a manifest)
+             exclusions
+               (if (= (len base) 0)
+                   exclusions
+                   (m-absolute-entries a base exclusions #\newline))]
+         (try! (put! (mut scope) "COIL_NAMESPACE_ROOTS" roots))
+         (try! (put! (mut scope) "COIL_NAMESPACE_EXCLUDES" exclusions))
+         (try! (put! (mut scope)
+                     "COIL_READERS"
+                     (m-mappings-env a (.readers manifest))))
+         (try! (put! (mut scope)
+                     "COIL_MODULE_MAP"
+                     (m-mappings-env a (.modules manifest))))
+         (try! (put! (mut scope)
+                     "COIL_MANIFEST_PROVIDERS"
+                     (m-mappings-env a (.manifest-providers manifest))))
+         (try! (put! (mut scope) "COIL_MANIFEST_PATH" "Coil.toml"))
+         (try! (put! (mut scope) "COIL_PACKAGE_NAME" (.name manifest)))
+         (for pair [["COIL_STDLIB" (if (.language-stdlib manifest) "1" "0")]
+                    ["COIL_STDLIB_PROFILE" (.language-stdlib-profile manifest)]
+                    ["COIL_PRELUDE" (.language-prelude manifest)]
+                    ["COIL_CORE_PROVIDERS"
+                     (m-name-list-env a (.language-core-providers manifest))]]
+           (try! (if child
+                     (default! (mut scope) (get pair 0) (get pair 1))
+                     (put! (mut scope) (get pair 0) (get pair 1)))))
+         (when (m-workspace? manifest)
+           (try! (if child
+                     (default! (mut scope)
+                               "COIL_WORKSPACE_PACKAGES"
+                               (m-workspace-packages a manifest))
+                     (put! (mut scope)
+                           "COIL_WORKSPACE_PACKAGES"
+                           (m-workspace-packages a manifest)))))
+         (for dep (load (.deps manifest))
+           (try! (put! (mut scope)
+                       (sconcat a "COIL_DEP_" (.name dep))
+                       (.resolved dep))))
+         (Ok true))))
+
+(defn configure! [(scope (mut Scope)) (manifest (ptr Manifest))]
+  (-> (Result bool (slice u8)))
+  (try
+    (when (inherited?) (break :try (Ok true)))
+    (let [a (.alc (.entries scope))
+          here (cwd-slice a)]
+      (match (dependencies/enclosing-workspace-root a)
+        (Some [root]
+              (try! (match (os/change-dir a root)
+                      (Ok [_] (Ok [bool (slice u8)] true))
+                      (_ (Err [bool (slice u8)]
+                              "cannot enter enclosing workspace"))))
+              (let [workspace (parse-manifest a (read-file a c"Coil.toml"))
+                    _prepared (dependencies/prepare! a workspace)
+                    result (publish! (mut scope) workspace false root)]
+                (try! (match (os/change-dir a here)
+                        (Ok [_] (Ok [bool (slice u8)] true))
+                        (_ (Err [bool (slice u8)]
+                                "cannot return from enclosing workspace"))))
+                (try! result)))
+        (_ 0))
+      (dependencies/prepare! a manifest)
+      (publish! (mut scope) manifest (inherited?) ""))))
+
+; A project wrapper prepares its own package mappings/dependencies, while keeping
+; the parent's language and workspace universe for the child compiler.
+(defn child! [(scope (mut Scope)) (manifest (ptr Manifest))]
+  (-> (Result bool (slice u8)))
+  (dependencies/prepare! (.alc (.entries scope)) manifest)
+  (publish! (mut scope) manifest true ""))
+
+(defn owns? [(a (dyn Allocator)) (manifest (ptr Manifest)) (file (slice u8))]
+  (-> bool)
+  (if (or (not (m-workspace? manifest)) (= (len file) 0))
+      true
+      (match (m-realpath a file)
+        (Some [path] (starts-with path (sconcat a (cwd-slice a) "/")))
+        (_ false))))

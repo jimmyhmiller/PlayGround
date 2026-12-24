@@ -1,0 +1,7 @@
+# The grammar language: a .syntax file read as a parser, its tree's types and a printer (hl.syntax).
+[package]
+name = "hl-syntax"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }

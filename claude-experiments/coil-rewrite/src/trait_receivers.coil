@@ -1,0 +1,138 @@
+(module rewrite.trait_receivers)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.try" :use [try try!])
+
+(defstruct Receiver [(type u32) (answer query/Answer)])
+
+(defsum Error (Query [(error query/Error)]) (Storage [(error types/Error)]))
+
+; Receiver dispatch tries the type itself before peeling ptr/ref layers; arrays
+; borrow as slices only after their own impl fails. Failed lookup diagnoses the
+; fully ptr/ref-peeled original type, not an attempted slice conversion.
+;; Whether TYPE is an array, or pointers and references to one.
+(defn array-view? [(model types/Table) (type u32)] (-> bool)
+  (let [(mut current) type]
+    (loop (let [kind (.kind (get (.nodes model) (cast i64 current)))]
+            (when (not (or (= kind k/POINTER)
+                           (= kind k/REFERENCE)
+                           (= kind k/MUTABLE-REFERENCE)))
+              (break))
+            (set! current (get (types/arguments model current) 0))))
+    (= (.kind (get (.nodes model) (cast i64 current))) k/ARRAY)))
+
+;; Whether no implementation of TRAIT can match ACTUAL with its parameters
+;; held rigid. Readiness differs from an ordinary query, so it has its own work.
+(defn rigidly-unimplemented! [(model (mut types/Table))
+                              (table impl/Table)
+                              (source bounds/Table)
+                              (trait u32)
+                              (actual u32)]
+  (-> (Result bool Error))
+  (let [(mut work) (query/new (.alc (.nodes model)))
+        _symbolic (set! (.symbolic work) true)
+        answer
+          (query/run-expanded! (mut work)
+                               (mut model)
+                               table
+                               source
+                               trait
+                               actual
+                               false)]
+    (query/free-work! (mut work))
+    (match answer
+      (Ok [(query/No)] (Ok true))
+      (Ok [_] (Ok false))
+      (Err [error] (Err (Query error))))))
+
+(defn resolve-with-work! [(work (mut query/Work))
+                          (model (mut types/Table))
+                          (table impl/Table)
+                          (source bounds/Table)
+                          (trait u32)
+                          (actual u32)]
+  (-> (Result Receiver Error))
+  (try (let [(mut current) actual
+             (mut fallback) actual]
+         (loop (let [answer
+                       (match (query/run-expanded! (mut work)
+                                                   (mut model)
+                                                   table
+                                                   source
+                                                   trait
+                                                   current
+                                                   false)
+                         (Ok [answer] answer)
+                         (Err [error] (break :try (Err (Query error)))))
+                     node (get (.nodes model) (cast i64 current))
+                     kind (.kind node)]
+                 (when (= kind k/DYNAMIC-TRAIT)
+                   (break
+                     :try (Ok (Receiver :type current :answer (query/Pending)))))
+                 (match answer
+                   (query/No [] 0)
+                   ; An array whose extent or element is a rigid parameter is open,
+                   ; but an impl can only name it through that shape: when none could
+                   ; match it, or a pointer or reference to it, with its parameters
+                   ; held rigid, it is peeled and borrows as a slice.
+                   (query/Pending []
+                                  (when (or (not (array-view? model current))
+                                            (not (try! (rigidly-unimplemented! (mut model)
+                                                                               table
+                                                                               source
+                                                                               trait
+                                                                               current))))
+                                    (break
+                                      :try
+                                        (Ok (Receiver
+                                              :type current
+                                              :answer answer)))))
+                   (_ (break :try (Ok (Receiver :type current :answer answer)))))
+                 (cond (or (= kind k/POINTER)
+                           (= kind k/REFERENCE)
+                           (= kind k/MUTABLE-REFERENCE))
+                         (set! current (get (types/arguments model current) 0))
+                       (= kind k/ARRAY)
+                         (set! current
+                               (match (types/intern! (mut model)
+                                                     k/SLICE
+                                                     0
+                                                     [(get (types/arguments model
+                                                                            current)
+                                                           0)])
+                                 (Ok [id] id)
+                                 (Err [error]
+                                      (break :try (Err (Storage error))))))
+                       :else (break))))
+         (loop (let [node (get (.nodes model) (cast i64 fallback))
+                     kind (.kind node)]
+                 (when (not (or (= kind k/POINTER)
+                                (= kind k/REFERENCE)
+                                (= kind k/MUTABLE-REFERENCE)))
+                   (break))
+                 (set! fallback (get (types/arguments model fallback) 0))))
+         (Ok (Receiver :type fallback :answer (query/No))))))
+
+; Reuse type-closedness and inference workspace across the entire receiver
+; chain. Canonical type nodes remain immutable when slice keys are appended.
+(defn resolve! [(model (mut types/Table))
+                (table impl/Table)
+                (source bounds/Table)
+                (trait u32)
+                (actual u32)]
+  (-> (Result Receiver Error))
+  (if (= trait 0)
+      (Err (Query (query/InvalidTrait)))
+      (let [(mut work) (query/new (.alc (.nodes model)))
+            result
+              (resolve-with-work! (mut work)
+                                  (mut model)
+                                  table
+                                  source
+                                  trait
+                                  actual)]
+        (query/free-work! (mut work))
+        result)))

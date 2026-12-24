@@ -1,0 +1,309 @@
+(module rewrite.checked_execution)
+(import "rewrite.interp" :as interp)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.code" :as code)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_derivers" :as derivers)
+(import "rewrite.derive_registration" :as registry)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.staging_eval" :as staging)
+(import "rewrite.native_functions" :as native)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; A command-scoped borrow: Prepared and its source/machine must outlive this
+; executor. Images and interpreted plans close before the checked owner closes.
+; No type IDs or occurrence snapshot IDs cross into an independent model.
+(defstruct Scope
+  [(prepared (ptr compiler/Prepared))
+   (source (ptr loader/Session))
+   (inputs (ptr loader/Session))
+   (machine target/Machine)
+   (invocation (ptr runtime/Invocation))
+   (metadata compiler/StagingMetadata)
+   (derivations (HashMap u32 registry/Entry))
+   (registered bool)
+   (native jit/Session)
+   (next-image u64)
+   (images (HashMap u32 engine/Image))
+   (plans (HashMap u32 staging/Plan))
+   (arguments (ArrayList (ptr i8)))
+   ; COIL_META_INTERP=1: interpreted programs by owner
+   (interpreted (HashMap u32 u64))])
+
+(defn new [(prepared (ptr compiler/Prepared))
+           (source (ptr loader/Session))
+           (inputs (ptr loader/Session))
+           (machine target/Machine)
+           (invocation (ptr runtime/Invocation))
+           (a (dyn Allocator))] (-> Scope)
+  (Scope
+    :prepared prepared
+    :source source
+    :inputs inputs
+    :machine machine
+    :invocation invocation
+    :metadata (compiler/new-staging-metadata a)
+    :derivations (HashMap::new-scalar [u32 registry/Entry] a)
+    :registered false
+    :native (zeroed jit/Session)
+    :next-image 0
+    :images (HashMap::new-scalar [u32 engine/Image] a)
+    :plans (HashMap::new-scalar [u32 staging/Plan] a)
+    :arguments (ArrayList::new [(ptr i8)] a)
+    :interpreted (HashMap::new-scalar [u32 u64] a)))
+
+(defn current? [(scope Scope)] (-> bool)
+  (let [prepared (.prepared scope)
+        source (.source scope)]
+    (compiler/checked-current? (mut prepared) (mut source) (.machine scope))))
+
+; Host creates inputs with snapshot/fork!. Verify its declaration and physical
+; source identities before attaching the checked owner to that Code context.
+(defn fork? [(scope Scope)] (-> bool)
+  (block :fork
+    (when (not (current? scope)) (break :fork false))
+    (let [source (.source scope)
+          inputs (.inputs scope)
+          old (.declarations (.index source))
+          next (.declarations (.index inputs))]
+      (when (!= (len old) (len next)) (break :fork false))
+      (for i (range 1 (len old))
+        (let [a (get old i)
+              b (get next i)]
+          (when (or (!= (.module a) (.module b))
+                    (!= (.name a) (.name b))
+                    (!= (.kind a) (.kind b))
+                    (!= (.next a) (.next b))
+                    (!= (.file a) (.file b))
+                    (!= (.node a) (.node b))
+                    (>= (cast i64 (.file b)) (len (.files (.store inputs)))))
+            (break :fork false))
+          (let [a (get (.files (.store source)) (cast i64 (.file a)))
+                b (get (.files (.store inputs)) (cast i64 (.file b)))]
+            (when (or (!= (.data (.bytes a)) (.data (.bytes b)))
+                      (!= (len (.bytes a)) (len (.bytes b))))
+              (break :fork false)))))
+      true)))
+
+(defn close! [(scope (mut Scope))] (-> (Result bool compiler/Error))
+  (let [a (.alc (.images scope))
+        (mut failure) (None [compiler/Error])]
+    (native/forget-addresses! (mut (.native (.metadata scope))))
+    (for owner (.images scope)
+      (match (get (.images scope) owner)
+        (Some [image]
+              (let [(mut image) image]
+                (match (jit/close! (mut (.session image)) a)
+                  (Err [error]
+                       (match failure
+                         (None [] (set! failure (Some (compiler/Target error))))
+                         (_ (target/free-error! a error))))
+                  (_ 0))))
+        (_ 0)))
+    (match (jit/close! (mut (.native scope)) a)
+      (Err [error]
+           (match failure
+             (None [] (set! failure (Some (compiler/Target error))))
+             (_ (target/free-error! a error))))
+      (_ 0))
+    (for owner (.plans scope)
+      (match (get (.plans scope) owner)
+        (Some [plan] (let [(mut plan) plan] (staging/free-plan! (mut plan))))
+        (_ 0)))
+    (for owner (.interpreted scope)
+      (match (get (.interpreted scope) owner)
+        (Some [program]
+              (interp/free-interp! (p/cast (ptr interp/Interp) program)))
+        (_ 0)))
+    (free! (mut (.interpreted scope)))
+    (free! (mut (.plans scope)))
+    (free! (mut (.images scope)))
+    (free! (mut (.arguments scope)))
+    (free! (mut (.derivations scope)))
+    (compiler/free-staging-metadata! (mut (.metadata scope)))
+    (match failure (Some [error] (Err error)) (_ (Ok true)))))
+
+(defn prepare! [(scope (mut Scope)) (owner u32)] (-> (Result u64 engine/Error))
+  (try
+    (when (not (current? (load scope)))
+      (break :try (Err (engine/Build (compiler/State)))))
+    (match (get (.images scope) owner)
+      (Some [image] (break :try (Ok (.address image))))
+      (_ 0))
+    (when (contains? (.plans scope) owner) (break :try (Ok 0)))
+    (match (get (.interpreted scope) owner)
+      (Some [program] (break :try (Ok program)))
+      (_ 0))
+    (when (interp/meta-requested?)
+      (let [a (.alc (.images scope))
+            prepared (.prepared scope)
+            source (.source scope)
+            (mut request) (interp/new-meta-request a 1)
+            result
+              (compiler/interpret-checked-macro! (mut prepared)
+                                                 (mut source)
+                                                 owner
+                                                 (.machine scope)
+                                                 (.invocation scope)
+                                                 (mut (.metadata scope))
+                                                 (p/cast (ptr interp/Request)
+                                                         (mut request)))
+            program (p/cast u64 (.program request))]
+        (set! (.program request) (p/cast (ptr interp/Interp) 0))
+        (interp/free-request! (mut request))
+        (match result
+          (Err [error]
+               (when (!= program 0)
+                 (interp/free-interp! (p/cast (ptr interp/Interp) program)))
+               (break :try (Err (engine/Build error))))
+          (_ (when (= program 0)
+               (break :try (Err (engine/Build (compiler/State)))))
+             (set! (mut (.interpreted scope)) owner program)
+             (break :try (Ok program))))))
+    (let [a (.alc (.images scope))
+          prepared (.prepared scope)
+          source (.source scope)
+          (mut executable) (zeroed jit/Session)
+          (mut plan) (None [staging/Plan])
+          result
+            (try
+              (try! (match (engine/open-child! (mut (.native scope))
+                                               (mut (.next-image scope))
+                                               (.invocation scope)
+                                               (.level (.machine scope))
+                                               a
+                                               (mut executable))
+                      (Ok [_] (Ok [bool engine/Error] true))
+                      (Err [error]
+                           (Err [bool engine/Error] (engine/Build error)))))
+              (match (compiler/jit-checked-macro! (mut prepared)
+                                                  (mut source)
+                                                  owner
+                                                  (.machine scope)
+                                                  executable
+                                                  (mut (.metadata scope))
+                                                  (p/cast (ptr (Option staging/Plan))
+                                                          (mut plan)))
+                (Ok [address] (Ok [u64 engine/Error] address))
+                (Err [error] (Err [u64 engine/Error] (engine/Build error)))))]
+      (match result
+        (Err [error]
+             (match plan
+               (Some [plan]
+                     (let [(mut plan) plan] (staging/free-plan! (mut plan))))
+               (_ 0))
+             (match (jit/close! (mut executable) a)
+               (Err [closing] (target/free-error! a closing))
+               (_ 0))
+             (Err error))
+        (Ok [address]
+            (match plan
+              (Some [plan]
+                    (set! (mut (.plans scope)) owner plan)
+                    (match (jit/close! (mut executable) a)
+                      (Err [error]
+                           (break
+                             :try (Err (engine/Build (compiler/Target error)))))
+                      (_ 0)))
+              (_ (set! (mut (.images scope))
+                       owner
+                       (engine/Image :session executable :address address))))
+            (Ok address))))))
+
+(defn invoke! [(scope (mut Scope))
+               (owner u32)
+               (arguments (slice (ptr i8)))
+               (environment (ptr runtime/Environment))]
+  (-> (Result (ptr i8) engine/Error))
+  (try
+    (when (not (current? (load scope)))
+      (break :try (Err (engine/Build (compiler/State)))))
+    (let [prepared (.prepared scope)
+          source (.source scope)
+          model (p/cast (ptr types/Table) (mut (.model prepared)))
+          sigs (p/cast (ptr signatures/Table) (mut (.sigs prepared)))
+          invocation (.invocation scope)
+          sig
+            (match (get (.functions sigs) owner)
+              (Some [sig] sig)
+              (_ (break :try (Err (engine/NotMacro)))))]
+      (when (not (signatures/code-macro? (load model) (load sigs) sig))
+        (break :try (Err (engine/NotMacro))))
+      (if (signatures/macro-variadic? sig)
+          (when (< (len arguments) (cast i64 (signatures/macro-minimum sig)))
+            (break
+              :try
+                (Err (engine/MinimumArity (signatures/macro-minimum sig)
+                                          (len arguments)))))
+          (when (!= (len arguments) (cast i64 (.count sig)))
+            (break :try (Err (engine/Arity (.count sig) (len arguments))))))
+      (when (signatures/macro-variadic? sig)
+        (let [context (.context invocation)
+              fixed (cast i64 (signatures/macro-minimum sig))
+              rest
+                (match (code/arguments! (mut context)
+                                        (subslice arguments
+                                                  fixed
+                                                  (len arguments)))
+                  (Ok [value] value)
+                  (Err [error] (break :try (Err (engine/Syntax error)))))]
+          (clear! (mut (.arguments scope)))
+          (extend! (mut (.arguments scope)) (data arguments) fixed)
+          (push! (mut (.arguments scope)) rest)))
+      (let [arguments
+              (if (signatures/macro-variadic? sig)
+                  (slice (.arguments scope))
+                  arguments)
+            address (try! (prepare! (mut scope) owner))]
+        (when (not (.registered scope))
+          (match (registry/gather! (mut (.derivations scope))
+                                   (compiler/environment (load source))
+                                   (load model)
+                                   (load sigs)
+                                   (len (.files (.store source)))
+                                   true)
+            (Err [error]
+                 (break
+                   :try
+                     (Err (engine/Syntax (derivers/error! (load (.context invocation))
+                                                          error)))))
+            (_ 0))
+          (set! (.registered scope) true))
+        (let [(mut plan)
+                (match (get (.plans scope) owner)
+                  (Some [plan] plan)
+                  (_ (zeroed staging/Plan)))]
+          (engine/run-context! (.inputs scope)
+                               model
+                               (p/cast (ptr declarations/Index)
+                                       (mut (.index source)))
+                               (mut (.metadata scope))
+                               (p/cast (ptr (HashMap u32 registry/Entry))
+                                       (mut (.derivations scope)))
+                               (p/cast (ptr names/Names)
+                                       (mut (.symbols source)))
+                               (.machine scope)
+                               invocation
+                               environment
+                               address
+                               arguments
+                               false
+                               (if (contains? (.plans scope) owner)
+                                   (p/cast (ptr staging/Plan) (mut plan))
+                                   (p/cast (ptr staging/Plan) 0))
+                               (match (get (.interpreted scope) owner)
+                                 (Some [program]
+                                       (p/cast (ptr interp/Interp) program))
+                                 (_ (p/cast (ptr interp/Interp) 0)))))))))

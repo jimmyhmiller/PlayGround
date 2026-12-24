@@ -1,0 +1,8 @@
+# Tree rewrite rules over a grammar's nodes: a .rewrite file read as a rewriter (hl.rewrite).
+[package]
+name = "hl-rewrite"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }
+hl-syntax = { path = "../syntax" }

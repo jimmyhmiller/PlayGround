@@ -1,0 +1,495 @@
+(module rewrite.tests.bindings)
+(import "rewrite.bindings" :as b)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.frontend" :as frontend)
+(import "coil.fs" :as fs)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+(import "coil.str" :use [StrBuf format!])
+
+(defstruct Fixture
+  [(store sources/Store)
+   (symbols names/Names)
+   (graph modules/Graph)
+   (index declarations/Index)
+   (table b/Table)])
+
+(defn fixture [(src (slice u8))] (-> Fixture)
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut graph) (modules/new a)
+        (mut index) (declarations/new a)]
+    (match (sources/add! (mut store)
+                         a
+                         "bindings.coil"
+                         src
+                         (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [file]
+          (match (modules/scan! (mut graph) (mut symbols) store file)
+            (Err [_] (assert false))
+            (Ok [_] 0))))
+    (match (frontend/collect! (mut index) (mut symbols) graph store)
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    (let [table
+            (match (b/build a (mut symbols) graph store)
+              (Ok [table] table)
+              (Err [_] (do (assert false) (zeroed b/Table))))]
+      (Fixture
+        :store store
+        :symbols symbols
+        :graph graph
+        :index index
+        :table table))))
+
+(defn free-fixture! [(fixture (mut Fixture))] (-> void)
+  (b/free-table! (mut (.table fixture)))
+  (declarations/free-index! (mut (.index fixture)))
+  (modules/free-graph! (mut (.graph fixture)))
+  (names/free-names! (mut (.symbols fixture)))
+  (sources/free-store! (mut (.store fixture))))
+
+(defn module-id [(f Fixture) (name (slice u8))] (-> u32)
+  (modules/lookup (.graph f) (names/find (.symbols f) name)))
+
+(defn lookup [(f Fixture) (module (slice u8)) (name (slice u8))]
+  (-> b/Resolution)
+  (b/unqualified (malloc-allocator)
+                 (.table f)
+                 (.graph f)
+                 (.store f)
+                 (.symbols f)
+                 (.index f)
+                 (module-id f module)
+                 (names/find (.symbols f) name)
+                 0))
+
+(defn declaration [(f Fixture) (module (slice u8)) (name (slice u8))] (-> u32)
+  (declarations/lookup (.index f)
+                       (module-id f module)
+                       (names/find (.symbols f) name)))
+
+(deftest visibility-renames-local-precedence-and-core
+  (let [(mut f)
+          (fixture "(module coil.core) (defn coreOnly [] 0) (defn common [] 0)
+     (module origin) (export pub x common) (defn pub [] 1) (defn x [] 2) (defn hidden [] 3) (defn common [] 4)
+     (module facade) (export renamed) (import \"origin\" :rename [[pub renamed]] :reexport)
+     (module middle) (import \"facade\" :use * :reexport)
+     (module user) (import \"middle\" :as m :use *) (import \"origin\" :as src :use [x common])
+     (module competing) (defn renamed [] 9)
+     (module ambiguous) (import \"middle\" :use *) (import \"competing\" :use *)
+     (module local) (import \"middle\" :use *) (import \"competing\" :use *) (defn renamed [] 5)
+     (module noCore) (import \"coil.core\" :as c)
+     (module selectedCore) (import \"coil.core\" :use [coreOnly])")]
+    (assert-eq (.first (lookup f "user" "renamed"))
+               (declaration f "origin" "pub"))
+    (assert-eq (.first (lookup f "user" "hidden")) 0)
+    (assert-eq (.first (lookup f "user" "common"))
+               (declaration f "origin" "common"))
+    (assert-eq (.first (lookup f "user" "coreOnly"))
+               (declaration f "coil.core" "coreOnly"))
+    (assert-eq (.first (lookup f "noCore" "coreOnly")) 0)
+    (assert-eq (.first (lookup f "selectedCore" "common")) 0)
+    (assert-eq (.first (lookup f "selectedCore" "coreOnly"))
+               (declaration f "coil.core" "coreOnly"))
+    (assert-eq (.first (lookup f "local" "renamed"))
+               (declaration f "local" "renamed"))
+    (let [ambiguous (lookup f "ambiguous" "renamed")]
+      (assert (!= (.first ambiguous) 0))
+      (assert (!= (.second ambiguous) 0))
+      (assert (!= (.first ambiguous) (.second ambiguous))))
+    (let [a (malloc-allocator)
+          module (module-id f "user")
+          name (names/find (.symbols f) "pub")]
+      (assert-eq (b/qualified a
+                              (.table f)
+                              (.graph f)
+                              (.store f)
+                              (.symbols f)
+                              (.index f)
+                              module
+                              (names/find (.symbols f) "src")
+                              name
+                              0)
+                 (declaration f "origin" "pub"))
+      (assert-eq (b/qualified a
+                              (.table f)
+                              (.graph f)
+                              (.store f)
+                              (.symbols f)
+                              (.index f)
+                              module
+                              (names/find (.symbols f) "origin")
+                              name
+                              0)
+                 (declaration f "origin" "pub"))
+      (assert-eq (b/qualified a
+                              (.table f)
+                              (.graph f)
+                              (.store f)
+                              (.symbols f)
+                              (.index f)
+                              module
+                              (names/find (.symbols f) "competing")
+                              name
+                              0)
+                 0))
+    (free-fixture! (mut f))))
+
+(deftest reexport-cycles-diamonds-and-kind-filtering
+  (let [(mut f)
+          (fixture "(module origin) (defn x [] 1) (defstruct dual []) (defn dual [] 2)
+     (module left) (import \"origin\" :reexport)
+     (module right) (import \"origin\" :reexport)
+     (module user) (import \"left\" :use *) (import \"right\" :use *)
+     (module cycleA) (import \"cycleB\" :reexport)
+     (module cycleB) (import \"cycleA\" :reexport) (import \"origin\" :reexport)
+     (module empty) (export) (defn x [] 9)
+     (module importer) (import \"empty\" :use *) (import \"cycleA\" :use *)")]
+    (let [result (lookup f "user" "x")]
+      (assert-eq (.first result) (declaration f "origin" "x"))
+      (assert-eq (.second result) 0))
+    (assert-eq (.first (lookup f "importer" "x")) (declaration f "origin" "x"))
+    (assert-eq (b/exported (malloc-allocator)
+                           (.table f)
+                           (.graph f)
+                           (.store f)
+                           (.symbols f)
+                           (.index f)
+                           (module-id f "empty")
+                           (names/find (.symbols f) "x")
+                           0)
+               0)
+    (match (names/intern! (mut (.symbols f)) "not-defined")
+      (None [] (assert false))
+      (Some [id] (assert (!= id 0))))
+    (assert-eq (b/exported (malloc-allocator)
+                           (.table f)
+                           (.graph f)
+                           (.store f)
+                           (.symbols f)
+                           (.index f)
+                           (module-id f "cycleA")
+                           (names/find (.symbols f) "not-defined")
+                           0)
+               0)
+    (let [id
+            (b/exported (malloc-allocator)
+                        (.table f)
+                        (.graph f)
+                        (.store f)
+                        (.symbols f)
+                        (.index f)
+                        (module-id f "user")
+                        (names/find (.symbols f) "dual")
+                        (p/ishl (: 1 u32) 4))]
+      ; user has imports, not reexports: query its local scope instead below.
+      (assert-eq id 0))
+    (let [result
+            (b/unqualified (malloc-allocator)
+                           (.table f)
+                           (.graph f)
+                           (.store f)
+                           (.symbols f)
+                           (.index f)
+                           (module-id f "user")
+                           (names/find (.symbols f) "dual")
+                           (p/ishl (: 1 u32) 4))]
+      (assert-eq (.kind (get (.declarations (.index f))
+                             (cast i64 (.first result))))
+                 4)
+      (assert-eq (.second result) 0))
+    (free-fixture! (mut f))))
+
+(deftest explicit-core-replacement-and-qualified-alias-replacement
+  (let [(mut f)
+          (fixture "(module coil.core) (defn old [] 1) (defn current [] 2)
+     (module a) (defn x [] 3) (module b) (defn x [] 4)
+     (module user) (import \"coil.core\" :use [old]) (import \"coil.core\" :use [current])
+     (import \"a\" :as q) (import \"b\" :as q)")]
+    (assert-eq (.first (lookup f "user" "old")) 0)
+    (assert-eq (.first (lookup f "user" "current"))
+               (declaration f "coil.core" "current"))
+    (assert-eq (b/qualified (malloc-allocator)
+                            (.table f)
+                            (.graph f)
+                            (.store f)
+                            (.symbols f)
+                            (.index f)
+                            (module-id f "user")
+                            (names/find (.symbols f) "q")
+                            (names/find (.symbols f) "x")
+                            0)
+               (declaration f "b" "x"))
+    (free-fixture! (mut f))))
+
+(deftest long-reexport-chain-without-native-recursion
+  (let [a (malloc-allocator)
+        (mut src) (StrBuf::new a)]
+    (for i (range 0 1000)
+      (format! (mut src)
+               "(module chain{}) (import \"chain{}\" :reexport)\n"
+               i
+               (+ i 1)))
+    (format! (mut src) "(module chain1000) (defn terminal [] 42)")
+    (let [(mut f) (fixture (str src))]
+      (assert-eq (b/exported a
+                             (.table f)
+                             (.graph f)
+                             (.store f)
+                             (.symbols f)
+                             (.index f)
+                             (module-id f "chain0")
+                             (names/find (.symbols f) "terminal")
+                             0)
+                 (declaration f "chain1000" "terminal"))
+      (free-fixture! (mut f)))
+    (free! (mut src))))
+
+; These source fixtures are also compiled by the installed reference compiler:
+; app returns 42; hidden is rejected because secret is not exported.
+(deftest reference-compiler-import-fixtures
+  (let [a (malloc-allocator)
+        (mut src) (StrBuf::new a)]
+    (for path ["tests/fixtures/imports/origin.coil"
+               "tests/fixtures/imports/facade.coil"
+               "tests/fixtures/imports/app.coil"
+               "tests/fixtures/imports/hidden.coil"
+               "tests/fixtures/aliases/origin.coil"
+               "tests/fixtures/aliases/facade.coil"
+               "tests/fixtures/aliases/app.coil"]
+      (match (fs/read-file a path)
+        (Err [_] (assert false))
+        (Ok [bytes]
+            (push-str! (mut src) bytes)
+            (alloc/free [u8] a bytes))))
+    (let [(mut f) (fixture (str src))
+          result (lookup f "rewriteOracleApp" "visible")]
+      (assert-eq (.first result) (declaration f "rewriteOracleOrigin" "public"))
+      (assert-eq (.second result) 0)
+      (assert-eq (.first (lookup f "rewriteAliasApp" "Visible"))
+                 (declaration f "rewriteAliasOrigin" "Hidden"))
+      (assert-eq (.first (lookup f "rewriteAliasApp" "callAlias"))
+                 (declaration f "rewriteAliasOrigin" "target"))
+      (assert-eq (b/qualified a
+                              (.table f)
+                              (.graph f)
+                              (.store f)
+                              (.symbols f)
+                              (.index f)
+                              (module-id f "rewriteOracleHidden")
+                              (names/find (.symbols f) "facade")
+                              (names/find (.symbols f) "secret")
+                              0)
+                 0)
+      (free-fixture! (mut f)))
+    (free! (mut src))))
+
+(deftest own-full-qualifier-keeps-local-visibility-and-kind-precedence
+  (let [a (malloc-allocator)
+        (mut f)
+          (fixture "(module origin) (defstruct private []) (defn imported [] 1)
+                    (module owner) (export) (defn private [] 2)
+                    (import \"origin\" :as owner)
+                    (module visitor) (import \"owner\" :as o)")]
+    (for mask [(: 0 u32) (: 2 u32) (: 16 u32)]
+      (assert-eq (b/qualified a
+                              (.table f)
+                              (.graph f)
+                              (.store f)
+                              (.symbols f)
+                              (.index f)
+                              (module-id f "owner")
+                              (names/find (.symbols f) "owner")
+                              (names/find (.symbols f) "private")
+                              mask)
+                 (if (= mask 16)
+                     (declaration f "origin" "private")
+                     (declaration f "owner" "private"))))
+    (assert-eq (b/qualified a
+                            (.table f)
+                            (.graph f)
+                            (.store f)
+                            (.symbols f)
+                            (.index f)
+                            (module-id f "owner")
+                            (names/find (.symbols f) "owner")
+                            (names/find (.symbols f) "imported")
+                            0)
+               (declaration f "origin" "imported"))
+    (assert-eq (b/qualified a
+                            (.table f)
+                            (.graph f)
+                            (.store f)
+                            (.symbols f)
+                            (.index f)
+                            (module-id f "visitor")
+                            (names/find (.symbols f) "owner")
+                            (names/find (.symbols f) "private")
+                            0)
+               0)
+    (free-fixture! (mut f))))
+
+(deftest declaration-aliases-preserve-target-identity-across-imports
+  (let [a (malloc-allocator)
+        (mut f)
+          (fixture "(module origin) (export Public callAlias)
+                    (defalias Public Hidden) (defalias callAlias target)
+                    (defstruct Hidden []) (defn target [] 42)
+                    (defalias chain Public) (defalias missing absent)
+                    (module facade)
+                    (import \"origin\" :rename [[Public Visible]] :reexport)
+                    (module app) (import \"facade\" :as f :use *)")]
+    (assert-eq (.first (lookup f "origin" "Public"))
+               (declaration f "origin" "Hidden"))
+    (assert-eq (.first (lookup f "app" "Visible"))
+               (declaration f "origin" "Hidden"))
+    (assert-eq (.first (lookup f "app" "callAlias"))
+               (declaration f "origin" "target"))
+    (assert-eq (.first (lookup f "origin" "chain"))
+               (declaration f "origin" "Hidden"))
+    (assert-eq (.first (lookup f "origin" "missing")) 0)
+    (assert-eq (.first (lookup f "app" "Hidden")) 0)
+    (for mask [(: 0 u32) (: 16 u32) (: 2 u32) (: 128 u32)]
+      (assert-eq (b/qualified a
+                              (.table f)
+                              (.graph f)
+                              (.store f)
+                              (.symbols f)
+                              (.index f)
+                              (module-id f "app")
+                              (names/find (.symbols f) "f")
+                              (names/find (.symbols f) "Visible")
+                              mask)
+                 (if (or (= mask 0) (= mask 16))
+                     (declaration f "origin" "Hidden")
+                     0)))
+    (free-fixture! (mut f))))
+
+;; A malformed or self-naming alias is the program's parse error, and a
+;; repeated one its registration error: the table binds nothing for them, or
+;; keeps an alias's first target, and reports neither.
+(deftest malformed-and-repeated-aliases-are-left-to-the-program-diagnostics
+  (let [(mut f)
+          (fixture "(module invalid) (defn B [] 1) (defn C [] 2)
+                          (defalias) (defalias A1) (defalias A2 B C) (defalias 1 B)
+                          (defalias A3 2) (defalias A4 A4) (defalias A B) (defalias A C)")]
+    (for name ["A1" "A2" "A3" "A4"]
+      (assert-eq (.first (lookup f "invalid" name)) 0))
+    (assert-eq (.first (lookup f "invalid" "A")) (declaration f "invalid" "B"))
+    (free-fixture! (mut f))))
+
+(deftest binding-table-failures-retain-diagnostic-sites
+  (for src ["(provide-core [x])"
+            "(module invalid) (provide-core)"
+            "(module invalid) (provide-core x)"
+            "(module invalid) (provide-core [42])"
+            "(module invalid) (provide-core [x] extra)"
+            "(export x)"
+            "(module invalid) (export 42)"
+            "(module invalid) (import \"not.discovered\")"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut symbols) (names/new a)
+          (mut graph) (modules/new a)]
+      (match (sources/add! (mut store)
+                           a
+                           "invalid.coil"
+                           src
+                           (reader/default-reader-config))
+        (Err [_] (assert false))
+        (Ok [file]
+            (match (modules/scan! (mut graph) (mut symbols) store file)
+              (Err [_] (assert false))
+              (Ok [_] 0))))
+      (match (b/build a (mut symbols) graph store)
+        (Ok [table]
+            (let [(mut owned) table] (b/free-table! (mut owned)))
+            (assert false))
+        (Err [diag]
+             (assert-eq (.source diag) 0)
+             (assert (>= (.lo diag) 0))
+             (assert (> (.hi diag) (.lo diag)))))
+      (modules/free-graph! (mut graph))
+      (names/free-names! (mut symbols))
+      (sources/free-store! (mut store)))))
+
+(deftest core-provider-activation-is-ordered-and-independent-of-exports
+  (let [a (malloc-allocator)
+        (mut f)
+          (fixture "(module coil.core) (defn common [] (-> i64) 0)
+          (module first) (export hidden) (provide-core [answer]) (defn answer [] (-> i64) 1) (defn hidden [] (-> i64) 2)
+          (module second) (export) (provide-core [answer]) (defn answer [] (-> i64) 3)
+          (module app) (module explicit) (import \"coil.core\" :use [answer]) (module filtered) (import \"coil.core\" :use [])")
+        app (modules/lookup (.graph f) (names/find (.symbols f) "app"))
+        first (modules/lookup (.graph f) (names/find (.symbols f) "first"))
+        second (modules/lookup (.graph f) (names/find (.symbols f) "second"))
+        answer (names/find (.symbols f) "answer")
+        hidden (names/find (.symbols f) "hidden")]
+    (assert-eq (.first (b/unqualified a
+                                      (.table f)
+                                      (.graph f)
+                                      (.store f)
+                                      (.symbols f)
+                                      (.index f)
+                                      app
+                                      answer
+                                      2))
+               (: 0 u32))
+    (modules/activate-core! (mut (.graph f)) first)
+    (modules/activate-core! (mut (.graph f)) second)
+    (b/free-table! (mut (.table f)))
+    (set! (.table f)
+          (match (b/build a (mut (.symbols f)) (.graph f) (.store f))
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed b/Table)))))
+    (assert-eq (.first (b/unqualified a
+                                      (.table f)
+                                      (.graph f)
+                                      (.store f)
+                                      (.symbols f)
+                                      (.index f)
+                                      app
+                                      answer
+                                      2))
+               (declarations/lookup (.index f) second answer))
+    (assert-eq (.first (lookup f "explicit" "answer"))
+               (declarations/lookup (.index f) second answer))
+    (assert-eq (.first (lookup f "filtered" "answer")) (: 0 u32))
+    (assert-eq (.first (b/unqualified a
+                                      (.table f)
+                                      (.graph f)
+                                      (.store f)
+                                      (.symbols f)
+                                      (.index f)
+                                      app
+                                      hidden
+                                      2))
+               (: 0 u32))
+    (assert-eq (b/exported a
+                           (.table f)
+                           (.graph f)
+                           (.store f)
+                           (.symbols f)
+                           (.index f)
+                           first
+                           answer
+                           2)
+               (: 0 u32))
+    (assert (!= (b/exported a
+                            (.table f)
+                            (.graph f)
+                            (.store f)
+                            (.symbols f)
+                            (.index f)
+                            first
+                            hidden
+                            2)
+                0))
+    (free-fixture! (mut f))))

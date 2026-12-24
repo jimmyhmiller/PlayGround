@@ -1,0 +1,2616 @@
+(module rewrite.c_import)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.native_process" :as native-process)
+(import "rewrite.native_depfile" :as native-depfile)
+(import "rewrite.digest" :as digest)
+(import "rewrite.files" :as files)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str"
+        :use
+        [StrBuf from-cstr to-cstr free-cstr cmp starts-with keyops split])
+(import "coil.slice" :use [subslice])
+(import "coil.scratch" :as scratch :use [ScratchArena])
+(import "coil.process" :as process)
+(import "coil.temp" :as temp)
+(import "coil.os" :as os)
+(import "coil.io" :as io)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; C bindings from a header, as the reference generates them: clang does all C
+; parsing (its JSON AST, its -dM macro dump, its constant folding and record
+; layouts) and this walks what clang printed. A construct that cannot be bound
+; exactly is refused with a reason, never approximated.
+
+(extern exit :cc (cc/C) [i32] (-> void))
+
+(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern abort :cc (cc/C) [] (-> never))
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(const NONE -9999999999)
+
+; ---- text ------------------------------------------------------------------
+(defn join [(a (dyn Allocator)) (parts (slice (slice u8)))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (for part parts (push-str! (mut out) part))
+    (str out)))
+
+(defn dec [(a (dyn Allocator)) (n i64)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)] (push-i64! (mut out) n) (str out)))
+
+(defn copy [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (join a [text]))
+
+(defn ws-byte? [(c u8)] (-> bool)
+  (or (= c 32) (= c 9) (= c 10) (= c 13)))
+
+(defn trim [(s (slice u8))] (-> (slice u8))
+  (let [(mut lo) 0
+        (mut hi) (len s)]
+    (while (and (< lo hi) (ws-byte? (get s lo))) (set! lo (+ lo 1)))
+    (while (and (< lo hi) (ws-byte? (get s (- hi 1)))) (set! hi (- hi 1)))
+    (subslice s lo hi)))
+
+(defn ends-with? [(s (slice u8)) (suffix (slice u8))] (-> bool)
+  (and (>= (len s) (len suffix))
+       (= (subslice s (- (len s) (len suffix)) (len s)) suffix)))
+
+(defn index-of [(s (slice u8)) (byte u8) (from i64)] (-> i64)
+  (block :found
+    (for i (range from (len s)) (when (= (get s i) byte) (break :found i)))
+    -1))
+
+(defn has-byte? [(s (slice u8)) (byte u8)] (-> bool)
+  (>= (index-of s byte 0) 0))
+
+(defn contains? [(hay (slice u8)) (needle (slice u8))] (-> bool)
+  (block :found
+    (for i (range 0 (+ (- (len hay) (len needle)) 1))
+      (when (= (subslice hay i (+ i (len needle))) needle) (break :found true)))
+    false))
+
+(defn identifier-byte? [(c u8)] (-> bool)
+  (or (and (>= c 48) (<= c 57))
+      (and (>= c 65) (<= c 90))
+      (and (>= c 97) (<= c 122))
+      (= c 95)))
+
+; Every occurrence of the word PATTERN. A qualifier is a whole token: the
+; `const` inside `my_constant_t` is part of the typedef's name.
+(defn remove-all [(a (dyn Allocator)) (s (slice u8)) (pattern (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        (mut i) 0
+        m (len pattern)]
+    (while (< i (len s))
+      (if (and (> m 0)
+               (<= (+ i m) (len s))
+               (= (subslice s i (+ i m)) pattern)
+               (or (= i 0) (not (identifier-byte? (get s (- i 1)))))
+               (or (= (+ i m) (len s)) (not (identifier-byte? (get s (+ i m))))))
+          (set! i (+ i m))
+          (do (push! (mut out) (get s i)) (set! i (+ i 1)))))
+    (str out)))
+
+(defn basename [(s (slice u8))] (-> (slice u8))
+  (let [(mut cut) 0]
+    (for i (range 0 (len s)) (when (= (get s i) 47) (set! cut (+ i 1))))
+    (subslice s cut (len s))))
+
+(defn dirname [(s (slice u8))] (-> (slice u8))
+  (let [(mut cut) -1]
+    (for i (range 0 (len s)) (when (= (get s i) 47) (set! cut i)))
+    (cond (< cut 0) "." (= cut 0) "/" :else (subslice s 0 cut))))
+
+(defn digit? [(c u8)] (-> bool)
+  (and (>= c 48) (<= c 57)))
+
+; A non-negative decimal; -1 for an empty, non-digit or out-of-range text.
+(defn parse-dec [(s (slice u8))] (-> i64)
+  (block :parse
+    (when (= (len s) 0) (break :parse -1))
+    (let [(mut v) 0]
+      (for c s
+        (when (not (digit? c)) (break :parse -1))
+        (let [d (cast i64 (- c 48))]
+          (when (> v (p/idiv (- 9223372036854775807 d) 10)) (break :parse -1))
+          (set! v (+ (* v 10) d))))
+      v)))
+
+; An optionally negative decimal, NONE when it is not one. The magnitude of a
+; negative value may reach 2^63: clang folds INT64_MIN to that spelling.
+(defn parse-signed [(s (slice u8))] (-> i64)
+  (block :parse
+    (when (= (len s) 0) (break :parse NONE))
+    (if (!= (get s 0) 45)
+        (let [d (parse-dec s)] (if (< d 0) NONE d))
+        (let [digits (subslice s 1 (len s))
+              (mut v) 0]
+          (when (= (len digits) 0) (break :parse NONE))
+          (for c digits
+            (when (not (digit? c)) (break :parse NONE))
+            (let [d (cast i64 (- c 48))]
+              (when (< v (p/idiv (+ -9223372036854775808 d) 10))
+                (break :parse NONE))
+              (set! v (- (* v 10) d))))
+          v))))
+
+; ---- clang's JSON ----------------------------------------------------------
+; Strings are views of the dump with their escapes left in place: no binding
+; reads a field clang escapes. Numbers keep their integer part.
+(defsum Json
+  (JNull)
+  (JBool [(b bool)])
+  (JNum [(n i64)])
+  (JStr [(s (slice u8))])
+  (JArr [(items (ptr (ArrayList Json)))])
+  (JObj [(fields (ptr (ArrayList Field)))]))
+
+(defstruct Field [(key (slice u8)) (value Json)])
+
+(defstruct Parser [(src (slice u8)) (pos i64) (alc (dyn Allocator))])
+
+(defn peek [(r (ptr Parser))] (-> i64)
+  (if (>= (.pos r) (len (.src r))) -1 (cast i64 (get (.src r) (.pos r)))))
+
+(defn advance! [(r (ptr Parser)) (n i64)] (-> void)
+  (set! (.pos r) (+ (.pos r) n)))
+
+(defn skip-ws! [(r (ptr Parser))] (-> void)
+  (while (let [c (peek r)] (or (= c 32) (= c 10) (= c 9) (= c 13)))
+    (advance! r 1)))
+
+(defn json-string [(r (ptr Parser))] (-> (slice u8))
+  (advance! r 1)
+  (let [start (.pos r)]
+    (loop (let [c (peek r)]
+            (cond (or (= c 34) (< c 0)) (break)
+                  (= c 92) (advance! r 2)
+                  :else (advance! r 1))))
+    (let [s (subslice (.src r) start (.pos r))] (advance! r 1) s)))
+
+(defn json-number [(r (ptr Parser))] (-> Json)
+  (let [negative (= (peek r) 45)
+        (mut v) 0]
+    (when negative (advance! r 1))
+    (while (and (>= (peek r) 48) (<= (peek r) 57))
+      (set! v (+ (* v 10) (- (peek r) 48)))
+      (advance! r 1))
+    (while (let [c (peek r)]
+             (or (= c 46)
+                 (= c 101)
+                 (= c 69)
+                 (= c 43)
+                 (= c 45)
+                 (and (>= c 48) (<= c 57))))
+      (advance! r 1))
+    (JNum (if negative (- 0 v) v))))
+
+(defn json-value [(r (ptr Parser))] (-> Json)
+  (skip-ws! r)
+  (let [c (peek r)]
+    (cond (= c 110) (do (advance! r 4) (JNull))
+          (= c 116) (do (advance! r 4) (JBool true))
+          (= c 102) (do (advance! r 5) (JBool false))
+          (= c 34) (JStr (json-string r))
+          (= c 91)
+            (let [items
+                    (box! (.alc r)
+                          (ArrayList Json)
+                          (ArrayList::new [Json] (.alc r)))]
+              (advance! r 1)
+              (skip-ws! r)
+              (if (= (peek r) 93)
+                  (advance! r 1)
+                  (loop (push! items (json-value r))
+                    (skip-ws! r)
+                    (if (= (peek r) 44)
+                        (advance! r 1)
+                        (do (advance! r 1) (break)))))
+              (JArr items))
+          (= c 123)
+            (let [fields
+                    (box! (.alc r)
+                          (ArrayList Field)
+                          (ArrayList::new [Field] (.alc r)))]
+              (advance! r 1)
+              (skip-ws! r)
+              (if (= (peek r) 125)
+                  (advance! r 1)
+                  (loop (skip-ws! r)
+                    (let [key (json-string r)]
+                      (skip-ws! r)
+                      (advance! r 1)
+                      (put! fields key (json-value r)))
+                    (skip-ws! r)
+                    (if (= (peek r) 44)
+                        (advance! r 1)
+                        (do (advance! r 1) (break)))))
+              (JObj fields))
+          :else (json-number r))))
+
+; A repeated key keeps its last value, as a map would.
+(defn put! [(fields (ptr (ArrayList Field))) (key (slice u8)) (value Json)]
+  (-> void)
+  (let [(mut at) -1]
+    (for i (range 0 (len (load fields)))
+      (when (= (.key (get (load fields) i)) key) (set! at i)))
+    (if (< at 0)
+        (push! fields (Field :key key :value value))
+        (set! fields at (Field :key key :value value)))))
+
+(defn parse-json [(a (dyn Allocator)) (text (slice u8))] (-> Json)
+  (let [(mut r)
+          (Parser
+            :src text
+            :pos 0
+            :alc a)]
+    (json-value (mut r))))
+
+(defn jget [(j Json) (key (slice u8))] (-> Json)
+  (match j
+    (JObj [fields]
+          (block :found
+            (let [(mut i) (- (len (load fields)) 1)]
+              (while (>= i 0)
+                (when (= (.key (get (load fields) i)) key)
+                  (break :found (.value (get (load fields) i))))
+                (set! i (- i 1))))
+            (JNull)))
+    (_ (JNull))))
+
+(defn jstr [(j Json)] (-> (Option (slice u8)))
+  (match j (JStr [s] (Some s)) (_ (None))))
+
+(defn jgets [(j Json) (key (slice u8))] (-> (Option (slice u8)))
+  (jstr (jget j key)))
+
+(defn jstr-or [(o (Option (slice u8))) (default (slice u8))] (-> (slice u8))
+  (match o (Some [s] s) (_ default)))
+
+(defn jkind [(j Json)] (-> (slice u8))
+  (jstr-or (jgets j "kind") ""))
+
+(defn jname [(j Json)] (-> (slice u8))
+  (jstr-or (jgets j "name") "<anonymous>"))
+
+(defn jtrue? [(j Json) (key (slice u8))] (-> bool)
+  (match (jget j key) (JBool [b] b) (_ false)))
+
+(defn jtype [(j Json)] (-> (Option (slice u8)))
+  (jgets (jget j "type") "qualType"))
+
+(defn jinner [(j Json)] (-> (Option (ptr (ArrayList Json))))
+  (match (jget j "inner") (JArr [items] (Some items)) (_ (None))))
+
+(defn children [(a (dyn Allocator)) (j Json)] (-> (slice Json))
+  (match (jinner j)
+    (Some [items] (slice (load items)))
+    (_ (slice (ArrayList::new [Json] a)))))
+
+; ---- C types ---------------------------------------------------------------
+(defstruct Ctx
+  [(typedefs (HashMap (slice u8) (slice u8)))
+   (enums (HashMap (slice u8) (slice u8)))])
+
+; clang spells a type as a base and an abstract declarator, read inside-out:
+; `int (*(*)(char))(double)`. It is parsed to a tree and rendered from it.
+(defsum CType
+  (CBase [(coil (slice u8))])
+  (CPtr [(inner (ptr CType))])
+  (CArr [(inner (ptr CType)) (count i64)])
+  (CFn [(ret (ptr CType)) (params (ptr (ArrayList CType))) (variadic bool)]))
+
+(defn box [(a (dyn Allocator)) (t CType)] (-> (ptr CType))
+  (box! a CType t))
+
+; GNU attributes in clang's spelled types carry no ABI information.
+(defn remove-attributes [(a (dyn Allocator)) (s (slice u8))] (-> (slice u8))
+  (let [pattern "__attribute__"
+        (mut out) (StrBuf::new a)
+        (mut i) 0]
+    (while (< i (len s))
+      (let [open (+ i (len pattern))]
+        (if (and (< open (len s))
+                 (= (subslice s i open) pattern)
+                 (= (get s open) 40))
+            (let [close (matching-paren s open)]
+              (if (< close 0)
+                  (do (push! (mut out) (get s i)) (set! i (+ i 1)))
+                  (set! i (+ close 1))))
+            (do (push! (mut out) (get s i)) (set! i (+ i 1))))))
+    (str out)))
+
+(defn normalize [(a (dyn Allocator)) (c (slice u8))] (-> (slice u8))
+  (let [(mut s) (trim (remove-attributes a c))]
+    (for qualifier ["const"
+                    "volatile"
+                    "restrict"
+                    "_Nonnull"
+                    "_Nullable"
+                    "_Null_unspecified"]
+      (set! s (remove-all a s qualifier)))
+    (trim s)))
+
+(defn scalar [(s (slice u8))] (-> (Option (slice u8)))
+  (cond (or (= s "char") (= s "signed char")) (Some "i8")
+        (= s "unsigned char") (Some "u8")
+        (or (= s "short") (= s "short int")) (Some "i16")
+        (or (= s "unsigned short")
+            (= s "unsigned short int")
+            (= s "short unsigned int"))
+          (Some "u16")
+        (or (= s "int") (= s "signed int") (= s "signed")) (Some "i32")
+        (or (= s "unsigned int") (= s "unsigned")) (Some "u32")
+        (or (= s "long")
+            (= s "long int")
+            (= s "long long")
+            (= s "long long int"))
+          (Some "i64")
+        (or (= s "unsigned long")
+            (= s "unsigned long int")
+            (= s "long unsigned int")
+            (= s "long long unsigned int")
+            (= s "unsigned long long")
+            (= s "unsigned long long int"))
+          (Some "u64")
+        (= s "float") (Some "f32")
+        (= s "double") (Some "f64")
+        (or (= s "_Bool") (= s "bool")) (Some "u8")
+        :else (None)))
+
+(defn matching-paren [(s (slice u8)) (open i64)] (-> i64)
+  (block :found
+    (let [(mut depth) 0]
+      (for i (range open (len s))
+        (when (= (get s i) 40) (set! depth (+ depth 1)))
+        (when (= (get s i) 41)
+          (set! depth (- depth 1))
+          (when (= depth 0) (break :found i)))))
+    -1))
+
+; Commas at depth zero: parameters that are function pointers nest theirs.
+(defn split-top-commas [(a (dyn Allocator)) (s (slice u8))]
+  (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        (mut depth) 0
+        (mut lo) 0]
+    (for i (range 0 (len s))
+      (let [c (get s i)]
+        (cond (or (= c 40) (= c 91)) (set! depth (+ depth 1))
+              (or (= c 41) (= c 93)) (set! depth (- depth 1))
+              (and (= c 44) (= depth 0))
+                (do
+                  (push! (mut out) (trim (subslice s lo i)))
+                  (set! lo (+ i 1)))
+              :else 0)))
+    (push! (mut out) (trim (subslice s lo (len s))))
+    out))
+
+; C passes arrays and functions as pointers; clang's parameter types are already
+; adjusted, except behind a typedef (x86-64's va_list is __va_list_tag[1]).
+(defn decay [(a (dyn Allocator)) (t (ptr CType))] (-> (ptr CType))
+  (match (load t)
+    (CArr [inner _] (box a (CPtr inner)))
+    (CFn [_ _ _] (box a (CPtr t)))
+    (_ t)))
+
+(defn map-base [(a (dyn Allocator)) (s (slice u8)) (ctx (ptr Ctx)) (depth i64)]
+  (-> (Result (ptr CType) (slice u8)))
+  (match (scalar s)
+    (Some [m] (Ok (box a (CBase m))))
+    (_ (cond (= s "void") (Ok (box a (CBase "void")))
+             (or (= s "struct")
+                 (= s "union")
+                 (contains? s "(anonymous")
+                 (contains? s "(unnamed"))
+               (Err (join a ["anonymous C aggregate type '" s "'"]))
+             (starts-with s "struct ")
+               (Ok (box a (CBase (trim (subslice s 7 (len s))))))
+             (starts-with s "union ")
+               (Ok (box a (CBase (trim (subslice s 6 (len s))))))
+             (starts-with s "enum ")
+               (Ok (box a
+                        (CBase (match (get (.enums ctx)
+                                           (trim (subslice s 5 (len s))))
+                                 (Some [t] t)
+                                 (_ "i32")))))
+             ; clang's own va_list record reaches a binding only as a decayed pointer.
+             (= s "__va_list_tag") (Ok (box a (CBase "__va_list_tag")))
+             :else
+               (match (get (.typedefs ctx) s)
+                 (Some [under] (parse-c-type a under ctx (+ depth 1)))
+                 (_ (Err (join a ["unsupported C type '" s "'"]))))))))
+
+(defn parse-c-type [(a (dyn Allocator))
+                    (c (slice u8))
+                    (ctx (ptr Ctx))
+                    (depth i64)] (-> (Result (ptr CType) (slice u8)))
+  (try (if (> depth 64)
+           (Err (join a ["typedef chain too deep resolving '" c "' (cycle?)"]))
+           (let [s (normalize a c)
+                 open (index-of s 40 0)]
+             (cond (or (contains? s "(anonymous") (contains? s "(unnamed"))
+                     (Err (join a ["anonymous C aggregate type '" s "'"]))
+                   (>= open 0)
+                     (parse-declarator a
+                                       (try! (parse-c-type a
+                                                           (trim (subslice s
+                                                                           0
+                                                                           open))
+                                                           ctx
+                                                           (+ depth 1)))
+                                       (subslice s open (len s))
+                                       ctx
+                                       depth)
+                   (ends-with? s "]")
+                     (let [bracket (index-of s 91 0)]
+                       (if (< bracket 0)
+                           (Err (join a ["unsupported C array type '" s "'"]))
+                           (apply-suffixes a
+                                           (try! (parse-c-type a
+                                                               (trim (subslice s
+                                                                               0
+                                                                               bracket))
+                                                               ctx
+                                                               (+ depth 1)))
+                                           (subslice s bracket (len s))
+                                           ctx
+                                           depth)))
+                   (ends-with? s "*")
+                     (Ok (box a
+                              (CPtr (try! (parse-c-type a
+                                                        (trim (subslice s
+                                                                        0
+                                                                        (- (len s)
+                                                                           1)))
+                                                        ctx
+                                                        (+ depth 1))))))
+                   :else (map-base a s ctx depth))))))
+
+; Leading stars, then a parenthesised inner declarator and its suffixes, or
+; bare suffixes.
+(defn parse-declarator [(a (dyn Allocator))
+                        (t (ptr CType))
+                        (text0 (slice u8))
+                        (ctx (ptr Ctx))
+                        (depth i64)]
+  (-> (Result (ptr CType) (slice u8)))
+  (try (let [text1 (trim text0)
+             (mut current) t
+             (mut i) 0]
+         (while (and (< i (len text1))
+                     (or (= (get text1 i) 42) (ws-byte? (get text1 i))))
+           (when (= (get text1 i) 42) (set! current (box a (CPtr current))))
+           (set! i (+ i 1)))
+         (let [text (subslice text1 i (len text1))]
+           (if (and (> (len text) 0) (= (get text 0) 40))
+               (let [close (matching-paren text 0)]
+                 (if (< close 0)
+                     (Err (join a ["unbalanced C declarator '" text0 "'"]))
+                     (let [inner (trim (subslice text 1 close))
+                           after (subslice text (+ close 1) (len text))
+                           lead (if (> (len inner) 0) (get inner 0) (: 0 u8))]
+                       ; `(*…)`, `((…))` and `([…])` group a declarator; anything else in
+                       ; the parentheses is a parameter list.
+                       (if (or (= lead 42) (= lead 40) (= lead 91))
+                           (parse-declarator a
+                                             (try! (apply-suffixes a
+                                                                   current
+                                                                   after
+                                                                   ctx
+                                                                   depth))
+                                             inner
+                                             ctx
+                                             depth)
+                           (apply-suffixes a current text ctx depth)))))
+               (apply-suffixes a current text ctx depth))))))
+
+; `[N]` and `(params)` suffixes apply right to left: `int [4][5]` is four arrays of five.
+(defn apply-suffixes [(a (dyn Allocator))
+                      (t (ptr CType))
+                      (text (slice u8))
+                      (ctx (ptr Ctx))
+                      (depth i64)]
+  (-> (Result (ptr CType) (slice u8)))
+  (try (let [(mut kinds) (ArrayList::new [bool] a)
+             (mut bodies) (ArrayList::new [(slice u8)] a)
+             (mut i) 0]
+         (while (< i (len text))
+           (let [c (get text i)]
+             (cond (ws-byte? c) (set! i (+ i 1))
+                   (= c 91)
+                     (let [close (index-of text 93 i)]
+                       (when (< close 0)
+                         (break
+                           :try
+                             (Err (join a
+                                        ["unbalanced C array type '" text "'"]))))
+                       (push! (mut kinds) true)
+                       (push! (mut bodies) (trim (subslice text (+ i 1) close)))
+                       (set! i (+ close 1)))
+                   (= c 40)
+                     (let [close (matching-paren text i)]
+                       (when (< close 0)
+                         (break
+                           :try
+                             (Err (join a
+                                        ["unbalanced C declarator '" text "'"]))))
+                       (push! (mut kinds) false)
+                       (push! (mut bodies) (trim (subslice text (+ i 1) close)))
+                       (set! i (+ close 1)))
+                   :else
+                     (break
+                       :try
+                         (Err (join a ["unsupported C declarator '" text "'"]))))))
+         (let [(mut current) t
+               (mut k) (- (len kinds) 1)]
+           (while (>= k 0)
+             (let [body (get bodies k)]
+               (if (get kinds k)
+                   (let [count (parse-dec body)]
+                     (when (< count 0)
+                       (break
+                         :try
+                           (Err (join a
+                                      ["non-constant C array bound in '"
+                                       text
+                                       "'"]))))
+                     (set! current (box a (CArr current count))))
+                   (set! current
+                         (box a
+                              (CFn current
+                                   (try! (parse-params a body ctx depth))
+                                   (contains? body "..."))))))
+             (set! k (- k 1)))
+           (Ok current)))))
+
+; `void` and `` are empty, `...` marks a variadic tail, and every other entry is
+; a type that decays as a C parameter does.
+(defn parse-params [(a (dyn Allocator))
+                    (body (slice u8))
+                    (ctx (ptr Ctx))
+                    (depth i64)]
+  (-> (Result (ptr (ArrayList CType)) (slice u8)))
+  (try (let [out (box! a (ArrayList CType) (ArrayList::new [CType] a))]
+         (when (not (or (= (trim body) "") (= (trim body) "void")))
+           (for part (split-top-commas a body)
+             (when (!= part "...")
+               (push! out
+                      (load (decay a
+                                   (try! (parse-c-type a part ctx (+ depth 1)))))))))
+         (Ok out))))
+
+; `ret` marks return position, the one place `void` is a type. What the tree can
+; express but Coil cannot spell is refused by name.
+(defn render [(a (dyn Allocator)) (t (ptr CType)) (ret bool)]
+  (-> (Result (slice u8) (slice u8)))
+  (try (match (load t)
+         (CBase [c]
+                (cond (= c "void")
+                        (if ret (Ok "void") (Err "void is not a value type"))
+                      (= c "__va_list_tag")
+                        (Err "va_list storage outside a parameter (its layout is platform-specific)")
+                      :else (Ok c)))
+         (CPtr [inner]
+               (match (load inner)
+                 (CBase [c]
+                        (Ok (if (or (= c "void") (= c "__va_list_tag"))
+                                "(ptr i8)"
+                                (join a ["(ptr " c ")"]))))
+                 (CFn [r params variadic]
+                      (if variadic
+                          (Err "variadic function pointer (a Coil fnptr type cannot spell ...)")
+                          (let [(mut out) (StrBuf::new a)]
+                            (push-str! (mut out) "(fnptr (coil.cc.C) [")
+                            (for i (range 0 (len (load params)))
+                              (when (> i 0) (push-str! (mut out) " "))
+                              (push-str! (mut out)
+                                         (try! (render a
+                                                       (p/index (.data (load params))
+                                                                i)
+                                                       false))))
+                            (push-str! (mut out) "] ")
+                            (push-str! (mut out) (try! (render a r true)))
+                            (push-str! (mut out) ")")
+                            (Ok (str out)))))
+                 (_ (Ok (join a ["(ptr " (try! (render a inner false)) ")"])))))
+         (CArr [inner count]
+               (match (load inner)
+                 (CFn [_ _ _] (Err "array of functions"))
+                 (_ (Ok (join a
+                              ["(array "
+                               (try! (render a inner false))
+                               " "
+                               (dec a count)
+                               ")"])))))
+         (CFn [_ _ _] (Err "a function type is only a value behind a pointer")))))
+
+(defn map-type [(a (dyn Allocator)) (c (slice u8)) (ctx (ptr Ctx))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (render a (try! (parse-c-type a c ctx 0)) false)))
+
+(defn map-param [(a (dyn Allocator)) (c (slice u8)) (ctx (ptr Ctx))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (render a (decay a (try! (parse-c-type a c ctx 0))) false)))
+
+; Size and alignment of a mapped scalar or pointer; aggregates have none here.
+(defstruct Layout [(size i64) (align i64)])
+
+(defn scalar-layout [(t (slice u8))] (-> (Option Layout))
+  (cond (or (starts-with t "(ptr") (starts-with t "(fnptr"))
+          (Some (Layout :size 8 :align 8))
+        (or (= t "i8") (= t "u8")) (Some (Layout :size 1 :align 1))
+        (or (= t "i16") (= t "u16")) (Some (Layout :size 2 :align 2))
+        (or (= t "i32") (= t "u32") (= t "f32"))
+          (Some (Layout :size 4 :align 4))
+        (or (= t "i64") (= t "u64") (= t "f64"))
+          (Some (Layout :size 8 :align 8))
+        :else (None)))
+
+; ---- declarations ----------------------------------------------------------
+(defn function-extern [(a (dyn Allocator)) (d Json) (ctx (ptr Ctx))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [name
+               (match (jgets d "name")
+                 (Some [name] name)
+                 (_ (break :try (Err "no name"))))
+             (mut params) (StrBuf::new a)]
+         (for parameter (children a d)
+           (when (= (jkind parameter) "ParmVarDecl")
+             (let [type
+                     (match (jtype parameter)
+                       (Some [t] t)
+                       (_ (break :try (Err "a parameter has no type"))))]
+               (when (> (len (str params)) 0) (push-str! (mut params) " "))
+               (push-str! (mut params) (try! (map-param a type ctx))))))
+         ; The declaration's own type is a function type; its return type is what
+         ; the declarator leaves: for `R (*f(P))(Q)` a pointer to a function.
+         (let [type
+                 (match (jtype d)
+                   (Some [t] t)
+                   (_ (break :try (Err "no function type"))))
+               parsed (try! (parse-c-type a type ctx 0))]
+           (match (load parsed)
+             (CFn [ret _ variadic]
+                  (let [rendered (try! (render a ret true))
+                        all
+                          (cond (not variadic) (str params)
+                                (> (len (str params)) 0)
+                                  (join a [(str params) " ..."])
+                                :else "...")]
+                    (Ok (join a
+                              ["(extern "
+                               name
+                               " :cc (coil.cc.C) ["
+                               all
+                               "] (-> "
+                               rendered
+                               "))\n"]))))
+             (_ (Err (join a
+                           ["declaration type '"
+                            type
+                            "' is not a function type"]))))))))
+
+(defn any-bitfield? [(a (dyn Allocator)) (d Json)] (-> bool)
+  (block :found
+    (for f (children a d)
+      (when (and (= (jkind f) "FieldDecl") (jtrue? f "isBitfield"))
+        (break :found true)))
+    false))
+
+; An all-bitfield struct in one storage unit is a (coil.layout.Bits) struct. A
+; mixed, multi-unit or mixed-width one needs clang's record layout.
+(defn bitfield-defstruct [(a (dyn Allocator)) (d Json) (ctx (ptr Ctx))]
+  (-> (Result (Option (slice u8)) (slice u8)))
+  (try (let [name (jstr-or (jgets d "name") "")
+             (mut fields) (StrBuf::new a)
+             (mut backing) -1
+             (mut sum) 0]
+         (for f (children a d)
+           (when (= (jkind f) "FieldDecl")
+             (when (not (jtrue? f "isBitfield"))
+               (break
+                 :try
+                   (Err "mixed bitfield and normal fields (packed layout — Phase 2+ — needs record layout)")))
+             (let [field
+                     (match (jgets f "name")
+                       (Some [n] n)
+                       (_ (break
+                            :try
+                              (Err "an unnamed bitfield (padding — Phase 2+)"))))
+                   width (find-value a f)]
+               (when (= width NONE)
+                 (break :try (Err "a bitfield with no foldable width")))
+               (let [type
+                       (match (jtype f)
+                         (Some [t] t)
+                         (_ (break :try (Err "a field has no type"))))
+                     mapped (try! (map-type a type ctx))
+                     bits
+                       (match (scalar-layout mapped)
+                         (Some [l] (* (.size l) 8))
+                         (_ (break
+                              :try
+                                (Err "a bitfield of non-scalar type (Phase 2+)"))))]
+                 (when (and (>= backing 0) (!= backing bits))
+                   (break
+                     :try
+                       (Err "bitfields of differing storage widths (Phase 2+ — needs record layout)")))
+                 (set! backing bits)
+                 (set! sum (+ sum width))
+                 (when (> (len (str fields)) 0) (push-str! (mut fields) " "))
+                 (push-str! (mut fields)
+                            (join a
+                                  ["("
+                                   field
+                                   " :bits "
+                                   (if (and (> (len mapped) 0)
+                                            (= (get mapped 0) 105))
+                                       "i"
+                                       "u")
+                                   (dec a width)
+                                   ")"]))))))
+         (cond (< backing 0) (Err "empty bitfield struct")
+               (> sum backing)
+                 (Err "bitfields span multiple storage units (packed layout — Phase 2+ — needs record layout)")
+               :else
+                 (Ok (Some (join a
+                                 ["(defstruct "
+                                  name
+                                  " :layout (coil.layout.Bits) :backing i"
+                                  (dec a backing)
+                                  " ["
+                                  (str fields)
+                                  "])\n"])))))))
+
+; Some text to emit, None to skip silently (a forward declaration), or why not.
+; A union overlaps its scalar members at offset 0.
+(defn record-defstruct [(a (dyn Allocator)) (d Json) (ctx (ptr Ctx))]
+  (-> (Result (Option (slice u8)) (slice u8)))
+  (try (let [union (= (jstr-or (jgets d "tagUsed") "") "union")
+             name
+               (match (jgets d "name")
+                 (Some [n] n)
+                 (_ (break :try (Ok (None)))))]
+         (cond (not (jtrue? d "completeDefinition")) (Ok (None))
+               (any-bitfield? a d)
+                 (if union
+                     (Err "union with a bitfield member (Phase 2+ — needs record layout)")
+                     (bitfield-defstruct a d ctx))
+               :else
+                 (let [(mut fields) (StrBuf::new a)
+                       (mut size) 0
+                       (mut align) 1]
+                   (for f (children a d)
+                     (when (= (jkind f) "FieldDecl")
+                       (let [field
+                               (match (jgets f "name")
+                                 (Some [n] n)
+                                 (_ (break
+                                      :try
+                                        (Err "an unnamed field (anon struct/union)"))))
+                             type
+                               (match (jtype f)
+                                 (Some [t] t)
+                                 (_ (break :try (Err "a field has no type"))))
+                             mapped (try! (map-type a type ctx))]
+                         (when union
+                           (match (scalar-layout mapped)
+                             (Some [l]
+                                   (when (> (.size l) size)
+                                     (set! size (.size l)))
+                                   (when (> (.align l) align)
+                                     (set! align (.align l))))
+                             (_ (break
+                                  :try
+                                    (Err (join a
+                                               ["union member '"
+                                                field
+                                                "' has aggregate type '"
+                                                mapped
+                                                "' (Phase 2 — needs record layout)"]))))))
+                         (when (> (len (str fields)) 0)
+                           (push-str! (mut fields) " "))
+                         (push-str! (mut fields)
+                                    (join a
+                                          ["("
+                                           field
+                                           " "
+                                           mapped
+                                           (if union " :at 0)" ")")])))))
+                   (Ok (Some (if union
+                                 (join a
+                                       ["(defstruct "
+                                        name
+                                        " :layout (coil.layout.Explicit) :size "
+                                        (dec a
+                                             (* (p/idiv (+ size (- align 1))
+                                                        align)
+                                                align))
+                                        " :align "
+                                        (dec a align)
+                                        " ["
+                                        (str fields)
+                                        "])\n"])
+                                 (join a
+                                       ["(defstruct "
+                                        name
+                                        " ["
+                                        (str fields)
+                                        "])\n"])))))))))
+
+; The first integer `value` clang folded in a subtree; NONE when there is none.
+(defn find-value [(a (dyn Allocator)) (node Json)] (-> i64)
+  (block :found
+    (match (jgets node "value")
+      (Some [text]
+            (let [v (parse-signed text)] (when (!= v NONE) (break :found v))))
+      (_ 0))
+    (for child (children a node)
+      (let [v (find-value a child)] (when (!= v NONE) (break :found v))))
+    NONE))
+
+(defn enumerator-value [(a (dyn Allocator)) (c Json)] (-> i64)
+  (block :found
+    (for child (children a c)
+      (let [v (find-value a child)] (when (!= v NONE) (break :found v))))
+    NONE))
+
+(defn enum-selects? [(a (dyn Allocator)) (d Json) (names (slice (slice u8)))]
+  (-> bool)
+  (block :found
+    (for c (children a d)
+      (when (= (jkind c) "EnumConstantDecl")
+        (match (jgets c "name")
+          (Some [n] (when (selected? names true n) (break :found true)))
+          (_ 0))))
+    false))
+
+; An enum's constants. With `only`, just the enumerators the caller selected;
+; values still count through every enumerator.
+(defn enum-consts [(a (dyn Allocator))
+                   (d Json)
+                   (seen (mut (HashMap (slice u8) bool)))
+                   (names (slice (slice u8)))
+                   (only bool)]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [(mut out) (StrBuf::new a)
+             (mut next) 0]
+         (for c (children a d)
+           (when (= (jkind c) "EnumConstantDecl")
+             (let [name
+                     (match (jgets c "name")
+                       (Some [n] n)
+                       (_ (break :try (Err "an unnamed enumerator"))))
+                   v (enumerator-value a c)]
+               (when (and (= v NONE)
+                          (match (jinner c) (Some [_] true) (_ false)))
+                 (break
+                   :try
+                     (Err (join a
+                                ["enumerator '"
+                                 name
+                                 "' has a non-integer value"]))))
+               (let [value (if (= v NONE) next v)
+                     key (join a ["const:" name])]
+                 (set! next (+ value 1))
+                 (when (and (not (and only (not (selected? names true name))))
+                            (not (contains? seen key)))
+                   (set! (mut seen) key true)
+                   (push-str! (mut out)
+                              (join a ["(const " name " " (dec a value) ")\n"])))))))
+         (Ok (str out)))))
+
+(defn collect-types! [(a (dyn Allocator)) (top (slice Json)) (ctx (ptr Ctx))]
+  (-> void)
+  (for d top
+    (cond (= (jkind d) "TypedefDecl")
+            (match (jgets d "name")
+              (Some [name]
+                    (match (jtype d)
+                      (Some [under] (set! (mut (.typedefs ctx)) name under))
+                      (_ 0)))
+              (_ 0))
+          (= (jkind d) "EnumDecl")
+            (match (jgets d "name")
+              (Some [name]
+                    (set! (mut (.enums ctx))
+                          name
+                          (match (jgets (jget d "fixedUnderlyingType")
+                                        "qualType")
+                            (Some [q]
+                                  (match (map-type a q ctx)
+                                    (Ok [t] t)
+                                    (_ "i32")))
+                            (_ "i32"))))
+              (_ 0))
+          :else 0)))
+
+; size_t and ptrdiff_t are spelled through predefined typedefs no header
+; declares; they are the target's __SIZE_TYPE__ and __PTRDIFF_TYPE__.
+(defn seed-predefined-typedefs! [(a (dyn Allocator))
+                                 (macros (slice u8))
+                                 (ctx (ptr Ctx))] (-> void)
+  (for line (lines a macros)
+    (match (parse-define line)
+      (Some [d]
+            (cond (= (.name d) "__SIZE_TYPE__")
+                    (do
+                      (seed! ctx "__size_t" (.body d))
+                      (seed! ctx
+                             "__signed_size_t"
+                             (trim (remove-all a (.body d) "unsigned"))))
+                  (= (.name d) "__PTRDIFF_TYPE__")
+                    (seed! ctx "__ptrdiff_t" (.body d))
+                  :else 0))
+      (_ 0))))
+
+(defn seed! [(ctx (ptr Ctx)) (name (slice u8)) (under (slice u8))] (-> void)
+  (when (not (contains? (.typedefs ctx) name))
+    (set! (mut (.typedefs ctx)) name under)))
+
+; ---- #define --------------------------------------------------------------
+(defstruct Define [(name (slice u8)) (body (slice u8))])
+
+; An object-like `#define NAME body`; a function-like macro is None.
+(defn parse-define [(line (slice u8))] (-> (Option Define))
+  (if (not (starts-with line "#define "))
+      (None)
+      (let [rest (subslice line 8 (len line))
+            (mut k) 0]
+        (while (and (< k (len rest))
+                    (let [c (get rest k)]
+                      (or (digit? c)
+                          (and (>= c 65) (<= c 90))
+                          (and (>= c 97) (<= c 122))
+                          (= c 95))))
+          (set! k (+ k 1)))
+        (let [after (subslice rest k (len rest))]
+          (if (or (= k 0) (and (> (len after) 0) (= (get after 0) 40)))
+              (None)
+              (Some (Define :name (subslice rest 0 k) :body (trim after))))))))
+
+(defn strip-suffix [(s (slice u8)) (float bool)] (-> (slice u8))
+  (let [(mut hi) (len s)]
+    (while (and (> hi 0)
+                (let [c (get s (- hi 1))]
+                  (or (= c 108)
+                      (= c 76)
+                      (if float (or (= c 102) (= c 70)) (or (= c 117) (= c 85))))))
+      (set! hi (- hi 1)))
+    (subslice s 0 hi)))
+
+; Decimal float characters with at most one '.'.
+(defn float-valid? [(s (slice u8))] (-> bool)
+  (block
+    :valid
+      (let [(mut dots) 0]
+        (when (= (len s) 0) (break :valid false))
+        (for c s
+          (cond (digit? c) 0
+                (= c 46) (set! dots (+ dots 1))
+                (or (= c 101) (= c 69) (= c 43) (= c 45)) 0
+                :else (break :valid false)))
+        (<= dots 1))))
+
+(defn float-ish? [(b (slice u8))] (-> bool)
+  (and (not (starts-with b "0x"))
+       (or (has-byte? b 46) (has-byte? b 101) (has-byte? b 69))))
+
+; A literal body as Coil text: an integer, or a float verbatim (suffix
+; stripped, `.0` added to a bare integer). Anything else is None.
+(defn c-literal [(a (dyn Allocator)) (body (slice u8))] (-> (Option (slice u8)))
+  (let [b (trim body)]
+    (cond (= (len b) 0) (None)
+          (float-ish? b)
+            (let [s (strip-suffix b true)]
+              (cond (not (float-valid? s)) (None)
+                    (or (has-byte? s 46) (has-byte? s 101) (has-byte? s 69))
+                      (Some s)
+                    :else (Some (join a [s ".0"]))))
+          :else
+            (let [negative (= (get b 0) 45)
+                  (mut digits) (if negative (trim (subslice b 1 (len b))) b)]
+              (when (and (> (len digits) 0) (= (get digits 0) 43))
+                (set! digits (subslice digits 1 (len digits))))
+              (let [magnitude (parse-radix (strip-suffix digits false))]
+                (if (= magnitude NONE)
+                    (None)
+                    (Some (dec a (if negative (- 0 magnitude) magnitude)))))))))
+
+; Decimal, 0x hexadecimal or 0 octal; NONE on failure. Hexadecimal and octal
+; wrap as clang's long long reading of them does.
+(defn parse-radix [(s (slice u8))] (-> i64)
+  (let [n (len s)]
+    (cond (= n 0) NONE
+          (and (> n 2) (= (get s 0) 48) (or (= (get s 1) 120) (= (get s 1) 88)))
+            (parse-base (subslice s 2 n) 16)
+          (and (> n 1) (= (get s 0) 48)) (parse-base s 8)
+          :else (let [d (parse-dec s)] (if (< d 0) NONE d)))))
+
+(defn parse-base [(s (slice u8)) (base i64)] (-> i64)
+  (block :parse
+    (when (= (len s) 0) (break :parse NONE))
+    (let [(mut v) 0]
+      (for c s
+        (let [d
+                (cond (digit? c) (cast i64 (- c 48))
+                      (and (>= c 97) (<= c 102)) (+ 10 (cast i64 (- c 97)))
+                      (and (>= c 65) (<= c 70)) (+ 10 (cast i64 (- c 65)))
+                      :else -1)]
+          (when (or (< d 0) (>= d base)) (break :parse NONE))
+          (set! v (+ (* v base) d))))
+      v)))
+
+(defn define< [(x Define) (y Define)] (-> bool)
+  (let [c (cmp (.name x) (.name y))]
+    (or (< c 0) (and (= c 0) (< (cmp (.body x) (.body y)) 0)))))
+
+(defn sort-defines! [(defs (mut (ArrayList Define)))] (-> void)
+  (for i (range 1 (len defs))
+    (let [(mut j) i]
+      (while (and (> j 0) (define< (get defs j) (get defs (- j 1))))
+        (let [t (get defs j)]
+          (set! (mut defs) j (get defs (- j 1)))
+          (set! (mut defs) (- j 1) t))
+        (set! j (- j 1))))))
+
+(defn lines [(a (dyn Allocator)) (text (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        (mut start) 0]
+    (for i (range 0 (len text))
+      (when (= (get text i) 10)
+        (push! (mut out) (subslice text start i))
+        (set! start (+ i 1))))
+    (when (< start (len text))
+      (push! (mut out) (subslice text start (len text))))
+    out))
+
+; ---- what a process keeps between cimports ----------------------------------
+(defstruct Input [(path (slice u8)) (digest (slice u8))])
+
+(defstruct Memo [(text (slice u8)) (inputs (ArrayList Input))])
+
+; One load's clang work per header, working directory and flags: none of it
+; depends on the `:use` list, and a program imports one header many ways.
+(defstruct HeaderMemo
+  [(macros (Option (slice u8)))
+   (ast (Option (slice u8)))
+   (deps (Option (ptr (ArrayList (slice u8)))))
+   (folds (HashMap (slice u8) (Option i64)))
+   (types (HashMap (slice u8) (Option (slice u8))))])
+
+(defstruct Package [(roots (ArrayList (slice u8))) (manifest (slice u8))])
+
+(defstruct Registry [(manifest (slice u8)) (packages (ArrayList Package))])
+
+; Process-owned malloc storage, as the reference keeps it: the SDK path, each
+; baseline macro dump and each request's generated text, the latter two while
+; every file they were generated from keeps its digest. Header memos live in
+; `arena` while a load is in progress. Scratch files are removed after each
+; cimport.
+(defstruct Process
+  [(ready bool)
+   (sdk-known bool)
+   (sdk (slice u8))
+   (baselines (HashMap (slice u8) Memo))
+   (requests (HashMap (slice u8) Memo))
+   (scratch (ArrayList (slice u8)))
+   (registries (ArrayList Registry))
+   (loads i64)
+   (arena ScratchArena)
+   (headers (HashMap (slice u8) (ptr HeaderMemo)))])
+
+(defn state [] (-> (ptr Process))
+  (let [cell (p/alloc-static Process)
+        m (malloc-allocator)]
+    (when (not (.ready cell))
+      (set! (.baselines cell) (HashMap::new [(slice u8) Memo] m (keyops)))
+      (set! (.requests cell) (HashMap::new [(slice u8) Memo] m (keyops)))
+      (set! (.scratch cell) (ArrayList::new [(slice u8)] m))
+      (set! (.registries cell) (ArrayList::new [Registry] m))
+      (set! (.ready cell) true))
+    cell))
+
+; Loads nest (a namespace set loads its entry inside it); the outermost one
+; owns the header memos.
+(defn load-begin! [] (-> void)
+  (let [cell (state)]
+    (when (= (.loads cell) 0)
+      (ScratchArena::init-with-capacity (p/cast (ptr ScratchArena)
+                                                (mut (.arena cell)))
+                                        (malloc-allocator)
+                                        1048576)
+      (set! (.headers cell)
+            (HashMap::new [(slice u8) (ptr HeaderMemo)]
+                          (memo-allocator)
+                          (keyops))))
+    (set! (.loads cell) (+ (.loads cell) 1))))
+
+(defn load-end! [] (-> void)
+  (let [cell (state)]
+    (when (<= (.loads cell) 0)
+      (io/print-str (io/stderr)
+                    "internal error: c_import load-end! without a matching load-begin!\n")
+      (abort))
+    (set! (.loads cell) (- (.loads cell) 1))
+    (when (= (.loads cell) 0)
+      (ScratchArena::close! (p/cast (ptr ScratchArena) (mut (.arena cell)))))))
+
+(defn memo-allocator [] (-> (dyn Allocator))
+  (ScratchArena::allocator (p/cast (ptr ScratchArena) (mut (.arena (state))))))
+
+(defn abspath [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+  (match (project/m-realpath a path) (Some [p] p) (_ path)))
+
+; The memo for header ABS under FLAGS here, or None outside a load.
+(defn header-memo [(a (dyn Allocator)) (abs (slice u8)) (flags (slice u8))]
+  (-> (Option (ptr HeaderMemo)))
+  (let [cell (state)]
+    (if (= (.loads cell) 0)
+        (None)
+        (let [key (join a [(abspath a ".") "\n" abs "\n" flags])]
+          (match (get (.headers cell) key)
+            (Some [memo] (Some memo))
+            (_ (let [m (memo-allocator)
+                     memo
+                       (box! m
+                             HeaderMemo
+                             (HeaderMemo
+                               :macros (None)
+                               :ast (None)
+                               :deps (None)
+                               :folds
+                                 (HashMap::new [(slice u8) (Option i64)]
+                                               m
+                                               (keyops))
+                               :types
+                                 (HashMap::new [(slice u8) (Option (slice u8))]
+                                               m
+                                               (keyops))))]
+                 (set! (mut (.headers cell)) key memo)
+                 (Some memo))))))))
+
+(defn note-deps! [(memo (Option (ptr HeaderMemo))) (deps (slice (slice u8)))]
+  (-> void)
+  (match memo
+    (Some [memo]
+          (when (match (.deps memo) (None [] true) (_ false))
+            (let [m (memo-allocator)
+                  kept
+                    (box! m
+                          (ArrayList (slice u8))
+                          (ArrayList::new [(slice u8)] m))]
+              (for path deps (push! kept (copy m path)))
+              (set! (.deps memo) (Some kept)))))
+    (_ 0)))
+
+; "cimport-<tag>.txt" in this process's coil.temp directory, recorded for cleanup!.
+(defn tmp-path [(a (dyn Allocator)) (tag (slice u8))] (-> (slice u8))
+  (let [dir
+          (match (temp/dir)
+            (Ok [d] d)
+            (Err [e]
+                 (io/print-str (io/stderr) "error: cimport: ")
+                 (io/write-line (io/stderr) (text e))
+                 (exit 1)
+                 ""))
+        path (join a [dir "/cimport-" tag ".txt"])
+        cell (state)]
+    (temp/free dir)
+    (when (not (block :seen
+                 (for known (.scratch cell)
+                   (when (= known path) (break :seen true)))
+                 false))
+      (push! (mut (.scratch cell)) (copy (malloc-allocator) path)))
+    path))
+
+(defn cleanup! [] (-> void)
+  (let [cell (state)
+        m (malloc-allocator)]
+    (for path (.scratch cell)
+      (let [c (to-cstr m path)] (unlink c) (free-cstr m c))
+      (alloc/free [u8] m path))
+    (clear! (mut (.scratch cell)))))
+
+(defn file-digest [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Option (slice u8)))
+  (match (files/read-owned a path)
+    (Ok [bytes]
+        (let [(mut owned) bytes
+              (mut hash) (zeroed digest/Sha256)]
+          (digest/sha256-init! (mut hash))
+          (digest/sha256-update! (mut hash) (slice owned))
+          (free! (mut owned))
+          (Some (digest/sha256-hex a (mut hash)))))
+    (_ (None))))
+
+; Digests of the files at PATHS in malloc storage; None when one cannot be read,
+; since a result generated from it could never be shown fresh again.
+(defn inputs [(a (dyn Allocator)) (paths (slice (slice u8)))]
+  (-> (Option (ArrayList Input)))
+  (block
+    :done
+      (let [m (malloc-allocator)
+            (mut out) (ArrayList::new [Input] m)]
+        (for path paths
+          (match (file-digest a path)
+            (Some [d]
+                  (push! (mut out)
+                         (Input :path (copy m path) :digest (copy m d))))
+            (_ (free-inputs! out) (break :done (None)))))
+        (Some out))))
+
+(defn fresh? [(a (dyn Allocator)) (known (ArrayList Input))] (-> bool)
+  (block :done
+    (for input known
+      (when (match (file-digest a (.path input))
+              (Some [d] (!= d (.digest input)))
+              (_ true))
+        (break :done false)))
+    true))
+
+(defn free-inputs! [(known (ArrayList Input))] (-> void)
+  (let [m (malloc-allocator)
+        (mut owned) known]
+    (for input owned
+      (alloc/free [u8] m (.path input))
+      (alloc/free [u8] m (.digest input)))
+    (free! (mut owned))))
+
+(defn remember! [(map (mut (HashMap (slice u8) Memo)))
+                 (key (slice u8))
+                 (text (slice u8))
+                 (known (ArrayList Input))] (-> void)
+  (let [m (malloc-allocator)]
+    (match (get map key)
+      (Some [old] (alloc/free [u8] m (.text old)) (free-inputs! (.inputs old)))
+      (_ 0))
+    (set! (mut map) key (Memo :text (copy m text) :inputs known))))
+
+; ---- clang ------------------------------------------------------------------
+(defn run? [(a (dyn Allocator)) (command (slice u8))] (-> bool)
+  (match (native-process/shell! a command)
+    (Ok [(process/Exited [code])] (= code 0))
+    (_ false)))
+
+(defn slurp [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Result (slice u8) (slice u8)))
+  (match (files/read-owned a path)
+    (Ok [bytes] (Ok (slice bytes)))
+    (_ (Err (join a ["cimport: cannot read " path])))))
+
+(defn write-file [(a (dyn Allocator)) (path (slice u8)) (text (slice u8))]
+  (-> (Result bool (slice u8)))
+  (let [c (to-cstr a path)
+        f (fopen c c"w")]
+    (if (= (p/cast u64 f) 0)
+        (Err (join a ["cimport: cannot create " path]))
+        (let [wrote (fwrite (p/cast (ptr i8) (data text)) 1 (len text) f)
+              closed (fclose f)]
+          ; a short write or a failed close leaves a truncated file clang would read
+          (if (or (!= wrote (len text)) (!= closed 0))
+              (Err (join a ["cimport: could not write " path]))
+              (Ok true))))))
+
+(extern fopen :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern fwrite :cc (cc/C) [(ptr i8) i64 i64 (ptr i8)] (-> i64))
+
+(extern fclose :cc (cc/C) [(ptr i8)] (-> i32))
+
+; The active Darwin SDK when the caller selected no sysroot: SDK headers are not
+; in /usr/include. Where xcrun fails (not Darwin) the flags stay as they are.
+(defn clang-flags [(a (dyn Allocator)) (flags (slice u8))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (if (or (contains? flags "-isysroot") (contains? flags "--sysroot"))
+           (Ok flags)
+           (let [sdk (try! (sdk-path a))]
+             (Ok (if (= (len sdk) 0)
+                     flags
+                     (join a [flags " -isysroot '" sdk "'"])))))))
+
+(defn sdk-path [(a (dyn Allocator))] (-> (Result (slice u8) (slice u8)))
+  (try (let [cell (state)]
+         (when (not (.sdk-known cell))
+           (let [out (tmp-path a "sdk")
+                 found
+                   (if (run? a
+                             (join a
+                                   ["xcrun --sdk macosx --show-sdk-path > '"
+                                    out
+                                    "' 2>/dev/null"]))
+                       (trim (try! (slurp a out)))
+                       "")]
+             (set! (.sdk cell) (copy (malloc-allocator) found))
+             (set! (.sdk-known cell) true)))
+         (Ok (.sdk cell)))))
+
+; A header name is not a translation unit; a wrapper including it uses clang's
+; normal search for SDK and -I headers alike.
+(defn include-source [(a (dyn Allocator)) (header (slice u8)) (tag (slice u8))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [path (tmp-path a tag)]
+         (try! (write-file a path (join a ["#include \"" header "\"\n"])))
+         (Ok path))))
+
+(defn clang-ast-text [(a (dyn Allocator)) (input (slice u8)) (flags (slice u8))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [out (tmp-path a "ast")
+             err (tmp-path a "ast-err")]
+         (if (not (run? a
+                        (join a
+                              ["clang -Xclang -ast-dump=json -fsyntax-only"
+                               flags
+                               " -x c '"
+                               input
+                               "' > '"
+                               out
+                               "' 2> '"
+                               err
+                               "'"])))
+             (let [detail (trim (try! (slurp a err)))]
+               (Err (if (= (len detail) 0)
+                        "clang failed to parse the header"
+                        (join a ["clang failed to parse the header:\n" detail]))))
+             (let [text (try! (slurp a out))]
+               (if (= (len text) 0) (Err "clang produced no AST") (Ok text)))))))
+
+(defn clang-ast [(a (dyn Allocator)) (input (slice u8)) (flags (slice u8))]
+  (-> (Result Json (slice u8)))
+  (try (Ok (parse-json a (try! (clang-ast-text a input flags))))))
+
+(defn depfile-flags [(a (dyn Allocator)) (depfile (slice u8))] (-> (slice u8))
+  (join a [" -MD -MT coil-cimport -MF '" depfile "'"]))
+
+; What clang read for INPUT: the depfile's prerequisites minus INPUT itself.
+(defn depfile-inputs [(a (dyn Allocator))
+                      (depfile (slice u8))
+                      (input (slice u8))]
+  (-> (Result (ArrayList (slice u8)) (slice u8)))
+  (try (let [(mut out) (ArrayList::new [(slice u8)] a)]
+         ; Make's own escapes (`\ `, `\#`, `$$`) are decoded, so every path names its file.
+         (for path (match (native-depfile/prerequisites a
+                                                        (try! (slurp a depfile)))
+                     (Some [paths] paths)
+                     (_ (break
+                          :try
+                            (Err (join a
+                                       ["cimport: clang wrote an unreadable dependency file "
+                                        depfile])))))
+           (when (!= path input) (push! (mut out) path)))
+         (Ok out))))
+
+; Every file clang reads to compile HEADER with FLAGS: what a cimport of it is
+; generated from, so recorded digests show when a result goes stale.
+(defn header-deps [(a (dyn Allocator)) (header (slice u8)) (flags0 (slice u8))]
+  (-> (Result (ArrayList (slice u8)) (slice u8)))
+  (try (let [flags (try! (clang-flags a flags0))
+             abs (abspath a header)
+             memo (header-memo a abs flags)
+             (mut out) (ArrayList::new [(slice u8)] a)]
+         (match (match memo (Some [m] (.deps m)) (_ (None)))
+           (Some [known]
+                 (for path (load known) (push! (mut out) path))
+                 (Ok out))
+           (_ (let [input (try! (include-source a abs "deps-input"))
+                    depfile (tmp-path a "deps")
+                    err (tmp-path a "deps-err")]
+                (if (not (run? a
+                               (join a
+                                     ["clang -M -MT coil-cimport -x c"
+                                      flags
+                                      " '"
+                                      input
+                                      "' -MF '"
+                                      depfile
+                                      "' > /dev/null 2> '"
+                                      err
+                                      "'"])))
+                    (Err (join a
+                               ["clang could not list the header's dependencies:\n"
+                                (trim (try! (slurp a err)))]))
+                    (let [found (try! (depfile-inputs a depfile input))]
+                      (note-deps! memo (slice found))
+                      (Ok found)))))))))
+
+; The -dM dump of INPUT: a wrapper including a header, or /dev/null for the
+; predefined macros alone.
+(defn dump-macros [(a (dyn Allocator))
+                   (input (slice u8))
+                   (tag (slice u8))
+                   (flags (slice u8))] (-> (Result (slice u8) (slice u8)))
+  (try (let [out (tmp-path a tag)
+             err (tmp-path a (join a [tag "-err"]))]
+         (if (not (run? a
+                        (join a
+                              ["clang -dM -E -x c"
+                               flags
+                               " '"
+                               input
+                               "' > '"
+                               out
+                               "' 2> '"
+                               err
+                               "'"])))
+             (Err (join a
+                        ["clang could not list the header's macros:\n"
+                         (trim (try! (slurp a err)))]))
+             (slurp a out)))))
+
+(defn header-macros [(a (dyn Allocator))
+                     (memo (Option (ptr HeaderMemo)))
+                     (input (slice u8))
+                     (flags (slice u8))] (-> (Result (slice u8) (slice u8)))
+  (try (match (match memo (Some [m] (.macros m)) (_ (None)))
+         (Some [text] (Ok text))
+         (_ (let [text (try! (dump-macros a input "hdr" flags))]
+              (match memo
+                (Some [m]
+                      (set! (.macros m) (Some (copy (memo-allocator) text))))
+                (_ 0))
+              (Ok text))))))
+
+; The JSON AST of INPUT, also pushing onto DEPS every file the dump read. Each
+; cimport parses its own copy: generation names anonymous records in place.
+(defn header-ast [(a (dyn Allocator))
+                  (memo (Option (ptr HeaderMemo)))
+                  (input (slice u8))
+                  (flags (slice u8))
+                  (deps (mut (ArrayList (slice u8))))]
+  (-> (Result Json (slice u8)))
+  (try (match (match memo (Some [m] (.ast m)) (_ (None)))
+         (Some [text]
+               (match memo
+                 (Some [m]
+                       (match (.deps m)
+                         (Some [known]
+                               (for path (load known) (push! (mut deps) path)))
+                         (_ 0)))
+                 (_ 0))
+               (Ok (parse-json a text)))
+         (_ (let [depfile (tmp-path a "ast-deps")
+                  text
+                    (try! (clang-ast-text a
+                                          input
+                                          (join a
+                                                [flags
+                                                 (depfile-flags a depfile)])))
+                  read (try! (depfile-inputs a depfile input))]
+              (for path read (push! (mut deps) path))
+              (match memo
+                (Some [m]
+                      (note-deps! memo (slice read))
+                      (set! (.ast m) (Some (copy (memo-allocator) text))))
+                (_ 0))
+              (Ok (parse-json a text)))))))
+
+; The macros an empty translation unit predefines under FLAGS, kept per flags
+; and directory while the files those flags force in are unchanged.
+(defn baseline-macros [(a (dyn Allocator)) (flags (slice u8))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [cell (state)
+             key (join a [(abspath a ".") "\n" flags])]
+         (match (get (.baselines cell) key)
+           (Some [memo]
+                 (when (fresh? a (.inputs memo)) (break :try (Ok (.text memo)))))
+           (_ 0))
+         (let [depfile (tmp-path a "base-deps")
+               text
+                 (try! (dump-macros a
+                                    "/dev/null"
+                                    "base"
+                                    (join a [flags (depfile-flags a depfile)])))
+               read (try! (depfile-inputs a depfile "/dev/null"))]
+           (match (inputs a (slice read))
+             (Some [known] (remember! (mut (.baselines cell)) key text known))
+             (_ 0))
+           (Ok text)))))
+
+; ---- folding through clang --------------------------------------------------
+(defn error-lines [(a (dyn Allocator)) (source (slice u8)) (stderr (slice u8))]
+  (-> (HashMap i64 bool))
+  (let [(mut out) (HashMap::new-scalar [i64 bool] a)
+        prefix (join a [source ":"])]
+    (for line (lines a stderr)
+      (when (and (starts-with line prefix) (contains? line ": error:"))
+        (let [rest (subslice line (len prefix) (len line))
+              (mut n) 0
+              (mut i) 0]
+          (while (and (< i (len rest)) (digit? (get rest i)))
+            (set! n (+ (* n 10) (cast i64 (- (get rest i) 48))))
+            (set! i (+ i 1)))
+          (when (> i 0) (set! (mut out) n true)))))
+    out))
+
+; One batch translation unit: line 1 includes the header, line 2 opens the
+; probe, and probe k is on line 3 + k. A line clang rejects fails only itself:
+; those lines are dropped and the rest retried.
+(defstruct Run [(source (slice u8)) (clean bool)])
+
+(defn batch! [(a (dyn Allocator))
+              (abs (slice u8))
+              (flags (slice u8))
+              (exprs (slice (slice u8)))
+              (tag (slice u8))
+              (struct bool)
+              (found (mut (HashMap i64 i64)))
+              (typed (mut (HashMap i64 (slice u8))))]
+  (-> (Result Run (slice u8)))
+  (try (let [source (tmp-path a tag)
+             (mut live) (ArrayList::new [i64] a)
+             (mut done) false
+             (mut clean) false]
+         (for i (range 0 (len exprs)) (push! (mut live) i))
+         (while (and (not done) (> (len live) 0))
+           (let [(mut text) (StrBuf::new a)]
+             (push-str! (mut text)
+                        (join a
+                              ["#include \""
+                               abs
+                               (if struct
+                                   "\"\nstruct __coilprobes {\n"
+                                   "\"\nenum __coilprobes : long long {\n")]))
+             (for i live
+               (push-str! (mut text)
+                          (if struct
+                              (join a
+                                    ["__typeof__(("
+                                     (get exprs i)
+                                     ")) __t"
+                                     (dec a i)
+                                     ";\n"])
+                              (join a
+                                    ["__v"
+                                     (dec a i)
+                                     "=(long long)("
+                                     (get exprs i)
+                                     "),\n"]))))
+             (push-str! (mut text) "};\n")
+             (try! (write-file a source (str text)))
+             ; Only the probe declaration is dumped: the header's own AST is what
+             ; every other declaration costs, and a batch needs none of it.
+             (match (clang-ast a source flags)
+               (Ok [ast]
+                   (if struct
+                       (for f (children a ast)
+                         (when (and (= (jkind f) "FieldDecl")
+                                    (starts-with (jname f) "__t"))
+                           (let [type (jget f "type")
+                                 spelled
+                                   (jstr-or (jgets type "desugaredQualType")
+                                            (jstr-or (jgets type "qualType") ""))
+                                 i
+                                   (parse-dec (subslice (jname f)
+                                                        3
+                                                        (len (jname f))))]
+                             (when (and (>= i 0) (> (len spelled) 0))
+                               (set! (mut typed) i spelled)))))
+                       (when (= (jkind ast) "EnumDecl")
+                         (let [(mut values)
+                                 (HashMap::new [(slice u8) i64] a (keyops))]
+                           (for c (children a ast)
+                             (when (= (jkind c) "EnumConstantDecl")
+                               (let [v (enumerator-value a c)]
+                                 (when (!= v NONE)
+                                   (set! (mut values) (jname c) v)))))
+                           (for i live
+                             (match (get values (join a ["__v" (dec a i)]))
+                               (Some [v] (set! (mut found) i v))
+                               (_ 0))))))
+                   (set! done true)
+                   (set! clean true))
+               (Err [detail]
+                    (let [bad (error-lines a source detail)
+                          (mut kept) (ArrayList::new [i64] a)]
+                      (for k (range 0 (len live))
+                        (when (not (contains? bad (+ k 3)))
+                          (push! (mut kept) (get live k))))
+                      ; No error names one of the probe lines (the header itself does
+                      ; not parse with these flags): nothing here folds.
+                      (if (= (len kept) (len live))
+                          (set! done true)
+                          (set! live kept)))))))
+         (Ok (Run :source source :clean clean)))))
+
+(defn probe-flags [(a (dyn Allocator)) (flags (slice u8)) (depfile (slice u8))]
+  (-> (slice u8))
+  (join a
+        [flags
+         " -ferror-limit=0 -Xclang -ast-dump-filter=__coilprobes"
+         (if (> (len depfile) 0) (depfile-flags a depfile) "")]))
+
+; Every expression folded to an integer, by index; one that does not fold is
+; absent. A load's header memo answers what it has already folded.
+(defn fold-batch [(a (dyn Allocator))
+                  (abs (slice u8))
+                  (flags (slice u8))
+                  (exprs (slice (slice u8)))]
+  (-> (Result (HashMap i64 i64) (slice u8)))
+  (try (let [(mut out) (HashMap::new-scalar [i64 i64] a)
+             (mut unused) (HashMap::new-scalar [i64 (slice u8)] a)]
+         (match (header-memo a abs flags)
+           (None []
+                 (try! (batch! a
+                               abs
+                               (probe-flags a flags "")
+                               exprs
+                               "foldbatch"
+                               false
+                               (mut out)
+                               (mut unused))))
+           (Some [memo]
+                 (let [(mut unknown) (ArrayList::new [(slice u8)] a)
+                       (mut at) (ArrayList::new [i64] a)]
+                   (for i (range 0 (len exprs))
+                     (match (get (.folds memo) (get exprs i))
+                       (Some [known]
+                             (match known (Some [v] (set! (mut out) i v)) (_ 0)))
+                       (_ (push! (mut unknown) (get exprs i))
+                          (push! (mut at) i))))
+                   (when (> (len unknown) 0)
+                     (let [depfile
+                             (if (match (.deps memo) (None [] true) (_ false))
+                                 (tmp-path a "fold-deps")
+                                 "")
+                           (mut values) (HashMap::new-scalar [i64 i64] a)
+                           run
+                             (try! (batch! a
+                                           abs
+                                           (probe-flags a flags depfile)
+                                           (slice unknown)
+                                           "foldbatch"
+                                           false
+                                           (mut values)
+                                           (mut unused)))]
+                       (for k (range 0 (len unknown))
+                         (let [v (get values k)]
+                           (set! (mut (.folds memo)) (get unknown k) v)
+                           (match v
+                             (Some [x] (set! (mut out) (get at k) x))
+                             (_ 0))))
+                       ; Only a run that compiled read the whole header.
+                       (when (and (> (len depfile) 0) (.clean run))
+                         (match (depfile-inputs a depfile (.source run))
+                           (Ok [read] (note-deps! (Some memo) (slice read)))
+                           (_ 0))))))))
+         (Ok out))))
+
+; The C type of every expression, as clang spells it with typedefs seen
+; through; an expression with no type a struct member can have is absent.
+(defn type-batch [(a (dyn Allocator))
+                  (abs (slice u8))
+                  (flags (slice u8))
+                  (exprs (slice (slice u8)))]
+  (-> (Result (HashMap i64 (slice u8)) (slice u8)))
+  (try (let [(mut out) (HashMap::new-scalar [i64 (slice u8)] a)
+             (mut unused) (HashMap::new-scalar [i64 i64] a)
+             run-flags
+               (join a
+                     [flags
+                      " -ferror-limit=0 -Xclang -ast-dump-filter=__coilprobes"])]
+         (match (header-memo a abs flags)
+           (None []
+                 (try! (batch! a
+                               abs
+                               run-flags
+                               exprs
+                               "typebatch"
+                               true
+                               (mut unused)
+                               (mut out))))
+           (Some [memo]
+                 (let [(mut unknown) (ArrayList::new [(slice u8)] a)
+                       (mut at) (ArrayList::new [i64] a)]
+                   (for i (range 0 (len exprs))
+                     (match (get (.types memo) (get exprs i))
+                       (Some [known]
+                             (match known (Some [t] (set! (mut out) i t)) (_ 0)))
+                       (_ (push! (mut unknown) (get exprs i))
+                          (push! (mut at) i))))
+                   (when (> (len unknown) 0)
+                     (let [m (memo-allocator)
+                           (mut types) (HashMap::new-scalar [i64 (slice u8)] a)]
+                       (try! (batch! a
+                                     abs
+                                     run-flags
+                                     (slice unknown)
+                                     "typebatch"
+                                     true
+                                     (mut unused)
+                                     (mut types)))
+                       (for k (range 0 (len unknown))
+                         (match (get types k)
+                           (Some [t]
+                                 (set! (mut (.types memo))
+                                       (get unknown k)
+                                       (Some (copy m t)))
+                                 (set! (mut out) (get at k) t))
+                           (_ (set! (mut (.types memo)) (get unknown k) (None))))))))))
+         (Ok out))))
+
+(defsum MacroKind
+  (MacroInt)
+  (MacroPtr [(coil (slice u8))])
+  (MacroSkip [(why (slice u8))]))
+
+; A macro that is not a literal binds by its C type: an integer folds to a
+; const, a pointer (a function pointer too) is a def cast from its address.
+(defn macro-kind [(a (dyn Allocator)) (type (slice u8)) (ctx (ptr Ctx))]
+  (-> MacroKind)
+  (match (parse-c-type a type ctx 0)
+    (Err [e] (MacroSkip e))
+    (Ok [t]
+        (match (load t)
+          (CBase [c]
+                 (cond (or (= c "f32") (= c "f64"))
+                         (MacroSkip (join a
+                                          ["a "
+                                           type
+                                           " expression, not an integer constant"]))
+                       (= c "void") (MacroSkip "a void expression, not a value")
+                       :else (MacroInt)))
+          (CPtr [_]
+                (match (render a t false)
+                  (Ok [coil] (MacroPtr coil))
+                  (Err [e] (MacroSkip e))))
+          (_ (MacroSkip (join a
+                              ["a value of type "
+                               type
+                               ", not an integer or a pointer"])))))))
+
+; `struct NAME`, `union NAME`, or the typedef naming an untagged record.
+(defn record-c-type [(a (dyn Allocator)) (d Json)] (-> (slice u8))
+  (if (jtrue? d "coilTypedefName")
+      (jname d)
+      (join a
+            [(if (= (jstr-or (jgets d "tagUsed") "struct") "union")
+                 "union "
+                 "struct ")
+             (jname d)])))
+
+; Size and alignment of every record record-defstruct cannot lay out field by
+; field, folded in one clang run for the whole header.
+(defn opaque-layouts [(a (dyn Allocator))
+                      (header (slice u8))
+                      (flags (slice u8))
+                      (top (slice Json))
+                      (ctx (ptr Ctx))]
+  (-> (Result (HashMap (slice u8) Layout) (slice u8)))
+  (try (let [(mut out) (HashMap::new [(slice u8) Layout] a (keyops))
+             (mut queued) (HashMap::new [(slice u8) bool] a (keyops))
+             (mut names) (ArrayList::new [(slice u8)] a)
+             (mut exprs) (ArrayList::new [(slice u8)] a)]
+         (for d top
+           (when (and (= (jkind d) "RecordDecl")
+                      (match (record-defstruct a d ctx)
+                        (Err [_] true)
+                        (_ false))
+                      (not (contains? queued (jname d))))
+             (let [type (record-c-type a d)]
+               (set! (mut queued) (jname d) true)
+               (push! (mut names) (jname d))
+               (push! (mut exprs) (join a ["sizeof(" type ")"]))
+               (push! (mut exprs) (join a ["_Alignof(" type ")"])))))
+         (when (> (len names) 0)
+           (let [values
+                   (try! (fold-batch a (abspath a header) flags (slice exprs)))]
+             (for k (range 0 (len names))
+               (match (get values (* 2 k))
+                 (Some [size]
+                       (match (get values (+ (* 2 k) 1))
+                         (Some [align]
+                               (set! (mut out)
+                                     (get names k)
+                                     (Layout :size size :align align)))
+                         (_ 0)))
+                 (_ 0)))))
+         (Ok out))))
+
+; A record whose fields cannot be bound keeps its C storage with no fields.
+(defn opaque-defstruct [(a (dyn Allocator))
+                        (layouts (HashMap (slice u8) Layout))
+                        (d Json)] (-> (slice u8))
+  (match (get layouts (jname d))
+    (Some [l]
+          (if (<= (.size l) 0)
+              ""
+              (join a
+                    ["(defstruct "
+                     (jname d)
+                     " :layout (coil.layout.Explicit) :size "
+                     (dec a (.size l))
+                     " :align "
+                     (dec a (.align l))
+                     " [])\n"])))
+    (_ "")))
+
+; ---- generation -------------------------------------------------------------
+(defn same-file? [(file (slice u8)) (header (slice u8))] (-> bool)
+  (or (= file header) (= (basename file) (basename header))))
+
+; A system, SDK or toolchain header, whose declarations are left out unless
+; selected; the requested header and project (-I) headers are emitted.
+(defn system-path? [(f (slice u8))] (-> bool)
+  (or (contains? f "/usr/")
+      (contains? f ".sdk")
+      (contains? f "/src/stdlib/clang")
+      (contains? f "/Library/Developer")
+      (contains? f "/Applications/Xcode")))
+
+; A file reached from the requested header through system headers only is part
+; of its API: macOS <stdlib.h> declares qsort in <_stdlib.h>.
+(defn header-scope? [(includers (HashMap (slice u8) (slice u8)))
+                     (header (slice u8))
+                     (f (slice u8))] (-> bool)
+  (let [(mut at) f
+        (mut depth) 0]
+    (loop (cond (same-file? at header) (break true)
+                (> depth 64) (break false)
+                :else
+                  (match (get includers at)
+                    (Some [g]
+                          (if (system-path? g)
+                              (do (set! at g) (set! depth (+ depth 1)))
+                              (break false)))
+                    (_ (break false)))))))
+
+(defn selected? [(names (slice (slice u8))) (selecting bool) (name (slice u8))]
+  (-> bool)
+  (or (not selecting)
+      (block :found (for n names (when (= n name) (break :found true))) false)))
+
+; `typedef struct { … } div_t;` names its record after the typedef. Clang 22
+; puts ownership on RecordType; Clang 21 on an ElaboratedType's ownedTagDecl.
+(defn name-anonymous-records! [(a (dyn Allocator)) (top (slice Json))] (-> void)
+  (let [(mut owners) (HashMap::new [(slice u8) (slice u8)] a (keyops))]
+    (for d top
+      (when (= (jkind d) "TypedefDecl")
+        (for t (children a d)
+          (let [decl
+                  (if (and (= (jkind t) "RecordType") (jtrue? t "isTagOwned"))
+                      (jget t "decl")
+                      (jget t "ownedTagDecl"))]
+            (when (and (= (jkind decl) "RecordDecl")
+                       (= (jstr-or (jgets decl "name") "") ""))
+              (match (jgets decl "id")
+                (Some [id] (set! (mut owners) id (jname d)))
+                (_ 0)))))))
+    (for d top
+      (when (and (= (jkind d) "RecordDecl")
+                 (= (jstr-or (jgets d "name") "") ""))
+        (match (jgets d "id")
+          (Some [id]
+                (match (get owners id)
+                  (Some [name]
+                        (match d
+                          (JObj [fields]
+                                (put! fields "name" (JStr name))
+                                (put! fields "coilTypedefName" (JBool true)))
+                          (_ 0)))
+                  (_ 0)))
+          (_ 0))))))
+
+(defn name-byte? [(c u8)] (-> bool)
+  (not (or (= c 32) (= c 40) (= c 41) (= c 91) (= c 93) (= c 10))))
+
+(defn mentions? [(text (slice u8)) (name (slice u8))] (-> bool)
+  (let [n (len text)
+        m (len name)]
+    (block :found
+      (for i (range 0 (+ (- n m) 1))
+        (when (and (= (subslice text i (+ i m)) name)
+                   (or (= i 0) (not (name-byte? (get text (- i 1)))))
+                   (or (= (+ i m) n) (not (name-byte? (get text (+ i m))))))
+          (break :found true)))
+      false)))
+
+; A deferred record (one the caller did not select) is emitted when an emitted
+; declaration mentions it, to a fixpoint: `stat` brings the `timespec` it uses.
+(defn emit-needed-records! [(a (dyn Allocator))
+                            (structs (mut StrBuf))
+                            (deferred (mut (HashMap (slice u8) (slice u8))))
+                            (externs (slice u8))] (-> void)
+  (let [(mut changed) true]
+    (while changed
+      (set! changed false)
+      (let [text (join a [(str structs) externs])
+            (mut found) (ArrayList::new [(slice u8)] a)]
+        (for name (iter deferred)
+          (when (mentions? text name) (push! (mut found) name)))
+        (for name found
+          (match (get deferred name)
+            (Some [t]
+                  (push-str! (mut structs) t)
+                  (remove! (mut deferred) name)
+                  (set! changed true))
+            (_ 0)))))))
+
+(defn record-out! [(structs (mut StrBuf))
+                   (deferred (mut (HashMap (slice u8) (slice u8))))
+                   (defer bool)
+                   (name (slice u8))
+                   (text (slice u8))] (-> void)
+  (if defer (set! (mut deferred) name text) (push-str! (mut structs) text)))
+
+; Bindings for HEADER, also pushing onto DEPS every file clang read for them.
+(defn header-generate [(a (dyn Allocator))
+                       (header (slice u8))
+                       (flags0 (slice u8))
+                       (names (slice (slice u8)))
+                       (selecting bool)
+                       (deps (mut (ArrayList (slice u8))))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [flags (try! (clang-flags a flags0))
+             abs (abspath a header)
+             memo (header-memo a abs flags)
+             input (try! (include-source a abs "input"))
+             base-macros (try! (baseline-macros a flags))
+             own-macros (try! (header-macros a memo input flags))
+             ast (try! (header-ast a memo input flags (mut deps)))
+             top (children a ast)
+             (mut complete) (HashMap::new [(slice u8) bool] a (keyops))
+             (mut ctx)
+               (Ctx
+                 :typedefs (HashMap::new [(slice u8) (slice u8)] a (keyops))
+                 :enums (HashMap::new [(slice u8) (slice u8)] a (keyops)))]
+         (name-anonymous-records! a top)
+         (for d top
+           (when (and (= (jkind d) "RecordDecl")
+                      (jtrue? d "completeDefinition"))
+             (match (jgets d "name")
+               (Some [name] (set! (mut complete) name true))
+               (_ 0))))
+         (collect-types! a top (mut ctx))
+         (seed-predefined-typedefs! a base-macros (mut ctx))
+         (let [layouts (try! (opaque-layouts a header flags top (mut ctx)))
+               (mut structs) (StrBuf::new a)
+               (mut externs) (StrBuf::new a)
+               (mut consts) (StrBuf::new a)
+               (mut skipped) (ArrayList::new [(slice u8)] a)
+               (mut seen) (HashMap::new [(slice u8) bool] a (keyops))
+               (mut includers) (HashMap::new [(slice u8) (slice u8)] a (keyops))
+               (mut deferred) (HashMap::new [(slice u8) (slice u8)] a (keyops))
+               (mut from-header) false]
+           ; Which file included which, from each file's first declaration.
+           (for d top
+             (match (jgets (jget d "loc") "file")
+               (Some [f]
+                     (match (jgets (jget (jget d "loc") "includedFrom") "file")
+                       (Some [g] (set! (mut includers) f g))
+                       (_ 0)))
+               (_ 0)))
+           (for d top
+             ; clang names a location's file only where it changes.
+             (match (jgets (jget d "loc") "file")
+               (Some [f]
+                     (set! from-header
+                           (or (same-file? f header)
+                               (not (system-path? f))
+                               (header-scope? includers header f))))
+               (_ 0))
+             (let [k (jkind d)
+                   name (jname d)
+                   chosen (selected? names selecting name)
+                   defer (and selecting (not chosen))]
+               ; Records from included system headers are ABI dependencies of public
+               ; typedefs; other kinds stay scoped to the header's API unless selected.
+               (when (not (or (and (not from-header)
+                                   (!= k "RecordDecl")
+                                   (not (and selecting chosen)))
+                              (and (= k "FunctionDecl") (not chosen))
+                              (and (= k "EnumDecl")
+                                   (not chosen)
+                                   (not (enum-selects? a d names)))))
+                 (cond (= k "FunctionDecl")
+                         (let [key (join a ["fn:" name])]
+                           (when (not (contains? seen key))
+                             (set! (mut seen) key true)
+                             (match (function-extern a d (mut ctx))
+                               (Ok [s] (push-str! (mut externs) s))
+                               (Err [why]
+                                    (push! (mut skipped)
+                                           (join a ["fn " name " — " why]))))))
+                       (= k "RecordDecl")
+                         (let [key (join a ["struct:" name])]
+                           (match (record-defstruct a d (mut ctx))
+                             (Ok [(Some [s])]
+                                 (when (not (contains? seen key))
+                                   (set! (mut seen) key true)
+                                   (record-out! (mut structs)
+                                                (mut deferred)
+                                                defer
+                                                name
+                                                s)))
+                             ; A forward declaration still names a C type pointers use; it
+                             ; is an empty struct only when clang has no definition.
+                             (Ok [(None [])]
+                                 (when (and (not (contains? complete name))
+                                            (not (contains? seen key)))
+                                   (set! (mut seen) key true)
+                                   (record-out! (mut structs)
+                                                (mut deferred)
+                                                defer
+                                                name
+                                                (join a
+                                                      ["(defstruct "
+                                                       name
+                                                       " [])\n"]))))
+                             (Err [why]
+                                  (when (not (contains? seen key))
+                                    (set! (mut seen) key true)
+                                    (let [opaque (opaque-defstruct a layouts d)]
+                                      (cond (> (len opaque) 0)
+                                              (record-out! (mut structs)
+                                                           (mut deferred)
+                                                           defer
+                                                           name
+                                                           opaque)
+                                            (not defer)
+                                              (push! (mut skipped)
+                                                     (join a
+                                                           ["struct "
+                                                            name
+                                                            " — "
+                                                            why]))
+                                            :else 0))))))
+                       (= k "EnumDecl")
+                         (match (enum-consts a d (mut seen) names defer)
+                           (Ok [s] (push-str! (mut consts) s))
+                           (Err [why]
+                                (push! (mut skipped)
+                                       (join a ["enum " name " — " why]))))
+                       :else 0))))
+           (emit-needed-records! a (mut structs) (mut deferred) (str externs))
+           ; #define pass
+           (let [(mut baseline) (HashMap::new [(slice u8) bool] a (keyops))
+                 (mut defs) (ArrayList::new [Define] a)
+                 (mut pdefs) (ArrayList::new [Define] a)
+                 (mut unfolded) (ArrayList::new [(slice u8)] a)]
+             (for line (lines a base-macros)
+               (match (parse-define line)
+                 (Some [d] (set! (mut baseline) (.name d) true))
+                 (_ 0)))
+             (for line (lines a own-macros)
+               (match (parse-define line)
+                 (Some [d]
+                       (when (and (selected? names selecting (.name d))
+                                  (not (contains? baseline (.name d))))
+                         (match (c-literal a (.body d))
+                           (Some [v]
+                                 (push! (mut defs)
+                                        (Define :name (.name d) :body v)))
+                           ; clang, not a handwritten C evaluator, resolves aliases, casts
+                           ; and integer expressions; they are folded together below.
+                           (_ (push! (mut unfolded) (.name d))))))
+                 (_ 0)))
+             ; Each one's C type decides how it binds: folding a pointer as an
+             ; integer made SIG_IGN a const no `signal` call accepts.
+             (let [types (try! (type-batch a abs flags (slice unfolded)))
+                   (mut ints) (ArrayList::new [(slice u8)] a)
+                   (mut ptrs) (ArrayList::new [(slice u8)] a)
+                   (mut ptr-types) (ArrayList::new [(slice u8)] a)]
+               (for k (range 0 (len unfolded))
+                 (let [name (get unfolded k)]
+                   (match (get types k)
+                     ; no type a member can have: the fold decides
+                     (None [] (push! (mut ints) name))
+                     (Some [type]
+                           (match (macro-kind a type (mut ctx))
+                             (MacroInt [] (push! (mut ints) name))
+                             (MacroPtr [coil]
+                                       (push! (mut ptrs) name)
+                                       (push! (mut ptr-types) coil))
+                             (MacroSkip [why]
+                                        (push! (mut skipped)
+                                               (join a
+                                                     ["macro " name " — " why]))))))))
+               (let [values (try! (fold-batch a abs flags (slice ints)))]
+                 (for k (range 0 (len ints))
+                   (match (get values k)
+                     (Some [v]
+                           (push! (mut defs)
+                                  (Define :name (get ints k) :body (dec a v))))
+                     (_ 0))))
+               (let [addresses (try! (fold-batch a abs flags (slice ptrs)))]
+                 (for k (range 0 (len ptrs))
+                   (match (get addresses k)
+                     (Some [v]
+                           ; an integer casts to a pointer; a function pointer from one
+                           (push! (mut pdefs)
+                                  (Define
+                                    :name (get ptrs k)
+                                    :body
+                                      (if (starts-with (get ptr-types k)
+                                                       "(fnptr")
+                                          (join a
+                                                ["(cast "
+                                                 (get ptr-types k)
+                                                 " (cast (ptr i8) "
+                                                 (dec a v)
+                                                 "))"])
+                                          (join a
+                                                ["(cast "
+                                                 (get ptr-types k)
+                                                 " "
+                                                 (dec a v)
+                                                 ")"])))))
+                     (_ (push! (mut skipped)
+                               (join a
+                                     ["macro "
+                                      (get ptrs k)
+                                      " — a pointer that is not a constant address"])))))))
+             (sort-defines! (mut defs))
+             (sort-defines! (mut pdefs))
+             (for d pdefs
+               (let [key (join a ["const:" (.name d)])]
+                 (when (not (contains? seen key))
+                   (set! (mut seen) key true)
+                   (push-str! (mut consts)
+                              (join a ["(def " (.name d) " " (.body d) ")\n"])))))
+             (for d defs
+               (let [key (join a ["const:" (.name d)])]
+                 (when (not (contains? seen key))
+                   (set! (mut seen) key true)
+                   (push-str! (mut consts)
+                              (join a ["(const " (.name d) " " (.body d) ")\n"]))))))
+           (let [(mut body) (StrBuf::new a)]
+             (push-str! (mut body)
+                        (join a
+                              ["; Generated by `coil cimport "
+                               header
+                               "` — DO NOT EDIT.\n"]))
+             (push-str! (mut body)
+                        "; A clang-parsed C binding (real header import). Audit before trusting the ABI.\n")
+             (push-str! (mut body)
+                        "(module cbindings)\n(import \"coil.layout\")\n\n")
+             (when (> (len skipped) 0)
+               (push-str! (mut body)
+                          "; SKIPPED (unmappable — left out rather than emit a wrong binding):\n")
+               (for s skipped (push-str! (mut body) (join a [";   " s "\n"])))
+               (push-str! (mut body) "\n"))
+             (push-str! (mut body) (str consts))
+             (when (> (len (str consts)) 0) (push-str! (mut body) "\n"))
+             (push-str! (mut body) (str structs))
+             (when (> (len (str structs)) 0) (push-str! (mut body) "\n"))
+             (push-str! (mut body) (str externs))
+             ; skips on stderr too, outside the bindings
+             (for s skipped
+               (io/print-str (io/stderr)
+                             (join a
+                                   ["cimport: SKIPPED (unmappable) — " s "\n"])))
+             (Ok (str body)))))))
+
+; ---- probes: the toolchain as a value oracle --------------------------------
+; Kind 0 is an expression: folded by clang, else compiled, linked and run.
+; Kind 1 is a bitfield's position, from clang's record layout dump.
+(defstruct Probe
+  [(name (slice u8))
+   (kind i64)
+   (expr (slice u8))
+   (sname (slice u8))
+   (fname (slice u8))])
+
+(defn probe-run [(a (dyn Allocator))
+                 (abs (slice u8))
+                 (flags (slice u8))
+                 (expr (slice u8))
+                 (link (slice u8))] (-> (Result i64 (slice u8)))
+  (try (let [source (tmp-path a "probec")
+             exe (tmp-path a "probeexe")
+             out (tmp-path a "probeout")]
+         (try! (write-file a
+                           source
+                           (join a
+                                 ["#include \""
+                                  abs
+                                  "\"\n#include <stdio.h>\nint main(void){printf(\"%lld\\n\",(long long)("
+                                  expr
+                                  "));return 0;}\n"])))
+         ; -x none: the linked objects are detected by extension, not compiled as C.
+         ; An expression that does not compile has no runtime value: PROBE FAILED.
+         (if (not (run? a
+                        (join a
+                              ["clang"
+                               flags
+                               " -x c '"
+                               source
+                               "' -x none "
+                               link
+                               " -o '"
+                               exe
+                               "' 2>/dev/null"])))
+             (Ok NONE)
+             (if (not (run? a (join a ["'" exe "' > '" out "' 2>/dev/null"])))
+                 (Err (join a ["cimport: the runtime probe for " expr]))
+                 (Ok (parse-signed (trim (try! (slurp a out))))))))))
+
+(defn last-token [(s (slice u8))] (-> (slice u8))
+  (let [t (trim s)
+        (mut cut) 0]
+    (for i (range 0 (len t)) (when (ws-byte? (get t i)) (set! cut (+ i 1))))
+    (subslice t cut (len t))))
+
+; NAME_byte, NAME_bit and NAME_width of field FNAME in a -fdump-record-layouts dump.
+(defn layout-field [(a (dyn Allocator))
+                    (dump (slice u8))
+                    (name (slice u8))
+                    (fname (slice u8))] (-> (slice u8))
+  (block :found
+    (for line (lines a dump)
+      (let [bar (index-of line 124 0)]
+        (when (>= bar 0)
+          (let [left (trim (subslice line 0 bar))
+                right (subslice line (+ bar 1) (len line))
+                colon (index-of left 58 0)]
+            (when (and (>= colon 0) (= (last-token right) fname))
+              (let [rest (subslice left (+ colon 1) (len left))
+                    dash (index-of rest 45 0)]
+                (when (>= dash 0)
+                  (let [start (parse-signed (subslice rest 0 dash))
+                        end (parse-signed (subslice rest (+ dash 1) (len rest)))]
+                    (break
+                      :found
+                        (join a
+                              ["(const "
+                               name
+                               "_byte "
+                               (trim (subslice left 0 colon))
+                               ")\n(const "
+                               name
+                               "_bit "
+                               (dec a start)
+                               ")\n(const "
+                               name
+                               "_width "
+                               (dec a (+ (- end start) 1))
+                               ")\n"]))))))))))
+    ""))
+
+(defn probe-bits [(a (dyn Allocator))
+                  (abs (slice u8))
+                  (flags (slice u8))
+                  (name (slice u8))
+                  (sname (slice u8))
+                  (fname (slice u8))] (-> (Result (slice u8) (slice u8)))
+  (try (let [source (tmp-path a "force")
+             out (tmp-path a "layout")]
+         (try! (write-file a
+                           source
+                           (join a
+                                 ["#include \""
+                                  abs
+                                  "\"\n"
+                                  sname
+                                  " __coil_force;\n"])))
+         (if (not (run? a
+                        (join a
+                              ["clang -Xclang -fdump-record-layouts -x c"
+                               flags
+                               " -c '"
+                               source
+                               "' -o /dev/null > '"
+                               out
+                               "' 2>&1"])))
+             (Err (join a
+                        ["clang could not lay out "
+                         sname
+                         ":\n"
+                         (trim (try! (slurp a out)))]))
+             (Ok (layout-field a (try! (slurp a out)) name fname))))))
+
+(defn probe-consts [(a (dyn Allocator))
+                    (header (slice u8))
+                    (flags0 (slice u8))
+                    (probes (slice Probe))
+                    (link (slice u8))] (-> (Result (slice u8) (slice u8)))
+  (try (let [flags (try! (clang-flags a flags0))]
+         (if (= (len probes) 0)
+             (Ok "")
+             (let [abs (abspath a header)
+                   (mut exprs) (ArrayList::new [(slice u8)] a)
+                   (mut out) (StrBuf::new a)]
+               (for probe probes
+                 (push! (mut exprs) (if (= (.kind probe) 1) "0" (.expr probe))))
+               (let [folded (try! (fold-batch a abs flags (slice exprs)))]
+                 (for i (range 0 (len probes))
+                   (let [probe (get probes i)]
+                     (if (= (.kind probe) 1)
+                         (push-str! (mut out)
+                                    (try! (probe-bits a
+                                                      abs
+                                                      flags
+                                                      (.name probe)
+                                                      (.sname probe)
+                                                      (.fname probe))))
+                         (let [v
+                                 (match (get folded i)
+                                   (Some [v] v)
+                                   (_ (try! (probe-run a
+                                                       abs
+                                                       flags
+                                                       (.expr probe)
+                                                       link))))]
+                           (push-str! (mut out)
+                                      (if (!= v NONE)
+                                          (join a
+                                                ["(const "
+                                                 (.name probe)
+                                                 " "
+                                                 (dec a v)
+                                                 ")\n"])
+                                          (join a
+                                                ["; PROBE FAILED (not constant, and no runtime link): "
+                                                 (.name probe)
+                                                 "\n"])))))))
+                 (Ok (str out))))))))
+
+; ---- requests ---------------------------------------------------------------
+; Everything a source form's generated text is computed from.
+(defstruct Request
+  [(path (slice u8))
+   (flags (slice u8))
+   (use-present bool)
+   (use-names (slice (slice u8)))
+   (probes (slice Probe))
+   (link (slice u8))
+   (probe-only bool)])
+
+(defn key-field! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (push-i64! (mut out) (len text))
+  (push-str! (mut out) ":")
+  (push-str! (mut out) text))
+
+; The working directory is part of a key: relative paths and -I flags resolve in it.
+(defn request-key [(a (dyn Allocator)) (r Request)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (key-field! (mut out) (project/cwd-slice a))
+    (key-field! (mut out) (.path r))
+    (key-field! (mut out) (.flags r))
+    (key-field! (mut out) (.link r))
+    (key-field! (mut out) (if (.use-present r) "use" ""))
+    (key-field! (mut out) (if (.probe-only r) "probe-only" ""))
+    (push-i64! (mut out) (len (.use-names r)))
+    (for name (.use-names r) (key-field! (mut out) name))
+    (push-i64! (mut out) (len (.probes r)))
+    (for probe (.probes r)
+      (push-i64! (mut out) (.kind probe))
+      (key-field! (mut out) (.name probe))
+      (key-field! (mut out) (.expr probe))
+      (key-field! (mut out) (.sname probe))
+      (key-field! (mut out) (.fname probe)))
+    (str out)))
+
+; Probe values come first; :probe-only skips the header's declarations and
+; emits only them. Dependencies are listed only when WANT-DEPS.
+(defstruct Generated [(text (slice u8)) (deps (Option (ArrayList (slice u8))))])
+
+(defn generate [(a (dyn Allocator)) (r Request) (want-deps bool)]
+  (-> (Result Generated (slice u8)))
+  (try (let [probes
+               (try! (probe-consts a (.path r) (.flags r) (.probes r) (.link r)))]
+         (if (.probe-only r)
+             (Ok (Generated
+                   :text (join a ["(module cbindings)\n" probes])
+                   :deps
+                     (if want-deps
+                         (match (header-deps a (.path r) (.flags r))
+                           (Ok [deps] (Some deps))
+                           (_ (None)))
+                         (None))))
+             (let [(mut deps) (ArrayList::new [(slice u8)] a)
+                   text
+                     (try! (header-generate a
+                                            (.path r)
+                                            (.flags r)
+                                            (.use-names r)
+                                            (.use-present r)
+                                            (mut deps)))]
+               (Ok (Generated
+                     :text (join a [text probes])
+                     :deps (if want-deps (Some deps) (None)))))))))
+
+; R's generated text in A. A request is served from the process cache while
+; every file it was generated from is unchanged; a :link request is not, since
+; its probes run objects the header's dependencies do not cover. Generation
+; works in its own arena (a header's JSON AST is tens of MB) and only the text
+; is copied out; its scratch files are removed before returning.
+(defn request-text [(a (dyn Allocator)) (r Request)]
+  (-> (Result (slice u8) (slice u8)))
+  (let [cacheable (= (len (.link r)) 0)
+        key (request-key a r)
+        cell (state)]
+    (match (if cacheable
+               (match (get (.requests cell) key)
+                 (Some [memo]
+                       (if (fresh? a (.inputs memo)) (Some (.text memo)) (None)))
+                 (_ (None)))
+               (None))
+      (Some [cached] (Ok (copy a cached)))
+      (_ (let [(mut storage) (zeroed ScratchArena)
+               work
+                 (ScratchArena::init-with-capacity (mut storage)
+                                                   (malloc-allocator)
+                                                   1048576)
+               w (ScratchArena::allocator work)
+               result
+                 (match (generate w r cacheable)
+                   (Err [e] (Err [(slice u8) (slice u8)] (copy a e)))
+                   (Ok [generated]
+                       (match (.deps generated)
+                         (Some [deps]
+                               (match (inputs w (slice deps))
+                                 (Some [known]
+                                       (remember! (mut (.requests cell))
+                                                  key
+                                                  (.text generated)
+                                                  known))
+                                 (_ 0)))
+                         (_ 0))
+                       (Ok (copy a (.text generated)))))]
+           (cleanup!)
+           (ScratchArena::close! work)
+           result)))))
+
+; ---- package-relative headers -----------------------------------------------
+; The packages of the project whose manifest is COIL_MANIFEST_PATH, prepared
+; from the manifest's own directory as `coil` there would, once per process.
+(defn project-packages [] (-> (Option (slice Package)))
+  (block
+    :packages
+      (let [m (malloc-allocator)
+            configured (getenv c"COIL_MANIFEST_PATH")]
+        (when (= (p/cast u64 configured) 0) (break :packages (None)))
+        (let [manifest
+                (match (project/m-realpath m (from-cstr configured))
+                  (Some [path] path)
+                  (_ (break :packages (None))))
+              cell (state)]
+          (for registry (.registries cell)
+            (when (= (.manifest registry) manifest)
+              (break :packages (Some (slice (.packages registry))))))
+          (let [prior (project/cwd-slice m)
+                dir (dirname manifest)
+                (mut out) (ArrayList::new [Package] m)]
+            (match (os/change-dir m dir)
+              (Err [_] (break :packages (None)))
+              (_ 0))
+            (let [parsed
+                    (project/parse-manifest m
+                                            (project/read-file m
+                                                               (to-cstr m
+                                                                        manifest)))
+                  (mut own) (ArrayList::new [(slice u8)] m)]
+              (dependencies/m-prepare-deps m parsed)
+              (for root (load (project/m-effective-roots m parsed dir))
+                (match (project/m-realpath m (project/path-join m dir root))
+                  (Some [path] (push! (mut own) path))
+                  (_ 0)))
+              ; A package that declares no existing root keeps its modules beside its manifest.
+              (when (= (len own) 0) (push! (mut own) dir))
+              (push! (mut out) (Package :roots own :manifest manifest))
+              (when (project/m-workspace? parsed)
+                (for member (split m (project/m-member-dirs m parsed) "\n")
+                  (when (and (> (len member) 0)
+                             (project/dir? (to-cstr m member)))
+                    (match (project/m-realpath m member)
+                      (Some [path]
+                            (let [(mut roots) (ArrayList::new [(slice u8)] m)]
+                              (push! (mut roots) path)
+                              (push! (mut out)
+                                     (Package
+                                       :roots roots
+                                       :manifest
+                                         (project/path-join m path "Coil.toml")))))
+                      (_ 0)))))
+              (for dep (load (.deps parsed))
+                (when (> (len (.resolved dep)) 0)
+                  (let [toml (project/path-join m (.resolved dep) "Coil.toml")
+                        (mut roots) (ArrayList::new [(slice u8)] m)]
+                    (for root (load (.roots dep))
+                      (push! (mut roots) (copy m root)))
+                    (push! (mut out)
+                           (Package
+                             :roots roots
+                             :manifest
+                               (if (= (access (to-cstr m toml) 0) 0) toml ""))))))
+              (match (os/change-dir m prior) (_ 0))
+              (push! (mut (.registries cell))
+                     (Registry :manifest manifest :packages out))
+              (Some (slice out))))))))
+
+(defn contained? [(root (slice u8)) (path (slice u8))] (-> bool)
+  (and (>= (len path) (len root))
+       (= (subslice path 0 (len root)) root)
+       (or (= (len path) (len root)) (= root "/") (= (get path (len root)) 47))))
+
+; A relative header belongs to the package whose source roots hold the citing
+; file (the deepest root), as its `[cc] sources` do, so a dependency finds its
+; own header whichever package is built. A header not there (`stdio.h`, or one
+; an -I flag finds), and any header outside every package, is passed as written.
+(defn header-path [(a (dyn Allocator)) (base (slice u8)) (header (slice u8))]
+  (-> (slice u8))
+  (block :path
+    (when (or (= (len header) 0) (= (get header 0) 47)) (break :path header))
+    (let [packages
+            (match (project-packages)
+              (Some [found] found)
+              (_ (break :path header)))
+          dir (abspath a base)
+          (mut best) ""
+          (mut depth) -1]
+      (for package packages
+        (for root (.roots package)
+          (when (and (> (len root) depth) (contained? root dir))
+            (set! depth (len root))
+            (set! best (.manifest package)))))
+      (if (= (len best) 0)
+          header
+          (match (project/m-realpath a
+                                     (project/path-join a (dirname best) header))
+            (Some [path] path)
+            (_ header))))))
+
+; ---- the command --------------------------------------------------------------
+; `coil cimport <header.h> [-o out.coil] [clang flags…]`: every other argument
+; is forwarded to clang (`-I…`, `-D…`).
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (< (cast i64 argc) 3)
+      (do
+        (io/print-str (io/stderr)
+                      "usage: cimport <header.h> [-o out.coil] [clang flags…]\n")
+        1)
+      (let [(mut storage) (zeroed ScratchArena)
+            arena (ScratchArena::init (mut storage) (malloc-allocator))
+            a (ScratchArena::allocator arena)
+            header (from-cstr (load (p/index argv 2)))
+            (mut output) (None [(slice u8)])
+            (mut flags) (StrBuf::new a)
+            (mut i) 3]
+        (while (< i (cast i64 argc))
+          (let [arg (from-cstr (load (p/index argv i)))]
+            (if (and (< (+ i 1) (cast i64 argc)) (= arg "-o"))
+                (do
+                  (set! output (Some (from-cstr (load (p/index argv (+ i 1))))))
+                  (set! i (+ i 2)))
+                (do
+                  (push-str! (mut flags) " ")
+                  (push-str! (mut flags) arg)
+                  (set! i (+ i 1))))))
+        (let [(mut deps) (ArrayList::new [(slice u8)] a)
+              status
+                (match (header-generate a
+                                        header
+                                        (str flags)
+                                        []
+                                        false
+                                        (mut deps))
+                  (Err [e]
+                       (io/print-str (io/stderr) (join a ["error: " e "\n"]))
+                       1)
+                  (Ok [body]
+                      (match output
+                        (None [] (io/print-str (io/stdout) body) 0)
+                        (Some [path]
+                              (match (write-file a path body)
+                                (Err [e]
+                                     (io/print-str (io/stderr)
+                                                   (join a ["error: " e "\n"]))
+                                     1)
+                                (Ok [_]
+                                    (io/print-str (io/stdout)
+                                                  (join a ["wrote " path "\n"]))
+                                    0))))))]
+          (cleanup!)
+          (ScratchArena::close! arena)
+          status))))

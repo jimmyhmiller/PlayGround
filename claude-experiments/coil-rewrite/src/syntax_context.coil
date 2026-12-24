@@ -1,0 +1,254 @@
+(module rewrite.syntax_context)
+(import "rewrite.names" :as names)
+(import "rewrite.sources" :as sources)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :as alloc)
+(import "coil.primitive" :as p)
+
+; IDs refer to one tree's owned module interner, never a loader session's graph.
+; Datum identity is independent of provenance: derivation can preserve datum.
+; Absence denotes ordinary source syntax, which has lexical scope zero.
+(const AUTHORED (: 1 u8))
+
+(const FRESH (: 2 u8))
+
+(const DATUM (: 3 u8))
+
+(const DERIVED (: 4 u8))
+
+(const STRIPPED (: 5 u8))
+
+(defstruct Identity
+  [(scope u64) (module u32) (provenance u8) (flags u8) (datum bool)])
+
+; Generated trees retain diagnostic sources through leases. File IDs in this
+; table belong to origin-store, independently of every consuming Session.
+; EXPANSIONS: the node a macro expansion synthesized, with the macro's
+; qualified name (interned in MODULES); CALLS: each macro whose expansion
+; produced a node's position, in order.
+(defstruct Call [(node u32) (name u32)])
+
+(defstruct Table
+  [(identities (HashMap u32 Identity))
+   (modules names/Names)
+   (origins (HashMap u32 (Option sources/Site)))
+   (origin-store (ptr sources/Store))
+   (expansions (HashMap u32 u32))
+   (calls (ArrayList Call))])
+
+(defn create! [(a (dyn alloc/Allocator))] (-> (Option (ptr Table)))
+  (match (alloc/create [Table] a)
+    (Some [table]
+          (store! table
+                  (Table
+                    :identities (HashMap::new-scalar [u32 Identity] a)
+                    :modules (names/new a)
+                    :origins (HashMap::new-scalar [u32 (Option sources/Site)] a)
+                    :origin-store (p/cast (ptr sources/Store) 0)
+                    :expansions (HashMap::new-scalar [u32 u32] a)
+                    :calls (ArrayList::new [Call] a)))
+          (Some table))
+    (_ (None))))
+
+(defn destroy! [(table (ptr Table)) (a (dyn alloc/Allocator))] (-> void)
+  (when (!= (p/cast u64 table) 0)
+    (when (!= (p/cast u64 (.origin-store table)) 0)
+      (let [store (.origin-store table)] (sources/free-store! (mut store)))
+      (alloc/destroy [sources/Store] a (.origin-store table)))
+    (free! (mut (.origins table)))
+    (free! (mut (.expansions table)))
+    (free! (mut (.calls table)))
+    (free! (mut (.identities table)))
+    (names/free-names! (mut (.modules table)))
+    (alloc/destroy [Table] a table)))
+
+(defn identity [(table (ptr Table)) (site u32)] (-> (Option Identity))
+  (if (= (p/cast u64 table) 0) (None) (get (.identities table) site)))
+
+(defn module-name [(table (ptr Table)) (id Identity)] (-> (slice u8))
+  (if (= (.module id) 0) "" (names/spelling (.modules table) (.module id))))
+
+(defn put! [(table (ptr Table))
+            (site u32)
+            (scope u64)
+            (module (slice u8))
+            (provenance u8)
+            (flags u8)
+            (datum bool)] (-> bool)
+  (block
+    :put!
+      (let [id
+              (if (= (len module) 0)
+                  0
+                  (match (names/intern! (mut (.modules table)) module)
+                    (Some [id] id)
+                    (_ (break :put! false))))]
+        (set! (mut (.identities table))
+              site
+              (Identity
+                :scope scope
+                :module id
+                :provenance provenance
+                :flags flags
+                :datum datum))
+        true)))
+
+(defn datum? [(id Identity)] (-> bool)
+  (.datum id))
+
+(defn compatible? [(table (ptr Table)) (left u32) (right u32)] (-> bool)
+  (let [a
+          (match (identity table left)
+            (Some [id] id)
+            (_ (Identity
+                 :scope 0
+                 :module 0
+                 :provenance 0
+                 :flags 0
+                 :datum false)))
+        b
+          (match (identity table right)
+            (Some [id] id)
+            (_ (Identity
+                 :scope 0
+                 :module 0
+                 :provenance 0
+                 :flags 0
+                 :datum false)))]
+    (and (not (datum? a))
+         (not (datum? b))
+         (= (.scope a) (.scope b))
+         (or (= (.scope a) 0) (= (.module a) (.module b))))))
+
+; Type grammar treats datum identifiers as ordinary source names; value
+; bindings retain compatible?'s stricter datum rule.
+(defn compatible-type? [(table (ptr Table)) (left u32) (right u32)] (-> bool)
+  (let [a (identity table left)
+        b (identity table right)
+        left-scope
+          (match a
+            (Some [id] (if (.datum id) (: 0 u64) (.scope id)))
+            (_ (: 0 u64)))
+        right-scope
+          (match b
+            (Some [id] (if (.datum id) (: 0 u64) (.scope id)))
+            (_ (: 0 u64)))]
+    (and (= left-scope right-scope)
+         (or (= left-scope 0)
+             (= (match a (Some [id] (.module id)) (_ (: 0 u32)))
+                (match b (Some [id] (.module id)) (_ (: 0 u32))))))))
+
+(defn hash [(table (ptr Table)) (site u32)] (-> u64)
+  (match (identity table site)
+    (Some [id]
+          (if (or (.datum id) (= (.scope id) 0))
+              0
+              (p/imul (p/ixor (.scope id)
+                              (names/hash-name (module-name table id)))
+                      (: 1099511628211 u64))))
+    (_ 0)))
+
+; Cross-file binder lookup compares module spellings, since module IDs are
+; interned independently in each syntax tree.
+(defn compatible-across? [(left-table (ptr Table))
+                          (left u32)
+                          (right-table (ptr Table))
+                          (right u32)
+                          (type-syntax bool)] (-> bool)
+  (let [a (identity left-table left)
+        b (identity right-table right)
+        left-scope
+          (match a
+            (Some [id] (if (and type-syntax (.datum id)) (: 0 u64) (.scope id)))
+            (_ (: 0 u64)))
+        right-scope
+          (match b
+            (Some [id] (if (and type-syntax (.datum id)) (: 0 u64) (.scope id)))
+            (_ (: 0 u64)))]
+    (and (or type-syntax
+             (and (not (match a (Some [id] (.datum id)) (_ false)))
+                  (not (match b (Some [id] (.datum id)) (_ false)))))
+         (= left-scope right-scope)
+         (or (= left-scope 0)
+             (= (match a (Some [id] (module-name left-table id)) (_ ""))
+                (match b (Some [id] (module-name right-table id)) (_ "")))))))
+
+; Reusing an evaluated expression requires exact lexical identity, including
+; datum/provenance flags. Binding compatibility is deliberately weaker.
+(defn identical-across? [(left-table (ptr Table))
+                         (left u32)
+                         (right-table (ptr Table))
+                         (right u32)] (-> bool)
+  (let [a
+          (match (identity left-table left)
+            (Some [id] id)
+            (_ (Identity
+                 :scope 0
+                 :module 0
+                 :provenance 0
+                 :flags 0
+                 :datum false)))
+        b
+          (match (identity right-table right)
+            (Some [id] id)
+            (_ (Identity
+                 :scope 0
+                 :module 0
+                 :provenance 0
+                 :flags 0
+                 :datum false)))]
+    (and (= (.scope a) (.scope b))
+         (= (.datum a) (.datum b))
+         (= (.provenance a) (.provenance b))
+         (= (.flags a) (.flags b))
+         (= (module-name left-table a) (module-name right-table b)))))
+
+; Called only before publishing a generated tree. Explicit None preserves the
+; lack of location of constructed datum, rather than inventing a generated one.
+(defn retain-origin! [(table (ptr Table))
+                      (node u32)
+                      (source (ptr sources/Store))
+                      (origin (Option sources/Site))] (-> bool)
+  (block
+    :retain
+      (let [saved
+              (match origin
+                (None [] (None [sources/Site]))
+                (Some [site]
+                      (when (= (p/cast u64 (.origin-store table)) 0)
+                        (let [a (.alc (.identities table))
+                              store
+                                (match (alloc/create [sources/Store] a)
+                                  (Some [store] store)
+                                  (_ (break :retain false)))]
+                          (store! store (sources/new a))
+                          (set! (.origin-store table) store)))
+                      (let [destination (.origin-store table)
+                            file
+                              (match (sources/share! (mut destination)
+                                                     (mut source)
+                                                     (.file site))
+                                (Ok [file] file)
+                                (_ (break :retain false)))]
+                        (Some (sources/Site :file file :node (.node site))))))]
+        (set! (mut (.origins table)) node saved)
+        true)))
+
+(defn expansion! [(table (ptr Table)) (node u32) (macro (slice u8))] (-> bool)
+  (match (names/intern! (mut (.modules table)) macro)
+    (Some [name] (set! (mut (.expansions table)) node name) true)
+    (_ false)))
+
+(defn call! [(table (ptr Table)) (node u32) (macro (slice u8))] (-> bool)
+  (match (names/intern! (mut (.modules table)) macro)
+    (Some [name] (push! (mut (.calls table)) (Call :node node :name name)) true)
+    (_ false)))
+
+; The macro whose expansion synthesized NODE, or "".
+(defn expansion [(table (ptr Table)) (node u32)] (-> (slice u8))
+  (if (= (p/cast u64 table) 0)
+      ""
+      (match (get (.expansions table) node)
+        (Some [name] (names/spelling (.modules table) name))
+        (_ ""))))

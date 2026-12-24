@@ -1,0 +1,522 @@
+(module rewrite.interp_vector)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.mem" :use [bits->f64 f64-bits])
+(import "coil.cc" :as cc)
+(import "rewrite.interp_memory" :as mem)
+(import "rewrite.vector_ops" :as v)
+
+;; The `primitive/vector-*` operations, run lane by lane over the interpreter's
+;; memory with the semantics the original compiler's scalar lowering gives them
+;; (vector_scalar.coil): the interpreter and the backends without SIMD agree
+;; lane for lane, including saturation, float min/max and the scan's tree order.
+
+(extern vec.sqrt :as "sqrt" :cc (cc/C) [f64] (-> f64))
+
+(extern vec.sqrtf :as "sqrtf" :cc (cc/C) [f32] (-> f32))
+
+(extern vec.floor :as "floor" :cc (cc/C) [f64] (-> f64))
+
+(extern vec.floorf :as "floorf" :cc (cc/C) [f32] (-> f32))
+
+(extern vec.ceil :as "ceil" :cc (cc/C) [f64] (-> f64))
+
+(extern vec.ceilf :as "ceilf" :cc (cc/C) [f32] (-> f32))
+
+(extern vec.trunc :as "trunc" :cc (cc/C) [f64] (-> f64))
+
+(extern vec.truncf :as "truncf" :cc (cc/C) [f32] (-> f32))
+
+(extern vec.fma :as "fma" :cc (cc/C) [f64 f64 f64] (-> f64))
+
+(extern vec.fmaf :as "fmaf" :cc (cc/C) [f32 f32 f32] (-> f32))
+
+;; A lane or scalar: kind 0 integer, 1 float, 2 bool, 3 pointer. A vector has
+;; `lanes` lanes of `size` bytes each, or of one bit each when `packed`.
+(defstruct Shape
+  [(vector bool)
+   (lanes i64)
+   (kind i64)
+   (bits i64)
+   (signed bool)
+   (size i64)
+   (packed bool)
+   (bytes i64)])
+
+;; One operation: its opcode, its result and operand shapes, and for a memory
+;; operation the element shape its pointer addresses.
+(defstruct Site [(op u32) (result Shape) (operands (ArrayList Shape))])
+
+(defn lane [(s (ref Shape)) (base i64) (i i64)] (-> i64)
+  (if (.packed s)
+      (p/iand (mem/lshr (mem/mem-load (+ base (/ i 8)) 1 false) (% i 8)) 1)
+      (let [raw (mem/mem-load (+ base (* i (.size s))) (.size s) false)]
+        (if (= (.kind s) 0) (mem/canon-int raw (.bits s) (.signed s)) raw))))
+
+(defn set-lane! [(s (ref Shape)) (base i64) (i i64) (value i64)] (-> void)
+  (if (.packed s)
+      (let [at (+ base (/ i 8))
+            old (mem/mem-load at 1 false)
+            bit (p/ishl 1 (% i 8))]
+        (mem/mem-store at
+                       (if (!= (p/iand value 1) 0)
+                           (p/ior old bit)
+                           (p/iand old (p/ixor bit -1)))
+                       1))
+      (mem/mem-store (+ base (* i (.size s))) value (.size s))))
+
+(defn canon [(s (ref Shape)) (value i64)] (-> i64)
+  (cond (= (.kind s) 0) (mem/canon-int value (.bits s) (.signed s))
+        (= (.kind s) 2) (p/iand value 1)
+        :else value))
+
+(defn fail [(message (slice u8))] (-> i64)
+  (mem/idie message))
+
+;; ---- lane arithmetic -----------------------------------------------------------
+(defn float-cmp [(s (ref Shape)) (op i64) (l i64) (r i64)] (-> i64)
+  (mem/float-binary op (.bits s) l r))
+
+(defn nan? [(s (ref Shape)) (x i64)] (-> bool)
+  (= (float-cmp s 20 x x) 0))
+
+(defn binary [(s (ref Shape)) (op i64) (l i64) (r i64)] (-> i64)
+  (if (= (.kind s) 1)
+      (mem/float-binary op (.bits s) l r)
+      (mem/int-binary op
+                      (if (= (.kind s) 2) 1 (.bits s))
+                      (and (= (.kind s) 0) (.signed s))
+                      l
+                      r)))
+
+(defn compare [(s (ref Shape)) (op i64) (l i64) (r i64)] (-> i64)
+  (if (= (.kind s) 1)
+      ; ne is the negation of an ordered eq: true for a NaN
+      (if (= op 21)
+          (mem/b01 (= (mem/float-binary 20 (.bits s) l r) 0))
+          (mem/float-binary op (.bits s) l r))
+      (mem/int-binary op
+                      (if (= (.kind s) 2) 1 (.bits s))
+                      (and (= (.kind s) 0) (.signed s))
+                      l
+                      r)))
+
+(defn float-minmax [(s (ref Shape)) (maximum bool) (l i64) (r i64)] (-> i64)
+  (cond (nan? s l) l
+        (nan? s r) r
+        (!= (float-cmp s 20 l r) 0) (if maximum (p/iand l r) (p/ior l r))
+        :else (if (!= (float-cmp s (if maximum 18 16) l r) 0) l r)))
+
+(defn saturating [(s (ref Shape)) (add bool) (l i64) (r i64)] (-> i64)
+  (let [bits (.bits s)
+        value (mem/canon-int (if add (+ l r) (- l r)) bits (.signed s))
+        sign (p/ishl 1 (- bits 1))
+        minimum (mem/canon-int sign bits (.signed s))
+        maximum (mem/canon-int (if (.signed s) (- sign 1) -1) bits (.signed s))]
+    (if (.signed s)
+        (let [overflow
+                (< (mem/canon-int (p/iand (p/ixor l value)
+                                          (p/ixor (if add r l) (if add value r)))
+                                  bits
+                                  true)
+                   0)]
+          (if overflow (if (< l 0) minimum maximum) value))
+        (if (mem/ult (if add value l) (if add l r)) (if add maximum 0) value))))
+
+(defn reverse-bits [(s (ref Shape)) (x i64)] (-> i64)
+  (let [bits (.bits s)
+        (mut out) 0
+        ux (mem/canon-int x bits false)]
+    (for i (range 0 bits)
+      (when (!= (p/iand (mem/lshr ux i) 1) 0)
+        (set! out (p/ior out (p/ishl 1 (- (- bits 1) i))))))
+    (mem/canon-int out bits (.signed s))))
+
+(defn rotate [(s (ref Shape)) (left bool) (x i64) (count i64)] (-> i64)
+  (let [bits (.bits s)
+        mask (- bits 1)
+        c (p/iand count mask)
+        other (p/iand (- 0 c) mask)
+        ux (mem/canon-int x bits false)]
+    (mem/canon-int (p/ior (p/ishl ux (if left c other))
+                          (mem/lshr ux (if left other c)))
+                   bits
+                   (.signed s))))
+
+(defn libm [(s (ref Shape)) (op u32) (x i64)] (-> i64)
+  (if (= (.bits s) 32)
+      (let [f (mem/bits->f32 x)]
+        (mem/f32->bits (cond (= op v/SQRT) (vec.sqrtf f)
+                             (= op v/FLOOR) (vec.floorf f)
+                             (= op v/CEIL) (vec.ceilf f)
+                             :else (vec.truncf f))))
+      (let [f (bits->f64 x)]
+        (f64-bits (cond (= op v/SQRT) (vec.sqrt f)
+                        (= op v/FLOOR) (vec.floor f)
+                        (= op v/CEIL) (vec.ceil f)
+                        :else (vec.trunc f))))))
+
+;; Round half to even, on the float's bits, as the scalar lowering does.
+(defn round-even [(s (ref Shape)) (x i64)] (-> i64)
+  (let [bits (.bits s)
+        mantissa (if (= bits 32) 23 52)
+        bias (if (= bits 32) 127 1023)
+        emask (if (= bits 32) 255 2047)
+        raw (mem/canon-int x bits false)
+        exponent (p/iand (mem/lshr raw mantissa) emask)]
+    (cond (>= exponent (+ bias mantissa)) raw
+          (< exponent bias)
+            (let [sign (p/iand raw (p/ishl 1 (- bits 1)))
+                  magnitude (p/iand raw (- (p/ishl 1 (- bits 1)) 1))
+                  half-bits (p/ishl (- bias 1) mantissa)
+                  one-bits (p/ishl bias mantissa)]
+              (p/ior sign (if (mem/ult half-bits magnitude) one-bits 0)))
+          :else
+            (let [shift (- (+ bias mantissa) exponent)
+                  unit (p/ishl 1 shift)
+                  fraction-mask (- unit 1)
+                  fraction (p/iand raw fraction-mask)
+                  half (mem/lshr unit 1)
+                  integral (p/iand raw (p/ixor fraction-mask -1))
+                  odd (!= (p/iand (mem/lshr integral shift) 1) 0)
+                  increment
+                    (or (mem/ult half fraction) (and (= fraction half) odd))]
+              (mem/canon-int (if increment (+ integral unit) integral)
+                             bits
+                             false)))))
+
+;; A lane conversion: float to integer saturates (NaN gives zero), otherwise a cast.
+(defn convert [(from (ref Shape)) (to (ref Shape)) (x i64)] (-> i64)
+  (cond (and (= (.kind from) 1) (or (= (.kind to) 0) (= (.kind to) 2)))
+          (let [bits (if (= (.kind to) 2) 1 (.bits to))
+                signed (and (= (.kind to) 0) (.signed to))
+                f
+                  (if (= (.bits from) 32)
+                      (cast f64 (mem/bits->f32 x))
+                      (bits->f64 x))
+                sign (p/ishl 1 (- bits 1))
+                upper
+                  (if signed
+                      (cast f64 (p/cast u64 sign))
+                      (if (= bits 64)
+                          18446744073709551616.0
+                          (cast f64 (p/ishl 1 bits))))
+                lower (if signed (- 0.0 upper) 0.0)]
+            (cond (not (p/fcmp-eq f f)) 0
+                  (p/fcmp-ge f upper)
+                    (mem/canon-int (if signed (- sign 1) -1) bits signed)
+                  (p/fcmp-le f lower)
+                    (mem/canon-int (if signed sign 0) bits signed)
+                  :else (mem/float->int x (/ (.bits from) 8) bits signed)))
+        (and (= (.kind from) 1) (= (.kind to) 1))
+          (mem/float->float x (/ (.bits to) 8) (/ (.bits from) 8))
+        (= (.kind to) 1)
+          (mem/int->float x
+                          (/ (.bits to) 8)
+                          (and (= (.kind from) 0) (.signed from)))
+        :else (canon to x)))
+
+(defn scalar-op [(s (ref Shape)) (op u32) (l i64) (r i64)] (-> i64)
+  (let [bits (.bits s)]
+    (cond (or (= op v/ADD) (= op v/REDUCE-ADD) (= op v/SCAN-ADD))
+            (binary s 0 l r)
+          (= op v/SUB) (binary s 1 l r)
+          (= op v/MUL) (binary s 2 l r)
+          (= op v/DIV) (binary s 3 l r)
+          (or (= op v/AND) (= op v/REDUCE-AND)) (binary s 7 l r)
+          (or (= op v/OR) (= op v/REDUCE-OR) (= op v/SCAN-OR)) (binary s 8 l r)
+          (or (= op v/XOR) (= op v/REDUCE-XOR) (= op v/SCAN-XOR))
+            (binary s 9 l r)
+          (= op v/LT) (compare s 16 l r)
+          (= op v/LE) (compare s 17 l r)
+          (= op v/GT) (compare s 18 l r)
+          (= op v/GE) (compare s 19 l r)
+          (= op v/EQ) (compare s 20 l r)
+          (= op v/NE) (compare s 21 l r)
+          (= op v/NOT) (canon s (p/ixor l (if (= (.kind s) 2) 1 -1)))
+          (= op v/NEG)
+            (if (= (.kind s) 1)
+                (p/ixor l (p/ishl 1 (- bits 1)))
+                (canon s (- 0 l)))
+          (= op v/IS-NAN) (mem/b01 (nan? s l))
+          (or (= op v/MIN) (= op v/REDUCE-MIN))
+            (if (= (.kind s) 1)
+                (float-minmax s false l r)
+                (if (!= (compare s 16 l r) 0) l r))
+          (or (= op v/MAX) (= op v/REDUCE-MAX) (= op v/SCAN-MAX))
+            (if (= (.kind s) 1)
+                (float-minmax s true l r)
+                (if (!= (compare s 18 l r) 0) l r))
+          (= op v/ABS)
+            (if (= (.kind s) 1)
+                (p/iand l (- (p/ishl 1 (- bits 1)) 1))
+                (if (< l 0) (canon s (- 0 l)) l))
+          (= op v/IS-FINITE)
+            (let [mask (if (= bits 32) 2139095040 9218868437227405312)]
+              (mem/b01 (!= (p/iand l mask) mask)))
+          (= op v/ADD-SAT) (saturating s true l r)
+          (= op v/SUB-SAT) (saturating s false l r)
+          (= op v/BIT-REVERSE) (reverse-bits s l)
+          (or (= op v/SQRT) (= op v/FLOOR) (= op v/CEIL) (= op v/TRUNC))
+            (libm s op l)
+          (= op v/ROUND) (round-even s l)
+          (= op v/ROTL) (rotate s true l r)
+          (= op v/ROTR) (rotate s false l r)
+          (= op v/POPCOUNT) (mem/int-unary 3 bits (.signed s) l)
+          (= op v/CLZ) (mem/int-unary 1 bits (.signed s) l)
+          (= op v/CTZ) (mem/int-unary 2 bits (.signed s) l)
+          (= op v/BSWAP) (if (= bits 8) l (mem/int-unary 4 bits (.signed s) l))
+          (= op v/SHL) (canon s (p/ishl l (p/iand r (- bits 1))))
+          (= op v/SHR)
+            (canon s
+                   (mem/lshr (mem/canon-int l bits false) (p/iand r (- bits 1))))
+          (= op v/ASHR)
+            (canon s (p/ishr (mem/canon-int l bits true) (p/iand r (- bits 1))))
+          :else
+            (fail (concat "scalar vector lowering is not implemented: "
+                          (v/name op))))))
+
+(defn concat [(left (slice u8)) (right (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (malloc-allocator))]
+    (push-str! (mut out) left)
+    (push-str! (mut out) right)
+    (str out)))
+
+(defn element-load [(s (ref Shape)) (pointer i64) (index i64)] (-> i64)
+  (let [raw (mem/mem-load (+ pointer (* index (.size s))) (.size s) false)]
+    (canon s raw)))
+
+(defn element-store! [(s (ref Shape)) (pointer i64) (index i64) (value i64)]
+  (-> void)
+  (mem/mem-store (+ pointer (* index (.size s))) value (.size s)))
+
+;; Run one operation: its result cell (a vector result is written to `out`).
+(defn run! [(site Site) (args (ptr i64)) (out i64)] (-> i64)
+  (let [op (.op site)
+        result (.result site)
+        shapes (.operands site)]
+    (when (.vector result) (mem/memzero out (.bytes result)))
+    (cond (= op v/LANES) (.lanes (get shapes 0))
+          (or (= op v/SCAN-ADD)
+              (= op v/SCAN-XOR)
+              (= op v/SCAN-OR)
+              (= op v/SCAN-MAX))
+            (let [n (.lanes result)
+                  source (get shapes 0)
+                  (mut distance) 1]
+              (mem/memcopy out (load (p/index args 0)) (.bytes result))
+              ; descending stores read only values from the previous tree stage
+              (loop (when (>= distance n) (break))
+                (for j (range 0 (- n distance))
+                  (let [i (- (- n 1) j)]
+                    (set-lane! result
+                               out
+                               i
+                               (scalar-op result
+                                          op
+                                          (lane result out i)
+                                          (lane result out (- i distance))))))
+                (set! distance (* distance 2)))
+              out)
+          (= op v/COMPRESS)
+            (let [n (.lanes result)
+                  (mut rank) 0
+                  values (get shapes 0)
+                  mask (get shapes 1)
+                  pass (get shapes 2)]
+              (for i (range 0 n)
+                (set-lane! result out i (lane pass (load (p/index args 2)) i)))
+              (for i (range 0 n)
+                (when (!= (lane mask (load (p/index args 1)) i) 0)
+                  (set-lane! result
+                             out
+                             rank
+                             (lane values (load (p/index args 0)) i))
+                  (set! rank (+ rank 1))))
+              out)
+          (= op v/COMPRESS-STORE)
+            (let [values (get shapes 2)
+                  mask (get shapes 1)
+                  pointer (load (p/index args 0))
+                  (mut rank) 0]
+              (for i (range 0 (.lanes values))
+                (when (!= (lane mask (load (p/index args 1)) i) 0)
+                  (element-store! values
+                                  pointer
+                                  rank
+                                  (lane values (load (p/index args 2)) i))
+                  (set! rank (+ rank 1))))
+              0)
+          (= op v/EXPAND-LOAD)
+            (let [mask (get shapes 1)
+                  pass (get shapes 2)
+                  pointer (load (p/index args 0))
+                  (mut rank) 0]
+              (for i (range 0 (.lanes result))
+                (if (!= (lane mask (load (p/index args 1)) i) 0)
+                    (do
+                      (set-lane! result
+                                 out
+                                 i
+                                 (element-load result pointer rank))
+                      (set! rank (+ rank 1)))
+                    (set-lane! result
+                               out
+                               i
+                               (lane pass (load (p/index args 2)) i))))
+              out)
+          (= op v/EXTRACT)
+            (let [n (.lanes (get shapes 0))
+                  index (load (p/index args 1))]
+              (if (mem/ult index n)
+                  (lane (get shapes 0) (load (p/index args 0)) index)
+                  0))
+          (= op v/MASK-BITS)
+            (let [source (get shapes 0)
+                  (mut answer) 0]
+              (for i (range 0 (.lanes source))
+                (set! answer
+                      (p/ior answer
+                             (p/ishl (lane source (load (p/index args 0)) i) i))))
+              answer)
+          (.vector result)
+            (do
+              (for i (range 0 (.lanes result))
+                (set-lane! result out i (vector-lane site args i)))
+              out)
+          (v/memory-store? op)
+            (let [vi (- (len shapes) 1)
+                  values (get shapes vi)
+                  masked (v/memory-masked? op)
+                  indexed (v/memory-indexed? op)
+                  pointer (load (p/index args 0))]
+              (for i (range 0 (.lanes values))
+                (when (or (not masked)
+                          (!= (lane (get shapes (if indexed 2 1))
+                                    (load (p/index args (if indexed 2 1)))
+                                    i)
+                              0))
+                  (element-store! values
+                                  pointer
+                                  (if indexed
+                                      (lane (get shapes 1)
+                                            (load (p/index args 1))
+                                            i)
+                                      i)
+                                  (lane values (load (p/index args vi)) i))))
+              0)
+          (v/reduction? op)
+            (let [source (get shapes 0)
+                  base (load (p/index args 0))
+                  (mut acc) (lane source base 0)]
+              (for i (range 1 (.lanes source))
+                (set! acc (scalar-op result op acc (lane source base i))))
+              acc)
+          :else
+            (fail (concat "scalar vector lowering is not implemented: "
+                          (v/name op))))))
+
+;; Lane `i` of a vector-valued operation's result.
+(defn vector-lane [(site Site) (args (ptr i64)) (i i64)] (-> i64)
+  (let [op (.op site)
+        result (.result site)
+        shapes (.operands site)]
+    (cond (= op v/ZERO) 0
+          (or (= op v/WIDEN-LOW)
+              (= op v/WIDEN-HIGH)
+              (= op v/NARROW)
+              (= op v/NARROW-SAT))
+            (let [source (get shapes 0)
+                  n (.lanes source)
+                  widening (or (= op v/WIDEN-LOW) (= op v/WIDEN-HIGH))
+                  operand (if (or widening (< i n)) 0 1)
+                  index
+                    (if widening
+                        (+ i (if (= op v/WIDEN-HIGH) (.lanes result) 0))
+                        (if (< i n) i (- i n)))
+                  value (lane source (load (p/index args operand)) index)]
+              (if (= op v/NARROW-SAT)
+                  (let [db (.bits result)
+                        dsigned (.signed result)
+                        upper (- (p/ishl 1 (if dsigned (- db 1) db)) 1)
+                        lower
+                          (if (and (.signed source) dsigned)
+                              (- 0 (p/ishl 1 (- db 1)))
+                              0)
+                        lo (canon source lower)
+                        hi (canon source upper)]
+                    (canon result
+                           (cond (!= (compare source 16 value lo) 0) lo
+                                 (!= (compare source 18 value hi) 0) hi
+                                 :else value)))
+                  (convert source result value)))
+          (= op v/IOTA)
+            (if (= (.kind result) 1)
+                (mem/int->float i (/ (.bits result) 8) true)
+                (canon result i))
+          (= op v/MASK-LOW) (mem/b01 (> (load (p/index args 0)) i))
+          (= op v/SPLAT) (load (p/index args 0))
+          (= op v/INSERT)
+            (if (= (load (p/index args 1)) i)
+                (load (p/index args 2))
+                (lane (get shapes 0) (load (p/index args 0)) i))
+          (= op v/SELECT)
+            (if (!= (lane (get shapes 0) (load (p/index args 0)) i) 0)
+                (lane (get shapes 1) (load (p/index args 1)) i)
+                (lane (get shapes 2) (load (p/index args 2)) i))
+          (or (= op v/LOAD) (= op v/LOAD-ALIGNED))
+            (element-load result (load (p/index args 0)) i)
+          (= op v/MASKED-LOAD)
+            (if (!= (lane (get shapes 1) (load (p/index args 1)) i) 0)
+                (element-load result (load (p/index args 0)) i)
+                (lane (get shapes 2) (load (p/index args 2)) i))
+          (= op v/GATHER)
+            (if (!= (lane (get shapes 2) (load (p/index args 2)) i) 0)
+                (element-load result
+                              (load (p/index args 0))
+                              (lane (get shapes 1) (load (p/index args 1)) i))
+                (lane (get shapes 3) (load (p/index args 3)) i))
+          (= op v/BITS-MASK)
+            (mem/b01 (!= (p/iand (mem/lshr (load (p/index args 0)) i) 1) 0))
+          (= op v/CONVERT)
+            (convert (get shapes 0)
+                     result
+                     (lane (get shapes 0) (load (p/index args 0)) i))
+          (= op v/FMA)
+            (let [s (get shapes 0)
+                  x (lane s (load (p/index args 0)) i)
+                  y (lane s (load (p/index args 1)) i)
+                  z (lane s (load (p/index args 2)) i)]
+              (if (= (.bits s) 32)
+                  (mem/f32->bits (vec.fmaf (mem/bits->f32 x)
+                                           (mem/bits->f32 y)
+                                           (mem/bits->f32 z)))
+                  (f64-bits (vec.fma (bits->f64 x) (bits->f64 y) (bits->f64 z)))))
+          (= op v/BITCAST) (lane result (load (p/index args 0)) i)
+          (= op v/TABLE)
+            (let [index (lane (get shapes 1) (load (p/index args 1)) i)
+                  n (.lanes (get shapes 0))]
+              (if (mem/ult index n)
+                  (lane (get shapes 0) (load (p/index args 0)) index)
+                  0))
+          (= op v/SHUFFLE)
+            (let [index (lane (get shapes 2) (load (p/index args 2)) i)
+                  n (.lanes (get shapes 0))]
+              (cond (mem/ult index n)
+                      (lane (get shapes 0) (load (p/index args 0)) index)
+                    (mem/ult index (* 2 n))
+                      (lane (get shapes 1) (load (p/index args 1)) (- index n))
+                    :else 0))
+          :else
+            (let [s (get shapes 0)
+                  l (lane s (load (p/index args 0)) i)
+                  r
+                    (if (> (len shapes) 1)
+                        (let [t (get shapes 1)]
+                          (if (.vector t)
+                              (lane t (load (p/index args 1)) i)
+                              (load (p/index args 1))))
+                        0)]
+              (scalar-op s op l r)))))

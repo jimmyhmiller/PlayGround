@@ -1,0 +1,25 @@
+(module gui.assert)
+(import "coil.primitive" :as primitive)
+(import "coil.assert" :as coil-assert)
+
+; Hard-stop markers. HMH's InvalidCodePath / "not implemented" as loud crashes:
+; a path that should never run, or code that does not exist yet, must never
+; quietly return a default value.
+
+;;; `(invalid-code-path "why")`: abort with the message and source location.
+;;; Yields i64 so it can sit in an effect position.
+(defn invalid-code-path [(why Code)] (-> Code)
+  `(do
+     (coil-assert/assert-fail ~(primitive/code-str why)
+                              ~(primitive/code-file why)
+                              ~(primitive/code-line why))
+     0))
+
+;;; `(not-implemented "what")`: abort with the message and source location.
+;;; Use for deliberate placeholders; never return a fake value instead.
+(defn not-implemented [(what Code)] (-> Code)
+  `(do
+     (coil-assert/assert-fail ~(primitive/code-str what)
+                              ~(primitive/code-file what)
+                              ~(primitive/code-line what))
+     0))

@@ -1,0 +1,366 @@
+(module rewrite.llvm_jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_jit_lookup" :as scoped)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMOrcCreateLLJITBuilder :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine
+        :cc
+        (cc/C)
+        [(ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcLLJITBuilderSetJITTargetMachineBuilder
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> void))
+
+(extern LLVMOrcCreateLLJIT :cc (cc/C) [(ptr (ptr i8)) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcDisposeLLJIT :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcLLJITGetMainJITDylib :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcLLJITGetGlobalPrefix :cc (cc/C) [(ptr i8)] (-> i8))
+
+(extern LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess
+        :cc
+        (cc/C)
+        [(ptr (ptr i8)) i8 (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcJITDylibAddGenerator :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMOrcCreateNewThreadSafeContextFromLLVMContext
+        :cc
+        (cc/C)
+        [(ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcCreateNewThreadSafeModule
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcDisposeThreadSafeContext :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMOrcLLJITAddLLVMIRModule
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcLLJITLookup
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr u64) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcLLJITGetTripleString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcLLJITGetDataLayoutStr :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetDataLayoutStr :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetModuleContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+; Owning sessions dispose LLJIT; children borrow it and clear their namespace.
+; Addresses borrow both lifetimes; never invoke after either closes.
+;
+; A REPL image (REPL non-null) is a process program rooted at the selected
+; transaction entry, and LINK sees its module before optimization: storage
+; that outlives the image is shared with the images before it.
+(defstruct Session
+  [(handle (ptr i8))
+   (dylib (ptr i8))
+   (borrowed bool)
+   (level u32)
+   (meta bool)
+   (invocation (ptr i8))
+   (repl (ptr i8))
+   (link (fnptr (cc/C) [(ptr i8) (ptr i8) (ptr i8)] i64))
+   ; An AOT session compiles a metaprogram image to an object instead
+   ; of adding it: a provider artifact's image, bound when loaded.
+   (aot bool)])
+
+(defn failure [(a (dyn Allocator)) (phase (slice u8)) (error (ptr i8))]
+  (-> target/Error)
+  (let [message (target/LLVMGetErrorMessage error)
+        owned (target/error a phase (from-cstr message))]
+    (target/LLVMDisposeErrorMessage message)
+    owned))
+
+(defn close! [(session (mut Session)) (a (dyn Allocator))]
+  (-> (Result bool target/Error))
+  (if (not (target/present? (.handle session)))
+      (Ok true)
+      (let [error
+              (if (.borrowed session)
+                  (LLVMOrcJITDylibClear (.dylib session))
+                  (LLVMOrcDisposeLLJIT (.handle session)))]
+        (set! session (zeroed Session))
+        (if (target/present? error)
+            (Err (failure a "jit-close" error))
+            (Ok true)))))
+
+(defn open-native! [(session (mut Session)) (a (dyn Allocator)) (level u32)]
+  (-> (Result bool target/Error))
+  (if (target/present? (.handle session))
+      (Err (target/error a "jit" "JIT session is already open"))
+      (let [(mut machine) (zeroed target/Machine)]
+        (match (target/open-native! (mut machine) a level)
+          (Err [error] (Err error))
+          (Ok [_]
+              (let [builder (LLVMOrcCreateLLJITBuilder)
+                    tm
+                      (LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine (.handle machine))]
+                (set! (.handle machine) (target/null))
+                (target/close! (mut machine))
+                (LLVMOrcLLJITBuilderSetJITTargetMachineBuilder builder tm)
+                (let [error (LLVMOrcCreateLLJIT (mut (.handle session)) builder)]
+                  (if (target/present? error)
+                      (Err (failure a "jit-open" error))
+                      (let [(mut generator) (target/null)
+                            error
+                              (LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess (mut generator)
+                                                                                    (LLVMOrcLLJITGetGlobalPrefix (.handle session))
+                                                                                    (target/null)
+                                                                                    (target/null))]
+                        (if (target/present? error)
+                            (let [owned (failure a "jit-symbols" error)]
+                              (match (close! (mut session) a)
+                                (Err [error] (target/free-error! a error))
+                                (_ 0))
+                              (Err owned))
+                            (do
+                              (set! (.dylib session)
+                                    (LLVMOrcLLJITGetMainJITDylib (.handle session)))
+                              (set! (.meta session) false)
+                              (set! (.level session) level)
+                              (LLVMOrcJITDylibAddGenerator (.dylib session)
+                                                           generator)
+                              (Ok true))))))))))))
+
+; Precondition failures retain module/context ownership. Once wrapped, both are
+; consumed even if ORC rejects the module; nulling the caller's module is explicit.
+; A lowerer's context must contain no other live modules. No serialization/copy.
+(defn add! [(session Session)
+            (a (dyn Allocator))
+            (state (mut llvm/Lowerer))
+            (module (mut (ptr i8)))]
+  (-> (Result bool target/Error))
+  (cond (not (target/present? (.handle session)))
+          (Err (target/error a "jit" "JIT session is closed"))
+        (or (not (target/present? (load module)))
+            (not (target/present? (.context state))))
+          (Err (target/error a "jit" "module and lowering context must be open"))
+        (!= (LLVMGetModuleContext (load module)) (.context state))
+          (Err (target/error a
+                             "jit"
+                             "module belongs to a different lowering context"))
+        (or (!= (from-cstr (LLVMGetTarget (load module)))
+                (from-cstr (LLVMOrcLLJITGetTripleString (.handle session))))
+            (!= (from-cstr (LLVMGetDataLayoutStr (load module)))
+                (from-cstr (LLVMOrcLLJITGetDataLayoutStr (.handle session)))))
+          (Err (target/error a
+                             "jit"
+                             "module target or data layout differs from the JIT"))
+        :else
+          (match (target/verify! a (load module))
+            (Err [error] (Err error))
+            (Ok [_]
+                (if (not (target/conventions-supported-on? (from-cstr (LLVMOrcLLJITGetTripleString (.handle session)))
+                                                           (load module)))
+                    (Err (target/error a
+                                       "jit"
+                                       "the Cold calling convention is unsupported by the AArch64 backend"))
+                    (let [context
+                            (LLVMOrcCreateNewThreadSafeContextFromLLVMContext (llvm/take-context! (mut state)))
+                          wrapped
+                            (LLVMOrcCreateNewThreadSafeModule (load module)
+                                                              context)]
+                      (set! (mut module) (target/null))
+                      (LLVMOrcDisposeThreadSafeContext context)
+                      (let [error
+                              (LLVMOrcLLJITAddLLVMIRModule (.handle session)
+                                                           (.dylib session)
+                                                           wrapped)]
+                        (if (target/present? error)
+                            (Err (failure a "jit-add" error))
+                            (Ok true)))))))))
+
+(defn lookup! [(session Session) (a (dyn Allocator)) (name (ptr i8))]
+  (-> (Result u64 target/Error))
+  (if (not (target/present? (.handle session)))
+      (Err (target/error a "jit" "JIT session is closed"))
+      (if (.borrowed session)
+          (scoped/lookup! (.handle session) (.dylib session) a name)
+          (let [(mut address) (: 0 u64)
+                error (LLVMOrcLLJITLookup (.handle session) (mut address) name)]
+            (if (target/present? error)
+                (Err (failure a "jit-lookup" error))
+                (Ok address))))))
+
+; Exact C layout from llvm-c/Orc.h. AbsoluteSymbols consumes interned name refs;
+; Define consumes the materialization unit only on success.
+(defstruct SymbolFlags [(generic u8) (target u8)])
+
+(defstruct Symbol [(address u64) (flags SymbolFlags)])
+
+(defstruct Binding [(name (ptr i8)) (symbol Symbol)])
+
+(extern LLVMOrcLLJITMangleAndIntern
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcAbsoluteSymbols :cc (cc/C) [(ptr Binding) usize] (-> (ptr i8)))
+
+(extern LLVMOrcJITDylibDefine :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcDisposeMaterializationUnit :cc (cc/C) [(ptr i8)] (-> void))
+
+(defstruct Definition [(name (ptr i8)) (address u64) (callable bool)])
+
+(extern LLVMOrcReleaseSymbolStringPoolEntry :cc (cc/C) [(ptr i8)] (-> void))
+
+; One materialization unit makes a batch atomic. Host addresses remain borrowed.
+(defn bind-all! [(session Session)
+                 (a (dyn Allocator))
+                 (definitions (slice Definition))]
+  (-> (Result bool target/Error))
+  (block :bind
+    (when (not (target/present? (.handle session)))
+      (break :bind (Err (target/error a "jit" "JIT session is closed"))))
+    (for d definitions
+      (when (or (not (target/present? (.name d))) (= (.address d) 0))
+        (break
+          :bind
+            (Err (target/error a
+                               "jit"
+                               "symbol name and address must be nonnull"))))
+      (when (= (load (.name d)) 0)
+        (break
+          :bind (Err (target/error a "jit" "symbol name must be nonempty")))))
+    (when (= (len definitions) 0) (break :bind (Ok true)))
+    (let [(mut entries) (ArrayList::new [Binding] a)
+          (mut duplicate) false]
+      (reserve! (mut entries) (len definitions))
+      (for d definitions
+        (let [name (LLVMOrcLLJITMangleAndIntern (.handle session) (.name d))]
+          (for prior entries
+            (when (= (.name prior) name) (set! duplicate true)))
+          (push! (mut entries)
+                 (Binding
+                   :name name
+                   :symbol
+                     (Symbol
+                       :address (.address d)
+                       :flags
+                         (SymbolFlags :generic (if (.callable d) 5 1) :target 0))))))
+      (if duplicate
+          (do
+            (for entry entries
+              (LLVMOrcReleaseSymbolStringPoolEntry (.name entry)))
+            (free! (mut entries))
+            (Err (target/error a "jit-bind" "duplicate symbol in binding batch")))
+          (let [unit
+                  (LLVMOrcAbsoluteSymbols (.data entries)
+                                          (cast usize (len entries)))
+                error (LLVMOrcJITDylibDefine (.dylib session) unit)]
+            (free! (mut entries))
+            (if (target/present? error)
+                (do
+                  (LLVMOrcDisposeMaterializationUnit unit)
+                  (Err (failure a "jit-bind" error)))
+                (Ok true)))))))
+
+(defn bind! [(session Session)
+             (a (dyn Allocator))
+             (name (ptr i8))
+             (address u64)
+             (callable bool)]
+  (-> (Result bool target/Error))
+  (let [definitions
+          [(Definition
+             :name name
+             :address address
+             :callable callable)]]
+    (bind-all! session a definitions)))
+
+(extern LLVMOrcLLJITGetExecutionSession :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcExecutionSessionCreateJITDylib
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMOrcJITDylibClear :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+; Name must be unique within the parent execution session.
+; Parent exclusively owns LLJIT. Child namespaces must close before its owner;
+; their addresses remain valid until child clear or parent shutdown.
+(defn open-child! [(child (mut Session))
+                   (parent Session)
+                   (a (dyn Allocator))
+                   (name (ptr i8))]
+  (-> (Result bool target/Error))
+  (cond (target/present? (.handle child))
+          (Err (target/error a "jit" "child session is already open"))
+        (or (.borrowed parent) (not (target/present? (.handle parent))))
+          (Err (target/error a "jit" "child requires a live owning session"))
+        (or (not (target/present? name)) (= (load name) 0))
+          (Err (target/error a "jit" "child name must be nonempty"))
+        :else
+          (let [(mut dylib) (target/null)
+                error
+                  (LLVMOrcExecutionSessionCreateJITDylib (LLVMOrcLLJITGetExecutionSession (.handle parent))
+                                                         (mut dylib)
+                                                         name)]
+            (if (target/present? error)
+                (Err (failure a "jit-child" error))
+                (let [(mut generator) (target/null)
+                      error
+                        (LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess (mut generator)
+                                                                              (LLVMOrcLLJITGetGlobalPrefix (.handle parent))
+                                                                              (target/null)
+                                                                              (target/null))]
+                  (if (target/present? error)
+                      (let [owned (failure a "jit-symbols" error)
+                            cleanup (LLVMOrcJITDylibClear dylib)]
+                        (when (target/present? cleanup)
+                          (target/free-error! a
+                                              (failure a
+                                                       "jit-child-clear"
+                                                       cleanup)))
+                        (Err owned))
+                      (do
+                        (LLVMOrcJITDylibAddGenerator dylib generator)
+                        (set! child
+                              (Session
+                                :handle (.handle parent)
+                                :dylib dylib
+                                :borrowed true
+                                :level (.level parent)
+                                :meta false
+                                :invocation (target/null)
+                                :repl (target/null)
+                                :link
+                                  (p/cast (fnptr (cc/C)
+                                                 [(ptr i8) (ptr i8) (ptr i8)]
+                                                 i64)
+                                          (target/null))
+                                :aot false))
+                        (Ok true))))))))

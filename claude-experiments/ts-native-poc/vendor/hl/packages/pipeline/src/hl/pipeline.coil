@@ -1,0 +1,1113 @@
+;;; `.pipeline`: how a build divides its work, said once, and checked. A pipeline names its stages,
+;;; whether each works per file, per part or on the whole program, and the functions that do it.
+;;; Plans then choose, stage by stage, serial or parallel, on how many threads, in how many parts.
+;;;
+;;;   pipeline prog.pipeline
+;;;   stage load     per file prog.files/visit-file prog.files/next-files
+;;;   stage optimize per group prog.check/group-checked
+;;;   stage link     whole    prog.link/link
+;;;
+;;;   plan quick
+;;;     threads auto
+;;;     load parallel
+;;;     optimize parallel 4
+;;;   end
+;;;
+;;; The rules that do the work say nothing of threads. Where they make a list of one of a `per`
+;;; stage's functions' answers, the rules compiler has the list made on as many threads as the run's
+;;; plan gives the stage (see "a stage's work" there, and `rt/stage-threads`).
+;;;
+;;; A plan may run a stage in parallel only if every function the stage names, and everything
+;;; they call, writes no state shared between threads. What the code writes is the rules
+;;; language's to know: the rules compiler checks each plan where a `.rules` module uses the
+;;; pipeline (hl.rules.plans), and a plan that breaks this does not compile there, the error
+;;; at the plan. What needs no knowledge of the code is checked here: stages and sizes a plan
+;;; names, a stage that works on the whole program run in parallel, a function two stages share.
+;;;
+;;; The output is `use-plan!(name)`, which gives each stage the threads that plan says,
+;;; `use-threads!(n)`, which gives n to every stage that works in units (a `.rules` call of it then
+;;; keeps on one thread each stage that could share state), and `plan-names()`.
+(module hl.pipeline)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.meta" :as meta)
+(import "hl.rt" :as rt)
+(import "hl.dsl" :as dsl)
+(import "hl.grammars.pipeline" :as g)
+(import "coil.cc" :as cc)
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(reader-provider "hl.pipeline" read-pipeline)
+
+(defn texts [] (-> (ArrayList (slice u8)))
+  (ArrayList::new [(slice u8)] (rt/value-allocator)))
+
+(defn has? [(xs (ArrayList (slice u8))) (s (slice u8))] (-> bool)
+  (let [(mut hit) false]
+    (for x xs (when (= x s) (set! hit true)))
+    hit))
+
+(defn add-unique! [(xs (mut (ArrayList (slice u8)))) (s (slice u8))] (-> void)
+  (unless (has? xs s) (push! (mut xs) s)))
+
+;; ---------------------------------------------------------------- strategies
+
+;;; A strategy as the file declares it.
+(defstruct StrategyDecl
+  [(name (slice u8))
+   (from (slice u8))
+   (tracks bool)
+   (persists bool)
+   (default bool)
+   (watching bool)
+   (own (ArrayList (slice u8)))
+   ;; `uses`: the mechanism of what it keeps ("" for its `from`'s, or the mechanism of old); `keep
+   ;; with`: functions by a mechanism of their own; and the inputs it trusts, and rechecks.
+   (uses (slice u8))
+   (with-names (ArrayList (slice u8)))
+   (with-mechanisms (ArrayList (slice u8)))
+   (trust (ArrayList (slice u8)))
+   (recheck (ArrayList (slice u8)))
+   ;; The functions it has work apart (see `apart` in the pipeline language): its own alone.
+   (apart (ArrayList (slice u8)))
+   ;; At most how many threads a stage runs on (`threads N`), 0 for any; its `from`'s unless it says.
+   (threads i64)])
+
+;;; A mechanism as the file declares it: each policy, or -1 where it says nothing (its `from`'s, or
+;;; the mechanism of old's).
+(defstruct MechanismDecl
+  [(name (slice u8))
+   (from (slice u8))
+   (store-by (slice u8))
+   (check-by (slice u8))
+   (cutoff-by (slice u8))
+   (evict-by (slice u8))
+   (update-by (slice u8))
+   (disk i64)
+   (check i64)
+   (cutoff i64)
+   (evict i64)])
+
+;;; How a function is kept: saved with the cache (where `store-by` says, when it names a function);
+;;; checked by what it read (0), by no input changing (1), never (2), by a version (3, `check-by`);
+;;; an answer made again changing nothing when it is the same (1), never (0), when `cutoff-by` says
+;;; (2); at most so many answers (0: all, -1: as `evict-by` says).
+(defstruct Policy
+  [(disk bool)
+   (store-by (slice u8))
+   (check i64)
+   (check-by (slice u8))
+   (cutoff i64)
+   (cutoff-by (slice u8))
+   (evict i64)
+   (evict-by (slice u8))
+   (update-by (slice u8))])
+
+;;; The mechanism of old's policy: saved, checked by reads, cut off when equal, every answer kept.
+(defn old-policy [] (-> Policy)
+  (Policy
+    :disk true
+    :store-by ""
+    :check 0
+    :check-by ""
+    :cutoff 1
+    :cutoff-by ""
+    :evict 0
+    :evict-by ""
+    :update-by ""))
+
+;;; Every strategy: what each keeps, what is kept by any (each function's place in that list is its
+;;; number, the same for every compiler that reads the file), and which are used when a run does not
+;;; say; and the mechanisms.
+(defstruct Strategies
+  [(decls (ArrayList StrategyDecl))
+   (kept (ArrayList (slice u8)))
+   ;; What any strategy has work apart: each function's place here is its number.
+   (apart (ArrayList (slice u8)))
+   ;; Those whose answers last when asked for from inside another computation apart.
+   (lasting (ArrayList (slice u8)))
+   (default (slice u8))
+   (watching (slice u8))
+   (mechanisms (ArrayList MechanismDecl))])
+
+(defn find-mechanism [(ms (ArrayList MechanismDecl)) (name (slice u8))]
+  (-> (Option MechanismDecl))
+  (let [(mut out) (None [MechanismDecl])]
+    (for m ms (when (= (.name m) name) (set! out (Some m))))
+    out))
+
+;;; The mechanisms of a pipeline file's tree, checked: each named once, `from` one before it.
+(defn mechanisms-of [(src (slice u8)) (path (slice u8)) (tree g/Node)]
+  (-> (ArrayList MechanismDecl))
+  (let [(mut out) (ArrayList::new [MechanismDecl] (rt/value-allocator))]
+    (for d (.kids (kid-of tree 1))
+      (let [name (.text (kid-of d 0))
+            (mut m)
+              (MechanismDecl
+                :name name
+                :from ""
+                :store-by ""
+                :check-by ""
+                :cutoff-by ""
+                :evict-by ""
+                :update-by ""
+                :disk -1
+                :check -1
+                :cutoff -1
+                :evict -1)]
+        (match (find-mechanism out name)
+          (Some [_]
+                (strategy-fail src
+                               path
+                               d
+                               (dsl/join2 "a second mechanism named " name)))
+          (None [] 0))
+        (for item (.kids (kid-of d 1))
+          (match (.kind item)
+            (g/KFrom []
+                     (let [f (.text (kid-of item 0))]
+                       (match (find-mechanism out f)
+                         (Some [_] (set! (.from m) f))
+                         (None []
+                               (strategy-fail src
+                                              path
+                                              item
+                                              (dsl/join3 "no mechanism named "
+                                                         f
+                                                         " before this one"))))))
+            (g/KStore [] (set! (.disk m) (store-disk src path item)))
+            (g/KStoreBy []
+                        (do
+                          (unless (= (store-disk src path item) 1)
+                            (strategy-fail src
+                                           path
+                                           item
+                                           "`store … by F` says which answers are saved: it is for `store memory disk`"))
+                          (set! (.disk m) 1)
+                          (set! (.store-by m) (.text (kid-of item 1)))))
+            (g/KCheck []
+                      (let [how (kid-of item 0)]
+                        (set! (.check m)
+                              (match (.kind how)
+                                (g/KReads [] 0)
+                                (g/KAnyChange [] 1)
+                                (g/KNever [] 2)
+                                (_ 3)))
+                        (when (= (.kind how) (g/KCheckBy))
+                          (set! (.check-by m) (.text (kid-of how 0))))))
+            (g/KCutoff []
+                       (let [how (kid-of item 0)]
+                         (set! (.cutoff m)
+                               (match (.kind how)
+                                 (g/KEqual [] 1)
+                                 (g/KNoCutoff [] 0)
+                                 (_ 2)))
+                         (when (= (.kind how) (g/KCutoffBy))
+                           (set! (.cutoff-by m) (.text (kid-of how 0))))))
+            (g/KEvict []
+                      (let [how (kid-of item 0)]
+                        (set! (.evict m)
+                              (match (.kind how)
+                                (g/KLru []
+                                        (let [n
+                                                (rt/parse-int (.text (kid-of how
+                                                                             0)))]
+                                          (when (< n 1)
+                                            (strategy-fail src
+                                                           path
+                                                           item
+                                                           "a bound of at least one answer"))
+                                          n))
+                                (g/KEvictBy [] -1)
+                                (_ 0)))
+                        (when (= (.kind how) (g/KEvictBy))
+                          (set! (.evict-by m) (.text (kid-of how 0))))))
+            (g/KUpdateBy [] (set! (.update-by m) (.text (kid-of item 0))))
+            (_ (strategy-fail src path item "not a mechanism's item"))))
+        (push! (mut out) m)))
+    out))
+
+;;; Whether a `store` item saves answers (1) or keeps them in memory only (0).
+(defn store-disk [(src (slice u8)) (path (slice u8)) (item g/Node)] (-> i64)
+  (let [(mut memory) false
+        (mut disk) false]
+    (for w (.kids (kid-of item 0))
+      (if (= (.kind w) (g/KDisk)) (set! disk true) (set! memory true)))
+    (unless memory
+      (strategy-fail src
+                     path
+                     item
+                     "answers are kept in memory, and on disk besides or not"))
+    (if disk 1 0)))
+
+;;; A mechanism's policies: the mechanism of old's, then each `from`'s in turn, then its own.
+(defn mechanism-policy [(ms (ArrayList MechanismDecl)) (name (slice u8))]
+  (-> Policy)
+  (let [(mut chain) (ArrayList::new [MechanismDecl] (rt/value-allocator))
+        (mut at) name
+        (mut p) (old-policy)]
+    (while (> (len at) 0)
+      (match (find-mechanism ms at)
+        (Some [m] (do (push! (mut chain) m) (set! at (.from m))))
+        (None [] (panic "no mechanism named {}" at))))
+    (for i (range 0 (len chain))
+      (let [m (get chain (- (- (len chain) 1) i))]
+        (when (>= (.disk m) 0)
+          (set! (.disk p) (= (.disk m) 1))
+          (set! (.store-by p) (.store-by m)))
+        (when (>= (.check m) 0)
+          (set! (.check p) (.check m))
+          (set! (.check-by p) (.check-by m)))
+        (when (>= (.cutoff m) 0)
+          (set! (.cutoff p) (.cutoff m))
+          (set! (.cutoff-by p) (.cutoff-by m)))
+        ;; Unsaid is -1 with no function; `evict by F` is -1 with F.
+        (when (or (>= (.evict m) 0) (> (len (.evict-by m)) 0))
+          (set! (.evict p) (.evict m))
+          (set! (.evict-by p) (.evict-by m)))
+        (when (> (len (.update-by m)) 0) (set! (.update-by p) (.update-by m)))))
+    p))
+
+;;; The mechanism strategy `name` keeps function `f` by: a `keep with` naming it, here or in a
+;;; strategy it is `from`; else the nearest `uses`; else "" (the mechanism of old).
+(defn strategy-mechanism [(all Strategies) (name (slice u8)) (f (slice u8))]
+  (-> (slice u8))
+  (let [(mut at) name
+        (mut with) ""
+        (mut uses) ""]
+    (while (> (len at) 0)
+      (match (find-strategy (.decls all) at)
+        (Some [d]
+              (do
+                (for i (range 0 (len (.with-names d)))
+                  (when (and (= (len with) 0) (= (get (.with-names d) i) f))
+                    (set! with (get (.with-mechanisms d) i))))
+                (when (and (= (len uses) 0) (> (len (.uses d)) 0))
+                  (set! uses (.uses d)))
+                (set! at (.from d))))
+        (None [] (panic "no strategy named {}" at))))
+    (if (> (len with) 0) with uses)))
+
+(defn strategy-policy [(all Strategies) (name (slice u8)) (f (slice u8))]
+  (-> Policy)
+  (let [m (strategy-mechanism all name f)]
+    (if (= (len m) 0)
+        (old-policy)
+        (mechanism-policy (.mechanisms all) m))))
+
+;;; A policy's function for one of its parts (`… by F`): 0 store, 1 check, 2 cutoff, 3 evict, 4
+;;; update; "" for none.
+(defn policy-hook [(p Policy) (role i64)] (-> (slice u8))
+  (cond (= role 0) (.store-by p)
+        (= role 1) (.check-by p)
+        (= role 2) (.cutoff-by p)
+        (= role 3) (.evict-by p)
+        :else (.update-by p)))
+
+;;; The functions any strategy gives kept function `f` for one part of its policy (see
+;;; `policy-hook`), in order: a strategy's choice among them is its place in this list.
+(defn hooks-of [(all Strategies)
+                (made (ArrayList (slice u8)))
+                (f (slice u8))
+                (role i64)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (texts)]
+    (for d (.decls all)
+      (when (has? (strategy-keeps all (.name d) made) f)
+        (let [h (policy-hook (strategy-policy all (.name d) f) role)]
+          (when (> (len h) 0) (add-unique! (mut out) h)))))
+    out))
+
+;;; Where a policy's function for `role` is in the list of those for `f`, or -1 for none.
+(defn hook-index [(all Strategies)
+                  (made (ArrayList (slice u8)))
+                  (f (slice u8))
+                  (p Policy)
+                  (role i64)] (-> i64)
+  (let [h (policy-hook p role)
+        hooks (hooks-of all made f role)
+        (mut at) -1]
+    (when (> (len h) 0)
+      (for i (range 0 (len hooks)) (when (= (get hooks i) h) (set! at i))))
+    at))
+
+;;; A policy's check as the runtime has it: 0 reads, 1 any-change, 2 never, and 3 + i for the i-th
+;;; of the function's check functions.
+(defn policy-check [(all Strategies)
+                    (made (ArrayList (slice u8)))
+                    (f (slice u8))
+                    (p Policy)] (-> i64)
+  (if (= (.check p) 3) (+ 3 (hook-index all made f p 1)) (.check p)))
+
+;;; A policy's cutoff as the runtime has it: 0 none, 1 equal, and 2 + i for the i-th of the
+;;; function's cutoff functions.
+(defn policy-cutoff [(all Strategies)
+                     (made (ArrayList (slice u8)))
+                     (f (slice u8))
+                     (p Policy)] (-> i64)
+  (if (= (.cutoff p) 2) (+ 2 (hook-index all made f p 2)) (.cutoff p)))
+
+;;; The paths strategy `name` trusts, or rechecks, with those of every strategy it is `from`.
+(defn strategy-paths [(all Strategies) (name (slice u8)) (trusting bool)]
+  (-> (ArrayList (slice u8)))
+  (let [(mut out) (texts)
+        (mut at) name]
+    (while (> (len at) 0)
+      (match (find-strategy (.decls all) at)
+        (Some [d]
+              (do
+                (for x (if trusting (.trust d) (.recheck d))
+                  (add-unique! (mut out) x))
+                (set! at (.from d))))
+        (None [] (panic "no strategy named {}" at))))
+    out))
+
+(defn unquoted [(t (slice u8))] (-> (slice u8))
+  (subslice t 1 (- (len t) 1)))
+
+(defn strategy-fail [(src (slice u8))
+                     (path (slice u8))
+                     (n g/Node)
+                     (msg (slice u8))] (-> never)
+  (let [at (rt/line-col src (.lo n))]
+    (dsl/fail-at path (.line at) (.col at) msg)))
+
+(defn find-strategy [(decls (ArrayList StrategyDecl)) (name (slice u8))]
+  (-> (Option StrategyDecl))
+  (let [(mut out) (None [StrategyDecl])]
+    (for d decls (when (= (.name d) name) (set! out (Some d))))
+    out))
+
+;;; What `name` keeps: its own, and through `from`, what those keep. `made`, what stages make, is
+;;; kept by every strategy.
+(defn strategy-keeps [(all Strategies)
+                      (name (slice u8))
+                      (made (ArrayList (slice u8)))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (texts)
+        (mut at) name]
+    (for m made (add-unique! (mut out) m))
+    (while (> (len at) 0)
+      (match (find-strategy (.decls all) at)
+        (Some [d]
+              (do
+                (for x (.own d) (add-unique! (mut out) x))
+                (set! at (.from d))))
+        (None [] (panic "no strategy named {}" at))))
+    out))
+
+(defn texts-sorted [(xs (ArrayList (slice u8)))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (texts)]
+    (for i (rt/sort-order-text xs false) (push! (mut out) (get xs i)))
+    out))
+
+;;; The strategies of a pipeline file's tree, checked: each named once, `from` one before it, one
+;;; marked `default`, one marked `watching`, and that one tracks.
+(defn strategies-of [(src (slice u8))
+                     (path (slice u8))
+                     (tree g/Node)
+                     (made (ArrayList (slice u8)))] (-> Strategies)
+  (let [mechanisms (mechanisms-of src path tree)
+        (mut decls) (ArrayList::new [StrategyDecl] (rt/value-allocator))
+        (mut default) ""
+        (mut watching) ""
+        (mut union) (texts)
+        (mut apart-union) (texts)
+        (mut lasting-union) (texts)]
+    (for d (.kids (kid-of tree 2))
+      (let [name (.text (kid-of d 0))
+            (mut from) ""
+            (mut tracks) false
+            (mut persists) false
+            (mut is-default) false
+            (mut is-watching) false
+            (mut own) (texts)
+            (mut uses) ""
+            (mut with-names) (texts)
+            (mut with-mechanisms) (texts)
+            (mut trust) (texts)
+            (mut recheck) (texts)
+            (mut apart) (texts)
+            (mut threads) -1]
+        (match (find-strategy decls name)
+          (Some [_]
+                (strategy-fail src
+                               path
+                               d
+                               (dsl/join2 "a second strategy named " name)))
+          (None [] 0))
+        (for item (.kids (kid-of d 1))
+          (match (.kind item)
+            (g/KFrom []
+                     (let [f (.text (kid-of item 0))]
+                       (match (find-strategy decls f)
+                         (Some [_] (set! from f))
+                         (None []
+                               (strategy-fail src
+                                              path
+                                              item
+                                              (dsl/join3 "no strategy named "
+                                                         f
+                                                         " before this one"))))))
+            (g/KTracks [] (set! tracks true))
+            (g/KPersists [] (set! persists true))
+            (g/KDefault [] (set! is-default true))
+            (g/KWatching [] (set! is-watching true))
+            (g/KKeep []
+                     (for t (.kids (kid-of item 0))
+                       (add-unique! (mut own) (.text t))))
+            (g/KUses []
+                     (let [m (.text (kid-of item 0))]
+                       (match (find-mechanism mechanisms m)
+                         (Some [_] (set! uses m))
+                         (None []
+                               (strategy-fail src
+                                              path
+                                              item
+                                              (dsl/join2 "no mechanism named "
+                                                         m))))))
+            (g/KKeepWith []
+                         (let [m (.text (kid-of item 0))]
+                           (match (find-mechanism mechanisms m)
+                             (Some [_] 0)
+                             (None []
+                                   (strategy-fail src
+                                                  path
+                                                  item
+                                                  (dsl/join2 "no mechanism named "
+                                                             m))))
+                           (for t (.kids (kid-of item 1))
+                             (add-unique! (mut own) (.text t))
+                             (push! (mut with-names) (.text t))
+                             (push! (mut with-mechanisms) m))))
+            (g/KTrust [] (push! (mut trust) (unquoted (.text (kid-of item 0)))))
+            (g/KRecheck []
+                        (push! (mut recheck) (unquoted (.text (kid-of item 0)))))
+            (g/KStrategyThreads []
+                                (let [n (rt/parse-int (.text (kid-of item 0)))]
+                                  (when (< n 1)
+                                    (strategy-fail src path item "a strategy's threads are at least one"))
+                                  (set! threads n)))
+            (g/KApart []
+                      (for t (.kids (kid-of item 0))
+                        (add-unique! (mut apart) (.text t))))
+            (g/KApartLasting []
+                             (for t (.kids (kid-of item 0))
+                               (add-unique! (mut apart) (.text t))
+                               (add-unique! (mut lasting-union) (.text t))))
+            (_ (strategy-fail src path item "not a strategy's item"))))
+        (when is-default
+          (when (> (len default) 0)
+            (strategy-fail src path d "a second strategy marked default"))
+          (set! default name))
+        (when is-watching
+          (when (> (len watching) 0)
+            (strategy-fail src path d "a second strategy marked watching"))
+          (unless (or tracks
+                      (match (find-strategy decls from)
+                        (Some [p] (.tracks p))
+                        (None [] false)))
+            (strategy-fail src
+                           path
+                           d
+                           "the strategy used while watching must track: answers kept from one build to the next are checked by what they were made from"))
+          (set! watching name))
+        ;; From a strategy that tracks, or persists, so does this one.
+        (when (and (> (len from) 0)
+                   (match (find-strategy decls from)
+                     (Some [p] (.tracks p))
+                     (None [] false)))
+          (set! tracks true))
+        (when (and (> (len from) 0)
+                   (match (find-strategy decls from)
+                     (Some [p] (.persists p))
+                     (None [] false)))
+          (set! persists true))
+        (when (and persists (not tracks))
+          (strategy-fail src
+                         path
+                         d
+                         "a strategy that persists must track: an answer read back is checked by what it was made from"))
+        (when (and tracks (> (len apart) 0))
+          (strategy-fail src
+                         path
+                         d
+                         "a strategy that tracks has nothing work apart: each answer it keeps has storage of its own already"))
+        ;; Its `from`'s threads, unless it says.
+        (when (< threads 0)
+          (set! threads (match (find-strategy decls from) (Some [p] (.threads p)) (None [] 0))))
+        (for x own (add-unique! (mut union) x))
+        (for x apart (add-unique! (mut apart-union) x))
+        (push! (mut decls)
+               (StrategyDecl
+                 :name name
+                 :from from
+                 :tracks tracks
+                 :persists persists
+                 :default is-default
+                 :watching is-watching
+                 :own own
+                 :uses uses
+                 :with-names with-names
+                 :with-mechanisms with-mechanisms
+                 :trust trust
+                 :recheck recheck
+                 :apart apart
+                 :threads threads))))
+    (when (and (> (len decls) 0) (= (len default) 0))
+      (strategy-fail src path tree "no strategy is marked default"))
+    (when (and (> (len decls) 0) (= (len watching) 0))
+      (strategy-fail src path tree "no strategy is marked watching"))
+    (for m made (add-unique! (mut union) m))
+    (Strategies
+      :decls decls
+      :kept (texts-sorted union)
+      :apart (texts-sorted apart-union)
+      :lasting lasting-union
+      :default default
+      :watching watching
+      :mechanisms mechanisms)))
+
+;;; Each function's number among those any strategy has work apart; -1 for one none does.
+(defn apart-index [(all Strategies) (name (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for i (range 0 (len (.apart all)))
+      (when (= (get (.apart all) i) name) (set! at i)))
+    at))
+
+;;; Each function's number among those any strategy keeps; -1 for one none does.
+(defn kept-index [(all Strategies) (name (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for i (range 0 (len (.kept all)))
+      (when (= (get (.kept all) i) name) (set! at i)))
+    at))
+
+;;; The functions stages make, which every strategy keeps.
+(defn made-of [(tree g/Node)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (texts)]
+    (for d (.kids (kid-of tree 3))
+      (let [makes (if (= (.kind d) (g/KPerStage)) (kid-of d 4) (kid-of d 2))]
+        (unless (= (.kind makes) (g/KNone))
+          (for t (.kids (kid-of makes 0)) (add-unique! (mut out) (.text t))))))
+    out))
+
+;; ---------------------------------------------------------------- the pipeline
+
+(defstruct Stage
+  [(name (slice u8))
+   (unit (slice u8))
+   (functions (ArrayList (slice u8)))
+   (makes (ArrayList (slice u8)))
+   ;; Its functions give settings by `with` (`gives settings`).
+   (gives bool)
+   ;; What its functions' names are given to, in order (`names by`), or "".
+   (namer (slice u8))
+   ;; How many of its units a thread takes at a time (`per N units`); 1 when it does not say.
+   (run i64)
+   ;; A list of fewer units than this is made alone (`per N of M units`); one more than `run`
+   ;; when it does not say.
+   (least i64)
+   ;; Whether the names its function reaches are files its work reads (`reads files`).
+   (reads bool)
+   ;; On one thread `whole` answers for `divided` (`alone F is G`); "" when it does not say.
+   (divided (slice u8))
+   (whole (slice u8))
+   ;; Functions its threads may be the first to make an answer of, besides its work (`also`).
+   (also (ArrayList (slice u8)))
+   ;; Language modules that divide what they are given themselves, as this stage's work (`inside`).
+   (inside (ArrayList (slice u8)))
+   (lo i64)])
+
+;;; For a language module that divides its own work, compiled from `file`: the number of the
+;;; stage of the program's pipeline that names it (`inside`), or -1 when none does and its work
+;;; stays whole. The program is the manifest's.
+(defn inside-stage [(manifest (slice u8)) (file (slice u8))] (-> i64)
+  (let [entries (dsl/manifest-entries manifest)
+        (mut module) ""
+        (mut at) -1]
+    (for e entries
+      (when (or (= (.file e) file) (rt/ends-with (.file e) file) (rt/ends-with file (.file e)))
+        (set! module (.name e))))
+    (for e entries
+      (when (and (.own e) (rt/ends-with (.file e) ".pipeline"))
+        (let [src (rt/read-all (.file e))]
+          (match (g/parse-result src (.file e) 0)
+            (Ok [tree]
+                (let [stages (stages-of tree)]
+                  (for i (range 0 (len stages))
+                    (when (has? (.inside (get stages i)) module) (set! at i)))))
+            (Err [_] 0)))))
+    at))
+
+;;; The number the program's pipeline gives a size, or `otherwise` when it gives none.
+(defn size-given [(manifest (slice u8)) (name (slice u8)) (otherwise i64)] (-> i64)
+  (let [(mut out) otherwise]
+    (for e (dsl/manifest-entries manifest)
+      (when (and (.own e) (rt/ends-with (.file e) ".pipeline"))
+        (let [src (rt/read-all (.file e))]
+          (match (g/parse-result src (.file e) 0)
+            (Ok [tree]
+                (for s (sizes-of tree)
+                  (when (= (.name s) name) (set! out (rt/parse-int (.value s)))))
+                0)
+            (Err [_] 0)))))
+    out))
+
+;;; The name the manifest gives the module compiled from `file`, or "".
+(defn module-named [(manifest (slice u8)) (file (slice u8))] (-> (slice u8))
+  (let [(mut module) ""]
+    (for e (dsl/manifest-entries manifest)
+      (when (or (= (.file e) file) (rt/ends-with (.file e) file) (rt/ends-with file (.file e)))
+        (set! module (.name e))))
+    module))
+
+;;; The sizes a pipeline file gives (`size module/name N`): each name, and its number as written.
+(defstruct Size [(name (slice u8)) (value (slice u8))])
+
+;;; The pipeline's contexts (see `Contexts` in the grammar): the setting that names the context, as
+;;; `module.name`, and the settings every context gives alike; none when it declares none.
+(defstruct Contexts [(by (slice u8)) (shared (ArrayList (slice u8)))])
+
+(defn contexts-of [(tree g/Node)] (-> Contexts)
+  (let [(mut out) (Contexts :by "" :shared (texts))]
+    (for d (.kids (kid-of tree 6))
+      (when (> (len (.by out)) 0)
+        (dsl/fail-at "pipeline" 1 1 "a pipeline declares its contexts once"))
+      (set! (.by out) (setting-name (.text (kid-of d 0))))
+      (for x (.kids (kid-of d 1)) (push! (mut (.shared out)) (setting-name (.text x)))))
+    out))
+
+;;; A setting as a pipeline names it, `module/name`, as the rules compiler names it, `module.name`.
+(defn setting-name [(t (slice u8))] (-> (slice u8))
+  (match (rt/last-index-of t "/")
+    (Some [i] (dsl/join3 (subslice t 0 i) "." (subslice t (+ i 1) (len t))))
+    (None [] t)))
+
+(defn sizes-of [(tree g/Node)] (-> (ArrayList Size))
+  (let [(mut out) (ArrayList::new [Size] (rt/value-allocator))]
+    (for d (.kids (kid-of tree 4))
+      (push! (mut out) (Size :name (.text (kid-of d 0)) :value (.text (kid-of d 1)))))
+    out))
+
+;;; A pipeline file's stages, in order: a stage's place is its number, the same for every compiler
+;;; that reads the file.
+(defn stages-of [(tree g/Node)] (-> (ArrayList Stage))
+  (let [(mut stages) (ArrayList::new [Stage] (rt/value-allocator))]
+    (for d (.kids (kid-of tree 3))
+      (let [(mut fns) (texts)
+            (mut makes) (texts)
+            (mut also) (texts)
+            (mut inside) (texts)
+            per (= (.kind d) (g/KPerStage))
+            fn-list (if per (kid-of d 3) (kid-of d 1))
+            makes-node (if per (kid-of d 4) (kid-of d 2))]
+        (when (and per (not (= (.kind (kid-of d 9)) (g/KNone))))
+          (for t (.kids (kid-of (kid-of d 9) 0)) (push! (mut also) (.text t))))
+        (when (and per (not (= (.kind (kid-of d 10)) (g/KNone))))
+          (for t (.kids (kid-of (kid-of d 10) 0)) (push! (mut inside) (.text t))))
+        (for t (.kids fn-list) (push! (mut fns) (.text t)))
+        (unless (= (.kind makes-node) (g/KNone))
+          (for t (.kids (kid-of makes-node 0)) (push! (mut makes) (.text t))))
+        (push! (mut stages)
+               (Stage
+                 :name (.text (kid-of d 0))
+                 :unit (if per (.text (kid-of d 2)) "whole")
+                 :functions fns
+                 :makes makes
+                 :gives (and per (not (= (.kind (kid-of d 5)) (g/KNone))))
+                 :namer (if (and per (not (= (.kind (kid-of d 6)) (g/KNone))))
+                            (.text (kid-of (kid-of d 6) 0))
+                            "")
+                 :run (if (and per (not (= (.kind (kid-of d 1)) (g/KNone))))
+                          (let [n (rt/parse-int (.text (kid-of (kid-of d 1) 0)))]
+                            (if (< n 1) 1 n))
+                          1)
+                 :least (if (and per
+                                 (not (= (.kind (kid-of d 1)) (g/KNone)))
+                                 (not (= (.kind (kid-of (kid-of d 1) 1)) (g/KNone))))
+                            (rt/parse-int (.text (kid-of (kid-of (kid-of d 1) 1) 0)))
+                            (if (and per (not (= (.kind (kid-of d 1)) (g/KNone))))
+                                (+ 1 (let [n (rt/parse-int (.text (kid-of (kid-of d 1) 0)))] (if (< n 1) 1 n)))
+                                2))
+                 :reads (and per (not (= (.kind (kid-of d 7)) (g/KNone))))
+                 :divided (if (and per (not (= (.kind (kid-of d 8)) (g/KNone))))
+                              (.text (kid-of (kid-of d 8) 0))
+                              "")
+                 :whole (if (and per (not (= (.kind (kid-of d 8)) (g/KNone))))
+                            (.text (kid-of (kid-of d 8) 1))
+                            "")
+                 :also also
+                 :inside inside
+                 :lo (.lo d)))))
+    stages))
+
+(defn tok-of [(src (slice u8)) (n g/Node)] (-> rt/Tok)
+  (let [at (rt/line-col src (.lo n))]
+    (rt/Tok
+      :kind (rt/TIdent)
+      :text (.text n)
+      :line (.line at)
+      :col (.col at))))
+
+(defn split-fn [(c (mut dsl/Cur)) (t rt/Tok)] (-> (ArrayList (slice u8)))
+  (let [s (.text t)
+        (mut cut) -1
+        (mut out) (texts)]
+    (for i (range 0 (len s)) (when (= (get s i) #\/) (set! cut i)))
+    (when (< cut 0) (dsl/die (mut c) t "expected module/function"))
+    (push! (mut out) (subslice s 0 cut))
+    (push! (mut out) (subslice s (+ cut 1) (len s)))
+    out))
+
+(defn find-stage [(stages (ArrayList Stage)) (name (slice u8))]
+  (-> (Option Stage))
+  (let [(mut out) (None [Stage])]
+    (for s stages (when (= (.name s) name) (set! out (Some s))))
+    out))
+
+;;; A count in a plan: a number, or `auto`, the machine's cores.
+(defn count-code [(n g/Node)] (-> Code)
+  (if (= (.kind n) (g/KAuto))
+      `(rt/cores)
+      `~(rt/parse-int (.text n))))
+
+(defn module-text [(context Code)] (-> (slice u8))
+  (let [src (dsl/source-of context)
+        path (dsl/path-of context)
+        (mut c) (dsl/cursor "" path "")
+        tree
+          (match (g/parse-result src path 0)
+            (Ok [t] t)
+            (Err [e]
+                 (dsl/fail-at path
+                              (.line e)
+                              (.col e)
+                              (dsl/join2 "expected " (.want e)))))
+        stages (stages-of tree)
+        (mut every) (primitive/code-list-new)
+        (mut size-arms) (primitive/code-list-new)
+        (mut arms) (primitive/code-list-new)
+        (mut names) (primitive/code-list-new)]
+    ;; What is kept is the rules compiler's to apply (see `keep` in the rules compiler): here each is
+    ;; only a function's name, and a run's choice of strategy is a switch for each.
+    (for d (.kids (kid-of tree 2))
+      (for item (.kids (kid-of d 1))
+        (when (= (.kind item) (g/KKeep))
+          (for t (.kids (kid-of item 0))
+            (split-fn (mut c) (tok-of src t))))
+        (when (= (.kind item) (g/KKeepWith))
+          (for t (.kids (kid-of item 1))
+            (split-fn (mut c) (tok-of src t))))
+        (when (or (= (.kind item) (g/KApart)) (= (.kind item) (g/KApartLasting)))
+          (for t (.kids (kid-of item 0))
+            (split-fn (mut c) (tok-of src t))))))
+    ;; Each stage's functions named as `module/function`; what it makes is kept by every strategy.
+    (for d (.kids (kid-of tree 3))
+      (let [per (= (.kind d) (g/KPerStage))
+            fn-list (if per (kid-of d 3) (kid-of d 1))
+            makes-node (if per (kid-of d 4) (kid-of d 2))]
+        (for t (.kids fn-list) (split-fn (mut c) (tok-of src t)))
+        (unless (= (.kind makes-node) (g/KNone))
+          (for t (.kids (kid-of makes-node 0))
+            (split-fn (mut c) (tok-of src t))))
+        (when (and per (not (= (.kind (kid-of d 6)) (g/KNone))))
+          (split-fn (mut c) (tok-of src (kid-of (kid-of d 6) 0))))
+        (when (and per (not (= (.kind (kid-of d 8)) (g/KNone))))
+          (split-fn (mut c) (tok-of src (kid-of (kid-of d 8) 0)))
+          (split-fn (mut c) (tok-of src (kid-of (kid-of d 8) 1))))
+        (when (and per (not (= (.kind (kid-of d 9)) (g/KNone))))
+          (for t (.kids (kid-of (kid-of d 9) 0)) (split-fn (mut c) (tok-of src t))))))
+    (for d (.kids (kid-of tree 4)) (split-fn (mut c) (tok-of src (kid-of d 0))))
+    ;; A function is one stage's work: the list the rules make of its answers runs on that
+    ;; stage's threads.
+    (for i (range 0 (len stages))
+      (for j (range 0 i)
+        (when (and (not (= (.unit (get stages i)) "whole"))
+                   (not (= (.unit (get stages j)) "whole")))
+          (for f (.functions (get stages i))
+            (when (has? (.functions (get stages j)) f)
+              (let [at (rt/line-col src (.lo (get stages i)))]
+                (dsl/fail-at path
+                             (.line at)
+                             (.col at)
+                             (dsl/join3 f
+                                        " is the work of two stages: "
+                                        (dsl/join3 (.name (get stages j))
+                                                   " and "
+                                                   (.name (get stages i)))))))))))
+    ;; `--threads=N` gives N to every stage that works in units. One that could share state stays
+    ;; on one thread: the rules compiler, which knows what the code does, says so after a `.rules`
+    ;; call of `use-threads!` (see hl.rules.plans), as it checks each plan's `parallel`.
+    (for i (range 0 (len stages))
+      (unless (= (.unit (get stages i)) "whole")
+        (push! (mut every) `(rt/stage-threads! ~i n))))
+    (let [given (sizes-of tree)]
+      (for i (range 0 (len given))
+        (push! (mut size-arms) `(= name ~(.name (get given i))))
+        (push! (mut size-arms) `(rt/size-given! ~i n))))
+    (for p (.kids (kid-of tree 5))
+      (let [plan-name (.text (kid-of p 0))
+            (mut threads) `1
+            (mut sets) (primitive/code-list-new)
+            (mut plan-sizes) (primitive/code-list-new)
+            (mut parallel) (texts)
+            (mut counts) (ArrayList::new [Code] (rt/value-allocator))]
+        (for item (.kids (kid-of p 1))
+          (when (= (.kind item) (g/KThreads))
+            (set! threads (count-code (kid-of item 0)))))
+        (for item (.kids (kid-of p 1))
+          (match (.kind item)
+            (g/KThreads [] 0)
+            (g/KPlanSize []
+                         (let [given (sizes-of tree)
+                               (mut at) -1]
+                           (for i (range 0 (len given))
+                             (when (= (.name (get given i)) (.text (kid-of item 0))) (set! at i)))
+                           (when (< at 0)
+                             (dsl/die (mut c)
+                                      (tok-of src (kid-of item 0))
+                                      (dsl/join2 "the pipeline gives no size named " (.text (kid-of item 0)))))
+                           (push! (mut plan-sizes)
+                                  `(rt/size-given! ~at ~(rt/parse-int (.text (kid-of item 1)))))
+                           0))
+            (_ (let [sname (.text (kid-of item 0))]
+                 (match (find-stage stages sname)
+                   (None []
+                         (dsl/die (mut c)
+                                  (tok-of src (kid-of item 0))
+                                  (dsl/join2 "no stage named " sname)))
+                   (Some [s]
+                         (when (= (.kind item) (g/KParallel))
+                           (when (= (.unit s) "whole")
+                             (dsl/die (mut c)
+                                      (tok-of src (kid-of item 0))
+                                      (dsl/join3 sname
+                                                 " works on the whole program: it has no files or parts to run at once"
+                                                 "")))
+                           (push! (mut parallel) sname)
+                           (push! (mut counts)
+                                  (if (= (.kind (kid-of item 1)) (g/KNone))
+                                      threads
+                                      (count-code (kid-of item 1)))))))))))
+        ;; Every stage that works in units has a thread count: one, unless the plan says.
+        (for i (range 0 (len stages))
+          (unless (= (.unit (get stages i)) "whole")
+            (let [(mut at) -1]
+              (for j (range 0 (len parallel))
+                (when (= (get parallel j) (.name (get stages i))) (set! at j)))
+              (push! (mut sets)
+                     `(rt/stage-threads! ~i ~(if (>= at 0) (get counts at) `1))))))
+        (push! (mut names) `(push! (mut out) ~plan-name))
+        (push! (mut arms) `(= name ~plan-name))
+        (push! (mut arms) `(do ~@sets ~@plan-sizes 0))))
+    (let [(mut deps) (primitive/code-list-new)
+          all (strategies-of src path tree (made-of tree))
+          (mut uses) (primitive/code-list-new)
+          (mut tracking) (primitive/code-list-new)
+          (mut persisting) (primitive/code-list-new)
+          (mut strategy-names) (primitive/code-list-new)
+          (mut hook-modules) (texts)
+          (mut hook-imports) (primitive/code-list-new)
+          (mut hook-registers) (primitive/code-list-new)]
+      ;; The modules of the functions the strategies' mechanisms name, each registering them.
+      (for d (.decls all)
+        (for x (strategy-keeps all (.name d) (made-of tree))
+          (let [p (strategy-policy all (.name d) x)]
+            (for role (range 0 5)
+              (let [h (policy-hook p role)]
+                (when (> (len h) 0)
+                  (add-unique! (mut hook-modules)
+                               (subslice h 0 (rt/name-end-at h 47)))))))))
+      (for m hook-modules
+        (let [alias (dsl/join2 "hooks-" (rt/joined (rt/split m ".") "-"))]
+          (push! (mut hook-imports)
+                 `(import ~m :as ~(primitive/code-symbol alias)))
+          (push! (mut hook-registers)
+                 `(~(primitive/code-symbol alias "/register-hooks!")))))
+      (for d (.decls all)
+        (let [(mut ons) (primitive/code-list-new)]
+          (for x (strategy-keeps all (.name d) (made-of tree))
+            (push! (mut ons) `(push! (mut on) ~(kept-index all x))))
+          (let [(mut policies) (primitive/code-list-new)
+                (mut trusts) (primitive/code-list-new)
+                (mut rechecks) (primitive/code-list-new)
+                (mut aparts) (primitive/code-list-new)]
+            (for x (.apart d)
+              (push! (mut aparts) `(push! (mut apart) ~(apart-index all x))))
+            (for x (strategy-keeps all (.name d) (made-of tree))
+              (let [p (strategy-policy all (.name d) x)]
+                (push! (mut policies)
+                       `(hl-engine/keep-policy! ~(kept-index all x)
+                                         ~(if (.disk p) `true `false)
+                                         ~(hook-index all (made-of tree) x p 0)
+                                         ~(policy-check all (made-of tree) x p)
+                                         ~(policy-cutoff all (made-of tree) x p)
+                                         ~(.evict p)
+                                         ~(hook-index all (made-of tree) x p 3)
+                                         ~(hook-index all (made-of tree) x p 4)))))
+            (for x (strategy-paths all (.name d) true)
+              (push! (mut trusts) `(push! (mut trust) ~x)))
+            (for x (strategy-paths all (.name d) false)
+              (push! (mut rechecks) `(push! (mut recheck) ~x)))
+            (push! (mut uses) `(= name ~(.name d)))
+            (push! (mut uses)
+                   `(let [(mut on) (ArrayList::new [i64] (malloc-allocator))
+                          (mut trust)
+                            (ArrayList::new [(slice u8)] (malloc-allocator))
+                          (mut recheck)
+                            (ArrayList::new [(slice u8)] (malloc-allocator))
+                          (mut apart) (ArrayList::new [i64] (malloc-allocator))]
+                      ~@ons
+                      ~@aparts
+                      (hl-engine/keep-only! ~(len (.kept all)) on)
+                      (rt/apart-only! ~(len (.apart all)) apart)
+                      ~@policies
+                      ~@trusts
+                      ~@rechecks
+                      (hl-engine/trust-paths! trust)
+                      (hl-engine/recheck-paths! recheck)
+                      (rt/threads-at-most! ~(.threads d))
+                      ~(if (.tracks d) `(hl-engine/dep-track!) `0)
+                      0)))
+          (push! (mut tracking) `(= name ~(.name d)))
+          (push! (mut tracking) (if (.tracks d) `true `false))
+          (push! (mut persisting) `(= name ~(.name d)))
+          (push! (mut persisting) (if (.persists d) `true `false))
+          (push! (mut strategy-names) `(push! (mut out) ~(.name d)))))
+      (dsl/render `(do
+                     ~@hook-imports
+                     (import "hl.rt" :as rt)
+                     (import "hl.engine" :as hl-engine)
+                     (import "coil.arraylist" :use [ArrayList])
+                     (import "coil.alloc" :use [malloc-allocator])
+                     ;; The run gives each stage the threads this plan says.
+                     (defn use-plan! [(name (slice u8))] (-> void)
+                       (cond ~@arms :else
+                             (panic "no plan named {}: the pipeline has {}"
+                                    name
+                                    (rt/joined (plan-names) ", "))))
+                     ;; The run gives a size a number of its own.
+                     (defn use-size! [(name (slice u8)) (n i64)] (-> void)
+                       (cond ~@size-arms :else
+                             (panic "the pipeline gives no size named {}" name)))
+                     ;; The run gives every stage that works in units `n` threads.
+                     (defn use-threads! [(n i64)] (-> void)
+                       ~@every
+                       0)
+                     (defn plan-names [] (-> (ArrayList (slice u8)))
+                       (let [(mut out)
+                               (ArrayList::new [(slice u8)] (rt/tree-allocator))]
+                         ~@names
+                         out))
+                     ;; The run keeps what this strategy keeps, and tracks dependencies if it does.
+                     (defn use-strategy! [(name (slice u8))] (-> void)
+                       ;; The strategies' functions, for the code they serve to call.
+                       ~@hook-registers
+                       (cond ~@uses :else
+                             (panic "no strategy named {}: the pipeline has {}"
+                                    name
+                                    (rt/joined (strategy-names) ", "))))
+                     (defn strategy-tracks? [(name (slice u8))] (-> bool)
+                       (cond ~@tracking :else
+                             (panic "no strategy named {}" name)))
+                     (defn strategy-persists? [(name (slice u8))] (-> bool)
+                       (cond ~@persisting :else
+                             (panic "no strategy named {}" name)))
+                     ;; A run's start: its strategy used, and with a cache, what that strategy kept
+                     ;; loaded from it, when it persists. Whether there was one to load. A run that
+                     ;; watches lets go of what its builds no longer need (see `rt/reclaim!`).
+                     (defn run-started! [(name (slice u8)) (cache (slice u8)) (watching bool)]
+                       (-> bool)
+                       (use-strategy! name)
+                       (when watching (rt/reclaim!))
+                       (if (= (len cache) 0)
+                           false
+                           (do
+                             (unless (strategy-persists? name)
+                               (panic "strategy {} keeps nothing from one run to the next, and the run asks for a cache"
+                                      name))
+                             ;; There before anything is built: made later, it would change a
+                             ;; listing a build read.
+                             (rt/make-dirs! (hl-engine/dir-of-path cache))
+                             (hl-engine/cache-load! cache))))
+                     ;; After each build: with a cache, what the strategy keeps saved to it, on a
+                     ;; thread of its own when `later` (a watcher waits meanwhile).
+                     (defn build-done! [(name (slice u8))
+                                        (cache (slice u8))
+                                        (later bool)
+                                        (timing bool)] (-> void)
+                       ;; What a mechanism lets go after each build (`evict by`), before anything is saved;
+                       ;; then, while watching, the memory of everything nothing holds any more.
+                       (hl-engine/sweep-kept!)
+                       (hl-engine/regions-safe-point!)
+                       (when (> (len cache) 0)
+                         (if later
+                             (hl-engine/cache-save-later! cache timing)
+                             (hl-engine/cache-save! cache)))
+                       0)
+                     (defn default-strategy [] (-> (slice u8))
+                       ~(.default all))
+                     (defn watching-strategy [] (-> (slice u8))
+                       ~(.watching all))
+                     (defn strategy-names [] (-> (ArrayList (slice u8)))
+                       (let [(mut out)
+                               (ArrayList::new [(slice u8)] (rt/tree-allocator))]
+                         ~@strategy-names
+                         out)))))))
+
+(defn kid-of [(n g/Node) (i i64)] (-> g/Node)
+  (get (.kids n) i))
+
+(defn read-pipeline [(context Code)] (-> Code)
+  (primitive/code-read (module-text context) `(reader-config)))
+
+;; ---------------------------------------------------------------- what a module offers others
+
+(defn tree-of [(path (slice u8))] (-> g/Node)
+  (match (g/parse-result (rt/read-all path) path 0)
+    (Ok [t] t)
+    (Err [e] (dsl/fail-at path (.line e) (.col e) (dsl/join2 "expected " (.want e))))))
+
+;;; What a `.pipeline` module offers code in another language (see `Interface` in hl.dsl): the
+;;; run's choice of plan, threads, sizes and strategy.
+(defn interface-of [(module (slice u8)) (path (slice u8))] (-> dsl/Interface)
+  (let [(mut m) (dsl/interface-new module)]
+    ;; Its plans: which a run uses (see `plan` in the pipeline language).
+    (let [(mut f) (dsl/sig "use-plan!" "Void")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (push! (mut (.funcs m)) f))
+    (let [(mut f) (dsl/sig "use-threads!" "Void")]
+      (dsl/sig-param! (mut f) "n" "Int" false)
+      (push! (mut (.funcs m)) f))
+    (let [(mut f) (dsl/sig "use-size!" "Void")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (dsl/sig-param! (mut f) "n" "Int" false)
+      (push! (mut (.funcs m)) f))
+    (push! (mut (.funcs m)) (dsl/sig "plan-names" "[Text]"))
+    ;; Its strategies: which a run uses (see `strategy` in the pipeline language).
+    (let [(mut f) (dsl/sig "use-strategy!" "Void")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (push! (mut (.funcs m)) f))
+    (let [(mut f) (dsl/sig "strategy-tracks?" "Bool")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (push! (mut (.funcs m)) f))
+    (let [(mut f) (dsl/sig "strategy-persists?" "Bool")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (push! (mut (.funcs m)) f))
+    (let [(mut f) (dsl/sig "run-started!" "Bool")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (dsl/sig-param! (mut f) "cache" "Text" false)
+      (dsl/sig-param! (mut f) "watching" "Bool" false)
+      (push! (mut (.funcs m)) f))
+    (let [(mut f) (dsl/sig "build-done!" "Void")]
+      (dsl/sig-param! (mut f) "name" "Text" false)
+      (dsl/sig-param! (mut f) "cache" "Text" false)
+      (dsl/sig-param! (mut f) "later" "Bool" false)
+      (dsl/sig-param! (mut f) "timing" "Bool" false)
+      (push! (mut (.funcs m)) f))
+    (push! (mut (.funcs m)) (dsl/sig "default-strategy" "Text"))
+    (push! (mut (.funcs m)) (dsl/sig "watching-strategy" "Text"))
+    (push! (mut (.funcs m)) (dsl/sig "strategy-names" "[Text]"))
+    m))

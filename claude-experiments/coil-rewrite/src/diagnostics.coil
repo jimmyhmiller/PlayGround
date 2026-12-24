@@ -1,0 +1,718 @@
+(module rewrite.diagnostics)
+(import "coil.math" :use [min max])
+(import "coil.reader" :as reader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.io" :use [stderr stdout])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; LIST says when a record prints. IMMEDIATE records stream at each flush. A
+; checked program's diagnostics are collected instead and print together at the
+; end, as the reference's check does: its recoverable resolution diagnostics
+; (RESOLVE, in source order) merge with its per-function check diagnostics
+; (CHECK, in program function order, KEY) by source RANK and offset. A NOTE
+; record belongs to the main record before it.
+(const IMMEDIATE (: 0 u8))
+
+(const RESOLVE (: 1 u8))
+
+(const CHECK (: 2 u8))
+
+(defstruct Record
+  [(source i64)
+   (lo i64)
+   (hi i64)
+   (start u32)
+   (count u32)
+   (error bool)
+   (list u8)
+   (note bool)
+   (rank u32)
+   (key u64)])
+
+;; The fix a `suggest` or `delete` proposes for the warning RECORD: `coil lint
+;; --fix` splices it over [lo, hi) of sink file SOURCE (or removes the node when
+;; DELETE). The texts live in the sink's text pool: RENDERED is laid out at the
+;; node's own column (what --fix writes), HELP at the `help: try: ` column (what
+;; the report prints), COMPOSED also carries the checker's rewrites of nodes
+;; inside it (empty when none) and ABSORBED names those fixes, as indices into
+;; `fixes`, through the `absorbed` pool. GROUP is the suggestion transaction: a
+;; group is applied whole or not at all.
+(defstruct Fix
+  [(record u32)
+   (source i64)
+   (lo i64)
+   (hi i64)
+   (delete bool)
+   (group u64)
+   (rendered-start u32)
+   (rendered-count u32)
+   (help-start u32)
+   (help-count u32)
+   (composed-start u32)
+   (composed-count u32)
+   (absorbed-start u32)
+   (absorbed-count u32)])
+
+; One cold compilation shares this list across helper forks. Messages are copied
+; once into a byte pool; immutable source buffers are retained through leases.
+; Neither native image storage nor an invocation's Code arena remains borrowed.
+; GROUP is the last suggestion transaction opened (0: none yet). Every checker
+; invocation opens one, and so does `suggest-transaction`; it is shared by the
+; whole compilation, like the reference's, so no two transactions share a number.
+(defstruct Sink
+  [(references u64)
+   (files sources/Store)
+   (records (ArrayList Record))
+   (text (ArrayList u8))
+   (errors u64)
+   (printed u32)
+   (fixes (ArrayList Fix))
+   (absorbed (ArrayList u32))
+   (group u64)
+   ; For each of `files`, its file ID in the store it was shared from:
+   ; for a compilation's own sources, the order the program loaded its
+   ; files, which `coil lint` edits them in.
+   (origins (ArrayList u32))])
+
+(defsum Error (Capacity) (Source))
+
+(defn new [(a (dyn Allocator))] (-> Sink)
+  (Sink
+    :references 1
+    :files (sources/new a)
+    :records (ArrayList::new [Record] a)
+    :text (ArrayList::new [u8] a)
+    :errors 0
+    :printed 0
+    :fixes (ArrayList::new [Fix] a)
+    :absorbed (ArrayList::new [u32] a)
+    :group 0
+    :origins (ArrayList::new [u32] a)))
+
+(defn retain! [(sink (ptr Sink))] (-> bool)
+  (if (= (.references sink) (: 18446744073709551615 u64))
+      false
+      (do (set! (.references sink) (+ (.references sink) 1)) true)))
+
+(defn release! [(sink (ptr Sink))] (-> void)
+  (assert (> (.references sink) 0))
+  (set! (.references sink) (- (.references sink) 1))
+  (when (= (.references sink) 0)
+    (let [a (.alc (.records sink))]
+      (sources/free-store! (mut (.files sink)))
+      (free! (mut (.records sink)))
+      (free! (mut (.text sink)))
+      (free! (mut (.fixes sink)))
+      (free! (mut (.absorbed sink)))
+      (free! (mut (.origins sink)))
+      (alloc/destroy [Sink] a sink))))
+
+(defn emit! [(sink (mut Sink))
+             (store (ptr sources/Store))
+             (site (Option sources/Site))
+             (error bool)
+             (message (slice u8))] (-> (Result bool Error))
+  (try
+    (when (or (>= (len (.records sink)) 4294967295)
+              (> (len message) (- 4294967295 (len (.text sink)))))
+      (break :try (Err (Capacity))))
+    (let [(mut record)
+            (Record
+              :source -1
+              :lo 0
+              :hi 0
+              :start (cast u32 (len (.text sink)))
+              :count (cast u32 (len message))
+              :error error
+              :list IMMEDIATE
+              :note false
+              :rank 0
+              :key 0)]
+      (match site
+        (Some [site]
+              (when (= (p/cast u64 store) 0) (break :try (Err (Source))))
+              (let [span
+                      (match (sources/node (load store) site)
+                        (Some [span] span)
+                        (_ (break :try (Err (Source)))))
+                    file
+                      (match (sources/share! (mut (.files sink))
+                                             (mut store)
+                                             (.file site))
+                        (Ok [file] file)
+                        (Err [error]
+                             (break
+                               :try
+                                 (Err (match error
+                                        (sources/Missing [] (Source))
+                                        (_ (Capacity)))))))]
+                (when (= (cast i64 file) (len (.origins sink)))
+                  (push! (mut (.origins sink)) (.file site)))
+                (set! (.source record) (cast i64 file))
+                (set! (.lo record) (cast i64 (.lo span)))
+                (set! (.hi record) (cast i64 (.hi span)))))
+        (_ 0))
+      (extend! (mut (.text sink)) (data message) (len message))
+      (push! (mut (.records sink)) record)
+      (when error (set! (.errors sink) (+ (.errors sink) 1)))
+      (Ok true))))
+
+; Where a diagnostic is written. A span in a generated document names the
+; authored syntax its node retains: a node the expansion copied names its own
+; source, and a node a macro synthesized names the macro call. Each macro whose
+; expansion synthesized a step of that chain is recorded, innermost first, for
+; its "in expansion of macro" note. FILE -1 is a diagnostic with no location.
+(defstruct Located [(store (ptr sources/Store)) (file i64) (lo i64) (hi i64)])
+
+(defn nowhere [] (-> Located)
+  (Located
+    :store (p/cast (ptr sources/Store) 0)
+    :file -1
+    :lo 0
+    :hi 0))
+
+; Distinct occurrences in a materialized document never share a span: lists
+; carry their delimiters and siblings are separated by whitespace.
+(defn span-node [(tree syntax/Tree) (lo i64) (hi i64)] (-> u32)
+  (block :found
+    (for i (range 1 (len (.nodes tree)))
+      (let [node (get (.nodes tree) i)]
+        (when (and (= (cast i64 (.lo node)) lo) (= (cast i64 (.hi node)) hi))
+          (break :found (cast u32 i)))))
+    (: 0 u32)))
+
+; The macros whose expansions produced NODE, innermost first. An expansion's
+; result records the chain of macros that produced it at the call's position,
+; outermost first; a node it synthesized names its own macro, the innermost.
+(defn parent-of [(tree syntax/Tree) (node u32)] (-> u32)
+  (block :found
+    (for i (range 0 (len (.nodes tree)))
+      (let [(mut child) (.first (get (.nodes tree) i))]
+        (when (let [tag (.tag (get (.nodes tree) i))]
+                (or (= tag 0) (= tag 5) (= tag 6)))
+          (loop (when (= child 0) (break))
+            (when (= child node) (break :found (cast u32 i)))
+            (set! child (.next (get (.nodes tree) (cast i64 child))))))))
+    (: 0 u32)))
+
+(defn expansion-chain! [(macros (mut (ArrayList (slice u8))))
+                        (tree syntax/Tree)
+                        (context (ptr lexical/Table))
+                        (node u32)
+                        (macro (slice u8))] (-> void)
+  (let [(mut at) node
+        (mut done) false]
+    (loop (when (or done (= at 0)) (break))
+      (let [(mut last) -1
+            (mut position) 0]
+        (for call (.calls context)
+          (when (= (.node call) at)
+            (when (= (names/spelling (.modules context) (.name call)) macro)
+              (set! last position))
+            (set! position (+ position 1))))
+        (when (>= last 0)
+          (let [(mut k) last]
+            (loop (when (< k 0) (break))
+              (let [(mut position) 0]
+                (for call (.calls context)
+                  (when (= (.node call) at)
+                    (when (= position k)
+                      (push! (mut macros)
+                             (names/spelling (.modules context) (.name call))))
+                    (set! position (+ position 1)))))
+              (set! k (- k 1))))
+          (set! done true)))
+      (set! at (parent-of tree at)))
+    (when (not done) (push! (mut macros) macro))))
+
+;; The authored span from the form beginning at LO to the form ending at HI in a
+;; generated document, when both were copied from one authored file.
+(defn authored-run [(tree syntax/Tree)
+                    (context (ptr lexical/Table))
+                    (lo i64)
+                    (hi i64)] (-> (Option Located))
+  (block
+    :run
+      (let [(mut first) (: 0 u32)
+            (mut last) (: 0 u32)]
+        (for i (range 1 (len (.nodes tree)))
+          (let [node (get (.nodes tree) i)]
+            (when (= (cast i64 (.lo node)) lo) (set! first (cast u32 i)))
+            (when (= (cast i64 (.hi node)) hi) (set! last (cast u32 i)))))
+        (when (or (= first 0) (= last 0) (= first last))
+          (break :run (None [Located])))
+        (let [start
+                (match (get (.origins context) first)
+                  (Some [(Some [origin])] origin)
+                  (_ (break :run (None [Located]))))
+              end
+                (match (get (.origins context) last)
+                  (Some [(Some [origin])] origin)
+                  (_ (break :run (None [Located]))))
+              store (load (.origin-store context))]
+          (when (!= (.file start) (.file end)) (break :run (None [Located])))
+          (match (sources/node store start)
+            (Some [opening]
+                  (match (sources/node store end)
+                    (Some [closing]
+                          (if (> (.lo opening) (.hi closing))
+                              (None [Located])
+                              (Some (Located
+                                      :store (.origin-store context)
+                                      :file (cast i64 (.file start))
+                                      :lo (cast i64 (.lo opening))
+                                      :hi (cast i64 (.hi closing))))))
+                    (_ (None [Located]))))
+            (_ (None [Located])))))))
+
+(defn authored [(start Located) (macros (mut (ArrayList (slice u8))))]
+  (-> Located)
+  (let [(mut at) start]
+    (loop (when (or (= (p/cast u64 (.store at)) 0)
+                    (< (.file at) 0)
+                    (>= (.file at) (len (.files (load (.store at))))))
+            (break))
+      (let [file (get (.files (load (.store at))) (.file at))
+            tree (match (.tree file) (Some [tree] tree) (_ (break)))
+            context (.context tree)]
+        (when (or (= (p/cast u64 context) 0)
+                  (= (p/cast u64 (.origin-store context)) 0))
+          (break))
+        (let [node (span-node tree (.lo at) (.hi at))]
+          (when (= node 0)
+            ; A span over several forms names the authored span they bound.
+            (match (authored-run tree context (.lo at) (.hi at))
+              (Some [run] (set! at run) (continue))
+              (_ (break))))
+          (match (get (.origins context) node)
+            (Some [(Some [origin])]
+                  (match (sources/node (load (.origin-store context)) origin)
+                    (Some [span]
+                          (let [macro (lexical/expansion context node)]
+                            (when (> (len macro) 0)
+                              (expansion-chain! (mut macros)
+                                                tree
+                                                context
+                                                node
+                                                macro)))
+                          (set! at
+                                (Located
+                                  :store (.origin-store context)
+                                  :file (cast i64 (.file origin))
+                                  :lo (cast i64 (.lo span))
+                                  :hi (cast i64 (.hi span)))))
+                    (_ (break))))
+            (_ (break))))))
+    at))
+
+(defn push-record! [(sink (mut Sink))
+                    (at Located)
+                    (error bool)
+                    (message (slice u8))
+                    (list u8)
+                    (note bool)
+                    (rank u32)
+                    (key u64)] (-> (Result bool Error))
+  (try
+    (when (or (>= (len (.records sink)) 4294967295)
+              (> (len message) (- 4294967295 (len (.text sink)))))
+      (break :try (Err (Capacity))))
+    (let [(mut record)
+            (Record
+              :source -1
+              :lo (.lo at)
+              :hi (.hi at)
+              :start (cast u32 (len (.text sink)))
+              :count (cast u32 (len message))
+              :error error
+              :list list
+              :note note
+              :rank rank
+              :key key)]
+      (when (and (!= (p/cast u64 (.store at)) 0) (>= (.file at) 0))
+        (let [store (.store at)]
+          (match (sources/share! (mut (.files sink))
+                                 (mut store)
+                                 (cast u32 (.file at)))
+            (Ok [file]
+                (when (= (cast i64 file) (len (.origins sink)))
+                  (push! (mut (.origins sink)) (cast u32 (.file at))))
+                (set! (.source record) (cast i64 file)))
+            (Err [error]
+                 (break
+                   :try
+                     (Err (match error
+                            (sources/Missing [] (Source))
+                            (_ (Capacity)))))))))
+      (extend! (mut (.text sink)) (data message) (len message))
+      (push! (mut (.records sink)) record)
+      (when (and error (not note)) (set! (.errors sink) (+ (.errors sink) 1)))
+      (Ok true))))
+
+; A collected error, and then each note that follows it.
+(defn collect! [(sink (mut Sink))
+                (at Located)
+                (message (slice u8))
+                (list u8)
+                (rank u32)
+                (key u64)] (-> (Result bool Error))
+  (push-record! (mut sink) at true message list false rank key))
+
+(defn note! [(sink (mut Sink)) (at Located) (message (slice u8))]
+  (-> (Result bool Error))
+  (let [list
+          (if (= (len (.records sink)) 0)
+              IMMEDIATE
+              (.list (get (.records sink) (- (len (.records sink)) 1))))]
+    (push-record! (mut sink) at false message list true 0 0)))
+
+(defn collected? [(sink (ptr Sink))] (-> bool)
+  (and (!= (p/cast u64 sink) 0)
+       (block :any
+         (for record (.records sink)
+           (when (and (!= (.list record) IMMEDIATE) (not (.note record)))
+             (break :any true)))
+         false)))
+
+(defn repeat! [(out (mut StrBuf)) (text (slice u8)) (count i64)] (-> void)
+  (for _ (range 0 count) (push-str! (mut out) text)))
+
+(defn digits [(number u32)] (-> i64)
+  (let [(mut n) number
+        (mut count) 1]
+    (loop (when (< n 10) (break))
+      (set! n (p/udiv n 10))
+      (set! count (+ count 1)))
+    count))
+
+(defn frame! [(out (mut StrBuf)) (store sources/Store) (record Record)]
+  (-> void)
+  (frame-arrow! (mut out) store record "-->"))
+
+(defn frame-arrow! [(out (mut StrBuf))
+                    (store sources/Store)
+                    (record Record)
+                    (arrow (slice u8))] (-> void)
+  (when (and (>= (.source record) 0) (< (.source record) (len (.files store))))
+    (let [file (get (.files store) (.source record))
+          text (slice (.bytes file))
+          lo (.lo record)]
+      (when (and (>= lo 0) (<= lo (len text)))
+        (match (sources/location store (cast u32 (.source record)) lo)
+          (Some [location]
+                (let [line (.line location)
+                      column (.column location)
+                      number-width (digits line)
+                      start (cast i64 (get (.lines file) (- (cast i64 line) 1)))
+                      next
+                        (if (< (cast i64 line) (len (.lines file)))
+                            (cast i64 (get (.lines file) (cast i64 line)))
+                            (len text))
+                      end
+                        (if (and (> next start) (= (get text (- next 1)) 10))
+                            (- next 1)
+                            next)
+                      long (> (- end start) 120)
+                      left (if long (max start (- lo 32)) start)
+                      right (if long (min end (+ left 120)) end)
+                      before (> left start)
+                      after (< right end)
+                      carets (max (: 1 i64) (- (min (.hi record) end) lo))
+                      shown (max (: 1 i64) (min carets (- right lo)))]
+                  (repeat! (mut out) " " number-width)
+                  (format! (mut out)
+                           " {} {}:{}:{}\n"
+                           arrow
+                           (slice (.path file))
+                           line
+                           column)
+                  (repeat! (mut out) " " number-width)
+                  (push-str! (mut out) " |\n")
+                  (format! (mut out) "{} | " line)
+                  (when before (push-str! (mut out) "..."))
+                  (push-str! (mut out) (subslice text left right))
+                  (when after (push-str! (mut out) "..."))
+                  (push-str! (mut out) "\n")
+                  (repeat! (mut out) " " number-width)
+                  (push-str! (mut out) " | ")
+                  (repeat! (mut out) " " (+ (- lo left) (if before 3 0)))
+                  (repeat! (mut out) "^" shown)
+                  (push-str! (mut out) "\n")))
+          (_ 0))))))
+
+(defn record-text [(sink Sink) (record Record)] (-> (slice u8))
+  (subslice (slice (.text sink))
+            (cast i64 (.start record))
+            (+ (cast i64 (.start record)) (cast i64 (.count record)))))
+
+(defn render! [(out (mut StrBuf)) (sink Sink) (first u32)] (-> void)
+  (for i (range (cast i64 first) (len (.records sink)))
+    (let [record (get (.records sink) i)]
+      (when (= (.list record) IMMEDIATE)
+        (format! (mut out)
+                 "{}: {}\n"
+                 (if (.note record)
+                     "note"
+                     (if (.error record) "error" "warning"))
+                 (record-text sink record))
+        (frame-arrow! (mut out)
+                      (.files sink)
+                      record
+                      (if (.note record) ":::" "-->"))
+        (help! (mut out) sink (cast u32 i))))))
+
+;; Open a new suggestion transaction; later fixes join it until the next one.
+(defn begin-group! [(sink (mut Sink))] (-> u64)
+  (set! (.group sink) (+ (.group sink) 1))
+  (.group sink))
+
+(defn pooled [(sink Sink) (start u32) (count u32)] (-> (slice u8))
+  (subslice (slice (.text sink))
+            (cast i64 start)
+            (+ (cast i64 start) (cast i64 count))))
+
+;; The fix's replacement as `--fix` writes it at the node's column, its
+;; `help: try: ` layout, and the composed rendering (empty when it has none).
+(defn rendered [(sink Sink) (fix Fix)] (-> (slice u8))
+  (pooled sink (.rendered-start fix) (.rendered-count fix)))
+
+(defn help-text [(sink Sink) (fix Fix)] (-> (slice u8))
+  (pooled sink (.help-start fix) (.help-count fix)))
+
+(defn composed [(sink Sink) (fix Fix)] (-> (slice u8))
+  (pooled sink (.composed-start fix) (.composed-count fix)))
+
+(defn absorbed [(sink Sink) (fix Fix)] (-> (slice u32))
+  (subslice (slice (.absorbed sink))
+            (cast i64 (.absorbed-start fix))
+            (+ (cast i64 (.absorbed-start fix))
+               (cast i64 (.absorbed-count fix)))))
+
+(defn message [(sink Sink) (record Record)] (-> (slice u8))
+  (pooled sink (.start record) (.count record)))
+
+;; The `help:` line of every fix proposed for warning RECORD: the replacement laid
+;; out past `help: try: `, or what a deletion does, which has no text to show.
+(defn help! [(out (mut StrBuf)) (sink Sink) (record u32)] (-> void)
+  (for fix (.fixes sink)
+    (when (= (.record fix) record)
+      (if (.delete fix)
+          (push-str! (mut out) "help: `coil lint --fix` deletes this form\n")
+          (format! (mut out) "help: try: {}\n" (help-text sink fix))))))
+
+;; A `coil dump-*` stage that fails reports as the reference's stage dumps do:
+;; its first error alone, as (error@SOURCE:LO:HI:0 "MESSAGE") on stdout with no
+;; newline after it; its notes, later errors and summaries are not printed. The
+;; cell is 0 outside a dump, 1 in one and 2 once its error is written. The
+;; error names its file as the compilation's own store numbers it (the IDs
+;; dump-load prints), the store a dump registers once it has one.
+(defn dump-cell [] (-> (ptr u8))
+  (p/alloc-static u8))
+
+(defn dump-store-cell [] (-> (ptr (ptr sources/Store)))
+  (p/alloc-static (ptr sources/Store)))
+
+(defn dumping? [] (-> bool)
+  (!= (load (dump-cell)) 0))
+
+(defn dump-field! [(out (mut StrBuf)) (value i64)] (-> void)
+  (if (< value 0) (push-str! (mut out) "D") (format! (mut out) "{}" value)))
+
+;; TEXT as the reference's dumps quote a string: C escapes, \xHH for other bytes.
+(defn dump-escaped! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (for byte text
+    (cond (= byte 92) (push-str! (mut out) "\\\\")
+          (= byte 34) (push-str! (mut out) "\\\"")
+          (= byte 10) (push-str! (mut out) "\\n")
+          (= byte 9) (push-str! (mut out) "\\t")
+          (= byte 13) (push-str! (mut out) "\\r")
+          (and (>= byte 32) (<= byte 126)) (push! (mut out) byte)
+          :else
+            (do
+              (push-str! (mut out) "\\x")
+              (push! (mut out) (hex-digit (/ byte 16)))
+              (push! (mut out) (hex-digit (% byte 16)))))))
+
+(defn hex-digit [(d u8)] (-> u8)
+  (if (< d 10) (+ d 48) (+ d 87)))
+
+(defn dump-error! [(source i64) (lo i64) (hi i64) (message (slice u8))]
+  (-> void)
+  (when (= (load (dump-cell)) 1)
+    (store! (dump-cell) 2)
+    (let [(mut text) (StrBuf::new (alloc/malloc-allocator))]
+      (push-str! (mut text) "(error@")
+      (dump-field! (mut text) source)
+      (push-str! (mut text) ":")
+      (dump-field! (mut text) lo)
+      (push-str! (mut text) ":")
+      (dump-field! (mut text) hi)
+      (push-str! (mut text) ":0 \"")
+      (dump-escaped! (mut text) message)
+      (push-str! (mut text) "\")")
+      (fmt (stdout) "{}" (str text))
+      (free! (mut text)))))
+
+;; An error at SOURCE of STORE in dump mode. A diagnostic's store can be one a
+;; generated document retains, numbered independently: its file is the
+;; compilation's file of that authored path. An expanded document, named
+;; `<expanded>/PATH`, keeps the ID of the file PATH it stands for.
+(defn authored-path [(path (slice u8))] (-> (slice u8))
+  (if (and (>= (len path) 11) (= (subslice path 0 11) "<expanded>/"))
+      (subslice path 11 (len path))
+      path))
+
+(defn dump-located! [(store sources/Store)
+                     (source i64)
+                     (lo i64)
+                     (hi i64)
+                     (message (slice u8))] (-> void)
+  (let [own (load (dump-store-cell))
+        path
+          (if (and (>= source 0) (< source (len (.files store))))
+              (authored-path (slice (.path (get (.files store) source))))
+              "")
+        found
+          (if (or (= (p/cast u64 own) 0) (= (len path) 0))
+              -1
+              (block :found
+                (for i (range 0 (len (.files (load own))))
+                  (when (= (authored-path (slice (.path (get (.files (load own))
+                                                             i))))
+                           path)
+                    (break :found i)))
+                -1))]
+    (dump-error! (if (>= found 0) found source) lo hi message)))
+
+(defn dump-record! [(sink Sink) (record Record)] (-> void)
+  (when (and (.error record) (not (.note record)))
+    (dump-located! (.files sink)
+                   (.source record)
+                   (.lo record)
+                   (.hi record)
+                   (record-text sink record))))
+
+(defn write-record! [(store sources/Store) (record Record) (message (slice u8))]
+  (-> void)
+  (if (dumping?)
+      (when (and (.error record) (not (.note record)))
+        (dump-located! store (.source record) (.lo record) (.hi record) message))
+      (let [(mut text) (StrBuf::new (.alc (.files store)))]
+        (fmt (stderr)
+             "{}: {}\n"
+             (if (.note record) "note" (if (.error record) "error" "warning"))
+             message)
+        (frame-arrow! (mut text) store record (if (.note record) ":::" "-->"))
+        (when (> (len (str text)) 0) (fmt (stderr) "{}" (str text)))
+        (free! (mut text)))))
+
+(defn write-error! [(store sources/Store) (error reader/Diag)] (-> void)
+  (write-record! store
+                 (Record
+                   :source (.source error)
+                   :lo (.lo error)
+                   :hi (.hi error)
+                   :start 0
+                   :count 0
+                   :error true
+                   :list IMMEDIATE
+                   :note false
+                   :rank 0
+                   :key 0)
+                 (.msg error)))
+
+(defn flush! [(sink (ptr Sink))] (-> void)
+  (when (!= (p/cast u64 sink) 0)
+    ; Stream the owned message and one bounded source frame at a time instead
+    ; of building a second buffer proportional to the whole diagnostic list.
+    (for i (range (cast i64 (.printed sink)) (len (.records sink)))
+      (let [record (get (.records sink) i)]
+        (when (= (.list record) IMMEDIATE)
+          (if (dumping?)
+              (dump-record! (load sink) record)
+              (do
+                (write-record! (.files sink)
+                               record
+                               (record-text (load sink) record))
+                (let [(mut help) (StrBuf::new (.alc (.records sink)))]
+                  (help! (mut help) (load sink) (cast u32 i))
+                  (when (> (len (str help)) 0) (fmt (stderr) "{}" (str help)))
+                  (free! (mut help))))))
+        (set! (.printed sink) (cast u32 (+ i 1)))))))
+
+; The collected diagnostics in the reference's order and form. Each list keeps
+; its own order (CHECK is stable-sorted by KEY); the two merge by (RANK, offset),
+; resolution first on a tie. Several print as one report: blank-line separated,
+; then "N errors".
+(defn group-before? [(sink Sink) (left u32) (right u32)] (-> bool)
+  (let [x (get (.records sink) (cast i64 left))
+        y (get (.records sink) (cast i64 right))]
+    (if (!= (.rank x) (.rank y)) (< (.rank x) (.rank y)) (<= (.lo x) (.lo y)))))
+
+(defn render-group! [(out (mut StrBuf)) (sink Sink) (start u32)] (-> void)
+  (let [record (get (.records sink) (cast i64 start))]
+    (format! (mut out) "error: {}\n" (record-text sink record))
+    (frame-arrow! (mut out) (.files sink) record "-->")
+    (for i (range (+ (cast i64 start) 1) (len (.records sink)))
+      (let [note (get (.records sink) i)]
+        (when (not (.note note)) (break))
+        (format! (mut out) "note: {}\n" (record-text sink note))
+        (frame-arrow! (mut out) (.files sink) note ":::")))))
+
+(defn render-collected! [(out (mut StrBuf)) (sink (ptr Sink))] (-> u64)
+  (if (= (p/cast u64 sink) 0)
+      (: 0 u64)
+      (let [a (.alc (.records sink))
+            (mut resolved) (ArrayList::new [u32] a)
+            (mut checked) (ArrayList::new [u32] a)
+            (mut count) (: 0 u64)]
+        (for i (range 0 (len (.records sink)))
+          (let [record (get (.records sink) i)]
+            (when (not (.note record))
+              (cond (= (.list record) RESOLVE)
+                      (push! (mut resolved) (cast u32 i))
+                    (= (.list record) CHECK) (push! (mut checked) (cast u32 i))
+                    :else 0))))
+        ; Stable insertion sort: a function's own diagnostics keep their order.
+        (for i (range 1 (len checked))
+          (let [value (get checked i)
+                key (.key (get (.records sink) (cast i64 value)))
+                (mut j) i]
+            (loop (when (or (= j 0)
+                            (<= (.key (get (.records sink)
+                                           (cast i64 (get checked (- j 1)))))
+                                key))
+                    (break))
+              (set! (mut checked) j (get checked (- j 1)))
+              (set! j (- j 1)))
+            (set! (mut checked) j value)))
+        (let [(mut r) 0
+              (mut c) 0]
+          (loop (when (and (>= r (len resolved)) (>= c (len checked))) (break))
+            (let [take-resolved
+                    (and (< r (len resolved))
+                         (or (>= c (len checked))
+                             (group-before? (load sink)
+                                            (get resolved r)
+                                            (get checked c))))
+                  start (if take-resolved (get resolved r) (get checked c))]
+              (if take-resolved (set! r (+ r 1)) (set! c (+ c 1)))
+              (when (dumping?)
+                (dump-record! (load sink)
+                              (get (.records sink) (cast i64 start)))
+                (break))
+              (when (> count 0) (push-str! (mut out) "\n"))
+              (render-group! (mut out) (load sink) start)
+              (set! count (+ count 1)))))
+        (when (> count 1) (format! (mut out) "\n{} errors\n" count))
+        (free! (mut resolved))
+        (free! (mut checked))
+        count)))

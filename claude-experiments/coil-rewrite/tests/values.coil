@@ -1,0 +1,61 @@
+(module rewrite.tests.values)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.tests.reader_compare" :use [equivalent?])
+(import "coil.reader" :as reader)
+(import "coil.alloc"
+        :use
+        [malloc-allocator arena-new arena-view arena-release!])
+
+(defn compare-values [(src (slice u8)) (cfg reader/ReaderConfig)] (-> void)
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)]
+    (match (reader/read-all-with a src 0 cfg)
+      (Err [_] (assert false))
+      (Ok [forms]
+          ; Lexer temporaries use a separate malloc-backed region, closed before
+          ; inspection. Returned numbers and string bytes must survive that close.
+          (match (syntax/read-source a (malloc-allocator) src cfg)
+            (Err [_] (assert false))
+            (Ok [tree] (assert (equivalent? a tree src forms))))))
+    (arena-release! ar)))
+
+(deftest canonical-values-and-prefixes
+  (for cfg [(reader/default-reader-config) (reader/scheme-reader-config)]
+    (for src ["0 -1 9223372036854775807 -9223372036854775808 18446744073709551615"
+              "0xff 0b1001 0o755 1_234 0x1_0 9999999999999999999999999999"
+              "0.0 -0.0 0.1 1e-300 1e300 1e400 1e-400 12e+4 0.12345678901234567"
+              ": :key :a/b abc #t #f #\\space \\space \\λ"
+              "\"\" c\"\" \"a\\0b\" c\"a\\xff;b\" \"\\x1f600; é\""
+              "'`~@x #'(a ,b ,@c ~d ~@e) #([1 2] ())"]
+      (compare-values src cfg))))
+
+(deftest semantic-comparator-detects-value-corruption
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        src "(42 \"correct\")"]
+    (match (reader/read-all a src 0)
+      (Err [_] (assert false))
+      (Ok [forms]
+          (match (syntax/read-source a
+                                     (malloc-allocator)
+                                     src
+                                     (reader/default-reader-config))
+            (Err [_] (assert false))
+            (Ok [tree]
+                (assert (equivalent? a tree src forms))
+                (let [(mut owned) tree]
+                  (set! (mut (.numbers owned)) 0 43)
+                  (assert (not (equivalent? a owned src forms)))
+                  (set! (mut (.numbers owned)) 0 42)
+                  (set! (mut (.bytes owned)) 0 (: 88 u8))
+                  (assert (not (equivalent? a owned src forms))))))))
+    (arena-release! ar)))
+
+(deftest compact-index-limits
+  (assert (syntax/node-room? 4294967294 2))
+  (assert (not (syntax/node-room? 4294967295 2)))
+  (assert (syntax/node-room? 4294967295 1))
+  (assert (syntax/node-room? 4294967296 0))
+  (assert (not (syntax/node-room? 4294967296 1)))
+  (assert (not (syntax/node-room? -1 1)))
+  (assert (not (syntax/valid-size? 4294967295))))

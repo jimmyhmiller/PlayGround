@@ -1,0 +1,380 @@
+(module rewrite.tests.type_resolver)
+(import "rewrite.type_resolver" :as resolve)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "rewrite.tests.type_fixtures"
+        :use
+        [session environment parse resolved from-source])
+
+(deftest source-alias-types-converge-on-declaration-identity
+  (let [(mut s) (session)
+        (mut table) (types/new (malloc-allocator))
+        bare (parse (mut table) (mut s) "rewriteAliasApp" "Visible")
+        qualified (parse (mut table) (mut s) "rewriteAliasApp" "facade/Visible")
+        own
+          (parse (mut table)
+                 (mut s)
+                 "rewriteAliasOrigin"
+                 "rewriteAliasOrigin/Hidden")
+        canonical
+          (parse (mut table)
+                 (mut s)
+                 "rewriteAliasApp"
+                 "rewriteAliasOrigin.Hidden")
+        canonical-alias
+          (parse (mut table)
+                 (mut s)
+                 "rewriteAliasApp"
+                 "rewriteAliasOrigin.Public")
+        nested
+          (parse (mut table)
+                 (mut s)
+                 "rewriteAliasApp"
+                 "(array (ptr Visible) 4)")
+        application
+          (parse (mut table)
+                 (mut s)
+                 "rewriteAliasApp"
+                 "(facade/BoxPublic Visible)")
+        env (environment s)
+        nominal (resolved (mut table) env bare)
+        node (get (.nodes table) (cast i64 nominal))
+        target
+          (declarations/lookup (.index s)
+                               (modules/lookup (.graph s)
+                                               (names/find (.symbols s)
+                                                           "rewriteAliasOrigin"))
+                               (names/find (.symbols s) "Hidden"))]
+    (assert-eq (.kind node) k/NOMINAL)
+    (assert-eq (.identity node) (cast u64 target))
+    (assert-eq nominal (resolved (mut table) env qualified))
+    (assert-eq nominal (resolved (mut table) env own))
+    (assert-eq nominal (resolved (mut table) env canonical))
+    (assert-eq nominal (resolved (mut table) env canonical-alias))
+    (let [result (resolved (mut table) env application)
+          node (get (.nodes table) (cast i64 result))]
+      (assert-eq (.kind node) k/APPLICATION)
+      (assert-eq (.identity node)
+                 (cast u64
+                       (declarations/lookup (.index s)
+                                            (modules/lookup (.graph s)
+                                                            (names/find (.symbols s)
+                                                                        "rewriteAliasOrigin"))
+                                            (names/find (.symbols s) "Box"))))
+      (assert-eq (get (types/arguments table result) 0) nominal))
+    (let [result (resolved (mut table) env nested)
+          before (len (.nodes table))]
+      (assert (!= result nested))
+      (assert-eq result (resolved (mut table) env result))
+      (assert-eq before (len (.nodes table))))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest private-missing-and-wrong-kind-types-fail-resolution
+  (let [(mut s) (session)
+        (mut table) (types/new (malloc-allocator))]
+    (for text ["Hidden" "facade/Hidden" "callAlias" "unknown/Visible" "Absent"]
+      (let [id (parse (mut table) (mut s) "rewriteAliasApp" text)]
+        (match (resolve/resolve-names! (mut table) (environment s) id)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (resolve/Missing [_ _ mask] (assert-eq mask 48))
+                 (_ (assert false)))))))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest deep-resolution-does-not-use-native-recursion
+  (let [(mut s) (session)
+        (mut table) (types/new (malloc-allocator))
+        (mut root) (parse (mut table) (mut s) "rewriteAliasApp" "Visible")]
+    (for _ (range 0 10000)
+      (set! root
+            (match (types/intern! (mut table) k/POINTER 0 [root])
+              (Ok [id] id)
+              (Err [_] (do (assert false) 0)))))
+    (let [(mut result) (resolved (mut table) (environment s) root)]
+      (for _ (range 0 10000)
+        (assert-eq (.kind (get (.nodes table) (cast i64 result))) k/POINTER)
+        (set! result (get (types/arguments table result) 0)))
+      (assert-eq (.kind (get (.nodes table) (cast i64 result))) k/NOMINAL))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest invalid-roots-and-unaffected-written-keys
+  (let [(mut s) (session)
+        (mut table) (types/new (malloc-allocator))]
+    (for text ["i64" "(ptr u8)" "(fnptr cc/C [i32] void)" "(dyn Trait)"]
+      (let [id (parse (mut table) (mut s) "rewriteAliasApp" text)
+            count (len (.nodes table))]
+        (assert-eq id (resolved (mut table) (environment s) id))
+        (assert-eq count (len (.nodes table)))))
+    (for id [(: 0 u32) (: 4294967295 u32)]
+      (match (resolve/resolve-names! (mut table) (environment s) id)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (resolve/Invalid [bad] (assert-eq bad id))
+               (_ (assert false))))))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest constant-references-bind-without-evaluating-extents
+  (let [(mut s) (session)
+        (mut table) (types/new (malloc-allocator))
+        bare (parse (mut table) (mut s) "rewriteAliasApp" "(const Size)")
+        qualified
+          (parse (mut table) (mut s) "rewriteAliasApp" "(const facade/Size)")
+        canonical
+          (parse (mut table)
+                 (mut s)
+                 "rewriteAliasApp"
+                 "(const rewriteAliasOrigin.hiddenSize)")
+        array (parse (mut table) (mut s) "rewriteAliasApp" "(array i64 Size)")
+        vector
+          (parse (mut table) (mut s) "rewriteAliasApp" "(vec i64 facade/Size)")
+        env (environment s)
+        reference (resolved (mut table) env bare)
+        node (get (.nodes table) (cast i64 reference))
+        target
+          (declarations/lookup (.index s)
+                               (modules/lookup (.graph s)
+                                               (names/find (.symbols s)
+                                                           "rewriteAliasOrigin"))
+                               (names/find (.symbols s) "hiddenSize"))]
+    (assert-eq (.kind node) k/CONSTANT-REFERENCE)
+    (assert-eq (.identity node) (cast u64 target))
+    (assert-eq reference (resolved (mut table) env qualified))
+    (assert-eq reference (resolved (mut table) env canonical))
+    (for root [array vector]
+      (let [result (resolved (mut table) env root)]
+        (assert-eq (get (types/arguments table result) 1) reference)
+        (assert-eq result (resolved (mut table) env result))))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest constant-binding-rejects-private-types-and-functions
+  (let [(mut s) (session)
+        (mut table) (types/new (malloc-allocator))]
+    (for text ["(const facade/hiddenSize)"
+               "(const Visible)"
+               "(const callAlias)"
+               "(array i64 UnknownSize)"]
+      (let [id (parse (mut table) (mut s) "rewriteAliasApp" text)]
+        (match (resolve/resolve-names! (mut table) (environment s) id)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (resolve/Missing [_ _ mask] (assert-eq mask 256))
+                 (_ (assert false)))))))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest native-convention-values-resolve-through-visible-constructor-identity
+  (let [(mut s)
+          (from-source "(module coil.cc) (export NativeCc C Fast Cold Tail SwiftTail Alias)
+           (defsum NativeCc (C) (Fast) (Cold) (Tail) (SwiftTail)) (defalias Alias C)
+           (module app) (import \"coil.cc\" :as cc)
+           (module other) (defsum NativeCc (C))")
+        (mut table) (types/new (malloc-allocator))
+        texts
+          ["(fnptr (cc/C) [i64] i64)"
+           "(fnptr (cc/Alias) [i64] i64)"
+           "(fnptr (cc/Fast) [i64] i64)"
+           "(fnptr (cc/Cold) [i64] i64)"
+           "(fnptr (cc/Tail) [i64] i64)"
+           "(fnptr (cc/SwiftTail) [i64] i64)"]
+        expected [(: 0 u64) 0 8 9 18 20]]
+    (for i (range 0 (len texts))
+      (let [parsed (parse (mut table) (mut s) "app" (get texts i))
+            result (resolved (mut table) (environment s) parsed)
+            convention
+              (get (.nodes table)
+                   (cast i64 (get (types/arguments table result) 0)))]
+        (assert-eq (.kind convention) k/RESOLVED-CONVENTION)
+        (assert-eq (.identity convention) (get expected i))
+        (assert-eq result (resolved (mut table) (environment s) result))))
+    (let [parsed (parse (mut table) (mut s) "other" "(fnptr (C) [i64] i64)")]
+      (assert-eq parsed (resolved (mut table) (environment s) parsed)))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest dynamic-trait-identity-is-independent-of-use-site-import-spelling
+  (let [(mut s)
+          (from-source "(module origin) (export Trait Alias) (deftrait Trait (read [self] (-> i64))) (defalias Alias Trait)
+           (module first) (import \"origin\" :as o :use [Trait])
+           (module second) (import \"origin\" :as source)
+           (module unrelated) (deftrait Trait (read [self] (-> i64)))")
+        (mut table) (types/new (malloc-allocator))
+        a (parse (mut table) (mut s) "first" "(ptr (dyn Trait))")
+        b (parse (mut table) (mut s) "second" "(ptr (dyn source/Alias))")
+        c (parse (mut table) (mut s) "second" "(ptr (dyn origin.Trait))")
+        d (parse (mut table) (mut s) "unrelated" "(ptr (dyn Trait))")
+        canonical (resolved (mut table) (environment s) a)
+        inner
+          (get (.nodes table)
+               (cast i64 (get (types/arguments table canonical) 0)))]
+    (assert-eq (.kind inner) k/DYNAMIC-TRAIT)
+    (assert-eq canonical (resolved (mut table) (environment s) b))
+    (assert-eq canonical (resolved (mut table) (environment s) c))
+    (assert (!= canonical (resolved (mut table) (environment s) d)))
+    (types/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest symbol-defs-follow-primitive-identity-without-value-aliasing
+  (let [(mut s)
+          (from-source "(module ops) (export add) (defprimitive add :iadd)
+          (module app) (import \"ops\" :as p)
+          (def plus next) (def next p/add)
+          (def cycle other) (def other cycle)
+          (def value 42) (defn ordinary [] (-> i64) 42) (def function ordinary)
+          (def missing nowhere)")
+        env (environment s)
+        app (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        ops (modules/lookup (.graph s) (names/find (.symbols s) "ops"))
+        add (declarations/lookup (.index s) ops (names/find (.symbols s) "add"))]
+    (for text ["plus" "next" "p/add"]
+      (let [result (resolve/lookup-text env app text (: 8192 u32))]
+        (assert-eq (.first result) add)
+        (assert-eq (.second result) (: 0 u32))))
+    (for text ["cycle" "other" "value" "function" "missing"]
+      (assert-eq (.first (resolve/lookup-text env app text (: 8192 u32)))
+                 (: 0 u32)))
+    (loader/free-session! (mut s))))
+
+(deftest imported-trait-method-names-retain-their-owning-declaration
+  (let [(mut s)
+          (from-source "(module origin) (export Value value)
+           (deftrait Value [Self] (value [(x Self)] (-> i64)))
+           (module app) (import \"origin\" :as api :use [value])
+           (module unrelated) (deftrait Value [Self] (value [(x Self)] (-> i64)))")
+        origin (modules/lookup (.graph s) (names/find (.symbols s) "origin"))
+        app (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        owner
+          (declarations/lookup (.index s)
+                               origin
+                               (names/find (.symbols s) "Value"))
+        expected
+          (declarations/lookup (.index s)
+                               origin
+                               (names/find (.symbols s) "value"))]
+    (for text ["value" "api/value" "origin.value"]
+      (let [name
+              (match (names/intern! (mut (.symbols s)) text)
+                (Some [name] name)
+                (_ (do (assert false) 0)))
+            fresh (environment s)]
+        (match (resolve/declaration fresh app name (: 32768 u32))
+          (Ok [id]
+              (assert-eq id expected)
+              (match (get (.members (.index s)) id)
+                (Some [key] (assert-eq key (declarations/key owner 0)))
+                (_ (assert false))))
+          (_ (assert false)))))
+    (loader/free-session! (mut s))))
+
+(deftest nominal-type-applications-require-written-arguments
+  (let [(mut source)
+          (from-source "(module app) (defstruct Inner []) (defstruct Box [T] [(value T)])")
+        (mut model) (types/new (malloc-allocator))]
+    (for text ["(Inner)" "(Box)"]
+      (let [id (parse (mut model) (mut source) "app" text)]
+        (match (resolve/resolve-names! (mut model) (environment source) id)
+          (Err [(resolve/Invalid [_])] 0)
+          (_ (assert false)))
+        (match (resolve/resolve-code! (mut model) (environment source) id)
+          (Ok [type]
+              (assert-eq (.kind (get (.nodes model) (cast i64 type)))
+                         k/UNRESOLVED-APPLICATION))
+          (_ (assert false)))))
+    (for text ["Inner" "(Box i64)"]
+      (let [id (parse (mut model) (mut source) "app" text)]
+        (match (resolve/resolve-names! (mut model) (environment source) id)
+          (Ok [_] 0)
+          (_ (assert false)))))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest fully-qualified-implicit-entry-names-retain-module-zero
+  (let [(mut source) (from-source "(defn helper [] (-> i64) 42)")
+        env (environment source)
+        owner
+          (declarations/lookup (.index source)
+                               0
+                               (names/find (.symbols source) "helper"))
+        found (resolve/lookup-direct-text env 0 "signature-fixture.helper" 2)]
+    (assert (!= owner 0))
+    (assert-eq (.first found) owner)
+    (assert-eq (.second found) (: 0 u32))
+    (assert-eq (.first (resolve/lookup-direct-text env 0 "unknown.helper" 2))
+               (: 0 u32))
+    (loader/free-session! (mut source))))
+
+(import "rewrite.syntax_context" :as lexical)
+
+(deftest contextual-canonical-globals-preserve-fresh-and-datum-noncapture
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module lib) (defn answer$test [] (-> i64) 42)
+                    (module app) (defn answer$test [] (-> i64) 7)")
+        env (environment s)
+        app (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        lib (modules/lookup (.graph s) (names/find (.symbols s) "lib"))
+        expected
+          (declarations/lookup (.index s)
+                               lib
+                               (names/find (.symbols s) "answer$test"))
+        text "lib.answer$test"
+        (mut tree)
+          (match (syntax/read-source a a text (r/default-reader-config))
+            (Ok [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        node (.first (get (.nodes tree) 0))]
+    (assert (!= expected 0))
+    (assert (syntax/set-context! (mut tree) node 0 "" lexical/STRIPPED 0 false))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               expected)
+    (assert (syntax/set-context! (mut tree) node 0 "" lexical/DERIVED 0 false))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               expected)
+    (assert (syntax/set-context! (mut tree) node 77 "app" lexical/FRESH 0 false))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               expected)
+    (assert (syntax/set-context! (mut tree)
+                                 node
+                                 77
+                                 "app"
+                                 lexical/AUTHORED
+                                 0
+                                 false))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               expected)
+    (assert (syntax/set-context! (mut tree) node 77 "" lexical/FRESH 0 false))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               0)
+    (assert (syntax/set-context! (mut tree) node 0 "" lexical/AUTHORED 1 false))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               0)
+    (assert (syntax/set-context! (mut tree) node 0 "" 3 0 true))
+    (assert-eq (.first (resolve/lookup-site env app tree text node (: 2 u32)))
+               0)
+    (assert-eq (.first (resolve/lookup-identity env
+                                                app
+                                                "answer$test"
+                                                0
+                                                ""
+                                                true
+                                                (: 2 u32)))
+               0)
+    (syntax/free-tree! (mut tree))
+    (loader/free-session! (mut s))))

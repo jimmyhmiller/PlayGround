@@ -1,0 +1,287 @@
+(module rewrite.ownership_types)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.try" :use [try try!])
+
+; Copy and affine are independent: Drop makes even an otherwise plain-data
+; struct affine. ManuallyDrop suppresses destruction but remains affine.
+; implementation names the selected explicit Drop impl; zero means structural.
+(defstruct Facts [(copy bool) (drop bool) (affine bool) (implementation u32)])
+
+(defsum Error
+  (Invalid [(type u32)])
+  (Cycle [(type u32)])
+  (Pending [(type u32)])
+  (Query [(error query/Error)])
+  (Fields [(error fields/Error)])
+  (Ambiguous [(type u32) (trait u32)]))
+
+(defstruct Frame
+  [(type u32)
+   (start u32)
+   (count u32)
+   (cursor u32)
+   (facts Facts)
+   (manual bool)
+   (explicit-copy bool)])
+
+; Results belong to one immutable declaration/trait generation. All types are
+; concrete; unresolved properties are errors and are never published as facts.
+; Facts do not certify Copy-impl legality or insert moves/destructors into bodies.
+(defstruct Table
+  [(known (HashMap u32 Facts))
+   (active (HashMap u32 bool))
+   (stack (ArrayList Frame))
+   (children (ArrayList u32))
+   (queries query/Work)
+   (copy-trait u32)
+   (drop-trait u32)
+   (manual u32)])
+
+(defn core [(env resolver/Environment) (name (slice u8)) (kind u32)] (-> u32)
+  (let [module
+          (modules/lookup (.graph env) (names/find (.symbols env) "coil.core"))
+        (mut owner)
+          (declarations/lookup (.index env)
+                               module
+                               (names/find (.symbols env) name))]
+    (loop (when (= owner 0) (break))
+      (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+        (when (and (= (.kind decl) kind)
+                   (= (modules/definition-name (.graph env)
+                                               (.symbols env)
+                                               (.store env)
+                                               (.module decl)
+                                               (.file decl))
+                      "coil.core"))
+          (break))
+        (set! owner (.next decl))))
+    owner))
+
+(defn new [(a (dyn Allocator)) (env resolver/Environment)] (-> Table)
+  (Table
+    :known (HashMap::new-scalar [u32 Facts] a)
+    :active (HashMap::new-scalar [u32 bool] a)
+    :stack (ArrayList::new [Frame] a)
+    :children (ArrayList::new [u32] a)
+    :queries (query/new a)
+    :copy-trait (core env "Copy" 6)
+    :drop-trait (core env "Drop" 6)
+    :manual (core env "ManuallyDrop" 4)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.known table)))
+  (free! (mut (.active table)))
+  (free! (mut (.stack table)))
+  (free! (mut (.children table)))
+  (query/free-work! (mut (.queries table))))
+
+(defn explicit! [(table (mut Table))
+                 (model (mut types/Table))
+                 (metadata traits/Context)
+                 (trait u32)
+                 (root u32)]
+  (-> (Result u32 Error))
+  (try
+    (when (= trait 0) (break :try (Ok 0)))
+    (match (query/run-expanded! (mut (.queries table))
+                                (mut model)
+                                (.impls metadata)
+                                (.bounds metadata)
+                                trait
+                                root
+                                false)
+      (Err [error] (Err (Query error)))
+      (Ok [answer]
+          (match answer
+            (query/No [] (Ok 0))
+            (query/Selected [id] (Ok id))
+            (query/Pending [] (Err (Pending root)))
+            (_ (Err (Ambiguous root trait))))))))
+
+(defn push-type! [(table (mut Table))
+                  (model (mut types/Table))
+                  (metadata traits/Context)
+                  (source fields/Table)
+                  (bound (mut fields/Instances))
+                  (parameters kinds/Table)
+                  (root u32)]
+  (-> (Result bool Error))
+  (try
+    (when (contains? (.known table) root) (break :try (Ok false)))
+    (when (contains? (.active table) root) (break :try (Err (Cycle root))))
+    (when (or (= root 0) (>= (cast i64 root) (len (.nodes model))))
+      (break :try (Err (Invalid root))))
+    (let [node (get (.nodes model) (cast i64 root))
+          kind (.kind node)
+          ready
+            (match (query/closed! (mut (.queries table)) model root)
+              (Ok [ready] ready)
+              (Err [error] (break :try (Err (Query error)))))
+          _ready (when (not ready) (break :try (Err (Pending root))))
+          nominal (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+          manual
+            (and nominal
+                 (!= (.manual table) 0)
+                 (= (.identity node) (cast u64 (.manual table))))
+          drop
+            (if manual
+                0
+                (try! (explicit! (mut table)
+                                 (mut model)
+                                 metadata
+                                 (.drop-trait table)
+                                 root)))
+          copy
+            (try! (explicit! (mut table)
+                             (mut model)
+                             metadata
+                             (.copy-trait table)
+                             root))
+          start (cast u32 (len (.children table)))
+          plain
+            (or (= kind k/SIGNED)
+                (= kind k/UNSIGNED)
+                (= kind k/FLOAT)
+                (= kind k/BOOL)
+                (= kind k/POINTER)
+                (= kind k/REFERENCE)
+                (= kind k/MUTABLE-REFERENCE)
+                (= kind k/SLICE)
+                (= kind k/DYNAMIC-TRAIT)
+                (= kind k/FUNCTION)
+                (= kind k/VECTOR)
+                (= kind k/EXTERNREF))]
+      (cond nominal
+              (match (fields/bind! (mut bound)
+                                   source
+                                   (mut model)
+                                   parameters
+                                   root)
+                (Err [error] (break :try (Err (Fields error))))
+                (Ok [(fields/Pending)] (break :try (Err (Pending root))))
+                (Ok [(fields/Ready [span])]
+                    (for field (fields/bound-types bound span)
+                      (push! (mut (.children table)) field))))
+            (= kind k/ARRAY)
+              (do
+                (when (!= (.count node) 2) (break :try (Err (Invalid root))))
+                (push! (mut (.children table))
+                       (get (types/arguments model root) 0)))
+            (not (or plain
+                     (= kind k/VOID)
+                     (= kind k/NEVER)
+                     (= kind k/CODE)
+                     (= kind k/CODE-BUILDER)))
+              (break :try (Err (Invalid root))))
+      (push! (mut (.stack table))
+             (Frame
+               :type root
+               :start start
+               :count (- (cast u32 (len (.children table))) start)
+               :cursor 0
+               :manual manual
+               :explicit-copy (!= copy 0)
+               :facts
+                 (Facts
+                   :copy (or (!= copy 0) plain nominal (= kind k/ARRAY))
+                   :drop (!= drop 0)
+                   :affine manual
+                   :implementation drop)))
+      (set! (mut (.active table)) root true)
+      (Ok true))))
+
+(defn walk! [(table (mut Table))
+             (model (mut types/Table))
+             (metadata traits/Context)
+             (source fields/Table)
+             (bound (mut fields/Instances))
+             (parameters kinds/Table)
+             (root u32)]
+  (-> (Result Facts Error))
+  (try
+    (when (and (not (.ready metadata))
+               (or (!= (.copy-trait table) 0) (!= (.drop-trait table) 0)))
+      (break :try (Err (Pending root))))
+    (try! (push-type! (mut table)
+                      (mut model)
+                      metadata
+                      source
+                      (mut bound)
+                      parameters
+                      root))
+    (loop (when (= (len (.stack table)) 0) (break))
+      (let [position (- (len (.stack table)) 1)
+            frame (get (.stack table) position)
+            cursor (.cursor frame)]
+        (if (< cursor (.count frame))
+            (let [child
+                    (get (.children table)
+                         (+ (cast i64 (.start frame)) (cast i64 cursor)))]
+              (match (get (.known table) child)
+                (None []
+                      (try! (push-type! (mut table)
+                                        (mut model)
+                                        metadata
+                                        source
+                                        (mut bound)
+                                        parameters
+                                        child)))
+                (Some [facts]
+                      (let [current (elem (mut (.stack table)) position)]
+                        (when (not (.explicit-copy frame))
+                          (set! (.copy (.facts current))
+                                (and (.copy (.facts frame)) (.copy facts))))
+                        (when (not (.manual frame))
+                          (set! (.drop (.facts current))
+                                (or (.drop (.facts frame)) (.drop facts))))
+                        (set! (.cursor current) (+ (.cursor frame) 1))))))
+            (let [(mut facts) (.facts frame)]
+              (set! (.affine facts) (or (.affine facts) (.drop facts)))
+              (set! (mut (.known table)) (.type frame) facts)
+              (remove! (mut (.active table)) (.type frame))
+              (pop! (mut (.stack table)))
+              (loop (when (<= (len (.children table)) (cast i64 (.start frame)))
+                      (break))
+                (pop! (mut (.children table))))))))
+    (match (get (.known table) root)
+      (Some [facts] (Ok facts))
+      (_ (Err (Invalid root))))))
+
+; Keep the workspace reusable after a rejected or waiting type. Completed child
+; facts remain valid; active ancestors and unfinished query frames never do.
+(defn get! [(table (mut Table))
+            (model (mut types/Table))
+            (metadata traits/Context)
+            (source fields/Table)
+            (bound (mut fields/Instances))
+            (parameters kinds/Table)
+            (root u32)]
+  (-> (Result Facts Error))
+  (let [result
+          (walk! (mut table)
+                 (mut model)
+                 metadata
+                 source
+                 (mut bound)
+                 parameters
+                 root)]
+    (clear! (mut (.active table)))
+    (clear! (mut (.stack table)))
+    (clear! (mut (.children table)))
+    (clear! (mut (.stack (.queries table))))
+    (clear! (mut (.active (.queries table))))
+    (clear! (mut (.eligible (.queries table))))
+    (clear! (mut (.obligations (.queries table))))
+    result))

@@ -1,0 +1,13 @@
+(module app)
+
+(deftrait Value [Self] (value [(x Self)] (-> i64)))
+
+(impl Value i64
+  (value [(x i64)] (-> i64)
+    x))
+
+(defn read [(T Value)] [(x T)] (-> i64)
+  (value x))
+
+(defn main [] (-> i64)
+  (read 42))

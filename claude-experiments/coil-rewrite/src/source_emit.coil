@@ -1,0 +1,104 @@
+(module rewrite.source_emit)
+
+; `coil expand`'s source printer, ported from pinned c228dd539b4d (expander.coil
+; sx-atom-text, sx-width and sx-emit): a form inline when it fits the line
+; budget from its column, otherwise its head on the opening line and each
+; further item on its own line two columns in.
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [StrBuf format!])
+
+(defn atom! [(out (mut StrBuf))
+             (tree syntax/Tree)
+             (src (slice u8))
+             (node syntax/Node)] (-> void)
+  (let [tag (.tag node)]
+    (cond (= tag 8) (decimal! (mut out) (syntax/number tree node))
+          (syntax/symbol? node)
+            (push-str! (mut out) (syntax/text tree src node))
+          (= tag 10)
+            (do
+              (push! (mut out) (: 58 u8))
+              (push-str! (mut out) (syntax/text tree src node)))
+          (= tag 2)
+            (do
+              (push! (mut out) (: 34 u8))
+              (push-str! (mut out) (syntax/text tree src node))
+              (push! (mut out) (: 34 u8)))
+          (= tag 3)
+            (do
+              (push-str! (mut out) "c\"")
+              (push-str! (mut out) (syntax/text tree src node))
+              (push! (mut out) (: 34 u8)))
+          ; The original prints the reader's tag for any other atom: a float is
+          ; tag 1 there, so `<1>`.
+          (= tag 9) (push-str! (mut out) "<1>")
+          :else (format! (mut out) "<{}>" tag))))
+
+; An integer as the original's i64->str spells it: its magnitude is the
+; negation, so the most negative i64 prints as -0 (see the coil-bugs pad).
+(defn decimal! [(out (mut StrBuf)) (n i64)] (-> void)
+  (if (= n -9223372036854775808)
+      (push-str! (mut out) "-0")
+      (format! (mut out) "{}" n)))
+
+(defn decimal-width [(n i64)] (-> i64)
+  (if (= n -9223372036854775808)
+      2
+      (let [(mut digits) 1
+            (mut value) (if (< n 0) (- 0 n) n)]
+        (while (>= value 10)
+          (set! value (/ value 10))
+          (set! digits (+ digits 1)))
+        (if (< n 0) (+ digits 1) digits))))
+
+; A node's rendered inline width, which decides whether a list breaks.
+(defn width [(tree syntax/Tree) (src (slice u8)) (id u32)] (-> i64)
+  (let [node (s/at tree id)
+        tag (.tag node)]
+    (cond (= tag 8) (decimal-width (syntax/number tree node))
+          (syntax/symbol? node) (len (syntax/text tree src node))
+          (= tag 10) (+ 1 (len (syntax/text tree src node)))
+          (= tag 2) (+ 2 (len (syntax/text tree src node)))
+          (= tag 3) (+ 3 (len (syntax/text tree src node)))
+          (or (= tag 5) (= tag 6))
+            (let [(mut total) 2
+                  (mut child) (.first node)
+                  (mut first) true]
+              (while (!= child 0)
+                (set! total (+ total (if first 0 1) (width tree src child)))
+                (set! first false)
+                (set! child (s/next tree child)))
+              total)
+          :else 3)))
+
+(defn emit! [(out (mut StrBuf))
+             (tree syntax/Tree)
+             (src (slice u8))
+             (id u32)
+             (column i64)] (-> void)
+  (let [node (s/at tree id)
+        tag (.tag node)]
+    (if (not (or (= tag 5) (= tag 6)))
+        (atom! (mut out) tree src node)
+        (let [open (if (= tag 6) (: 91 u8) (: 40 u8))
+              close (if (= tag 6) (: 93 u8) (: 41 u8))
+              first (.first node)]
+          (push! (mut out) open)
+          (when (!= first 0)
+            (if (<= (+ column (width tree src id)) 92)
+                (let [(mut child) first]
+                  (while (!= child 0)
+                    (when (!= child first) (push! (mut out) (: 32 u8)))
+                    (emit! (mut out) tree src child 0)
+                    (set! child (s/next tree child))))
+                (do
+                  (emit! (mut out) tree src first (+ column 1))
+                  (let [(mut child) (s/next tree first)]
+                    (while (!= child 0)
+                      (push! (mut out) (: 10 u8))
+                      (for k (range 0 (+ column 2)) (push! (mut out) (: 32 u8)))
+                      (emit! (mut out) tree src child (+ column 2))
+                      (set! child (s/next tree child)))))))
+          (push! (mut out) close)))))

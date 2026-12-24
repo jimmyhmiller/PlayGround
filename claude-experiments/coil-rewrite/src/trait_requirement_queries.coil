@@ -1,0 +1,469 @@
+(module rewrite.trait_requirement_queries)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.trait_requirements" :as requirements)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.impl_selection" :as select)
+(import "rewrite.types" :as types)
+(import "coil.try" :use [try try!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "rewrite.type_kinds" :as k)
+
+; Select by Self first, exactly as ordinary trait dispatch does. Associated
+; arguments constrain that selected implementation; they must not rescue a
+; less-specific implementation or resolve ambiguous Self dispatch. This is
+; selection existence, not proof of every implementation-parameter obligation.
+(defn query-context-core! [(initial types/Table)
+                           (storage (ptr types/Table))
+                           (table impl/Table)
+                           (source bounds/Table)
+                           (associated requirements/Associated)
+                           (trait u32)
+                           (actual u32)
+                           (wanted (slice u32))
+                           (caller u32)] (-> (Result query/Answer query/Error))
+  (let [(mut model) initial
+        (mut work) (query/new (.alc (.nodes initial)))
+        _mode
+          (when (!= caller 0)
+            (set! (.symbolic work) true)
+            (set! (.assumptions work) caller))
+        result
+          (try
+            (when (= trait 0)
+              (break :try (Err [query/Answer query/Error] (query/InvalidTrait))))
+            (let [answer
+                    (try! (query/run-core! (mut work)
+                                           model
+                                           storage
+                                           table
+                                           source
+                                           trait
+                                           actual
+                                           false))
+                  _fresh
+                    (when (!= (p/cast u64 storage) 0)
+                      (set! model (load storage)))]
+              (match answer
+                (query/Selected [id]
+                                (when (= (len wanted) 0)
+                                  (break
+                                    :try (Ok [query/Answer query/Error] answer)))
+                                (for type wanted
+                                  (when (not (try! (query/closed! (mut work)
+                                                                  model
+                                                                  type)))
+                                    (break
+                                      :try
+                                        (Ok [query/Answer query/Error]
+                                            (query/Pending)))))
+                                (let [definition
+                                        (get (.definitions table) (cast i64 id))
+                                      matches
+                                        (try! (match (select/accepts-core! (mut (.solver work))
+                                                                           model
+                                                                           storage
+                                                                           definition
+                                                                           actual)
+                                                (Ok [same]
+                                                    (Ok [bool query/Error] same))
+                                                (Err [error]
+                                                     (Err [bool query/Error]
+                                                          (query/Selection error)))))
+                                      _fresh
+                                        (when (!= (p/cast u64 storage) 0)
+                                          (set! model (load storage)))]
+                                  (when (not matches)
+                                    (break
+                                      :try
+                                        (Ok [query/Answer query/Error]
+                                            (query/No))))
+                                  (let [match
+                                          (try! (match (requirements/constrain-core! (mut (.solver work))
+                                                                                     model
+                                                                                     storage
+                                                                                     (requirements/associated associated
+                                                                                                              id)
+                                                                                     wanted)
+                                                  (Ok [answer]
+                                                      (Ok [requirements/Match
+                                                           query/Error]
+                                                          answer))
+                                                  (Err [error]
+                                                       (Err [requirements/Match
+                                                             query/Error]
+                                                            (query/Inference error)))))]
+                                    (Ok [query/Answer query/Error]
+                                        (match match
+                                          (requirements/Holds [] answer)
+                                          (requirements/Mismatch [] (query/No))
+                                          (requirements/Pending []
+                                                                (query/Pending)))))))
+                (_ (Ok [query/Answer query/Error] answer)))))]
+    (query/free-work! (mut work))
+    result))
+
+(import "rewrite.type_inference" :as infer)
+
+(defsum Error (Query [(error query/Error)]) (Storage [(error types/Error)]))
+
+; A concrete receiver can determine generic call arguments through associated
+; types, even when those parameters appear in no ordinary value argument. The
+; caller owns its inference solver and discards its partial bindings on failure.
+; Open implementation patterns remain Pending rather than becoming caller types.
+(defn bound-patterns? [(model types/Table)
+                       (solver infer/Solver)
+                       (patterns (slice u32))] (-> bool)
+  (let [a (.alc (.nodes model))
+        (mut work) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        (mut bound) true]
+    (for pattern patterns (push! (mut work) pattern))
+    (loop (when (or (not bound) (= (len work) 0)) (break))
+      (let [id (get work (- (len work) 1))]
+        (pop! (mut work))
+        (when (contains? seen id) (continue))
+        (set! (mut seen) id true)
+        (let [node (get (.nodes model) (cast i64 id))]
+          (when (and (or (= (.kind node) k/PARAMETER)
+                         (= (.kind node) k/PARAMETER-APPLICATION))
+                     (= (p/udiv (.identity node) 4294967296)
+                        (cast u64 (.owner solver)))
+                     (not (contains? (.bindings solver) id)))
+            (set! bound false)
+            (break))
+          (for child (types/arguments model id) (push! (mut work) child)))))
+    (free! (mut seen))
+    (free! (mut work))
+    bound))
+
+(defn infer-context! [(solver (mut infer/Solver))
+                      (model (mut types/Table))
+                      (table impl/Table)
+                      (source bounds/Table)
+                      (associated requirements/Associated)
+                      (trait u32)
+                      (actual u32)
+                      (templates (slice u32))
+                      (caller u32)] (-> (Result query/Answer Error))
+  (let [a (.alc (.nodes model))
+        (mut requested) (ArrayList::new [u32] a)
+        (mut work) (query/new a)
+        _mode
+          (when (!= caller 0)
+            (set! (.symbolic work) true)
+            (set! (.assumptions work) caller))
+        _copy (for type templates (push! (mut requested) type))
+        result
+          (try
+            (when (= trait 0)
+              (break
+                :try (Err [query/Answer Error] (Query (query/InvalidTrait)))))
+            ; The caller's own parameter has no implementation: its bound is the
+            ; proof, and the bound's arguments are its associated types.
+            (let [node (get (.nodes (load model)) (cast i64 actual))]
+              (when (and (!= caller 0)
+                         (> (len requested) 0)
+                         (= (.kind node) k/PARAMETER)
+                         (= (p/udiv (.identity node) 4294967296)
+                            (cast u64 caller)))
+                (let [position (cast u32 (.identity node))
+                      items (bounds/traits source caller position)]
+                  (for ordinal (range 0 (len items))
+                    (when (= (get items ordinal) trait)
+                      (when (not (bounds/applied? source
+                                                  caller
+                                                  position
+                                                  (cast u32 ordinal)))
+                        (break :try (Ok [query/Answer Error] (query/Pending))))
+                      (let [(mut empty) (HashMap::new-scalar [u32 u32] a)
+                            arguments
+                              (bounds/arguments! source
+                                                 (mut model)
+                                                 caller
+                                                 position
+                                                 (cast u32 ordinal)
+                                                 empty)]
+                        (free! (mut empty))
+                        (match arguments
+                          (Err [(bounds/Storage [error])]
+                               (break
+                                 :try (Err [query/Answer Error] (Storage error))))
+                          (Err [_]
+                               (break
+                                 :try (Ok [query/Answer Error] (query/Pending))))
+                          (Ok [values]
+                              (let [(mut values) values
+                                    verdict
+                                      (if (!= (len values) (len requested))
+                                          (query/No)
+                                          (block :compare
+                                            (for i (range 0 (len values))
+                                              (match (infer/exact-expanded! (mut solver)
+                                                                            (mut model)
+                                                                            (get requested
+                                                                                 i)
+                                                                            (get values
+                                                                                 i))
+                                                (Ok [true] 0)
+                                                (Ok [false]
+                                                    (break :compare (query/No)))
+                                                (Err [_]
+                                                     (break :compare (query/No)))))
+                                            (query/Assumed)))]
+                                (free! (mut values))
+                                (break :try (Ok [query/Answer Error] verdict))))))))
+                  ; Implied through another bound: its associated types are not this trait's arguments.
+                  (when (bounds/implies? source caller position trait)
+                    (break :try (Ok [query/Answer Error] (query/Pending)))))))
+            (let [answer
+                    (try! (match (query/run-expanded! (mut work)
+                                                      (mut model)
+                                                      table
+                                                      source
+                                                      trait
+                                                      actual
+                                                      false)
+                            (Ok [answer] (Ok [query/Answer Error] answer))
+                            (Err [error]
+                                 (Err [query/Answer Error] (Query error)))))]
+              (match answer
+                (query/Selected [id]
+                                (when (= (len requested) 0)
+                                  (break :try (Ok [query/Answer Error] answer)))
+                                (let [patterns
+                                        (requirements/associated associated id)
+                                      definition
+                                        (get (.definitions table) (cast i64 id))]
+                                  (when (!= (len patterns) (len requested))
+                                    (break
+                                      :try (Ok [query/Answer Error] (query/No))))
+                                  (for pattern patterns
+                                    (when (= pattern 0)
+                                      (break
+                                        :try
+                                          (Ok [query/Answer Error]
+                                              (query/Pending)))))
+                                  (try! (match (select/accepts-expanded! (mut (.solver work))
+                                                                         (mut model)
+                                                                         definition
+                                                                         actual)
+                                          (Ok [same]
+                                              (if same
+                                                  (Ok [bool Error] true)
+                                                  (break
+                                                    :try
+                                                      (Ok [query/Answer Error]
+                                                          (query/No)))))
+                                          (Err [error]
+                                               (Err [bool Error]
+                                                    (Query (query/Selection error))))))
+                                  ; Symbolic caller types are rigid; unbound implementation-only
+                                  ; parameters are not caller types and must remain pending.
+                                  (when (not (bound-patterns? (load model)
+                                                              (.solver work)
+                                                              patterns))
+                                    (break
+                                      :try
+                                        (Ok [query/Answer Error]
+                                            (query/Pending))))
+                                  (let [(mut instantiated)
+                                          (try! (match (types/expand-many! (mut model)
+                                                                           patterns
+                                                                           (.bindings (.solver work)))
+                                                  (Ok [values]
+                                                      (Ok [(ArrayList u32)
+                                                           Error]
+                                                          values))
+                                                  (Err [error]
+                                                       (Err [(ArrayList u32)
+                                                             Error]
+                                                            (Storage error)))))
+                                        matched
+                                          (try
+                                            (for type instantiated
+                                              (let [closed
+                                                      (try! (match (query/closed! (mut work)
+                                                                                  (load model)
+                                                                                  type)
+                                                              (Ok [closed]
+                                                                  (Ok [bool
+                                                                       Error]
+                                                                      closed))
+                                                              (Err [error]
+                                                                   (Err [bool
+                                                                         Error]
+                                                                        (Query error)))))]
+                                                (when (not closed)
+                                                  (break
+                                                    :try
+                                                      (Ok [query/Answer Error]
+                                                          (query/Pending))))))
+                                            (for i (range 0 (len instantiated))
+                                              (match (infer/exact-expanded! (mut solver)
+                                                                            (mut model)
+                                                                            (get requested
+                                                                                 i)
+                                                                            (get instantiated
+                                                                                 i))
+                                                (Ok [same]
+                                                    (when (not same)
+                                                      (break
+                                                        :try
+                                                          (Ok [query/Answer
+                                                               Error]
+                                                              (query/No)))))
+                                                (Err [error]
+                                                     (match error
+                                                       (infer/Conflict [_ _ _]
+                                                                       (break
+                                                                         :try
+                                                                           (Ok [query/Answer
+                                                                                Error]
+                                                                               (query/No))))
+                                                       (_ (break
+                                                            :try
+                                                              (Err [query/Answer
+                                                                    Error]
+                                                                   (Query (query/Inference error)))))))))
+                                            (Ok [query/Answer Error] answer))]
+                                    (free! (mut instantiated))
+                                    matched)))
+                (_ (Ok [query/Answer Error] answer)))))]
+    (query/free-work! (mut work))
+    (free! (mut requested))
+    result))
+
+; External/reflection callers retain closed-query semantics. Body checking opts
+; into rigid caller parameters and scoped proof assumptions explicitly.
+(defn query! [(model types/Table)
+              (table impl/Table)
+              (source bounds/Table)
+              (associated requirements/Associated)
+              (trait u32)
+              (actual u32)
+              (wanted (slice u32))] (-> (Result query/Answer query/Error))
+  (query-context! model table source associated trait actual wanted 0))
+
+(defn infer! [(solver (mut infer/Solver))
+              (model (mut types/Table))
+              (table impl/Table)
+              (source bounds/Table)
+              (associated requirements/Associated)
+              (trait u32)
+              (actual u32)
+              (templates (slice u32))] (-> (Result query/Answer Error))
+  (infer-context! (mut solver)
+                  (mut model)
+                  table
+                  source
+                  associated
+                  trait
+                  actual
+                  templates
+                  0))
+
+(defn query-context! [(model types/Table)
+                      (table impl/Table)
+                      (source bounds/Table)
+                      (associated requirements/Associated)
+                      (trait u32)
+                      (actual u32)
+                      (wanted (slice u32))
+                      (caller u32)] (-> (Result query/Answer query/Error))
+  (query-context-core! model
+                       (p/cast (ptr types/Table) 0)
+                       table
+                       source
+                       associated
+                       trait
+                       actual
+                       wanted
+                       caller))
+
+(defn query-context-expanded! [(model (mut types/Table))
+                               (table impl/Table)
+                               (source bounds/Table)
+                               (associated requirements/Associated)
+                               (trait u32)
+                               (actual u32)
+                               (wanted (slice u32))
+                               (caller u32)]
+  (-> (Result query/Answer query/Error))
+  (let [(mut copied) (ArrayList::new [u32] (.alc (.nodes model)))
+        _copy (for value wanted (push! (mut copied) value))
+        result
+          (query-context-core! (load model)
+                               (p/cast (ptr types/Table) model)
+                               table
+                               source
+                               associated
+                               trait
+                               actual
+                               (slice copied)
+                               caller)]
+    (free! (mut copied))
+    result))
+
+;; The associated types of the implementation of TRAIT selected for ACTUAL,
+;; instantiated for it: what a diagnostic names as the types it has when a
+;; bound's arguments ask for others. None when no implementation is selected
+;; or a pattern is not yet determined.
+(defn selected-associated! [(model (mut types/Table))
+                            (table impl/Table)
+                            (source bounds/Table)
+                            (associated requirements/Associated)
+                            (trait u32)
+                            (actual u32)]
+  (-> (Result (Option (ArrayList u32)) Error))
+  (let [(mut work) (query/new (.alc (.nodes model)))
+        result
+          (try (match (try! (match (query/run-expanded! (mut work)
+                                                        (mut model)
+                                                        table
+                                                        source
+                                                        trait
+                                                        actual
+                                                        false)
+                              (Ok [answer] (Ok [query/Answer Error] answer))
+                              (Err [error]
+                                   (Err [query/Answer Error] (Query error)))))
+                 (query/Selected [id]
+                                 (let [patterns
+                                         (requirements/associated associated id)
+                                       definition
+                                         (get (.definitions table)
+                                              (cast i64 id))]
+                                   (for pattern patterns
+                                     (when (= pattern 0)
+                                       (break
+                                         :try
+                                           (Ok [(Option (ArrayList u32)) Error]
+                                               (None)))))
+                                   (when (not (try! (match (select/accepts-expanded! (mut (.solver work))
+                                                                                     (mut model)
+                                                                                     definition
+                                                                                     actual)
+                                                      (Ok [same]
+                                                          (Ok [bool Error] same))
+                                                      (Err [error]
+                                                           (Err [bool Error]
+                                                                (Query (query/Selection error)))))))
+                                     (break
+                                       :try
+                                         (Ok [(Option (ArrayList u32)) Error]
+                                             (None))))
+                                   (match (types/expand-many! (mut model)
+                                                              patterns
+                                                              (.bindings (.solver work)))
+                                     (Ok [values]
+                                         (Ok [(Option (ArrayList u32)) Error]
+                                             (Some values)))
+                                     (Err [error]
+                                          (Err [(Option (ArrayList u32)) Error]
+                                               (Storage error))))))
+                 (_ (Ok [(Option (ArrayList u32)) Error] (None)))))]
+    (query/free-work! (mut work))
+    result))

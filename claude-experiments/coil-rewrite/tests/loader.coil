@@ -1,0 +1,735 @@
+(module rewrite.tests.loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.reader" :as r)
+(import "coil.temp" :as temp)
+(import "coil.cc" :as cc)
+(import "coil.str" :use [to-cstr free-cstr])
+
+(extern symlink :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(defn temp-path [(name (slice u8))] (-> (slice u8))
+  (match (temp/path name) (Ok [path] path) (Err [_] (do (assert false) ""))))
+
+(deftest namespace-headers-use-reader-lexical-rules
+  (let [a (malloc-allocator)
+        (mut symbols) (names/new a)]
+    (for src ["; (module false)\n(module actual)"
+              "\"(module false)\" (module actual)"
+              "'(module false) (module actual)"
+              "[(module false)] (module actual)"
+              "#\\( (module;comment\n actual)"
+              "(module actual) \"bad literal"]
+      (match (catalog/header (mut symbols) src)
+        (Err [_] (assert false))
+        (Ok [name]
+            (match name
+              (None [] (assert false))
+              (Some [id] (assert-eq (names/spelling symbols id) "actual"))))))
+    (for src ["'(module false)" "(module 42)" "(module)" "[module false]"]
+      (match (catalog/header (mut symbols) src)
+        (Err [_] (assert false))
+        (Ok [name]
+            (match name (None [] (assert true)) (Some [_] (assert false))))))
+    (names/free-names! (mut symbols))))
+
+(deftest reachable-files-and-renamed-reexport-binding
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (loader/discover! (mut session) "tests/fixtures/imports" [])
+      (Err [_] (assert false))
+      (Ok [count] (assert-eq count 4)))
+    (match (loader/run! (mut session) "tests/fixtures/imports/./app.coil" "")
+      (Err [_] (assert false))
+      (Ok [file] (assert-eq file 0)))
+    (assert-eq (len (.files (.store session))) 3)
+    (assert-eq (len (.loaded session)) 3)
+    (assert-eq (slice (.path (get (.files (.store session)) 0)))
+               "tests/fixtures/imports/./app.coil")
+
+    (let [symbols (.symbols session)
+          graph (.graph session)
+          app (modules/lookup graph (names/find symbols "rewriteOracleApp"))
+          origin
+            (modules/lookup graph (names/find symbols "rewriteOracleOrigin"))
+          visible (names/find symbols "visible")]
+      (match (.table session)
+        (None [] (assert false))
+        (Some [table]
+              (let [found
+                      (bindings/unqualified a
+                                            table
+                                            graph
+                                            (.store session)
+                                            symbols
+                                            (.index session)
+                                            app
+                                            visible
+                                            0)]
+                (assert-eq (.first found)
+                           (declarations/lookup (.index session)
+                                                origin
+                                                (names/find symbols "public")))
+                (assert-eq (.second found) 0)))))
+    (match (loader/run! (mut session) "tests/fixtures/imports/app.coil" "")
+      (Err [error]
+           (match error (loader/State [] (assert true)) (_ (assert false))))
+      (Ok [_] (assert false)))
+    (loader/free-session! (mut session))))
+
+(defn write [(path (slice u8)) (text (slice u8))] (-> void)
+  (match (fs/write-file (malloc-allocator) path text)
+    (Err [_] (assert false))
+    (Ok [_] 0)))
+
+(deftest duplicate-names-and-directory-symlink-cycles
+  (let [a (malloc-allocator)
+        root (temp-path "catalog-root")
+        first (r/cat2 a root "/first.coil")
+        second (r/cat2 a root "/second.coil")
+        link (r/cat2 a root "/loop")
+        (mut session) (loader/new a)]
+    (match (fs/create-dir a root 448) (Err [_] (assert false)) (Ok [_] 0))
+    (write first "(module collision)")
+    (let [target (to-cstr a root)
+          name (to-cstr a link)]
+      (assert-eq (symlink target name) 0)
+      (free-cstr a target)
+      (free-cstr a name))
+    (match (loader/discover! (mut session) root [])
+      (Err [_] (assert false))
+      (Ok [count] (assert-eq count 1)))
+    (write second "(module collision)")
+    (for attempt (range 0 2)
+      (match (loader/discover! (mut session) root [])
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (loader/Discovery [failure]
+                                 (match failure
+                                   (catalog/Duplicate [namespace left right]
+                                                      (assert-eq (names/spelling (.symbols session)
+                                                                                 namespace)
+                                                                 "collision")
+                                                      (assert (!= left right)))
+                                   (_ (assert false))))
+               (_ (assert false))))))
+    (loader/free-session! (mut session))))
+
+(deftest failed-import-keeps-import-site
+  (let [a (malloc-allocator)
+        path (temp-path "missing-import.coil")
+        (mut session) (loader/new a)]
+    (write path "(module entry)\n(import \"not.present\")")
+    (match (loader/run! (mut session) path "")
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error
+             (loader/Missing [namespace site]
+                             (assert-eq (names/spelling (.symbols session)
+                                                        namespace)
+                                        "not.present")
+                             (assert-eq (.file site) 0)
+                             (assert (!= (.node site) 0)))
+             (_ (assert false)))))
+    (assert-eq (len (.files (.store session))) 1)
+    (loader/free-session! (mut session))))
+
+(deftest dependency-diamonds-and-cycles-read-each-source-once
+  (let [a (malloc-allocator)
+        root (temp-path "loader-cycle")
+        entry (r/cat2 a root "/entry.coil")
+        left (r/cat2 a root "/left.coil")
+        right (r/cat2 a root "/right.coil")
+        base (r/cat2 a root "/base.coil")
+        (mut session) (loader/new a)]
+    (match (fs/create-dir a root 448) (Err [_] (assert false)) (Ok [_] 0))
+    (write entry "(module entry) (import \"left\") (import \"right\")")
+    (write left "(module left) (import \"base\")")
+    (write right "(module right) (import \"base\")")
+    (write base "(module base) (import \"left\")")
+    (match (loader/discover! (mut session) root [])
+      (Err [_] (assert false))
+      (Ok [count] (assert-eq count 4)))
+    (match (loader/run! (mut session) entry "")
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    (assert-eq (len (.files (.store session))) 4)
+    (assert-eq (len (.loaded session)) 4)
+    (assert-eq (len (.edges (.graph session))) 5)
+    (loader/free-session! (mut session))
+    (for path [root entry left right base] (alloc/free [u8] a path))))
+
+(deftest unread-import-body-is-not-parsed-and-imported-errors-keep-source
+  (let [a (malloc-allocator)
+        root (temp-path "loader-errors")
+        good (r/cat2 a root "/good.coil")
+        bad (r/cat2 a root "/bad.coil")
+        importer (r/cat2 a root "/importer.coil")]
+    (match (fs/create-dir a root 448) (Err [_] (assert false)) (Ok [_] 0))
+    (write good "(module good) 42")
+    (write bad "(module bad)\n(unterminated")
+    (write importer "(module importer)\n(import \"bad\")")
+    (let [(mut session) (loader/new a)]
+      (match (loader/discover! (mut session) root [])
+        (Err [_] (assert false))
+        (Ok [count] (assert-eq count 3)))
+      (match (loader/run! (mut session) good "")
+        (Err [_] (assert false))
+        (Ok [_] 0))
+      (assert-eq (len (.files (.store session))) 1)
+      (loader/free-session! (mut session)))
+    (let [(mut session) (loader/new a)]
+      (match (loader/discover! (mut session) root [])
+        (Err [_] (assert false))
+        (Ok [_] 0))
+      (match (loader/run! (mut session) importer "")
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (loader/Diagnostic [diag]
+                                  (assert-eq (.source diag) 1)
+                                  (let [file (get (.files (.store session)) 1)]
+                                    (assert-eq (slice (.bytes file))
+                                               "(module bad)\n(unterminated")))
+               (_ (assert false)))))
+      (loader/free-session! (mut session)))
+    (for path [root good bad importer] (alloc/free [u8] a path))))
+
+(deftest inferred-entry-imports-belong-to-the-entry-context
+  (let [a (malloc-allocator)
+        root (temp-path "loader-anonymous-imports")
+        entry (r/cat2 a root "/entry.coil")
+        origin (r/cat2 a root "/origin.coil")
+        observer (r/cat2 a root "/observer.coil")
+        (mut session) (loader/new a)]
+    (match (fs/create-dir a root 448) (Ok [_] 0) (_ (assert false)))
+    (write entry
+           "(import \"origin\" :as source :use [visible] :rename [[visible renamed]])
+                  (import \"observer\") (defn main [] (-> i64) (renamed))
+                  (module later) (defn local [] (-> i64) 0)")
+    (write origin
+           "(module origin) (export visible) (defn visible [] (-> i64) 42)
+                   (defn secret [] (-> i64) 1)")
+    (write observer
+           "(defn before [] (-> i64) 42) (defalias prefix-alias before)
+                     (defn use-prefix-alias [] (-> i64) (prefix-alias))
+                     (module observer) (import \"origin\" :as own) (defn local [] (-> i64) 0)")
+    (match (loader/discover! (mut session) root [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run! (mut session) entry "")
+      (Ok [file] (assert-eq file 0))
+      (_ (assert false)))
+    (let [symbols (.symbols session)
+          graph (.graph session)
+          store (.store session)
+          index (.index session)
+          table
+            (match (.table session)
+              (Some [table] table)
+              (_ (do (assert false) (zeroed bindings/Table))))
+          entry-context (modules/lookup graph (names/find symbols "entry"))
+          visible (names/find symbols "visible")
+          renamed (names/find symbols "renamed")
+          source (names/find symbols "source")
+          own (names/find symbols "own")
+          target
+            (declarations/lookup index
+                                 (modules/lookup graph
+                                                 (names/find symbols "origin"))
+                                 visible)]
+      (assert (!= target 0))
+      (assert (!= entry-context 0))
+      (match (get (.contexts graph) (: 0 u32))
+        (Some [context]
+              (assert-eq (.module context) entry-context)
+              (assert (.root context)))
+        (_ (assert false)))
+      (assert-eq (.first (bindings/unqualified a
+                                               table
+                                               graph
+                                               store
+                                               symbols
+                                               index
+                                               entry-context
+                                               renamed
+                                               (: 2 u32)))
+                 target)
+      (assert-eq (bindings/qualified a
+                                     table
+                                     graph
+                                     store
+                                     symbols
+                                     index
+                                     entry-context
+                                     source
+                                     visible
+                                     (: 2 u32))
+                 target)
+      (assert-eq (bindings/qualified a
+                                     table
+                                     graph
+                                     store
+                                     symbols
+                                     index
+                                     entry-context
+                                     source
+                                     (names/find symbols "secret")
+                                     (: 2 u32))
+                 0)
+      (for name ["observer" "later"]
+        (let [module (modules/lookup graph (names/find symbols name))]
+          (assert (!= module 0))
+          (assert-eq (.first (bindings/unqualified a
+                                                   table
+                                                   graph
+                                                   store
+                                                   symbols
+                                                   index
+                                                   module
+                                                   renamed
+                                                   (: 2 u32)))
+                     0)
+          (assert-eq (bindings/qualified a
+                                         table
+                                         graph
+                                         store
+                                         symbols
+                                         index
+                                         module
+                                         source
+                                         visible
+                                         (: 2 u32))
+                     0)))
+      (assert-eq (bindings/qualified a
+                                     table
+                                     graph
+                                     store
+                                     symbols
+                                     index
+                                     (modules/lookup graph
+                                                     (names/find symbols
+                                                                 "observer"))
+                                     own
+                                     visible
+                                     (: 2 u32))
+                 target)
+      (let [before (declarations/lookup index 0 (names/find symbols "before"))
+            context (.module (get (.declarations index) (cast i64 before)))]
+        (assert (!= before 0))
+        (assert (!= context 0))
+        (assert-eq (get (.modules graph) (cast i64 context)) (: 0 u32))
+        (assert-eq (declarations/namespace index context) (: 0 u32))
+        (assert-eq (bindings/local table
+                                   index
+                                   context
+                                   (names/find symbols "prefix-alias")
+                                   (: 2 u32))
+                   before)
+        (assert-eq (bindings/local table
+                                   index
+                                   0
+                                   (names/find symbols "prefix-alias")
+                                   (: 2 u32))
+                   0)
+        (assert-eq (.first (bindings/unqualified a
+                                                 table
+                                                 graph
+                                                 store
+                                                 symbols
+                                                 index
+                                                 context
+                                                 renamed
+                                                 (: 2 u32)))
+                   0)
+        (assert-eq (bindings/qualified a
+                                       table
+                                       graph
+                                       store
+                                       symbols
+                                       index
+                                       context
+                                       source
+                                       visible
+                                       (: 2 u32))
+                   0)))
+    (assert-eq (len (.loaded session)) 3)
+    (loader/free-session! (mut session))
+    (for path [root entry origin observer] (alloc/free [u8] a path))))
+
+(deftest implicit-dependencies-close-imports-without-renumbering-existing-declarations
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (loader/discover! (mut session) "tests/fixtures/imports" [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run! (mut session) "tests/fixtures/imports/origin.coil" "")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [origin
+            (modules/lookup (.graph session)
+                            (names/find (.symbols session)
+                                        "rewriteOracleOrigin"))
+          name (names/find (.symbols session) "public")
+          owner (declarations/lookup (.index session) origin name)
+          before (get (.declarations (.index session)) (cast i64 owner))
+          hidden (names/find (.symbols session) "rewriteOracleHidden")]
+      (assert (!= owner 0))
+      (assert-eq (len (.files (.store session))) 1)
+      (match (loader/require! (mut session)
+                              hidden
+                              (sources/Site :file 0 :node 0))
+        (Ok [added] (assert-eq added 2))
+        (_ (assert false)))
+      (assert-eq (len (.files (.store session))) 3)
+      (assert-eq (declarations/lookup (.index session) origin name) owner)
+      (let [after (get (.declarations (.index session)) (cast i64 owner))
+            forms (len (.forms (.graph session)))
+            declarations (len (.declarations (.index session)))]
+        (assert-eq (.file after) (.file before))
+        (assert-eq (.node after) (.node before))
+        (match (loader/require! (mut session)
+                                hidden
+                                (sources/Site :file 0 :node 0))
+          (Ok [added] (assert-eq added 0))
+          (_ (assert false)))
+        (assert-eq (len (.forms (.graph session))) forms)
+        (assert-eq (len (.declarations (.index session))) declarations)))
+    (loader/free-session! (mut session))))
+
+(deftest entry-and-extra-roots-share-one-import-closure
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (loader/discover! (mut session) "tests/fixtures/imports" [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run-roots! (mut session)
+                              "tests/fixtures/imports/origin.coil"
+                              ""
+                              ["tests/fixtures/imports/app.coil"
+                               "tests/fixtures/imports/./app.coil"
+                               "tests/fixtures/imports/origin.coil"])
+      (Ok [entry] (assert-eq entry 0))
+      (_ (assert false)))
+    (assert-eq (len (.files (.store session))) 3)
+    (assert-eq (len (.loaded session)) 3)
+    (let [symbols (.symbols session)
+          app
+            (modules/lookup (.graph session)
+                            (names/find symbols "rewriteOracleApp"))
+          origin
+            (modules/lookup (.graph session)
+                            (names/find symbols "rewriteOracleOrigin"))]
+      (assert (!= (declarations/lookup (.index session)
+                                       app
+                                       (names/find symbols "main"))
+                  0))
+      (assert (!= (declarations/lookup (.index session)
+                                       origin
+                                       (names/find symbols "public"))
+                  0)))
+    (match (loader/run-roots! (mut session)
+                              "tests/fixtures/imports/app.coil"
+                              ""
+                              [])
+      (Err [error] (match error (loader/State [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (loader/free-session! (mut session))))
+
+(deftest extra-root-read-errors-are-not-discarded
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (loader/run-roots! (mut session)
+                              "tests/fixtures/imports/origin.coil"
+                              ""
+                              ["tests/fixtures/imports/missing-extra.coil"])
+      (Err [error] (match error (loader/Io [_ _] 0) (_ (assert false))))
+      (_ (assert false)))
+    (assert-eq (len (.files (.store session))) 1)
+    (loader/free-session! (mut session))))
+
+(deftest selected-uses-are-retained-imports-in-the-entry-context
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (loader/discover! (mut session) "tests/fixtures/imports" [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run-used-roots! (mut session)
+                                   "tests/fixtures/imports/origin.coil"
+                                   ""
+                                   []
+                                   ["rewriteOracleFacade"])
+      (Ok [entry] (assert-eq entry 0))
+      (_ (assert false)))
+    (let [symbols (.symbols session)
+          graph (.graph session)
+          origin
+            (modules/lookup graph (names/find symbols "rewriteOracleOrigin"))
+          public
+            (declarations/lookup (.index session)
+                                 origin
+                                 (names/find symbols "public"))]
+      (match (.table session)
+        (Some [table]
+              (let [binding
+                      (bindings/unqualified a
+                                            table
+                                            graph
+                                            (.store session)
+                                            symbols
+                                            (.index session)
+                                            origin
+                                            (names/find symbols "visible")
+                                            0)]
+                (assert-eq (.first binding) public)))
+        (_ (assert false))))
+    (assert-eq (len (.files (.store session))) 3)
+    (assert-eq (len (.loaded session)) 2)
+    (assert-eq (get (.source-files (.graph session)) 1) (Some (: 0 u32)))
+    (loader/free-session! (mut session))))
+
+(deftest selected-uses-apply-to-every-extra-root-without-reloading-shared-imports
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (loader/discover! (mut session) "tests/fixtures/imports" [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run-used-roots! (mut session)
+                                   "tests/fixtures/imports/origin.coil"
+                                   ""
+                                   ["tests/fixtures/imports/hidden.coil"
+                                    "tests/fixtures/imports/hidden.coil"]
+                                   ["rewriteOracleOrigin"])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [symbols (.symbols session)
+          graph (.graph session)
+          origin
+            (modules/lookup graph (names/find symbols "rewriteOracleOrigin"))
+          hidden
+            (modules/lookup graph (names/find symbols "rewriteOracleHidden"))
+          public
+            (declarations/lookup (.index session)
+                                 origin
+                                 (names/find symbols "public"))]
+      (match (.table session)
+        (Some [table]
+              (let [binding
+                      (bindings/unqualified a
+                                            table
+                                            graph
+                                            (.store session)
+                                            symbols
+                                            (.index session)
+                                            hidden
+                                            (names/find symbols "public")
+                                            0)]
+                (assert-eq (.first binding) public)))
+        (_ (assert false))))
+    (assert-eq (len (.loaded session)) 3)
+    (assert-eq (len (.files (.store session))) 5)
+    (loader/free-session! (mut session))))
+
+(deftest lazy-discovery-retains-conflicts-and-rejects-only-requested-namespaces
+  (let [a (malloc-allocator)
+        root (temp-path "lazy-namespace")
+        entry (r/cat2 a root "/entry.coil")
+        first (r/cat2 a root "/one.coil")
+        second (r/cat2 a root "/two.coil")]
+    (match (fs/create-dir a root 448) (Ok [_] 0) (_ (assert false)))
+    (write first "(module collision) (defn one [] (-> i64) 1)")
+    (write second "(module collision) (defn two [] (-> i64) 2)")
+    (for demand [false true]
+      (write entry
+             (if demand
+                 "(module entry) (import \"collision\" :as duplicate)"
+                 "(module entry) (defn main [] (-> i64) 42)"))
+      (let [(mut session) (loader/new-lazy a)]
+        (match (loader/discover! (mut session) root [])
+          (Ok [count] (assert-eq count 3))
+          (_ (assert false)))
+        (match (loader/discover! (mut session) root [])
+          (Ok [count] (assert-eq count 0))
+          (_ (assert false)))
+        (let [name (names/find (.symbols session) "collision")]
+          (match (get (.conflicts (.catalog session)) name)
+            (Some [paths] (assert-eq (len paths) 2))
+            (_ (assert false))))
+        (match (loader/run! (mut session) entry "")
+          (Ok [_] (assert (not demand)))
+          (Err [error]
+               (assert demand)
+               (match error
+                 (loader/Discovery [(catalog/Duplicate [_ _ _])] 0)
+                 (_ (assert false)))))
+        (assert-eq (len (.files (.store session))) 1)
+        (loader/free-session! (mut session))))))
+
+(deftest explicitly-loaded-namespace-precedes-ambiguous-discovery
+  (let [a (malloc-allocator)
+        root (temp-path "explicit-namespace")
+        entry (r/cat2 a root "/entry.coil")
+        other (r/cat2 a root "/other.coil")
+        client (r/cat2 a root "/client.coil")
+        (mut session) (loader/new-lazy a)]
+    (match (fs/create-dir a root 448) (Ok [_] 0) (_ (assert false)))
+    (write entry "(module selected) (defn answer [] (-> i64) 42)")
+    (write other "(module selected) (defn wrong [] (-> i64) 0)")
+    (write client "(module client) (import \"selected\" :as selected)")
+    (match (loader/discover! (mut session) root [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run-roots! (mut session) entry "" [client])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.files (.store session))) 2)
+    (loader/free-session! (mut session))))
+
+(deftest library-providers-own-identities-without-hiding-project-conflicts
+  (let [a (malloc-allocator)
+        root (temp-path "provided-namespace")
+        library (r/cat2 a root "/library.coil")
+        first (r/cat2 a root "/one.coil")
+        second (r/cat2 a root "/two.coil")
+        entry (r/cat2 a root "/entry.coil")
+        left (r/cat2 a root "/left.coil")
+        right (r/cat2 a root "/right.coil")
+        (mut session) (loader/new-lazy a)]
+    (match (fs/create-dir a root 448) (Ok [_] 0) (_ (assert false)))
+    (write library "(module chosen) (defn actual [] (-> i64) 42)")
+    (write first "(module chosen) (defn wrong [] (-> i64) 0)")
+    (write second "(module chosen) (defn other [] (-> i64) 0)")
+    (write entry "(module entry)")
+    (write left "(module unrelated)")
+    (write right "(module unrelated)")
+    (match (loader/discover-library! (mut session) library [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/discover! (mut session) root [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [name (names/find (.symbols session) "chosen")
+          ambiguous (names/find (.symbols session) "unrelated")]
+      (assert (contains? (.providers (.catalog session)) name))
+      (assert (not (contains? (.conflicts (.catalog session)) name)))
+      (assert (contains? (.conflicts (.catalog session)) ambiguous)))
+    (match (loader/run! (mut session) entry "chosen")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.files (.store session))) 2)
+    (assert (.user (get (.files (.store session)) 0)))
+    (assert (not (.user (get (.files (.store session)) 1))))
+    (let [module
+            (modules/lookup (.graph session)
+                            (names/find (.symbols session) "chosen"))]
+      (assert (!= (declarations/lookup (.index session)
+                                       module
+                                       (names/find (.symbols session) "actual"))
+                  0))
+      (assert-eq (declarations/lookup (.index session)
+                                      module
+                                      (names/find (.symbols session) "wrong"))
+                 (: 0 u32)))
+    (loader/free-session! (mut session))
+    (let [(mut explicit) (loader/new-lazy a)]
+      (match (loader/discover-library! (mut explicit) library [])
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (loader/run! (mut explicit) library "")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert (.user (get (.files (.store explicit)) 0)))
+      (loader/free-session! (mut explicit)))))
+
+(deftest distinct-libraries-cannot-provide-the-same-identity
+  (let [a (malloc-allocator)
+        root (temp-path "duplicate-provider")
+        left (r/cat2 a root "/left.coil")
+        right (r/cat2 a root "/right.coil")
+        (mut session) (loader/new-lazy a)]
+    (match (fs/create-dir a root 448) (Ok [_] 0) (_ (assert false)))
+    (write left "(module chosen)")
+    (write right "(module chosen)")
+    (match (loader/discover-library! (mut session) left [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/discover-library! (mut session) right [])
+      (Err [(loader/Discovery [(catalog/Duplicate [_ _ _])])] 0)
+      (_ (assert false)))
+    (loader/free-session! (mut session))))
+
+(import "rewrite.files" :as files)
+
+(deftest root-parse-errors-retain-display-path-before-publication
+  (let [a (malloc-allocator)
+        path (temp-path "display-error.coil")
+        (mut session) (loader/new a)]
+    (write path "(module broken) (")
+    (let [canonical
+            (match (files/canonical! (mut (.symbols session)) path)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (match (loader/load-path-context-named! (mut session)
+                                              canonical
+                                              "display/source.coil"
+                                              true
+                                              false)
+        (Err [(loader/Diagnostic [diag])]
+             (assert (>= (.source diag) 0))
+             (assert-eq (slice (.path (get (.files (.store session))
+                                           (cast i64 (.source diag)))))
+                        "display/source.coil"))
+        (_ (assert false))))
+    (loader/free-session! (mut session))
+    (temp/remove! path)
+    (temp/free path)))
+
+(deftest selected-root-namespace-collisions-do-not-merge-distinct-source-units
+  (let [a (malloc-allocator)
+        root (temp-path "root-conflicts")
+        entry (r/cat2 a root "/entry.coil")
+        left (r/cat2 a root "/same.coil")
+        right (r/cat2 a root "/same.scm")]
+    (match (fs/create-dir a root 448) (Ok [_] 0) (_ (assert false)))
+    (write entry "(module harness)")
+    (for implicit [true false]
+      (write left
+             (if implicit
+                 "(defn left [] (-> i64) 1)"
+                 "(module app.tests) (defn left [] (-> i64) 1)"))
+      (write right
+             (if implicit
+                 "(defn right [] (-> i64) 2)"
+                 "(module app.tests) (defn right [] (-> i64) 2)"))
+      (let [(mut session) (loader/new a)]
+        (match (loader/run-roots! (mut session) entry "" [left right])
+          (Err [(loader/RootConflict [file other name inferred])]
+               (assert-eq inferred implicit)
+               (assert (!= file other))
+               (assert-eq (slice (.path (get (.files (.store session))
+                                             (cast i64 file))))
+                          right)
+               (assert-eq (slice (.path (get (.files (.store session))
+                                             (cast i64 other))))
+                          left)
+               (assert-eq (names/spelling (.symbols session) name)
+                          (if implicit "same" "app.tests")))
+          (_ (assert false)))
+        (loader/free-session! (mut session))))
+    (let [(mut session) (loader/new a)]
+      (match (loader/run-roots! (mut session) entry "" [left left])
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.loaded session)) 2)
+      (loader/free-session! (mut session)))
+    (temp/remove! root)
+    (for path [entry left right] (alloc/free [u8] a path))
+    (temp/free root)))

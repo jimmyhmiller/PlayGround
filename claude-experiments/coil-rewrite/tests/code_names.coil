@@ -1,0 +1,274 @@
+(module rewrite.tests.code_names)
+(import "rewrite.code_names" :as names)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest names-combine-text-integers-keywords-and-nested-type-forms
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "names"
+                               "(Box (Array i64 4) :meters) :outer -9223372036854775808"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [root] root)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        form
+          (match (code/nth! (mut context) root 0)
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        kw
+          (match (code/nth! (mut context) root 1)
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        number
+          (match (code/nth! (mut context) root 2)
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        parts
+          [(names/Part
+             :value (p/cast u64 form)
+             :length 0
+             :kind 0)
+           (names/Part
+             :value (p/cast u64 kw)
+             :length 0
+             :kind 0)
+           (names/Part
+             :value (p/cast u64 number)
+             :length 0
+             :kind 0)
+           (names/Part
+             :value (p/cast u64 (: -9223372036854775808 i64))
+             :length 0
+             :kind 1)]]
+    (match (names/text! (mut context)
+                        (slice::new [names/Part]
+                                    (p/cast (ptr names/Part) parts)
+                                    4))
+      (Ok [text]
+          (assert-eq text
+                     "Box__Array__i64__4__kw_metersouter-9223372036854775808-9223372036854775808"))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest names-reject-invalid-type-shapes-and-recover-after-cycles
+  (for source ["()"
+               "[]"
+               "(42 i64)"
+               "(Box ())"
+               "(Box 1.25)"
+               "(Box c\"bytes\")"
+               "(Box \"\")"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "invalid"
+                                 source
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [root] root)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          value
+            (match (code/nth! (mut context) root 0)
+              (Ok [node] node)
+              (_ (do (assert false) root)))
+          parts
+            [(names/Part
+               :value (p/cast u64 value)
+               :length 0
+               :kind 0)]]
+      ; Each is refused in the original's code-symbol/str wording.
+      (match (names/text! (mut context)
+                          (slice::new [names/Part]
+                                      (p/cast (ptr names/Part) parts)
+                                      1))
+        (Err [(code/Reported [message])]
+             (assert-eq (.text message)
+                        "comptime: code-symbol/str part is not a nameable type (expected a symbol, string, int, or instantiation (Gen …))"))
+        (_ (assert false)))
+      (code/close! (mut context))
+      (sources/free-store! (mut store))))
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "cycle"
+                               "Box"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [root] root)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        head
+          (match (code/nth! (mut context) root 0)
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        builder
+          (match (code/builder! (mut context))
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        _head (code/push! (mut context) builder head)
+        value
+          (match (code/freeze! (mut context) builder)
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        _cycle (code/push! (mut context) builder value)
+        parts
+          [(names/Part
+             :value (p/cast u64 value)
+             :length 0
+             :kind 0)]]
+    (match (names/text! (mut context)
+                        (slice::new [names/Part]
+                                    (p/cast (ptr names/Part) parts)
+                                    1))
+      (Err [(code/Cyclic [_])] 0)
+      (_ (assert false)))
+    (let [parts
+            [(names/Part
+               :value 42
+               :length 0
+               :kind 1)]]
+      (match (names/text! (mut context)
+                          (slice::new [names/Part]
+                                      (p/cast (ptr names/Part) parts)
+                                      1))
+        (Ok [text] (assert-eq text "42"))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest type-name-mangling-is-stack-safe-and-symbols-remain-datum
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "deep"
+                               "Box i64"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [root] root)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        head
+          (match (code/nth! (mut context) root 0)
+            (Ok [node] node)
+            (_ (do (assert false) root)))
+        (mut current)
+          (match (code/nth! (mut context) root 1)
+            (Ok [node] node)
+            (_ (do (assert false) root)))]
+    (for i (range 0 20000)
+      (let [children [head current]]
+        (set! current
+              (match (code/list! (mut context)
+                                 head
+                                 (slice::new [(ptr i8)]
+                                             (p/cast (ptr (ptr i8)) children)
+                                             2)
+                                 false)
+                (Ok [node] node)
+                (_ (do (assert false) root))))))
+    (let [parts
+            [(names/Part
+               :value (p/cast u64 current)
+               :length 0
+               :kind 0)]
+          text
+            (match (names/text! (mut context)
+                                (slice::new [names/Part]
+                                            (p/cast (ptr names/Part) parts)
+                                            1))
+              (Ok [text] text)
+              (_ (do (assert false) "")))
+          node
+            (match (names/symbol! (mut context) text)
+              (Ok [node] node)
+              (_ (do (assert false) root)))
+          identity (code/effective-identity context node)]
+      (assert-eq (len text) 100003)
+      (assert-eq (get text 0) (: 66 u8))
+      (assert-eq (get text 100002) (: 52 u8))
+      (assert (.datum identity))
+      (assert-eq (.origin identity) code/DATUM)
+      (match (code/origin-of context node)
+        (Ok [(None [])] 0)
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest native-name-text-is-owned-and-malformed-transport-is-rejected
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut input) [(: 97 u8) 98]
+        parts
+          [(names/Part
+             :value (p/cast u64 (p/cast (ptr u8) (mut input)))
+             :length 2
+             :kind 2)]
+        text
+          (match (names/text! (mut context)
+                              (slice::new [names/Part]
+                                          (p/cast (ptr names/Part) parts)
+                                          1))
+            (Ok [text] text)
+            (_ (do (assert false) "")))]
+    (set! (mut input) 0 (: 120 u8))
+    (assert-eq text "ab")
+    (for part [(names/Part
+                 :value 0
+                 :length 1
+                 :kind 2)
+               (names/Part
+                 :value 0
+                 :length -1
+                 :kind 2)
+               (names/Part
+                 :value 0
+                 :length 4294967296
+                 :kind 2)
+               (names/Part
+                 :value 0
+                 :length 0
+                 :kind 3)]
+      (let [parts [part]]
+        (match (names/text! (mut context)
+                            (slice::new [names/Part]
+                                        (p/cast (ptr names/Part) parts)
+                                        1))
+          (Err [(code/InvalidOperation [])] 0)
+          (_ (assert false)))))
+    (code/close! (mut context))
+    (match (names/text! (mut context)
+                        (slice::new [names/Part]
+                                    (p/cast (ptr names/Part) parts)
+                                    1))
+      (Err [(code/Closed [])] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut store))))

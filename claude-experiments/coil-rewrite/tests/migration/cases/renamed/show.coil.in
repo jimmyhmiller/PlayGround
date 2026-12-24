@@ -1,0 +1,24 @@
+(module renamed.show)
+(import "coil.debug" :as debug)
+(import "coil.io" :use [stdout])
+
+(defstruct Pair [(a i64) (b i64)])
+
+(impl Display Pair
+  (display-fmt [(p Pair) (f (ptr Formatter))] (-> i64)
+    (formatter-disarm! f)
+    (fmt (formatter-writer f) "{}/{}\n" (.a p) (.b p))
+    0))
+
+(defn show [(a i64) (b i64)] (-> i64)
+  (let [(mut f) (zeroed Formatter)]
+    (debug/formatter-init (mut f) (stdout))
+    (display-fmt (Pair :a a :b b) (mut f))))
+
+(defn census [(m Code) (k Code)] (-> Code)
+  `(let [len 1
+         (mut seen) (coil.hashmap.hm-new-scalar [i64 i64] (coil.alloc.malloc-allocator))]
+     (coil.hashmap.hm-for [key v ~m] (coil.hashmap.hm-put! (mut seen) key v))
+     (let [n (+ (coil.hashmap.hm-len seen) (if (coil.hashmap.hm-contains? seen ~k) len 0))]
+       (coil.hashmap.hm-free! (mut seen))
+       n)))

@@ -1,0 +1,686 @@
+(module rewrite.program_projection)
+(import "rewrite.compiler_lowering" :as compiler)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.code" :as code)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.retirement" :as retirement)
+(import "rewrite.imports" :as s)
+(import "rewrite.names" :as names)
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "rewrite.syntax" :as syntax)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.try" :use [try try!])
+
+; A complete structural candidate, separate from the active compiler generation.
+; Callers must close every engine borrowing the old generation before commit!.
+; Sharing immutable source buffers preserves authored locations and lexical
+; metadata, and does not retain an executable/compiler session between builds.
+(defstruct Candidate
+  [(store sources/Store)
+   (graph modules/Graph)
+   (index declarations/Index)
+   (table (Option bindings/Table))])
+
+(defsum Error
+  (Program [(error program/Error)])
+  (Source [(diagnostic r/Diag)])
+  (Limit [(message (slice u8))])
+  ; The returned program imports NAMESPACE, which no loaded module provides.
+  (Unloaded [(namespace u32)]))
+
+(defn free! [(candidate (mut Candidate))] (-> void)
+  (match (.table candidate)
+    (Some [table] (let [(mut table) table] (bindings/free-table! (mut table))))
+    (_ 0))
+  (set! (.table candidate) (None [bindings/Table]))
+  (declarations/free-index! (mut (.index candidate)))
+  (modules/free-graph! (mut (.graph candidate)))
+  (sources/free-store! (mut (.store candidate))))
+
+(defn prepare! [(source (mut loader/Session))
+                (context (mut code/Context))
+                (root (ptr i8))]
+  (-> (Result Candidate Error))
+  (let [(mut retained)
+          (HashMap::new-scalar [u32 bool] (.alc (.files (.store source))))
+        result (prepare-retaining! (mut source) (mut context) root retained)]
+    (free! (mut retained))
+    result))
+
+;; As prepare!, with each RETAINED module kept whole from the session: a
+;; module loaded for an import the returned program added, after the program
+;; the transform was handed had been encoded.
+(defn prepare-retaining! [(source (mut loader/Session))
+                          (context (mut code/Context))
+                          (root (ptr i8))
+                          (retained (HashMap u32 bool))]
+  (-> (Result Candidate Error))
+  (let [a (.alc (.files (.store source)))
+        (mut representatives) (HashMap::new-scalar [u32 u32] a)
+        (mut returned) (HashMap::new-scalar [u32 bool] a)
+        (mut originals) (HashMap::new-scalar [u64 modules/Form] a)
+        (mut candidate)
+          (Candidate
+            :store (sources/new a)
+            :graph (modules/new a)
+            :index (declarations/new a)
+            :table (None [bindings/Table]))
+        result
+          (block
+            :project
+              (let [(mut records)
+                      (match (program/decode! (mut context) root)
+                        (Ok [records] records)
+                        (Err [error]
+                             (break :project (Err [bool Error] (Program error)))))
+                    answer
+                      (block :records
+                        ; Stable module IDs keep retained implicit/private contexts
+                        ; meaningful while transformed forms acquire new source IDs.
+                        (for i (range 1 (len (.modules (.graph source))))
+                          (let [name (get (.modules (.graph source)) i)]
+                            (if (or (= name 0)
+                                    (!= (modules/lookup (.graph source) name)
+                                        (cast u32 i)))
+                                (do
+                                  (push! (mut (.modules (.graph candidate)))
+                                         name)
+                                  (push! (mut (.owners (.graph candidate)))
+                                         (None [u32])))
+                                (match (modules/register! (mut (.graph candidate))
+                                                          name)
+                                  (Some [module]
+                                        (assert-eq module (cast u32 i)))
+                                  (_ (break
+                                       :records
+                                         (Err [bool Error]
+                                              (Limit "transform module capacity exhausted"))))))))
+                        (for name (.hygiene (.graph source))
+                          (match (get (.hygiene (.graph source)) name)
+                            (Some [module]
+                                  (set! (mut (.hygiene (.graph candidate)))
+                                        name
+                                        module))
+                            (_ 0)))
+                        (for file (.hygiene-bundled (.graph source))
+                          (match (get (.hygiene-bundled (.graph source)) file)
+                            (Some [value]
+                                  (set! (mut (.hygiene-bundled (.graph candidate)))
+                                        file
+                                        value))
+                            (_ 0)))
+                        (for edge (.hygiene-edges (.graph source))
+                          (push! (mut (.hygiene-edges (.graph candidate))) edge))
+                        (for file (.accepted (.graph source))
+                          (set! (mut (.accepted (.graph candidate))) file true))
+                        (for name (.aliases (.graph source))
+                          (match (get (.aliases (.graph source)) name)
+                            (Some [module]
+                                  (set! (mut (.aliases (.graph candidate)))
+                                        name
+                                        module))
+                            (_ 0)))
+                        (set! (.headers-in-program (.graph candidate)) true)
+                        (set! (.prelude (.graph candidate))
+                              (.prelude (.graph source)))
+                        (set! (.hermetic (.graph candidate))
+                              (.hermetic (.graph source)))
+                        (for i (range 0 (len (.owners (.graph source))))
+                          (set! (mut (.owners (.graph candidate)))
+                                i
+                                (get (.owners (.graph source)) i)))
+                        (for file (.contexts (.graph source))
+                          (match (get (.contexts (.graph source)) file)
+                            (Some [module]
+                                  (set! (mut (.contexts (.graph candidate)))
+                                        file
+                                        module))
+                            (_ 0)))
+                        (for module (.definition-names (.graph source))
+                          (match (get (.definition-names (.graph source))
+                                      module)
+                            (Some [name]
+                                  (set! (mut (.definition-names (.graph candidate)))
+                                        module
+                                        name))
+                            (_ 0)))
+                        (for name (.implicit (.graph source))
+                          (match (get (.implicit (.graph source)) name)
+                            (Some [value]
+                                  (set! (mut (.implicit (.graph candidate)))
+                                        name
+                                        value))
+                            (_ 0)))
+                        (for file (.source-files (.graph source))
+                          (match (get (.source-files (.graph source)) file)
+                            (Some [value]
+                                  (set! (mut (.source-files (.graph candidate)))
+                                        file
+                                        value))
+                            (_ 0)))
+                        (for module (.core-providers (.graph source))
+                          (push! (mut (.core-providers (.graph candidate)))
+                                 module))
+                        (match (sources/snapshot! (mut (.store source)))
+                          (Ok [store]
+                              (sources/free-store! (mut (.store candidate)))
+                              (set! (.store candidate) store))
+                          (_ (break
+                               :records
+                                 (Err [bool Error]
+                                      (Limit "transform source sharing capacity exhausted")))))
+                        ; Only loader metadata is retained independently. Import and
+                        ; export declarations come from the authoritative records.
+                        (for form (.forms (.graph source))
+                          ; An accepted file never absorbs a transformed one: the
+                          ; submission's forms keep a unit of their own.
+                          (when (and (not (contains? representatives
+                                                     (.module form)))
+                                     (not (modules/accepted? (.graph source)
+                                                             (.file form))))
+                            (set! (mut representatives)
+                                  (.module form)
+                                  (.file form)))
+                          (let [file
+                                  (get (.files (.store source))
+                                       (cast i64 (.file form)))]
+                            (match (.tree file)
+                              (Some [tree]
+                                    (set! (mut originals)
+                                          (+ (p/cast u64 (.data (.nodes tree)))
+                                             (* (cast u64 (.node form))
+                                                (cast u64 (sizeof syntax/Node))))
+                                          form)
+                                    (let [name
+                                            (s/symbol-name tree
+                                                           (slice (.bytes file))
+                                                           (.first (s/at tree
+                                                                         (.node form))))]
+                                      (cond (or (= name "module")
+                                                (= name "provide-core"))
+                                              (push! (mut (.forms (.graph candidate)))
+                                                     form)
+                                            ; Accepted forms were never part of the
+                                            ; transformed view; they keep their place.
+                                            (modules/accepted? (.graph source)
+                                                               (.file form))
+                                              (do
+                                                (push! (mut (.forms (.graph candidate)))
+                                                       form)
+                                                (set! (mut returned)
+                                                      (.module form)
+                                                      true)
+                                                (when (= name "import")
+                                                  (match (s/parse (mut (.symbols source))
+                                                                  tree
+                                                                  (slice (.bytes file))
+                                                                  (.file form)
+                                                                  (.node form))
+                                                    (Ok [import]
+                                                        (push! (mut (.edges (.graph candidate)))
+                                                               (modules/Edge
+                                                                 :module
+                                                                   (.module form)
+                                                                 :import import)))
+                                                    (Err [diag]
+                                                         (break
+                                                           :records
+                                                             (Err [bool Error]
+                                                                  (Source diag)))))))
+                                            ; A module loaded for an import the returned
+                                            ; program added is kept whole.
+                                            (contains? retained (.module form))
+                                              (push! (mut (.forms (.graph candidate)))
+                                                     form)
+                                            :else 0)))
+                              (_ 0))))
+                        (for module retained (set! (mut returned) module true))
+                        (for edge (.edges (.graph source))
+                          (when (contains? retained (.module edge))
+                            (push! (mut (.edges (.graph candidate))) edge)))
+                        (for record records
+                          (let [name
+                                  (match (code/text context (.name record))
+                                    (Ok [name] name)
+                                    (Err [error]
+                                         (break
+                                           :records
+                                             (Err [bool Error]
+                                                  (Program (program/Syntax error))))))
+                                module
+                                  (if (= (len name) 0)
+                                      0
+                                      (let [name
+                                              (match (names/intern! (mut (.symbols source))
+                                                                    name)
+                                                (Some [name] name)
+                                                (_ (break
+                                                     :records
+                                                       (Err [bool Error]
+                                                            (Limit "transform name capacity exhausted")))))]
+                                        (match (match (modules/lookup-context (.graph candidate)
+                                                                              name)
+                                                 (Some [module] (Some module))
+                                                 (_ (modules/register! (mut (.graph candidate))
+                                                                       name)))
+                                          (Some [module] module)
+                                          (_ (break
+                                               :records
+                                                 (Err [bool Error]
+                                                      (Limit "transform module capacity exhausted")))))))
+                                document
+                                  (match (material/materialize-forms! (mut context)
+                                                                      (.forms record)
+                                                                      a
+                                                                      1000000)
+                                    (Ok [document] document)
+                                    (Err [error]
+                                         (break
+                                           :records
+                                             (Err [bool Error]
+                                                  (Program (program/Syntax error))))))
+                                file
+                                  (match (sources/adopt-tree! (mut (.store candidate))
+                                                              "<transform>"
+                                                              (.source document)
+                                                              (.tree document))
+                                    (Some [file] file)
+                                    (_ (let [(mut document) document]
+                                         (material/free-document! (mut document)))
+                                       (break
+                                         :records
+                                           (Err [bool Error]
+                                                (Limit "transform source capacity exhausted")))))
+                                text
+                                  (slice (.bytes (get (.files (.store candidate))
+                                                      (cast i64 file))))
+                                tree (.tree document)
+                                original (get representatives module)
+                                bundled
+                                  (match original
+                                    (Some [file]
+                                          (match (get (.contexts (.graph source))
+                                                      (modules/logical-file (.source-files (.graph source))
+                                                                            file))
+                                            (Some [context] (.bundled context))
+                                            (_ false)))
+                                    (_ false))
+                                (mut node) (.first (s/at tree 0))
+                                (mut at) (: 0 i64)]
+                            (set! (mut returned) module true)
+                            (set! (mut (.contexts (.graph candidate)))
+                                  file
+                                  (modules/Context
+                                    :module module
+                                    :declared
+                                      (if (= (get (.modules (.graph candidate))
+                                                  (cast i64 module))
+                                             0)
+                                          0
+                                          module)
+                                    :root false
+                                    :bundled bundled))
+                            (match (get (.owners (.graph candidate))
+                                        (cast i64 module))
+                              (None []
+                                    (set! (mut (.owners (.graph candidate)))
+                                          (cast i64 module)
+                                          (Some file)))
+                              (_ 0))
+                            (match original
+                              (Some [original]
+                                    (modules/inherit-file! (mut (.graph candidate))
+                                                           file
+                                                           original))
+                              (_ 0))
+                            (loop (when (= node 0) (break))
+                              (let [raw
+                                      (match (code/nth! (mut context)
+                                                        (.forms record)
+                                                        at)
+                                        (Ok [raw] raw)
+                                        (Err [error]
+                                             (break
+                                               :records
+                                                 (Err [bool Error]
+                                                      (Program (program/Syntax error))))))
+                                    original (get originals (p/cast u64 raw))
+                                    form
+                                      (match original
+                                        (Some [original]
+                                              (if (= (.module original) module)
+                                                  original
+                                                  (modules/Form
+                                                    :file file
+                                                    :node node
+                                                    :module module)))
+                                        (_ (modules/Form
+                                             :file file
+                                             :node node
+                                             :module module)))
+                                    actual
+                                      (get (.files (.store candidate))
+                                           (cast i64 (.file form)))
+                                    actual-tree
+                                      (match (.tree actual)
+                                        (Some [tree] tree)
+                                        (_ tree))
+                                    actual-text (slice (.bytes actual))
+                                    head
+                                      (.first (s/at actual-tree (.node form)))
+                                    name
+                                      (s/symbol-name actual-tree
+                                                     actual-text
+                                                     head)]
+                                (when (= name "import")
+                                  (match (s/parse (mut (.symbols source))
+                                                  actual-tree
+                                                  actual-text
+                                                  (.file form)
+                                                  (.node form))
+                                    (Ok [import]
+                                        (push! (mut (.edges (.graph candidate)))
+                                               (modules/Edge
+                                                 :module module
+                                                 :import import)))
+                                    (Err [diag]
+                                         (break
+                                           :records
+                                             (Err [bool Error] (Source diag))))))
+                                (push! (mut (.forms (.graph candidate)))
+                                       form))
+                              (set! node (s/next tree node))
+                              (set! at (+ at 1)))))
+                        ; Loader admission directives are not returned program
+                        ; syntax. Keep only surviving modules' location headers.
+                        (let [(mut kept) 0]
+                          (for form (.forms (.graph candidate))
+                            (when (and (program/metadata? (.store candidate)
+                                                          form)
+                                       (not (contains? returned (.module form))))
+                              (continue))
+                            (set! (mut (.forms (.graph candidate))) kept form)
+                            (set! kept (+ kept 1)))
+                          (while (> (len (.forms (.graph candidate))) kept)
+                            (pop! (mut (.forms (.graph candidate))))))
+                        (let [(mut kept) 0]
+                          (for provider (.core-providers (.graph candidate))
+                            (when (contains? returned provider)
+                              (set! (mut (.core-providers (.graph candidate)))
+                                    kept
+                                    provider)
+                              (set! kept (+ kept 1))))
+                          (while (> (len (.core-providers (.graph candidate)))
+                                    kept)
+                            (pop! (mut (.core-providers (.graph candidate))))))
+                        (match (retirement/apply! a
+                                                  (mut (.graph candidate))
+                                                  (.store candidate))
+                          (Err [diag]
+                               (break :records (Err [bool Error] (Source diag))))
+                          (_ 0))
+                        (match (frontend/collect! (mut (.index candidate))
+                                                  (mut (.symbols source))
+                                                  (.graph candidate)
+                                                  (.store candidate))
+                          (Err [diag]
+                               (break :records (Err [bool Error] (Source diag))))
+                          (_ 0))
+                        (for edge (.edges (.graph candidate))
+                          (match (let [name (.target (.import edge))
+                                       target
+                                         (modules/import-target (.graph candidate)
+                                                                name)]
+                                   (if (!= target 0)
+                                       (Some target)
+                                       (modules/lookup-context (.graph candidate)
+                                                               name)))
+                            (Some [_] 0)
+                            (_ (break
+                                 :records
+                                   (Err [bool Error]
+                                        (Unloaded (.target (.import edge))))))))
+                        (match (bindings/build a
+                                               (mut (.symbols source))
+                                               (.graph candidate)
+                                               (.store candidate))
+                          (Err [diag] (Err [bool Error] (Source diag)))
+                          (Ok [table]
+                              (set! (.table candidate) (Some table))
+                              (Ok [bool Error] true))))]
+                (free! (mut records))
+                answer))]
+    (free! (mut representatives))
+    (free! (mut originals))
+    (free! (mut returned))
+    (match result
+      (Ok [_] (Ok candidate))
+      (Err [error]
+           (let [error
+                   (match error
+                     (Source [diag]
+                             (let [(mut diag) diag]
+                               (when (and (>= (.source diag) 0)
+                                          (< (.source diag)
+                                             (len (.files (.store candidate)))))
+                                 (set! (.source diag)
+                                       (match (sources/share! (mut (.store source))
+                                                              (mut (.store candidate))
+                                                              (cast u32
+                                                                    (.source diag)))
+                                         (Ok [file] (cast i64 file))
+                                         (_ -1))))
+                               (Source diag)))
+                     (_ error))]
+             (free! (mut candidate))
+             (Err error))))))
+
+; Ownership of the candidate moves into the session. No fallible work remains
+; after replacing the authoritative generation. Catalog and loaded-source IDs
+; remain valid because all existing file and namespace identities were retained.
+(defn commit! [(source (mut loader/Session)) (candidate Candidate)] (-> void)
+  (match (.table source)
+    (Some [table] (let [(mut table) table] (bindings/free-table! (mut table))))
+    (_ 0))
+  (declarations/free-index! (mut (.index source)))
+  (modules/free-graph! (mut (.graph source)))
+  (sources/free-store! (mut (.store source)))
+  (set! (.store source) (.store candidate))
+  (set! (.graph source) (.graph candidate))
+  (set! (.index source) (.index candidate))
+  (set! (.table source) (.table candidate)))
+
+(defstruct Occurrences [(module u32) (count u32)])
+
+; Reordering the exact same immutable forms does not replace a declaration
+; generation. Retain its IDs, checked model and compile-time publications.
+(defn same-syntax? [(source loader/Session) (candidate Candidate)] (-> bool)
+  (let [(mut counts)
+          (HashMap::new-scalar [u64 Occurrences]
+                               (.alc (.files (.store source))))
+        result
+          (block :same
+            (when (!= (len (.modules (.graph source)))
+                      (len (.modules (.graph candidate))))
+              (break :same false))
+            (when (!= (len (.core-providers (.graph source)))
+                      (len (.core-providers (.graph candidate))))
+              (break :same false))
+            (for i (range 0 (len (.core-providers (.graph source))))
+              (when (!= (get (.core-providers (.graph source)) i)
+                        (get (.core-providers (.graph candidate)) i))
+                (break :same false)))
+            (for i (range 0 (len (.modules (.graph source))))
+              (when (!= (get (.modules (.graph source)) i)
+                        (get (.modules (.graph candidate)) i))
+                (break :same false)))
+            (for form (.forms (.graph source))
+              (when (program/metadata? (.store source) form) (continue))
+              (let [key (declarations/key (.file form) (.node form))
+                    (mut prior)
+                      (match (get counts key)
+                        (Some [value] value)
+                        (_ (Occurrences :module (.module form) :count 0)))]
+                (when (!= (.module prior) (.module form)) (break :same false))
+                (set! (.count prior) (+ (.count prior) 1))
+                (set! (mut counts) key prior)))
+            (for form (.forms (.graph candidate))
+              (when (program/metadata? (.store candidate) form) (continue))
+              (let [key (declarations/key (.file form) (.node form))
+                    (mut prior)
+                      (match (get counts key)
+                        (Some [value] value)
+                        (_ (break :same false)))]
+                (when (or (= (.count prior) 0)
+                          (!= (.module prior) (.module form)))
+                  (break :same false))
+                (set! (.count prior) (- (.count prior) 1))
+                (set! (mut counts) key prior)))
+            (for key counts
+              (match (get counts key)
+                (Some [entry] (when (!= (.count entry) 0) (break :same false)))
+                (_ (assert false))))
+            true)]
+    (free! (mut counts))
+    result))
+
+(defn reorder! [(source (mut loader/Session)) (candidate (mut Candidate))]
+  (-> void)
+  (set! (.headers-in-program (.graph source))
+        (.headers-in-program (.graph candidate)))
+  (free! (mut (.forms (.graph source))))
+  (set! (.forms (.graph source)) (.forms (.graph candidate)))
+  (set! (.forms (.graph candidate))
+        (ArrayList::new [modules/Form] (.alc (.files (.store source))))))
+
+; A monotonic declaration extension can keep its canonical type IDs and
+; immutable stage publications. Existing local/import/core bindings must agree;
+; a new declaration may not shadow an old lookup through another module.
+(defn extends-index? [(source (mut loader/Session)) (candidate Candidate)]
+  (-> bool)
+  (let [old-bindings
+          (match (.table source)
+            (Some [table] table)
+            (_ (zeroed bindings/Table)))
+        new-bindings
+          (match (.table candidate)
+            (Some [table] table)
+            (_ (zeroed bindings/Table)))
+        before (compiler/environment source)
+        after
+          (resolver/Environment
+            :bindings new-bindings
+            :graph (.graph candidate)
+            :store (.store candidate)
+            :symbols (.symbols source)
+            :index (.index candidate))
+        (mut changed)
+          (HashMap::new-scalar [u32 bool] (.alc (.files (.store source))))
+        result
+          (block :extends
+            (when (or (match (.table source) (None [] true) (_ false))
+                      (match (.table candidate) (None [] true) (_ false)))
+              (break :extends false))
+            (let [old (.declarations (.index source))
+                  next (.declarations (.index candidate))]
+              (when (> (len old) (len next)) (break :extends false))
+              (for i (range 0 (len old))
+                (let [a (get old i)
+                      b (get next i)]
+                  (when (or (!= (.module a) (.module b))
+                            (!= (.name a) (.name b))
+                            (!= (.file a) (.file b))
+                            (!= (.node a) (.node b))
+                            (!= (.kind a) (.kind b))
+                            (!= (.next a) (.next b)))
+                    (break :extends false))))
+              (for key (.by-name (.index source))
+                (when (!= (get (.by-name (.index source)) key)
+                          (get (.by-name (.index candidate)) key))
+                  (break :extends false)))
+              (for i (range (len old) (len next))
+                (let [decl (get next i)] (set! (mut changed) (.name decl) true))))
+            (when (or (!= (modules/import-count (.graph source))
+                          (modules/import-count (.graph candidate)))
+                      (!= (len (.core-providers (.graph source)))
+                          (len (.core-providers (.graph candidate)))))
+              (break :extends false))
+            (for i (range 0 (modules/import-count (.graph source)))
+              (let [a (modules/import-edge (.graph source) i)
+                    b (modules/import-edge (.graph candidate) i)]
+                (when (or (!= (.module a) (.module b))
+                          (!= (.file (.import a)) (.file (.import b)))
+                          (!= (.node (.import a)) (.node (.import b))))
+                  (break :extends false))))
+            (for i (range 0 (len (.core-providers (.graph source))))
+              (when (!= (get (.core-providers (.graph source)) i)
+                        (get (.core-providers (.graph candidate)) i))
+                (break :extends false)))
+            (when (> (len (.restricted old-bindings))
+                     (len (.restricted new-bindings)))
+              (break :extends false))
+            (for i (range 0 (len (.restricted old-bindings)))
+              (when (!= (get (.restricted old-bindings) i)
+                        (get (.restricted new-bindings) i))
+                (break :extends false)))
+            (for key (.exports old-bindings)
+              (when (!= (get (.exports old-bindings) key)
+                        (get (.exports new-bindings) key))
+                (set! (mut changed) (cast u32 key) true)))
+            (for key (.exports new-bindings)
+              (when (!= (get (.exports old-bindings) key)
+                        (get (.exports new-bindings) key))
+                (set! (mut changed) (cast u32 key) true)))
+            (for key (.aliases old-bindings)
+              (when (!= (get (.aliases old-bindings) key)
+                        (get (.aliases new-bindings) key))
+                (set! (mut changed) (cast u32 key) true)))
+            (for key (.aliases new-bindings)
+              (when (!= (get (.aliases old-bindings) key)
+                        (get (.aliases new-bindings) key))
+                (set! (mut changed) (cast u32 key) true)))
+            (for key (.declaration-aliases old-bindings)
+              (when (!= (get (.declaration-aliases old-bindings) key)
+                        (get (.declaration-aliases new-bindings) key))
+                (set! (mut changed) (cast u32 key) true)))
+            (for key (.declaration-aliases new-bindings)
+              (when (!= (get (.declaration-aliases old-bindings) key)
+                        (get (.declaration-aliases new-bindings) key))
+                (set! (mut changed) (cast u32 key) true)))
+            (for name (.core-owners old-bindings)
+              (when (!= (get (.core-owners old-bindings) name)
+                        (get (.core-owners new-bindings) name))
+                (set! (mut changed) name true)))
+            (for name (.core-owners new-bindings)
+              (when (!= (get (.core-owners old-bindings) name)
+                        (get (.core-owners new-bindings) name))
+                (set! (mut changed) name true)))
+            (for name changed
+              (let [text (names/spelling (.symbols source) name)]
+                (for module (range 0 (len (.modules (.graph source))))
+                  (let [old
+                          (resolver/lookup-text before
+                                                (cast u32 module)
+                                                text
+                                                4294967295)
+                        next
+                          (resolver/lookup-text after
+                                                (cast u32 module)
+                                                text
+                                                4294967295)]
+                    (when (and (or (!= (.first old) 0) (!= (.second old) 0))
+                               (or (!= (.first old) (.first next))
+                                   (!= (.second old) (.second next))))
+                      (break :extends false))))))
+            true)]
+    (free! (mut changed))
+    result))

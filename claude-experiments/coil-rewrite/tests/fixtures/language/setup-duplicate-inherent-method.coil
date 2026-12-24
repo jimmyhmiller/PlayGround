@@ -1,0 +1,12 @@
+(defstruct S [(x i64)])
+
+(impl S
+  (m [(s S)] (-> i64)
+    1))
+
+(impl S
+  (m [(s S)] (-> i64)
+    2))
+
+(defn main [] (-> i64)
+  42)

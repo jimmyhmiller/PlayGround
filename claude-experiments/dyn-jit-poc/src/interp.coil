@@ -1,0 +1,179 @@
+;;; The interpreter. It runs a function's bytecode over its frame (a window of
+;;; the value stack, one word per register), records what it sees at each
+;;; instruction for the JIT, and hands a function to the JIT once it is hot:
+;;; called often enough, or round a loop often enough.
+(module dyn.interp)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "dyn.rt" :as rt)
+(import "dyn.jit" :as jit)
+
+(defn reg [(regs (ptr u64)) (i i32)] (-> u64) (load (index regs (cast i64 i))))
+(defn put! [(regs (ptr u64)) (i i32) (v u64)] (-> void) (store! (index regs (cast i64 i)) v))
+
+(defn note! [(fb (ptr u64)) (pc i64) (bits u64)] (-> void)
+  (let [p (index fb (* pc 2))] (store! p (| (load p) bits))))
+
+;;; A property access saw shape `s`.
+(defn note-shape! [(fb (ptr u64)) (pc i64) (s (ptr rt/Shape)) (adds bool)] (-> void)
+  (let [state (index fb (* pc 2))
+        seen (index fb (+ (* pc 2) 1))
+        mono (if adds (cast u64 rt/PROP-MONO-ADD) (cast u64 rt/PROP-MONO))]
+    (cond (= (load state) (cast u64 rt/PROP-NONE))
+            (do (store! state mono) (store! seen (primitive/cast u64 s)))
+          (and (= (load state) mono) (= (load seen) (primitive/cast u64 s))) (do)
+          :else (store! state (cast u64 rt/PROP-MEGA)))))
+
+;;; Arithmetic on two small integers whose result fits, or the slow path.
+(defn arith [(ctx (ptr rt/Ctx)) (fb (ptr u64)) (pc i64) (op i64) (a u64) (b u64)] (-> u64)
+  (if (and (rt/smi? a) (rt/smi? b))
+      (let [x (primitive/cast i64 a)
+            y (primitive/cast i64 b)
+            fast (cond (= op rt/OP-ADD) (if (primitive/iadd-overflow? x y) rt/DEOPT (primitive/cast u64 (primitive/iadd x y)))
+                       (= op rt/OP-SUB) (if (primitive/isub-overflow? x y) rt/DEOPT (primitive/cast u64 (primitive/isub x y)))
+                       (= op rt/OP-LT) (rt/bool-value ctx (< x y))
+                       (= op rt/OP-LE) (rt/bool-value ctx (<= x y))
+                       (= op rt/OP-EQ) (rt/bool-value ctx (= x y))
+                       (= op rt/OP-NE) (rt/bool-value ctx (!= x y))
+                       (and (= op rt/OP-MOD) (!= y 0)) (primitive/cast u64 (% x y))
+                       (= op rt/OP-MUL)
+                         (let [h (rt/smi-value a)]
+                           (if (primitive/imul-overflow? h y) rt/DEOPT (primitive/cast u64 (primitive/imul h y))))
+                       :else rt/DEOPT)]
+        (if (= fast rt/DEOPT)
+            (do (note! fb pc (cast u64 rt/FB-OTHER)) (rt/rt-arith ctx op a b))
+            (do (note! fb pc (cast u64 rt/FB-SMI)) fast)))
+      (do (note! fb pc (cast u64 rt/FB-OTHER)) (rt/rt-arith ctx op a b))))
+
+(defn osr-code [(f (ptr rt/Fn)) (pc i64)] (-> (ptr i8))
+  (block :found
+    (for i (range 0 (len (.osr-pc f)))
+      (when (= (get (.osr-pc f) i) pc) (return-from :found (get (.osr-code f) i))))
+    (primitive/cast (ptr i8) 0)))
+
+;;; Code entered at `pc`, kept for the next time the loop there is hot.
+(defn keep-osr! [(f (ptr rt/Fn)) (pc i64) (code (ptr i8))] (-> void)
+  (block :done
+    (for i (range 0 (len (.osr-pc f)))
+      (when (= (get (.osr-pc f) i) pc)
+        (set! (mut (.osr-code f)) i code)
+        (return-from :done 0)))
+    (push! (mut (.osr-pc f)) pc)
+    (push! (mut (.osr-code f)) code)
+    0))
+
+(defn forget-osr! [(f (ptr rt/Fn)) (pc i64)] (-> void)
+  (for i (range 0 (len (.osr-pc f)))
+    (when (= (get (.osr-pc f) i) pc) (set! (mut (.osr-code f)) i (primitive/cast (ptr i8) 0)))))
+
+;;; Runs `f` from `pc` until it returns.
+(defn run [(ctx (ptr rt/Ctx)) (f (ptr rt/Fn)) (regs (ptr u64)) (start i64)] (-> u64)
+  (let [code (primitive/cast (ptr i32) (.data (.code f)))
+        consts (primitive/cast (ptr u64) (.data (.consts f)))
+        fb (primitive/cast (ptr u64) (.data (.feedback f)))
+        (mut pc) start]
+    (block :interp
+     (loop
+      (let [at (index code (* pc 4))
+            op (cast i64 (load at))
+            a (load (index at 1))
+            b (load (index at 2))
+            d (load (index at 3))
+            next (+ pc 1)]
+        (cond
+          (= op rt/OP-CONST) (do (put! regs a (load (index consts (cast i64 b)))) (set! pc next))
+          (= op rt/OP-MOVE) (do (put! regs a (reg regs b)) (set! pc next))
+          (and (>= op rt/OP-ADD) (<= op rt/OP-NE))
+            (do (put! regs a (arith ctx fb pc op (reg regs b) (reg regs d))) (set! pc next))
+          (= op rt/OP-NOT) (do (put! regs a (rt/rt-not ctx (reg regs b))) (set! pc next))
+          (= op rt/OP-JUMPIFNOT)
+            (set! pc (if (rt/truthy? ctx (reg regs a)) next (cast i64 b)))
+          (= op rt/OP-JUMPIF)
+            (set! pc (if (rt/truthy? ctx (reg regs a)) (cast i64 b) next))
+          (= op rt/OP-JUMP)
+            (let [target (cast i64 a)]
+              (if (and (<= target pc) (> (.jit-level ctx) 0))
+                  (do (set! (.backedges f) (+ (.backedges f) 1))
+                      (if (>= (.backedges f) (.osr-hot ctx))
+                          (let [(mut entry) (osr-code f target)]
+                            (when (= (primitive/cast u64 entry) 0)
+                              (set! entry (jit/compile! ctx f target))
+                              (keep-osr! f target entry))
+                            (let [r (call-ptr (primitive/cast (fnptr (cc/C) [(ptr rt/Ctx) (ptr rt/Fn) (ptr u64)] u64) entry) ctx f regs)]
+                              (if (= r rt/DEOPT)
+                                  (do (deopted! ctx f)
+                                      (forget-osr! f target)
+                                      (set! (.backedges f) 0)
+                                      (set! pc (.deopt-pc ctx)))
+                                  (return-from :interp r))))
+                          (set! pc target)))
+                  (set! pc target)))
+          (= op rt/OP-CALL)
+            (let [callee (get (.fns ctx) (cast i64 b))]
+              (put! regs a (rt/invoke ctx callee (index regs (cast i64 d))))
+              (set! pc next))
+          (= op rt/OP-PRINT) (do (rt/rt-print ctx (index regs (cast i64 a)) (cast i64 b)) (set! pc next))
+          (= op rt/OP-NEWOBJ) (do (put! regs a (rt/rt-newobj ctx)) (set! pc next))
+          (= op rt/OP-GETPROP)
+            (let [o (reg regs b)]
+              (when (rt/object? o) (note-shape! fb pc (rt/shape-of o) false))
+              (unless (rt/object? o) (note! fb pc (cast u64 rt/PROP-MEGA)))
+              (put! regs a (rt/rt-getprop ctx o (cast i64 d)))
+              (set! pc next))
+          (= op rt/OP-SETPROP)
+            (let [o (reg regs a)]
+              (if (rt/object? o)
+                  (note-shape! fb pc (rt/shape-of o) (< (rt/slot-of (rt/shape-of o) (cast i64 b)) 0))
+                  (note! fb pc (cast u64 rt/PROP-MEGA)))
+              (rt/rt-setprop ctx o (cast i64 b) (reg regs d))
+              (set! pc next))
+          (= op rt/OP-NEWARR) (do (put! regs a (rt/rt-newarr ctx (reg regs b))) (set! pc next))
+          (= op rt/OP-AGET)
+            (let [arr (reg regs b) i (reg regs d)]
+              (note! fb pc (cast u64 (if (in-bounds? arr i) rt/FB-SMI rt/FB-OTHER)))
+              (put! regs a (rt/rt-aget ctx arr i))
+              (set! pc next))
+          (= op rt/OP-ASET)
+            (let [arr (reg regs a) i (reg regs b)]
+              (note! fb pc (cast u64 (if (in-bounds? arr i) rt/FB-SMI rt/FB-OTHER)))
+              (rt/rt-aset ctx arr i (reg regs d))
+              (set! pc next))
+          (= op rt/OP-ALEN) (do (put! regs a (rt/rt-alen ctx (reg regs b))) (set! pc next))
+          (= op rt/OP-RET) (return-from :interp (reg regs a))
+          :else (panic "dyn: bad bytecode {} at {} in {}" op pc (.name f))))))))
+
+(defn in-bounds? [(arr u64) (i u64)] (-> bool)
+  (and (rt/array? arr) (rt/smi? i) (>= (rt/smi-value i) 0)
+       (< (rt/smi-value i) (.length (primitive/cast (ptr rt/Arr) (rt/address arr))))))
+
+(defn interpret [(ctx (ptr rt/Ctx)) (f (ptr rt/Fn)) (regs (ptr u64)) (start i64)] (-> u64)
+  (run ctx f regs start))
+
+;;; Compiled code for `f` gave up. Its code is thrown away the first time,
+;;; so that the function is compiled again, once it is hot again, from what
+;;; the interpreter has seen since.
+(defn deopted! [(ctx (ptr rt/Ctx)) (f (ptr rt/Fn))] (-> void)
+  (set! (.deopts f) (+ (.deopts f) 1))
+  (set! (.deopt-count ctx) (+ (.deopt-count ctx) 1))
+  (when (.trace ctx) (println "; deopt {} at {}" (.name f) (.deopt-pc ctx))))
+
+;;; What a function's entry is until it is compiled.
+(defn interp-entry :cc (cc/C) [(ctx (ptr rt/Ctx)) (f (ptr rt/Fn)) (regs (ptr u64))] (-> u64)
+  (set! (.calls f) (+ (.calls f) 1))
+  (if (and (> (.jit-level ctx) 0) (>= (.calls f) (.hot ctx)))
+      (do (set! (.entry f) (jit/compile! ctx f 0))
+          (call-ptr (rt/entry-of f) ctx f regs))
+      (do (for i (range (.nparams f) (.nregs f)) (store! (index regs i) (.nil ctx)))
+          (interpret ctx f regs 0))))
+
+;;; What compiled code's caller calls when it gave up: the interpreter
+;;; carries on from where it stopped.
+(defn resume-entry :cc (cc/C) [(ctx (ptr rt/Ctx)) (f (ptr rt/Fn)) (regs (ptr u64))] (-> u64)
+  (deopted! ctx f)
+  (when (!= (.entry f) (.interp-entry ctx))
+    (set! (.entry f) (.interp-entry ctx))
+    (set! (.discarded ctx) (+ (.discarded ctx) 1))
+    (set! (.calls f) 0))
+  (interpret ctx f regs (.deopt-pc ctx)))

@@ -1,0 +1,59 @@
+(module rewrite.tests.source_declarations)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "coil.reader" :as reader)
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest declaration-sites-resolve-after-file-table-growth
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut index) (declarations/new a)
+        module
+          (match (names/intern! (mut symbols) "example")
+            (Some [id] id)
+            (None [] (do (assert false) 0)))]
+    (match (sources/add! (mut store)
+                         a
+                         "example.coil"
+                         "(module example)\n(defn answer [] (-> i64) 42)"
+                         (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [id]
+          (let [file (get (.files store) (cast i64 id))]
+            (match (.tree file)
+              (None [] (assert false))
+              (Some [tree]
+                    (match (declarations/collect! (mut index)
+                                                  (mut symbols)
+                                                  module
+                                                  id
+                                                  tree
+                                                  (slice (.bytes file)))
+                      (Err [_] (assert false))
+                      (Ok [count] (assert-eq count 1))))))))
+    (for i (range 0 100)
+      (match (sources/add! (mut store)
+                           a
+                           "other.coil"
+                           "0"
+                           (reader/default-reader-config))
+        (Err [_] (assert false))
+        (Ok [_] 0)))
+    (let [id (declarations/lookup index module (names/find symbols "answer"))
+          declaration (get (.declarations index) (cast i64 id))
+          site
+            (sources/Site :file (.file declaration) :node (.node declaration))]
+      (assert (!= id 0))
+      (match (sources/node store site)
+        (None [] (assert false))
+        (Some [node]
+              (match (sources/location store (.file site) (cast i64 (.lo node)))
+                (None [] (assert false))
+                (Some [location]
+                      (assert-eq (.line location) 2)
+                      (assert-eq (.column location) 1))))))
+    (declarations/free-index! (mut index))
+    (names/free-names! (mut symbols))
+    (sources/free-store! (mut store))))

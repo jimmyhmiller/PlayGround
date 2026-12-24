@@ -1,0 +1,47 @@
+(module rewrite.frontend)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as imports)
+(import "coil.reader" :as reader)
+
+;;; Collect the graph's forms once, preserving the module active at each site.
+;;; Call on a fresh declaration index after successful discovery. A declaration
+;;; storage-limit error is fatal for this collection, not a publishable snapshot.
+(defn collect! [(index (mut declarations/Index))
+                (symbols (mut names/Names))
+                (graph modules/Graph)
+                (store sources/Store)]
+  (-> (Result i64 reader/Diag))
+  (let [(mut count) 0
+        (mut failure) (None [reader/Diag])]
+    (for module (range 1 (len (.modules graph)))
+      (when (= (get (.modules graph) module) 0)
+        (set! (mut (.namespaces index)) (cast u32 module) (: 0 u32))))
+    (for form (.forms graph)
+      (let [file (get (.files store) (cast i64 (.file form)))]
+        (match (.tree file)
+          (None []
+                (set! failure
+                      (Some (reader/mk-diag-src (cast i64 (.file form))
+                                                0
+                                                0
+                                                "declaration source has no syntax tree"))))
+          (Some [tree]
+                (match (declarations/collect-form! (mut index)
+                                                   (mut symbols)
+                                                   (.module form)
+                                                   (.file form)
+                                                   tree
+                                                   (slice (.bytes file))
+                                                   (.node form))
+                  (Ok [added] (set! count (+ count added)))
+                  (Err [error]
+                       (set! failure
+                             (Some (imports/diagnostic tree
+                                                       (.file form)
+                                                       (.node form)
+                                                       error))))))))
+      (match failure (Some [_] (break)) (None [] 0)))
+    (match failure (Some [d] (Err d)) (None [] (Ok count)))))

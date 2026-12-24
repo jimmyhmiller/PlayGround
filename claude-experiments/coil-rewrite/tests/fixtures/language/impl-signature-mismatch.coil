@@ -1,0 +1,8 @@
+(deftrait T [Self] (m [(x Self)] (-> i64)))
+
+(impl T i64
+  (m [(x i64)] (-> bool)
+    true))
+
+(defn main [] (-> i64)
+  42)

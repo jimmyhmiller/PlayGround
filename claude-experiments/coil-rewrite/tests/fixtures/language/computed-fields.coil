@@ -1,0 +1,60 @@
+(module corpus.types-traits)
+
+;; Types, structs and traits end to end: values and casts, type ascription and
+;; inference across a let, structs and big aggregates by value, computed fields,
+;; generics with bounds and compile-time value parameters, operator traits,
+;; inherent and extension methods, qualified trait calls, specialization and
+;; structural impls, blanket impls, supertraits, parameterized traits with
+;; associated types, Callable values, anonymous functions and function pointers,
+;; derive, and dyn trait objects.
+;;
+;; Each section prints what it computed and checks it; main returns the number
+;; of failed checks.
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.iter" :as lazy)
+(import "coil.cc" :as cc)
+
+;; ---------------------------------------------------------------- harness
+
+(defn failures [] (-> (ptr i64))
+  (primitive/alloc-static i64))
+
+(defn check [(name (slice u8)) (got i64) (want i64)] (-> void)
+  (if (= got want)
+      (println "  {} = {}" name got)
+      (do
+        (store! (failures) (+ (load (failures)) 1))
+        (println "  FAIL {} = {}, want {}" name got want))))
+
+(defn check-true [(name (slice u8)) (ok bool)] (-> void)
+  (check name (if ok 1 0) 1))
+
+(defn section [(title (slice u8))] (-> void)
+  (println "== {}" title))
+
+;; ---------------------------------------------------------------- computed fields
+
+(defstruct Celsius [(degrees f64)])
+
+(impl FieldGet (Field Celsius :fahrenheit)
+  (get-field [(self (Field Celsius :fahrenheit)) (c Celsius)] (-> f64)
+    (+ 32.0 (* 1.8 (.degrees c)))))
+
+(impl FieldSet (Field Celsius :fahrenheit)
+  (set-field! [(self (Field Celsius :fahrenheit)) (c (mut Celsius)) (f f64)]
+    (-> i64)
+    (set! (.degrees c) (/ (- f 32.0) 1.8))
+    0))
+
+(defn computed-section [] (-> void)
+  (section "computed fields")
+  (let [(mut t) (Celsius :degrees 100.0)]
+    (check "a computed read" (cast i64 (.fahrenheit t)) 212)
+    (set! (.fahrenheit t) 32.0)
+    (check "a computed write" (cast i64 (.degrees t)) 0)))
+
+(defn main [] (-> i64)
+  (computed-section)
+  (load (failures)))

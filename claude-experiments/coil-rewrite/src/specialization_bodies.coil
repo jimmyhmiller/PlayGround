@@ -1,0 +1,715 @@
+(module rewrite.specialization_bodies)
+(import "rewrite.parameter_packs" :as packs)
+(import "rewrite.trait_receivers" :as receivers)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.trait_bounds" :as trait-bounds)
+(import "rewrite.trait_requirement_queries" :as applied-query)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_requirements" :as requirements)
+(import "rewrite.impl_selection" :as select)
+(import "rewrite.type_inference" :as infer)
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+(import "rewrite.trait_context" :as traits)
+(import "coil.primitive" :as p)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+
+(defstruct Call [(node u32) (target u32)])
+
+(defsum Error
+  (Instance)
+  (Storage [(error types/Error)])
+  (Dispatch [(method u32)])
+  (Body [(error bodies/Error)])
+  (Request [(error instances/Error)])
+  (PendingCallee [(owner u32)]))
+
+(defn dispatch-arguments! [(model (mut types/Table))
+                           (metadata traits/Context)
+                           (selected u32)
+                           (self u32)
+                           (wanted (slice u32))
+                           (method u32)]
+  (-> (Result (ArrayList u32) Error))
+  (let [definition (get (.definitions (.impls metadata)) (cast i64 selected))
+        a (.alc (.nodes model))
+        (mut solver) (infer/new a (.owner definition))
+        (mut args) (ArrayList::new [u32] a)
+        result
+          (try
+            (let [same
+                    (try! (match (select/accepts-expanded! (mut solver)
+                                                           (mut model)
+                                                           definition
+                                                           self)
+                            (Ok [same] (Ok [bool Error] same))
+                            (_ (Err [bool Error] (Dispatch method)))))]
+              (when (not same)
+                (break :try (Err [bool Error] (Dispatch method)))))
+            ; An argument a bare bound left unknown constrains nothing, even one
+            ; the implementation never determines.
+            (let [pattern
+                    (requirements/associated (.associated metadata) selected)
+                  (mut kept) (ArrayList::new [u32] a)
+                  (mut given) (ArrayList::new [u32] a)]
+              (for j (range 0 (len wanted))
+                (let [unknown
+                        (= (.kind (get (.nodes model) (cast i64 (get wanted j))))
+                           k/ERROR)
+                      written (if (< j (len pattern)) (get pattern j) (: 0 u32))]
+                  (when (not (and unknown (= written 0)))
+                    (when (< j (len pattern)) (push! (mut kept) written))
+                    (push! (mut given) (if unknown written (get wanted j))))))
+              (let [held
+                      (requirements/constrain-expanded! (mut solver)
+                                                        (mut model)
+                                                        (slice kept)
+                                                        (slice given))]
+                (free! (mut kept))
+                (free! (mut given))
+                (match held
+                  (Ok [(requirements/Holds)] 0)
+                  (_ (break :try (Err [bool Error] (Dispatch method)))))))
+            (for i (range 0 (cast i64 (.arity definition)))
+              (let [parameter
+                      (try! (match (types/intern! (mut model)
+                                                  k/PARAMETER
+                                                  (declarations/key (.owner definition)
+                                                                    (cast u32 i))
+                                                  [])
+                              (Ok [id] (Ok [u32 Error] id))
+                              (Err [error] (Err [u32 Error] (Storage error)))))
+                    value
+                      (match (get (.bindings solver) parameter)
+                        (Some [id] id)
+                        (_ (break :try (Err [bool Error] (Dispatch method)))))]
+                (push! (mut args) value)))
+            (Ok [bool Error] true))]
+    (infer/free-solver! (mut solver))
+    (match result
+      (Ok [_] (Ok args))
+      (Err [error] (free! (mut args)) (Err error)))))
+
+; The arguments a bare bound left to the implementation, once its Self is an
+; instance argument: the selected implementation of that trait supplies them.
+(defn hidden-arguments! [(table instances/Table)
+                         (model (mut types/Table))
+                         (env resolver/Environment)
+                         (owner u32)
+                         (replacements (mut (HashMap u32 u32)))]
+  (-> (Result bool Error))
+  (try
+    (when (= (p/cast u64 (.traits table)) 0) (break :try (Ok true)))
+    (let [metadata (load (.traits table))
+          a (.alc (.nodes model))
+          decl (get (.declarations (.index env)) (cast i64 owner))
+          file (get (.files (.store env)) (cast i64 (.file decl)))
+          tree
+            (match (.tree file) (Some [tree] tree) (_ (break :try (Ok true))))
+          count
+            (match (headers/read tree (slice (.bytes file)) decl)
+              (Ok [header] (.arity header))
+              (_ (: 0 u32)))]
+      (for position (range 0 (cast i64 count))
+        (let [items
+                (trait-bounds/traits (.bounds metadata)
+                                     owner
+                                     (cast u32 position))
+              self-parameter
+                (try! (match (types/intern! (mut model)
+                                            k/PARAMETER
+                                            (declarations/key owner
+                                                              (cast u32
+                                                                    position))
+                                            [])
+                        (Ok [id] (Ok [u32 Error] id))
+                        (Err [error] (Err [u32 Error] (Storage error)))))
+              self
+                (match (get replacements self-parameter)
+                  (Some [type] type)
+                  (_ (continue)))]
+          (for ordinal (range 0 (len items))
+            (when (not (trait-bounds/applied? (.bounds metadata)
+                                              owner
+                                              (cast u32 position)
+                                              (cast u32 ordinal)))
+              (let [trait (get items ordinal)
+                    trait-decl
+                      (get (.declarations (.index env)) (cast i64 trait))
+                    trait-file
+                      (get (.files (.store env)) (cast i64 (.file trait-decl)))
+                    arity
+                      (match (.tree trait-file)
+                        (Some [trait-tree]
+                              (match (headers/read trait-tree
+                                                   (slice (.bytes trait-file))
+                                                   trait-decl)
+                                (Ok [header] (.arity header))
+                                (_ (: 0 u32))))
+                        (_ (: 0 u32)))]
+                (when (> arity 1)
+                  (let [(mut wanted) (ArrayList::new [u32] a)
+                        (mut solver) (infer/new a owner)]
+                    (for index (range 1 (cast i64 arity))
+                      (match (types/intern! (mut model)
+                                            k/PARAMETER
+                                            (declarations/key owner
+                                                              (trait-bounds/hidden-position (cast u32
+                                                                                                  position)
+                                                                                            (cast u32
+                                                                                                  ordinal)
+                                                                                            (cast u32
+                                                                                                  index)))
+                                            [])
+                        (Ok [id] (push! (mut wanted) id))
+                        (Err [error]
+                             (free! (mut wanted))
+                             (infer/free-solver! (mut solver))
+                             (break :try (Err (Storage error))))))
+                    (match (applied-query/infer-context! (mut solver)
+                                                         (mut model)
+                                                         (.impls metadata)
+                                                         (.bounds metadata)
+                                                         (.associated metadata)
+                                                         trait
+                                                         self
+                                                         (slice wanted)
+                                                         0)
+                      ; An argument the implementation leaves open is unknown: harmless
+                      ; until something uses it, as in the reference.
+                      (Ok [_]
+                          (for hidden wanted
+                            (match (get (.bindings solver) hidden)
+                              (Some [value]
+                                    (set! (mut replacements) hidden value))
+                              (_ (match (types/intern! (mut model) k/ERROR 0 [])
+                                   (Ok [unknown]
+                                       (set! (mut replacements) hidden unknown))
+                                   (Err [error]
+                                        (free! (mut wanted))
+                                        (infer/free-solver! (mut solver))
+                                        (break :try (Err (Storage error)))))))))
+                      (Err [_] 0))
+                    (free! (mut wanted))
+                    (infer/free-solver! (mut solver)))))))))
+      (Ok true))))
+
+; Consume the source checker's typed template in place only after every rewrite
+; succeeds. Source text remains borrowed from its original file. This phase
+; preserves structural node IDs, lexical/control edges and checked index modes.
+; Native representation/ABI validation is still mandatory after this operation.
+(defn bind-core! [(table (mut instances/Table))
+                  (model (mut types/Table))
+                  (source signatures/Table)
+                  (parameters kinds/Table)
+                  (env resolver/Environment)
+                  (id u32)
+                  (body (mut bodies/Body))] (-> (Result bool Error))
+  (let [a (.alc (.nodes body))
+        (mut failure) (None [Error])
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)
+        (mut expand) false
+        (mut roots) (ArrayList::new [u32] a)
+        (mut queries) (ArrayList::new [Call] a)
+        (mut callees) (ArrayList::new [Call] a)]
+    (if (or (= id 0)
+            (>= (cast i64 id) (len (.instances table)))
+            (= (.root body) 0)
+            (>= (cast i64 (.root body)) (len (.nodes body))))
+        (set! failure (Some (Instance)))
+        (let [entry (get (.instances table) (cast i64 id))]
+          (if (!= (.owner entry) (.owner body))
+              (set! failure (Some (Instance)))
+              (for i (range 0 (cast i64 (.count entry)))
+                (when (= (.kind (get (.nodes model)
+                                     (cast i64
+                                           (get (instances/arguments table id)
+                                                i))))
+                         k/TYPE-PACK)
+                  (set! expand true))
+                (match (types/intern! (mut model)
+                                      k/PARAMETER
+                                      (declarations/key (.owner entry)
+                                                        (cast u32 i))
+                                      [])
+                  (Err [error] (set! failure (Some (Storage error))))
+                  (Ok [parameter]
+                      (set! (mut replacements)
+                            parameter
+                            (get (instances/arguments table id) i))))))))
+    (when (and (match failure (Some [_] false) (None [] true))
+               (> (len replacements) 0))
+      (match (hidden-arguments! table
+                                (mut model)
+                                env
+                                (.owner body)
+                                (mut replacements))
+        (Err [error] (set! failure (Some error)))
+        (_ 0)))
+    (when (match failure (Some [_] false) (None [] true))
+      (for i (range 1 (len (.nodes body)))
+        (when (match failure (Some [_] true) (None [] false)) (break))
+        (let [node (get (.nodes body) i)
+              callee (.payload node)]
+          ; Empty substitution is identity; validate without copying type roots.
+          (if (= (len replacements) 0)
+              (when (or (= (.type node) 0)
+                        (>= (cast i64 (.type node)) (len (.nodes model))))
+                (set! failure
+                      (Some (Storage (types/InvalidChild (.type node))))))
+              (push! (mut roots) (.type node)))
+          (when (bodies/typed-query? (.kind node))
+            (if (= (len replacements) 0)
+                (when (or (= (.payload node) 0)
+                          (>= (cast i64 (.payload node)) (len (.nodes model))))
+                  (set! failure
+                        (Some (Storage (types/InvalidChild (.payload node))))))
+                (push! (mut queries)
+                       (Call :node (cast u32 i) :target (.payload node)))))
+          (when (or (bodies/call? (.kind node))
+                    (= (.kind node) bodies/FUNCTION-ADDRESS)
+                    (= (.kind node) bodies/GENERIC-ADDRESS))
+            (let [(mut target) callee
+                  (mut args) (ArrayList::new [u32] a)]
+              (when (or (= (.kind node) bodies/GENERIC-CALL)
+                        (= (.kind node) bodies/GENERIC-ADDRESS))
+                (if (or (= callee 0)
+                        (>= (cast i64 callee) (len (.instances table))))
+                    (set! failure (Some (Instance)))
+                    (do
+                      (set! target
+                            (.owner (get (.instances table) (cast i64 callee))))
+                      (match (types/substitute-many-mode! (mut model)
+                                                          (instances/arguments table
+                                                                               callee)
+                                                          replacements
+                                                          expand)
+                        (Err [error] (set! failure (Some (Storage error))))
+                        (Ok [values] (free! (mut args)) (set! args values))))))
+              (when (and (match failure (None [] true) (_ false))
+                         (> target 0)
+                         (< (cast i64 target)
+                            (len (.declarations (.index env))))
+                         (= (.kind (get (.declarations (.index env))
+                                        (cast i64 target)))
+                            15))
+                (let [method target
+                      metadata
+                        (if (= (p/cast u64 (.traits table)) 0)
+                            (do
+                              (set! failure (Some (Dispatch method)))
+                              (zeroed traits/Context))
+                            (load (.traits table)))
+                      parent
+                        (match (get (.members (.index env)) method)
+                          (Some [key] (cast u32 (p/udiv key 4294967296)))
+                          (_ (: 0 u32)))]
+                  (when (or (= (len args) 0) (= parent 0))
+                    (set! failure (Some (Dispatch method))))
+                  (when (match failure (None [] true) (_ false))
+                    (match (receivers/resolve! (mut model)
+                                               (.impls metadata)
+                                               (.bounds metadata)
+                                               parent
+                                               (get args 0))
+                      (Err [_] (set! failure (Some (Dispatch method))))
+                      (Ok [receiver]
+                          (match (.answer receiver)
+                            (query/Selected [selected]
+                                            (let [definition
+                                                    (get (.definitions (.impls metadata))
+                                                         (cast i64 selected))
+                                                  name
+                                                    (.name (get (.declarations (.index env))
+                                                                (cast i64
+                                                                      method)))]
+                                              (set! target
+                                                    (match (get (.implementors (.contracts metadata))
+                                                                (declarations/key (.owner definition)
+                                                                                  name))
+                                                      (Some [id] id)
+                                                      (_ (set! failure
+                                                               (Some (Dispatch method)))
+                                                         (: 0 u32))))
+                                              (match (dispatch-arguments! (mut model)
+                                                                          metadata
+                                                                          selected
+                                                                          (.type receiver)
+                                                                          (subslice (slice args)
+                                                                                    1
+                                                                                    (len args))
+                                                                          method)
+                                                (Ok [arguments]
+                                                    (free! (mut args))
+                                                    (set! args arguments))
+                                                (Err [error]
+                                                     (set! failure (Some error))))))
+                            (_ (set! failure (Some (Dispatch method))))))))))
+              (when (match failure (Some [_] false) (None [] true))
+                (match (instances/request! (mut table)
+                                           (mut model)
+                                           source
+                                           parameters
+                                           env
+                                           target
+                                           (slice args))
+                  (Err [error] (set! failure (Some (Request error))))
+                  (Ok [request]
+                      (match request
+                        (instances/Ready [id]
+                                         (push! (mut callees)
+                                                (Call
+                                                  :node (cast u32 i)
+                                                  :target id)))
+                        (instances/Pending []
+                                           (set! failure
+                                                 (Some (PendingCallee target))))))))
+              (free! (mut args))))))
+      (for query queries (push! (mut roots) (.target query)))
+      (when (and (> (len replacements) 0)
+                 (match failure (Some [_] false) (None [] true)))
+        (match (types/substitute-many-mode! (mut model)
+                                            (slice roots)
+                                            replacements
+                                            expand)
+          (Err [error] (set! failure (Some (Storage error))))
+          (Ok [values]
+              (let [(mut rewritten) values]
+                (for i (range 1 (len (.nodes body)))
+                  (set! (.type (elem (mut (.nodes body)) i))
+                        (get rewritten (- i 1))))
+                (for i (range 0 (len queries))
+                  (set! (.payload (elem (mut (.nodes body))
+                                        (cast i64 (.node (get queries i)))))
+                        (get rewritten (+ (- (len (.nodes body)) 1) i))))
+                (free! (mut rewritten))))))
+      (when (match failure (None [] true) (_ false))
+        (for call callees
+          (set! (.kind (elem (mut (.nodes body)) (cast i64 (.node call))))
+                (if (or (= (.kind (get (.nodes body) (cast i64 (.node call))))
+                           bodies/FUNCTION-ADDRESS)
+                        (= (.kind (get (.nodes body) (cast i64 (.node call))))
+                           bodies/GENERIC-ADDRESS))
+                    bodies/FUNCTION-ADDRESS
+                    bodies/CALL))
+          (set! (.payload (elem (mut (.nodes body)) (cast i64 (.node call))))
+                (.target call)))
+        (let [original
+                (match (get (.functions source) (.owner body))
+                  (Some [sig] sig)
+                  (_ (zeroed signatures/Signature)))
+              actual
+                (match (get (.functions (.signatures table)) id)
+                  (Some [sig] sig)
+                  (_ (zeroed signatures/Signature)))
+              (mut packed) false]
+          (for i (range 0 (cast i64 (.count original)))
+            (when (!= (p/iand (.flags (get (.parameters source)
+                                           (+ (cast i64 (.start original)) i)))
+                              (: 2 u32))
+                      0)
+              (set! packed true)))
+          (when packed
+            (match (packs/expand! (mut model)
+                                  source
+                                  original
+                                  (.signatures table)
+                                  actual
+                                  replacements
+                                  (mut body))
+              (Err [error] (set! failure (Some (Body error))))
+              (_ 0))))
+        (when (match failure (None [] true) (_ false)) (set! (.owner body) id))))
+    (free! (mut replacements))
+    (free! (mut roots))
+    (free! (mut queries))
+    (free! (mut callees))
+    (match failure (Some [error] (Err error)) (None [] (Ok true)))))
+
+; Rebuild in postorder when late dispatch changes argument representation.
+; Inserted borrows precede their call, all structural edges and control targets
+; are remapped, and the caller publishes this body only after complete success.
+(defn adapt-calls! [(table (mut instances/Table))
+                    (model (mut types/Table))
+                    (env resolver/Environment)
+                    (body (mut bodies/Body))] (-> (Result bool Error))
+  (let [a (.alc (.nodes body))
+        (mut previous) (.nodes body)
+        (mut targets) (.targets body)
+        (mut mapping) (ArrayList::new [u32] a)
+        (mut flags) (ArrayList::new [u8] a)
+        (mut failure) (None [Error])
+        (mut ctx) (zeroed bodies/Context)
+        entry (get (.instances table) (cast i64 (.owner body)))
+        decl (get (.declarations (.index env)) (cast i64 (.owner entry)))
+        file (get (.files (.store env)) (cast i64 (.file decl)))]
+    (set! (.owner ctx) (.owner entry))
+    (set! (.file ctx) (.file decl))
+    (set! (.src ctx) (slice (.bytes file)))
+    (match (.tree file)
+      (Some [tree] (set! (.tree ctx) tree))
+      (_ (set! failure (Some (Instance)))))
+    (set! (.nodes body) (ArrayList::new [bodies/Node] a))
+    (set! (.targets body) (ArrayList::new [u32] a))
+    (for _ targets (push! (mut (.targets body)) (: 0 u32)))
+    (push! (mut (.nodes body)) (zeroed bodies/Node))
+    (push! (mut flags) (: 0 u8))
+    (push! (mut mapping) (: 0 u32))
+    (for i (range 1 (len previous))
+      (when (match failure (Some [_] true) (_ false)) (break))
+      (let [(mut node) (get previous i)]
+        (for j (range 0 (cast i64 (.count node)))
+          (let [slot (+ (cast i64 (.start node)) j)
+                child (get (.operands body) slot)]
+            (if (or (= child 0) (>= (cast i64 child) i))
+                (set! failure (Some (Instance)))
+                (set! (mut (.operands body))
+                      slot
+                      (get mapping (cast i64 child))))))
+        (when (and (= (.kind node) bodies/CALL)
+                   (match failure (None [] true) (_ false)))
+          (let [sigs (.signatures table)
+                sig
+                  (match (get (.functions sigs) (.payload node))
+                    (Some [sig] sig)
+                    (_ (set! failure (Some (Instance)))
+                       (zeroed signatures/Signature)))]
+            (when (not (signatures/accepts-count? sig (.count node)))
+              (set! failure (Some (Instance))))
+            (for j (range 0 (cast i64 (.count sig)))
+              (when (match failure (Some [_] true) (_ false)) (break))
+              (let [slot (+ (cast i64 (.start node)) j)
+                    parameter
+                      (get (.parameters sigs) (+ (cast i64 (.start sig)) j))]
+                (match (bodies/argument-type! (mut model) parameter)
+                  (Err [error] (set! failure (Some (Body error))))
+                  (Ok [type]
+                      (match (bodies/coerce! (mut model)
+                                             ctx
+                                             (mut body)
+                                             (mut flags)
+                                             (get (.operands body) slot)
+                                             type
+                                             true)
+                        (Err [error] (set! failure (Some (Body error))))
+                        (Ok [value] (set! (mut (.operands body)) slot value)))))))))
+        (when (and (= (.kind node) bodies/CALL)
+                   (match failure (None [] true) (_ false)))
+          (let [sig
+                  (match (get (.functions (.signatures table)) (.payload node))
+                    (Some [sig] sig)
+                    (_ (zeroed signatures/Signature)))]
+            (match (bodies/promote-varargs! (mut model)
+                                            ctx
+                                            (mut body)
+                                            (mut flags)
+                                            node
+                                            sig)
+              (Err [error] (set! failure (Some (Body error))))
+              (_ 0))))
+        (when (= (.kind node) bodies/LOCAL)
+          (if (or (= (.payload node) 0) (>= (cast i64 (.payload node)) i))
+              (set! failure (Some (Instance)))
+              (set! (.payload node) (get mapping (cast i64 (.payload node))))))
+        (when (= (.kind node) bodies/PAYLOAD)
+          (let [slot (cast i64 (.payload node))]
+            (if (>= slot (len (.operands body)))
+                (set! failure (Some (Instance)))
+                (let [old (get (.operands body) slot)]
+                  (if (or (= old 0) (>= (cast i64 old) i))
+                      (set! failure (Some (Instance)))
+                      (set! (mut (.operands body))
+                            slot
+                            (get mapping (cast i64 old))))))))
+        (when (match failure (None [] true) (_ false))
+          (match (bodies/record! model (mut body) (mut flags) node)
+            (Ok [id] (push! (mut mapping) id))
+            (Err [error] (set! failure (Some (Body error))))))))
+    (when (match failure (None [] true) (_ false))
+      (set! (.root body) (get mapping (cast i64 (.root body))))
+      (for i (range 0 (len targets))
+        (set! (mut (.targets body)) i (get mapping (cast i64 (get targets i))))))
+    (free! (mut previous))
+    (free! (mut targets))
+    (free! (mut mapping))
+    (free! (mut flags))
+    (match failure (Some [error] (Err error)) (_ (Ok true)))))
+
+(defn bind! [(table (mut instances/Table))
+             (model (mut types/Table))
+             (source signatures/Table)
+             (parameters kinds/Table)
+             (env resolver/Environment)
+             (id u32)
+             (body (mut bodies/Body))] (-> (Result bool Error))
+  (let [(mut late) false]
+    (match (get (.functions source) (.owner body))
+      (Some [sig]
+            (for i (range 0 (cast i64 (.count sig)))
+              (when (!= (p/iand (.flags (get (.parameters source)
+                                             (+ (cast i64 (.start sig)) i)))
+                                (: 2 u32))
+                        0)
+                (set! late true))))
+      (_ 0))
+    ; An open scalar tail cannot be promoted until substitution determines its
+    ; physical type. Rebuild only bodies that actually contain such an operand.
+    (for node (.nodes body)
+      (when (bodies/call? (.kind node))
+        (let [sigs
+                (if (= (.kind node) bodies/GENERIC-CALL)
+                    (.signatures table)
+                    source)
+              sig
+                (match (get (.functions sigs) (.payload node))
+                  (Some [sig] sig)
+                  (_ (zeroed signatures/Signature)))]
+          (when (signatures/c-variadic? sig)
+            (for i (range (cast i64 (.count sig)) (cast i64 (.count node)))
+              (let [value
+                      (get (.nodes body)
+                           (cast i64
+                                 (get (.operands body)
+                                      (+ (cast i64 (.start node)) i))))]
+                (when (= (.kind (get (.nodes model) (cast i64 (.type value))))
+                         k/PARAMETER)
+                  (set! late true)
+                  (break))))))))
+    (when (and (!= (p/cast u64 (.traits table)) 0)
+               (> (len (.entries (.methods (load (.traits table))))) 1))
+      (for node (.nodes body)
+        (when (and (= (.kind node) bodies/GENERIC-CALL)
+                   (!= (.payload node) 0)
+                   (< (cast i64 (.payload node)) (len (.instances table))))
+          (let [owner
+                  (.owner (get (.instances table) (cast i64 (.payload node))))]
+            (when (and (< (cast i64 owner) (len (.declarations (.index env))))
+                       (= (.kind (get (.declarations (.index env))
+                                      (cast i64 owner)))
+                          15))
+              (set! late true)
+              (break))))))
+    (if (not late)
+        (bind-core! (mut table) (mut model) source parameters env id (mut body))
+        (let [(mut copy) (bodies/copy-body (load body))
+              result
+                (match (bind-core! (mut table)
+                                   (mut model)
+                                   source
+                                   parameters
+                                   env
+                                   id
+                                   (mut copy))
+                  (Err [error] (Err [bool Error] error))
+                  (_ (adapt-calls! (mut table) (mut model) env (mut copy))))]
+          (match result
+            (Ok [_] (bodies/free-body! (mut body)) (set! (mut body) copy))
+            (_ (bodies/free-body! (mut copy))))
+          result))))
+
+; Typed generic calls carry instance IDs, not source declaration IDs. Move
+; those references between registries before binding the imported body.
+(defn import! [(table (mut instances/Table))
+               (origin (ptr instances/Table))
+               (model (mut types/Table))
+               (source signatures/Table)
+               (parameters kinds/Table)
+               (env resolver/Environment)
+               (body (mut bodies/Body))] (-> (Result bool Error))
+  (if (= (p/cast u64 origin)
+         (p/cast u64 (p/cast (ptr instances/Table) (mut table))))
+      (Ok true)
+      (let [(mut failure) (None [Error])]
+        (for i (range 1 (len (.nodes body)))
+          (let [node (get (.nodes body) i)]
+            (when (or (= (.kind node) bodies/GENERIC-CALL)
+                      (= (.kind node) bodies/GENERIC-ADDRESS))
+              (when (or (= (p/cast u64 origin) 0)
+                        (= (.payload node) 0)
+                        (>= (cast i64 (.payload node))
+                            (len (.instances origin))))
+                (set! failure (Some (Instance)))
+                (break))
+              (let [entry (get (.instances origin) (cast i64 (.payload node)))]
+                (match (instances/request! (mut table)
+                                           (mut model)
+                                           source
+                                           parameters
+                                           env
+                                           (.owner entry)
+                                           (instances/arguments (load origin)
+                                                                (.payload node)))
+                  (Err [error] (set! failure (Some (Request error))))
+                  (Ok [(instances/Pending [])]
+                      (set! failure (Some (PendingCallee (.owner entry)))))
+                  (Ok [(instances/Ready [id])]
+                      (set! (.payload (elem (mut (.nodes body)) i)) id))))))
+          (when (match failure (Some [_] true) (_ false)) (break)))
+        (match failure (Some [error] (Err error)) (_ (Ok true))))))
+
+; Final checked bodies already use instance IDs and expanded parameter packs.
+; Relocate their bound calls without interpreting them as source declarations
+; or substituting/expanding the body a second time.
+(defn import-bound! [(table (mut instances/Table))
+                     (origin (ptr instances/Table))
+                     (model (mut types/Table))
+                     (source signatures/Table)
+                     (parameters kinds/Table)
+                     (env resolver/Environment)
+                     (id u32)
+                     (body (mut bodies/Body))] (-> (Result bool Error))
+  (try
+    (when (or (= (p/cast u64 origin) 0)
+              (= id 0)
+              (>= (cast i64 id) (len (.instances table)))
+              (= (.owner body) 0)
+              (>= (cast i64 (.owner body)) (len (.instances origin))))
+      (break :try (Err (Instance))))
+    (let [old (get (.instances origin) (cast i64 (.owner body)))
+          current (get (.instances table) (cast i64 id))
+          left (instances/arguments (load origin) (.owner body))
+          right (instances/arguments (load table) id)]
+      (when (or (!= (.owner old) (.owner current)) (!= (len left) (len right)))
+        (break :try (Err (Instance))))
+      (for i (range 0 (len left))
+        (when (!= (get left i) (get right i)) (break :try (Err (Instance))))))
+    (for i (range 1 (len (.nodes body)))
+      (let [node (get (.nodes body) i)]
+        (when (or (= (.kind node) bodies/GENERIC-CALL)
+                  (= (.kind node) bodies/GENERIC-ADDRESS))
+          (break :try (Err (Instance))))
+        (when (or (= (.kind node) bodies/CALL)
+                  (= (.kind node) bodies/FUNCTION-ADDRESS))
+          (when (or (= (.payload node) 0)
+                    (>= (cast i64 (.payload node)) (len (.instances origin))))
+            (break :try (Err (Instance))))
+          (let [entry (get (.instances origin) (cast i64 (.payload node)))
+                request
+                  (try! (match (instances/request! (mut table)
+                                                   (mut model)
+                                                   source
+                                                   parameters
+                                                   env
+                                                   (.owner entry)
+                                                   (instances/arguments (load origin)
+                                                                        (.payload node)))
+                          (Ok [request] (Ok [instances/Request Error] request))
+                          (Err [error]
+                               (Err [instances/Request Error] (Request error)))))]
+            (match request
+              (instances/Ready [target]
+                               (set! (.payload (elem (mut (.nodes body)) i))
+                                     target))
+              (_ (break :try (Err (PendingCallee (.owner entry))))))))))
+    (set! (.owner body) id)
+    (Ok true)))

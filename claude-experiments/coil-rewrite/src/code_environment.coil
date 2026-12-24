@@ -1,0 +1,48 @@
+(module rewrite.code_environment)
+(import "rewrite.code" :as code)
+(import "rewrite.loader" :as loader)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.primitive" :as p)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.try" :use [try try!])
+
+; Read live session headers; the generator batch can pin its initial export map.
+; Body expansion observes the rebuilt map after the batch has finished.
+(defn symbol [(context (ref code/Context)) (value (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try
+    (when (not (code/symbol? (try! (code/tag context value))))
+      (break :try (Err (code/Expected (try! (code/origin-of context value))))))
+    (code/text context value)))
+
+(defn exported? [(context (ref code/Context))
+                 (source (ptr loader/Session))
+                 (snapshot (ptr (HashMap u64 bool)))
+                 (name (ptr i8))
+                 (module (ptr i8))]
+  (-> (Result bool code/Error))
+  (try (let [spelling (try! (symbol context name))
+             namespace (try! (symbol context module))]
+         (when (= (p/cast u64 source) 0)
+           (break :try (Err (code/MissingEnvironment))))
+         (let [table
+                 (match (.table source)
+                   (Some [table] table)
+                   (_ (break :try (Err (code/MissingEnvironment)))))
+               name (names/find (.symbols source) spelling)
+               owner
+                 (match (modules/lookup-context (.graph source)
+                                                (names/find (.symbols source)
+                                                            namespace))
+                   (Some [owner] owner)
+                   (_ (break :try (Ok false))))
+               exports
+                 (if (= (p/cast u64 snapshot) 0)
+                     (.exports table)
+                     (load snapshot))]
+           (Ok (bindings/explicitly-exported? exports
+                                              (.symbols source)
+                                              owner
+                                              name))))))

@@ -1,0 +1,665 @@
+(module rewrite.target_phases)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.imports" :as imports)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+
+; ── what a cross build's program leaves to the host ──────────────────────────
+; The program holds what can run on its target, but code running inside the
+; compiler reaches what the target cannot have: a macro that writes a linker
+; script through `coil.fs` while the program is built for bare metal. What only
+; that code uses is the host's alone, as Rust builds a proc macro's dependencies
+; only for the host and Racket instantiates a `for-syntax` import only at phase
+; 1. As the original compiler does, the phases are inferred from the source.
+;
+; Phase 0 is the program, phase 1 the compiler. A function used at phase P runs
+; at P, the body of a compile-time definition (one that takes or returns Code)
+; always runs in the compiler, and a quasiquote template moves what it holds one
+; phase earlier, since it is code being produced.
+;
+; The program loads every module the build asked for (one no module imports),
+; the entry module, core's providers, every module that registers a pass over
+; the program, every module a name used at phase 0 is in, and every import no
+; name of its importer uses (one imported for its registrations or impls). A
+; module the program does not load is the host's: its top-level forms expand
+; for the host, since only compile-time code uses it.
+
+;; Why a module is in the program: the form whose phase-0 name brought it in
+;; (-1 when the build asked for it), the name, and whether it was imported for
+;; its effects instead.
+(defstruct Reason [(form i64) (name (slice u8)) (effect bool)])
+
+(defstruct Target [(module u32) (name (slice u8))])
+
+(defstruct Phases
+  [(forms (ArrayList modules/Form))
+   ; per form: its function's qualified name or "", whether it is a
+   ; compile-time definition, whether compile-time code reaches it, and whether
+   ; it is used at phase 0 and at phase 1
+   (qnames (ArrayList (slice u8)))
+   (compile-time (ArrayList bool))
+   (candidate (ArrayList bool))
+   (used0 (ArrayList bool))
+   (used1 (ArrayList bool))
+   ; module -> its forms; (module, function name) -> form
+   (module-forms (HashMap u32 (ArrayList i64)))
+   (defs (HashMap u64 i64))
+   ; module -> names its export list declares, when it has one
+   (exported (HashMap u64 bool))
+   (export-lists (HashMap u32 bool))
+   (loaded (HashMap u32 bool))
+   (reasons (HashMap u32 Reason))
+   (work (ArrayList i64))
+   (targets (ArrayList Target))])
+
+(defn module-name [(session loader/Session) (module u32)] (-> (slice u8))
+  (if (or (= module 0) (>= (cast i64 module) (len (.modules (.graph session)))))
+      ""
+      (names/spelling (.symbols session)
+                      (get (.modules (.graph session)) (cast i64 module)))))
+
+(defn text-key [(session loader/Session) (module u32) (text (slice u8))]
+  (-> (Option u64))
+  (let [id (names/find (.symbols session) text)]
+    (if (= id 0) (None) (Some (declarations/key module id)))))
+
+(defn form-tree [(session loader/Session) (form modules/Form)]
+  (-> (Option syntax/Tree))
+  (.tree (get (.files (.store session)) (cast i64 (.file form)))))
+
+(defn form-src [(session loader/Session) (form modules/Form)] (-> (slice u8))
+  (slice (.bytes (get (.files (.store session)) (cast i64 (.file form))))))
+
+;; The head symbol's text of list NODE, or "".
+(defn head-text [(tree syntax/Tree) (src (slice u8)) (node u32)] (-> (slice u8))
+  (let [n (imports/at tree node)
+        head (.first n)]
+    (if (and (= (.tag n) 5) (!= head 0) (syntax/symbol? (imports/at tree head)))
+        (imports/symbol-name tree src head)
+        "")))
+
+;; The function a `defn`/`defn*` form defines, or "".
+(defn defined-name [(tree syntax/Tree) (src (slice u8)) (node u32)]
+  (-> (slice u8))
+  (let [text (head-text tree src node)]
+    (if (not (or (= text "defn") (= text "defn*")))
+        ""
+        (let [name (imports/next tree (.first (imports/at tree node)))]
+          (if (and (!= name 0) (syntax/symbol? (imports/at tree name)))
+              (imports/symbol-name tree src name)
+              "")))))
+
+;; Is NODE a `module`, `import` or `export` form? Its names declare a module's
+;; interface; they use nothing.
+(defn declaration-form? [(tree syntax/Tree) (src (slice u8)) (node u32)]
+  (-> bool)
+  (let [text (head-text tree src node)]
+    (or (= text "import") (= text "export") (= text "module"))))
+
+(defn vector-has? [(tree syntax/Tree)
+                   (src (slice u8))
+                   (vector u32)
+                   (name (slice u8))] (-> bool)
+  (if (= vector 0)
+      false
+      (block :found
+        (let [(mut item) (.first (imports/at tree vector))]
+          (loop (when (= item 0) (break))
+            (when (and (syntax/symbol? (imports/at tree item))
+                       (= (imports/symbol-name tree src item) name))
+              (break :found true))
+            (set! item (imports/next tree item))))
+        false)))
+
+;; The name IMPORT brings into scope as NAME: a rename settles both directions,
+;; an excluded name is not referred, `:use *` refers everything, `:use [..]`
+;; what it lists; an import without `:use` refers nothing unqualified.
+(defn use-refers [(session loader/Session)
+                  (import imports/Import)
+                  (name (slice u8))] (-> (Option (slice u8)))
+  (let [file (get (.files (.store session)) (cast i64 (.file import)))
+        src (slice (.bytes file))]
+    (match (.tree file)
+      (None [] (None))
+      (Some [tree]
+            (block :refers
+              (when (!= (.rename import) 0)
+                (let [(mut pair) (.first (imports/at tree (.rename import)))]
+                  (loop (when (= pair 0) (break))
+                    (let [from (.first (imports/at tree pair))
+                          to (if (= from 0) (: 0 u32) (imports/next tree from))]
+                      (when (and (!= to 0)
+                                 (= (imports/symbol-name tree src to) name))
+                        (break
+                          :refers (Some (imports/symbol-name tree src from))))
+                      (when (and (!= from 0)
+                                 (= (imports/symbol-name tree src from) name))
+                        (break :refers (None))))
+                    (set! pair (imports/next tree pair)))))
+              (when (vector-has? tree src (.exclude import) name)
+                (break :refers (None)))
+              (cond (= (.use import) 0) (None)
+                    (= (.tag (imports/at tree (.use import))) 6)
+                      (if (vector-has? tree src (.use import) name)
+                          (Some name)
+                          (None))
+                    :else (Some name)))))))
+
+(defn import-module [(session loader/Session) (import imports/Import)] (-> u32)
+  (modules/lookup (.graph session) (.target import)))
+
+;; Can module TARGET supply EXPORTED to an importer? One with an export list
+;; says; one without may define anything.
+(defn exports? [(session loader/Session)
+                (phases (ref Phases))
+                (target u32)
+                (exported (slice u8))] (-> bool)
+  (if (not (contains? (.export-lists phases) target))
+      true
+      (match (text-key session target exported)
+        (Some [key] (contains? (.exported phases) key))
+        (_ false))))
+
+(defn prelude [(session loader/Session)] (-> u32)
+  (match (.prelude (.graph session)) (Some [module] module) (_ 0)))
+
+;; What NAME, a symbol in module M's code, can refer to: the module before a
+;; `/` (an alias, an imported module, or M), M's own function, or a name an
+;; import refers. Locals are not told apart, so a local spelled like a
+;; definition counts as a use of it.
+(defn targets! [(session loader/Session)
+                (phases (mut Phases))
+                (m u32)
+                (name (slice u8))] (-> void)
+  (clear! (mut (.targets phases)))
+  (let [(mut slash) -1]
+    (for i (range 0 (len name))
+      (when (and (< slash 0) (= (get name i) 47)) (set! slash i)))
+    (if (> slash 0)
+        (let [prefix (subslice name 0 slash)
+              leaf (subslice name (+ slash 1) (len name))]
+          (when (= prefix (module-name session m))
+            (push! (mut (.targets phases)) (Target :module m :name leaf)))
+          (for edge (.edges (.graph session))
+            (when (= (.module edge) m)
+              (let [import (.import edge)
+                    target (import-module session import)]
+                (when (and (!= target 0)
+                           (or (= (names/spelling (.symbols session)
+                                                  (.alias import))
+                                  prefix)
+                               (= (names/spelling (.symbols session)
+                                                  (.target import))
+                                  prefix)))
+                  (push! (mut (.targets phases))
+                         (Target :module target :name leaf)))))))
+        (do
+          (match (text-key session m name)
+            (Some [key]
+                  (when (contains? (.defs phases) key)
+                    (push! (mut (.targets phases))
+                           (Target :module m :name name))))
+            (_ 0))
+          (for edge (.edges (.graph session))
+            (when (= (.module edge) m)
+              (let [import (.import edge)
+                    target (import-module session import)]
+                (when (!= target 0)
+                  (match (use-refers session import name)
+                    (Some [x]
+                          (when (exports? session (load phases) target x)
+                            (push! (mut (.targets phases))
+                                   (Target :module target :name x))))
+                    (_ 0))))))
+          (let [core (prelude session)]
+            (when (and (!= core 0)
+                       (!= core m)
+                       (exports? session (load phases) core name))
+              (push! (mut (.targets phases)) (Target :module core :name name))))))))
+
+(defn use! [(phases (mut Phases)) (j i64) (p i64)] (-> void)
+  (if (= p 0)
+      (when (not (get (.used0 phases) j))
+        (set! (mut (.used0 phases)) j true)
+        (push! (mut (.work phases)) (* j 2)))
+      (when (not (get (.used1 phases) j))
+        (set! (mut (.used1 phases)) j true)
+        (push! (mut (.work phases)) (+ (* j 2) 1)))))
+
+;; The modules some name in module M's forms can refer to, at any phase.
+(defn named-walk! [(session loader/Session)
+                   (phases (mut Phases))
+                   (m u32)
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (node u32)
+                   (named (mut (HashMap u32 bool)))] (-> void)
+  (let [n (imports/at tree node)]
+    (cond (declaration-form? tree src node) 0
+          (syntax/symbol? n)
+            (do
+              (targets! session
+                        (mut phases)
+                        m
+                        (imports/symbol-name tree src node))
+              (for t (.targets phases) (set! (mut named) (.module t) true)))
+          (or (= (.tag n) 5) (= (.tag n) 6))
+            (let [(mut child) (.first n)]
+              (loop (when (= child 0) (break))
+                (named-walk! session (mut phases) m tree src child (mut named))
+                (set! child (imports/next tree child))))
+          :else 0)))
+
+;; Put module M in the program, because of WHY: all of its forms but the
+;; functions compile-time code reaches are used at phase 0, and so is every
+;; import it names nothing from.
+(defn load! [(session loader/Session)
+             (phases (mut Phases))
+             (m u32)
+             (why Reason)] (-> void)
+  (when (and (!= m 0) (not (contains? (.loaded phases) m)))
+    (set! (mut (.loaded phases)) m true)
+    (set! (mut (.reasons phases)) m why)
+    (match (get (.module-forms phases) m)
+      (Some [own]
+            (for j own
+              (when (not (get (.candidate phases) j)) (use! (mut phases) j 0))))
+      (_ 0))
+    (let [a (.alc (.loaded phases))
+          (mut named) (HashMap::new-scalar [u32 bool] a)
+          effect
+            (Reason
+              :form -1
+              :name (module-name session m)
+              :effect true)]
+      (match (get (.module-forms phases) m)
+        (Some [own]
+              (for j own
+                (let [form (get (.forms phases) j)]
+                  (match (form-tree session form)
+                    (Some [tree]
+                          (named-walk! session
+                                       (mut phases)
+                                       m
+                                       tree
+                                       (form-src session form)
+                                       (.node form)
+                                       (mut named)))
+                    (_ 0)))))
+        (_ 0))
+      (let [core (prelude session)]
+        (when (and (!= core 0) (!= core m))
+          (load! session (mut phases) core effect)))
+      (let [(mut pending) (ArrayList::new [u32] a)]
+        (for edge (.edges (.graph session))
+          (when (= (.module edge) m)
+            (let [target (import-module session (.import edge))]
+              (when (and (!= target 0) (not (contains? named target)))
+                (push! (mut pending) target)))))
+        (for target pending (load! session (mut phases) target effect))
+        (free! (mut pending)))
+      (free! (mut named)))))
+
+;; A name used at phase P: at phase 0 its module is in the program, and the
+;; function it names, followed through re-exports, is used at P.
+(defn reach! [(session loader/Session)
+              (phases (mut Phases))
+              (t Target)
+              (p i64)
+              (why Reason)
+              (hops i64)] (-> void)
+  (when (= p 0) (load! session (mut phases) (.module t) why))
+  (match (match (text-key session (.module t) (.name t))
+           (Some [key] (get (.defs phases) key))
+           (_ (None [i64])))
+    (Some [j] (use! (mut phases) j p))
+    (_ (when (< hops 16)
+         (let [(mut next) (ArrayList::new [Target] (.alc (.loaded phases)))]
+           (for edge (.edges (.graph session))
+             (when (and (= (.module edge) (.module t))
+                        (.reexport (.import edge)))
+               (let [target (import-module session (.import edge))]
+                 (when (!= target 0)
+                   (match (use-refers session (.import edge) (.name t))
+                     (Some [x]
+                           (push! (mut next) (Target :module target :name x)))
+                     (_ 0))))))
+           (for target next
+             (reach! session (mut phases) target p why (+ hops 1)))
+           (free! (mut next)))))))
+
+;; Walk NODE of form J, in module M. BODY is the phase its code runs at, DEPTH
+;; the number of templates around NODE.
+(defn walk! [(session loader/Session)
+             (phases (mut Phases))
+             (j i64)
+             (m u32)
+             (tree syntax/Tree)
+             (src (slice u8))
+             (node u32)
+             (depth i64)
+             (body i64)] (-> void)
+  (let [n (imports/at tree node)]
+    (cond (declaration-form? tree src node) 0
+          (syntax/symbol? n)
+            (let [raw (- body depth)
+                  p (cond (< raw 0) 0 (> raw 1) 1 :else raw)
+                  name (imports/symbol-name tree src node)]
+              (targets! session (mut phases) m name)
+              ; reaching a target refills the list, so take a copy first
+              (let [(mut copy) (ArrayList::new [Target] (.alc (.loaded phases)))]
+                (for t (.targets phases) (push! (mut copy) t))
+                (for t copy
+                  (reach! session
+                          (mut phases)
+                          t
+                          p
+                          (Reason
+                            :form j
+                            :name name
+                            :effect false)
+                          0))
+                (free! (mut copy))))
+          (or (= (.tag n) 5) (= (.tag n) 6))
+            (let [head (head-text tree src node)
+                  inner
+                    (cond (or (= head "quasiquote") (= head "quote"))
+                            (+ depth 1)
+                          (and (> depth 0)
+                               (or (= head "unquote")
+                                   (= head "unquote-splicing")))
+                            (- depth 1)
+                          :else depth)
+                  (mut child) (.first n)]
+              (loop (when (= child 0) (break))
+                (walk! session (mut phases) j m tree src child inner body)
+                (set! child (imports/next tree child))))
+          :else 0)))
+
+;; Whether form J is a function compile-time code reaches, found as the
+;; original's host twin does: what the bodies of compile-time definitions
+;; call, transitively; a template's contents are produced, not called.
+(defn closure-walk! [(session loader/Session)
+                     (phases (mut Phases))
+                     (m u32)
+                     (tree syntax/Tree)
+                     (src (slice u8))
+                     (node u32)
+                     (depth i64)
+                     (queue (mut (ArrayList i64)))] (-> void)
+  (let [n (imports/at tree node)]
+    (cond (declaration-form? tree src node) 0
+          (syntax/symbol? n)
+            (when (= depth 0)
+              (targets! session
+                        (mut phases)
+                        m
+                        (imports/symbol-name tree src node))
+              (for t (.targets phases)
+                (match (match (text-key session (.module t) (.name t))
+                         (Some [key] (get (.defs phases) key))
+                         (_ (None [i64])))
+                  (Some [k]
+                        (when (not (get (.candidate phases) k))
+                          (set! (mut (.candidate phases)) k true)
+                          (push! (mut queue) k)))
+                  (_ 0))))
+          (or (= (.tag n) 5) (= (.tag n) 6))
+            (let [head (head-text tree src node)
+                  inner
+                    (cond (or (= head "quasiquote") (= head "quote"))
+                            (+ depth 1)
+                          (and (> depth 0)
+                               (or (= head "unquote")
+                                   (= head "unquote-splicing")))
+                            (- depth 1)
+                          :else depth)
+                  (mut child) (.first n)]
+              (loop (when (= child 0) (break))
+                (closure-walk! session
+                               (mut phases)
+                               m
+                               tree
+                               src
+                               child
+                               inner
+                               (mut queue))
+                (set! child (imports/next tree child))))
+          :else 0)))
+
+(defn registration-form? [(tree syntax/Tree) (src (slice u8)) (node u32)]
+  (-> bool)
+  (let [text (head-text tree src node)]
+    (or (= text "register-derive")
+        (= text "checker")
+        (= text "transform")
+        (= text "transform-once"))))
+
+;; The phase analysis of SESSION's program. ENTRY is the entry module.
+(defn analyze! [(a (dyn Allocator))
+                (session loader/Session)
+                (model types/Table)
+                (sigs signatures/Table)
+                (entry u32)] (-> Phases)
+  (let [(mut phases)
+          (Phases
+            :forms (ArrayList::new [modules/Form] a)
+            :qnames (ArrayList::new [(slice u8)] a)
+            :compile-time (ArrayList::new [bool] a)
+            :candidate (ArrayList::new [bool] a)
+            :used0 (ArrayList::new [bool] a)
+            :used1 (ArrayList::new [bool] a)
+            :module-forms (HashMap::new-scalar [u32 (ArrayList i64)] a)
+            :defs (HashMap::new-scalar [u64 i64] a)
+            :exported (HashMap::new-scalar [u64 bool] a)
+            :export-lists (HashMap::new-scalar [u32 bool] a)
+            :loaded (HashMap::new-scalar [u32 bool] a)
+            :reasons (HashMap::new-scalar [u32 Reason] a)
+            :work (ArrayList::new [i64] a)
+            :targets (ArrayList::new [Target] a))
+        (mut queue) (ArrayList::new [i64] a)]
+    (for form (.forms (.graph session)) (push! (mut (.forms phases)) form))
+    (for j (range 0 (len (.forms phases)))
+      (let [form (get (.forms phases) j)
+            m (.module form)
+            (mut qname) ""
+            (mut compile-time) false]
+        (match (form-tree session form)
+          (Some [tree]
+                (let [src (form-src session form)
+                      name (defined-name tree src (.node form))]
+                  (when (= (head-text tree src (.node form)) "export")
+                    (set! (mut (.export-lists phases)) m true)
+                    (let [(mut item)
+                            (imports/next tree
+                                          (.first (imports/at tree (.node form))))]
+                      (loop (when (= item 0) (break))
+                        (when (syntax/symbol? (imports/at tree item))
+                          (match (text-key session
+                                           m
+                                           (imports/symbol-name tree src item))
+                            (Some [key]
+                                  (set! (mut (.exported phases)) key true))
+                            (_ 0)))
+                        (set! item (imports/next tree item)))))
+                  (when (> (len name) 0)
+                    (let [(mut text) (StrBuf::new a)
+                          module (module-name session m)]
+                      (when (> (len module) 0)
+                        (format! (mut text) "{}." module))
+                      (push-str! (mut text) name)
+                      (set! qname (str text)))
+                    (match (text-key session m name)
+                      (Some [key]
+                            (set! (mut (.defs phases)) key j)
+                            (let [owner
+                                    (declarations/lookup (.index session)
+                                                         m
+                                                         (names/find (.symbols session)
+                                                                     name))]
+                              (match (get (.functions sigs) owner)
+                                (Some [sig]
+                                      (set! compile-time
+                                            (signatures/metaprogram? model
+                                                                     sigs
+                                                                     sig)))
+                                (_ 0))))
+                      (_ 0)))))
+          (_ 0))
+        (push! (mut (.qnames phases)) qname)
+        (push! (mut (.compile-time phases)) compile-time)
+        (push! (mut (.candidate phases)) compile-time)
+        (push! (mut (.used0 phases)) false)
+        (push! (mut (.used1 phases)) false)
+        (when compile-time (push! (mut queue) j))
+        (match (get (.module-forms phases) m)
+          (Some [own]
+                (let [(mut own) own]
+                  (push! (mut own) j)
+                  (set! (mut (.module-forms phases)) m own)))
+          (_ (let [(mut own) (ArrayList::new [i64] a)]
+               (push! (mut own) j)
+               (set! (mut (.module-forms phases)) m own))))))
+    ; the closure compile-time code reaches
+    (loop (when (= (len queue) 0) (break))
+      (let [j (get queue (- (len queue) 1))
+            form (get (.forms phases) j)]
+        (pop! (mut queue))
+        (match (form-tree session form)
+          (Some [tree]
+                (closure-walk! session
+                               (mut phases)
+                               (.module form)
+                               tree
+                               (form-src session form)
+                               (.node form)
+                               0
+                               (mut queue)))
+          (_ 0))))
+    (free! (mut queue))
+    (let [root
+            (Reason
+              :form -1
+              :name ""
+              :effect false)
+          (mut imported) (HashMap::new-scalar [u32 bool] a)]
+      (for edge (.edges (.graph session))
+        (let [target (import-module session (.import edge))]
+          (when (!= target 0) (set! (mut imported) target true))))
+      (for m (.module-forms phases)
+        (when (not (contains? imported m)) (load! session (mut phases) m root)))
+      (when (!= entry 0) (load! session (mut phases) entry root))
+      (for provider (.core-providers (.graph session))
+        (load! session (mut phases) provider root))
+      ; registrations act on the program whether or not a name uses them
+      (for j (range 0 (len (.forms phases)))
+        (let [form (get (.forms phases) j)]
+          (match (form-tree session form)
+            (Some [tree]
+                  (when (registration-form? tree
+                                            (form-src session form)
+                                            (.node form))
+                    (load! session (mut phases) (.module form) root)))
+            (_ 0))))
+      (free! (mut imported)))
+    (loop (when (= (len (.work phases)) 0) (break))
+      (let [w (get (.work phases) (- (len (.work phases)) 1))
+            j (/ w 2)
+            p (- w (* j 2))
+            form (get (.forms phases) j)]
+        (pop! (mut (.work phases)))
+        (match (form-tree session form)
+          (Some [tree]
+                (walk! session
+                       (mut phases)
+                       j
+                       (.module form)
+                       tree
+                       (form-src session form)
+                       (.node form)
+                       0
+                       (if (get (.compile-time phases) j) 1 p)))
+          (_ 0))))
+    phases))
+
+;; Whether module M is the host's: only compile-time code uses it.
+(defn host? [(phases (ref Phases)) (m u32)] (-> bool)
+  (and (!= m 0) (not (contains? (.loaded phases) m))))
+
+;; Why module M is in the program, as a clause ("" when the build asked for it).
+(defn reason-text [(a (dyn Allocator))
+                   (session loader/Session)
+                   (phases (ref Phases))
+                   (m u32)] (-> (slice u8))
+  (match (get (.reasons phases) m)
+    (None [] "")
+    (Some [why]
+          (cond (.effect why)
+                  (let [(mut text) (StrBuf::new a)]
+                    (format! (mut text)
+                             "`{}` imports it and names nothing from it"
+                             (.name why))
+                    (str text))
+                (< (.form why) 0) ""
+                :else
+                  (let [j (.form why)
+                        q (get (.qnames phases) j)
+                        owner
+                          (module-name session
+                                       (.module (get (.forms phases) j)))
+                        (mut text) (StrBuf::new a)]
+                    (cond (get (.compile-time phases) j)
+                            (format! (mut text) "a template in `{}`" q)
+                          (> (len q) 0) (format! (mut text) "`{}`" q)
+                          :else
+                            (format! (mut text)
+                                     "a top-level form of `{}`"
+                                     owner))
+                    (format! (mut text) " uses `{}` at run time" (.name why))
+                    (str text))))))
+
+;; MESSAGE, for an error inside module M's source, with what brought M in.
+(defn explain [(a (dyn Allocator))
+               (session loader/Session)
+               (phases (ref Phases))
+               (m u32)
+               (message (slice u8))] (-> (slice u8))
+  (let [who (reason-text a session phases m)]
+    (if (= (len who) 0)
+        message
+        (let [(mut text) (StrBuf::new a)]
+          (format! (mut text)
+                   "{}; `{}` is in the program because {}"
+                   message
+                   (module-name session m)
+                   who)
+          (str text)))))
+
+(defn free-phases! [(phases (mut Phases))] (-> void)
+  (for m (.module-forms phases)
+    (match (get (.module-forms phases) m)
+      (Some [own] (let [(mut own) own] (free! (mut own))))
+      (_ 0)))
+  (free! (mut (.forms phases)))
+  (free! (mut (.qnames phases)))
+  (free! (mut (.compile-time phases)))
+  (free! (mut (.candidate phases)))
+  (free! (mut (.used0 phases)))
+  (free! (mut (.used1 phases)))
+  (free! (mut (.module-forms phases)))
+  (free! (mut (.defs phases)))
+  (free! (mut (.exported phases)))
+  (free! (mut (.export-lists phases)))
+  (free! (mut (.loaded phases)))
+  (free! (mut (.reasons phases)))
+  (free! (mut (.work phases)))
+  (free! (mut (.targets phases))))

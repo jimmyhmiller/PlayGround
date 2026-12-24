@@ -1,0 +1,681 @@
+; Native partitioned LLVM backend. Unsupported splitting constructs retain the
+; serial backend at the requested optimization level; no semantic IR is dropped.
+(module rewrite.llvm_partition)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "rewrite.names" :as names)
+(import "coil.str"
+        :use
+        [StrBuf format! from-cstr to-cstr free-cstr starts-with cmp])
+(import "coil.process" :as process)
+(import "coil.io" :use [stderr])
+(import "coil.fs" :as fs)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern LLVMContextCreate :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMContextDispose :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMCreateMemoryBufferWithContentsOfFile
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMParseIRInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr (ptr i8)) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetNextGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetLinkage :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) i32] (-> void))
+
+(extern LLVMSetVisibility :cc (cc/C) [(ptr i8) i32] (-> void))
+
+(extern LLVMSetValueName2 :cc (cc/C) [(ptr i8) (ptr i8) usize] (-> void))
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetDefaultTargetTriple :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMGetFirstGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstGlobalAlias :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetValueName2 :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(extern LLVMGetHostCPUName :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMGetHostCPUFeatures :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMCreateStringAttribute
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) u32 (ptr i8) u32]
+        (-> (ptr i8)))
+
+(extern LLVMAddAttributeAtIndex :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(extern LLVMWriteBitcodeToFile :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(extern lto_module_create :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern lto_module_dispose :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern lto_module_get_num_symbols :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern lto_module_get_symbol_name :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern lto_module_get_symbol_attribute :cc (cc/C) [(ptr i8) u32] (-> u32))
+
+(extern LLVMIsACallInst :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTailCallKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetCalledValue :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstGlobalIFunc :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetModuleInlineAsm :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(extern LLVMGetComdat :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstUse :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextUse :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetUser :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsABlockAddress :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBasicBlockAsValue :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn resolution-text? [(text (slice u8))] (-> bool)
+  (block :scan (for byte text (when (= byte 44) (break :scan false))) true))
+
+(defn ordinary-global? [(value (ptr i8))] (-> bool)
+  (let [linkage (LLVMGetLinkage value)
+        (mut size) (: 0 usize)
+        name (LLVMGetValueName2 value (mut size))]
+    (and (or (= linkage 0) (= linkage 8) (= linkage 9))
+         (= (p/cast u64 (LLVMGetComdat value)) 0)
+         (resolution-text? (slice::new [u8]
+                                       (p/cast (ptr u8) name)
+                                       (cast i64 size))))))
+
+(extern LLVMGetNumOperands :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMGetOperand :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMIsConstant :cc (cc/C) [(ptr i8)] (-> i32))
+
+(defn address-constant? [(root (ptr i8))
+                         (pending (mut (ArrayList (ptr i8))))
+                         (seen (mut (HashMap u64 bool)))] (-> bool)
+  (block :scan
+    (push! (mut pending) root)
+    (loop (when (= (len pending) 0) (break))
+      (let [value (get (load pending) (- (len pending) 1))]
+        (pop! (mut pending))
+        (when (contains? (load seen) (p/cast u64 value)) (continue))
+        (set! (mut seen) (p/cast u64 value) true)
+        (when (!= (p/cast u64 (LLVMIsABlockAddress value)) 0)
+          (clear! (mut pending))
+          (break :scan true))
+        (for i (range 0 (cast i64 (LLVMGetNumOperands value)))
+          (let [operand (LLVMGetOperand value (cast u32 i))]
+            (when (!= (LLVMIsConstant operand) 0) (push! (mut pending) operand))))))
+    false))
+
+(defn module-addresses? [(module (ptr i8))] (-> bool)
+  (let [a (malloc-allocator)
+        (mut pending) (ArrayList::new [(ptr i8)] a)
+        (mut seen) (HashMap::new-scalar [u64 bool] a)
+        (mut found) false
+        (mut global) (LLVMGetFirstGlobal module)
+        (mut f) (LLVMGetFirstFunction module)]
+    (loop (when (or found (= (p/cast u64 global) 0)) (break))
+      (set! found (address-constant? global (mut pending) (mut seen)))
+      (set! global (LLVMGetNextGlobal global)))
+    (loop (when (or found (= (p/cast u64 f) 0)) (break))
+      (let [(mut block) (LLVMGetFirstBasicBlock f)]
+        (loop (when (or found (= (p/cast u64 block) 0)) (break))
+          (let [(mut ins) (LLVMGetFirstInstruction block)]
+            (loop (when (or found (= (p/cast u64 ins) 0)) (break))
+              (set! found (address-constant? ins (mut pending) (mut seen)))
+              (set! ins (LLVMGetNextInstruction ins))))
+          (set! block (LLVMGetNextBasicBlock block))))
+      (set! f (LLVMGetNextFunction f)))
+    (free! (mut pending))
+    (free! (mut seen))
+    found))
+
+(defn splittable? [(module (ptr i8)) (prefix (slice u8))] (-> bool)
+  (block :scan
+    (let [(mut size) (: 0 usize)
+          assembly (LLVMGetModuleInlineAsm module (mut size))]
+      (when (or (> size 0)
+                (not (resolution-text? prefix))
+                (!= (p/cast u64 (LLVMGetFirstGlobalAlias module)) 0)
+                (!= (p/cast u64 (LLVMGetFirstGlobalIFunc module)) 0)
+                (module-addresses? module))
+        (break :scan false)))
+    (let [(mut global) (LLVMGetFirstGlobal module)]
+      (loop (when (= (p/cast u64 global) 0) (break))
+        (when (not (ordinary-global? global)) (break :scan false))
+        (set! global (LLVMGetNextGlobal global))))
+    (let [(mut f) (LLVMGetFirstFunction module)]
+      (loop (when (= (p/cast u64 f) 0) (break))
+        (when (not (ordinary-global? f)) (break :scan false))
+        (let [(mut size) (: 0 usize)
+              name (LLVMGetValueName2 f (mut size))]
+          (when (= size 0) (break :scan false)))
+        (set! f (LLVMGetNextFunction f))))
+    true))
+
+(defn serial! [(a (dyn Allocator))
+               (module (ptr i8))
+               (level u32)
+               (prefix (slice u8))] (-> bool)
+  (let [(mut machine) (zeroed target/Machine)
+        (mut good) false
+        (mut output) (path prefix 1 "")]
+    (match (target/open-native! (mut machine) a level)
+      (Err [error]
+           (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+           (target/free-error! a error))
+      (Ok [_]
+          (match (target/object! machine a module)
+            (Err [error]
+                 (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+                 (target/free-error! a error))
+            (Ok [buffer]
+                (match (fs/write-file a (str output) (target/bytes buffer))
+                  (Ok [_] (set! good true))
+                  (Err [error] (fmt (stderr) "object output: {}\n" error)))
+                (target/LLVMDisposeMemoryBuffer buffer)))))
+    (target/close! (mut machine))
+    (free! (mut output))
+    good))
+
+(defstruct Function
+  [(handle (ptr i8)) (cost u64) (parent u32) (size u32) (slot u32)])
+
+(defn root [(functions (ref (ArrayList Function))) (id u32)] (-> u32)
+  (let [(mut at) id]
+    (loop (let [parent (.parent (get functions (cast i64 at)))]
+            (when (= parent at) (break at))
+            (set! at parent)))))
+
+(defn unite! [(functions (mut (ArrayList Function))) (a u32) (b u32)] (-> void)
+  (let [(mut left) (root (load functions) a)
+        (mut right) (root (load functions) b)]
+    (when (!= left right)
+      (when (< (.size (get (load functions) (cast i64 left)))
+               (.size (get (load functions) (cast i64 right))))
+        (let [saved left] (set! left right) (set! right saved)))
+      (set! (.parent (elem (mut functions) (cast i64 right))) left)
+      (set! (.size (elem (mut functions) (cast i64 left)))
+            (+ (.size (get (load functions) (cast i64 left)))
+               (.size (get (load functions) (cast i64 right))))))))
+
+(defstruct Job
+  [(program (slice u8)) (args (ArrayList (slice u8))) (text (ArrayList StrBuf))])
+
+(defn job [(program (slice u8))] (-> Job)
+  (let [a (malloc-allocator)]
+    (Job
+      :program program
+      :args (ArrayList::new [(slice u8)] a)
+      :text (ArrayList::new [StrBuf] a))))
+
+(defn argument! [(j (mut Job)) (text (slice u8))] (-> void)
+  (let [(mut owned) (StrBuf::new (malloc-allocator))]
+    (push-str! (mut owned) text)
+    (push! (mut (.args j)) (str owned))
+    (push! (mut (.text j)) owned)))
+
+(defn free-job! [(j (mut Job))] (-> void)
+  (for i (range 0 (len (.text j))) (free! (elem (mut (.text j)) i)))
+  (free! (mut (.text j)))
+  (free! (mut (.args j))))
+
+(defn run! [(jobs (ref (ArrayList Job)))] (-> bool)
+  (block
+    :run
+      (let [a (malloc-allocator)
+            n (len jobs)
+            memory
+              (match (alloc/alloc [process/Child] a n)
+                (Some [memory] memory)
+                (_ (do
+                     (fmt (stderr) "cannot allocate child states\n")
+                     (break :run false))))
+            (mut started) 0
+            (mut good) true]
+        (for i (range 0 n)
+          (store! (p/index (data memory) i) (zeroed process/Child)))
+        (for j jobs
+          (when (= (.program j) "") (continue))
+          (let [child (p/index (data memory) started)]
+            (match (process/Child::spawn a
+                                         child
+                                         (.program j)
+                                         (slice (.args j))
+                                         (process/Inherit)
+                                         (process/Inherit)
+                                         (process/Inherit))
+              (Ok [_] (set! started (+ started 1)))
+              (Err [e]
+                   (fmt (stderr) "spawn {}: {}\n" (.program j) e)
+                   (set! good false)
+                   (break)))))
+        (for i (range 0 started)
+          (let [child (p/index (data memory) i)]
+            (if good
+                (match (process/Child::wait child)
+                  (Ok [(process/Exited [code])]
+                      (when (!= code 0)
+                        (fmt (stderr) "child exited {}\n" code)
+                        (set! good false)))
+                  (Ok [(process/Signaled [signal])]
+                      (fmt (stderr) "child signal {}\n" signal)
+                      (set! good false))
+                  (Err [e]
+                       (fmt (stderr) "wait: {}\n" e)
+                       (process/Child::kill-and-wait child)
+                       (set! good false)))
+                (process/Child::kill-and-wait child))
+            (process/Child::close child)))
+        (alloc/free [process/Child] a memory)
+        good)))
+
+(defn free-jobs! [(jobs (mut (ArrayList Job)))] (-> void)
+  (for i (range 0 (len jobs)) (free-job! (elem (mut jobs) i)))
+  (free! (mut jobs)))
+
+(defn path [(prefix (slice u8)) (part u32) (suffix (slice u8))] (-> StrBuf)
+  (let [(mut text) (StrBuf::new (malloc-allocator))]
+    (format! (mut text) "{}.{}{}" prefix part suffix)
+    text))
+
+(defn split! [(input (slice u8)) (parts u32) (prefix (slice u8)) (level u32)]
+  (-> bool)
+  (let [a (malloc-allocator)
+        ctx (LLVMContextCreate)
+        (mut module) (p/cast (ptr i8) 0)
+        (mut buffer) (p/cast (ptr i8) 0)
+        (mut message) (p/cast (ptr i8) 0)
+        file (to-cstr a input)
+        (mut loads) (ArrayList::new [u64] a)
+        (mut jobs) (ArrayList::new [Job] a)
+        (mut good) true
+        (mut serial) false
+        (mut source) (path prefix 0 ".input.bc")]
+    (if (!= (LLVMCreateMemoryBufferWithContentsOfFile file
+                                                      (mut buffer)
+                                                      (mut message))
+            0)
+        (set! good false)
+        (when (!= (LLVMParseIRInContext ctx buffer (mut module) (mut message))
+                  0)
+          (set! good false)))
+    (free-cstr a file)
+    (when (!= (p/cast u64 message) 0)
+      (fmt (stderr) "{}\n" (from-cstr message))
+      (LLVMDisposeMessage message))
+    (when good
+      (let [native (LLVMGetDefaultTargetTriple)]
+        (when (!= (from-cstr native) (from-cstr (LLVMGetTarget module)))
+          (fmt (stderr) "probe requires the native target triple\n")
+          (set! good false))
+        (LLVMDisposeMessage native)))
+    (when good
+      (set! serial (or (!= level 2) (not (splittable? module prefix)))))
+    (when (and good serial)
+      (set! good (serial! a module level prefix)))
+    (when (and good (not serial))
+      (let [(mut global) (LLVMGetFirstGlobal module)
+            (mut ordinal) 0]
+        (loop (when (= (p/cast u64 global) 0) (break))
+          (let [(mut size) (: 0 usize)
+                name (LLVMGetValueName2 global (mut size))
+                (mut stable) (StrBuf::new a)
+                linkage (LLVMGetLinkage global)]
+            (when (= size 0)
+              (format! (mut stable) "coil.partition.global.{}" ordinal)
+              (LLVMSetValueName2 global
+                                 (p/cast (ptr i8) (data (str stable)))
+                                 (cast usize (len (str stable)))))
+            (when (or (= linkage 8) (= linkage 9))
+              (LLVMSetLinkage global 0)
+              (LLVMSetVisibility global 1))
+            (free! (mut stable)))
+          (set! ordinal (+ ordinal 1))
+          (set! global (LLVMGetNextGlobal global))))
+      (let [cpu (LLVMGetHostCPUName)
+            features (LLVMGetHostCPUFeatures)
+            cpu-attr
+              (LLVMCreateStringAttribute ctx
+                                         c"target-cpu"
+                                         10
+                                         cpu
+                                         (cast u32 (len (from-cstr cpu))))
+            feature-attr
+              (LLVMCreateStringAttribute ctx
+                                         c"target-features"
+                                         15
+                                         features
+                                         (cast u32 (len (from-cstr features))))]
+        (LLVMDisposeMessage cpu)
+        (LLVMDisposeMessage features)
+        (for i (range 0 (cast i64 parts))
+          (push! (mut loads) (: 0 u64))
+          (let [(mut j) (job "llvm-extract")
+                (mut output) (path prefix (cast u32 i) ".bc")]
+            (argument! (mut j) (str source))
+            (argument! (mut j) "-o")
+            (argument! (mut j) (str output))
+            (when (= i 0)
+              (when (!= (p/cast u64 (LLVMGetFirstGlobal module)) 0)
+                (argument! (mut j) "--rglob=.*"))
+              (when (!= (p/cast u64 (LLVMGetFirstGlobalAlias module)) 0)
+                (argument! (mut j) "--ralias=.*")))
+            (push! (mut jobs) j)
+            (free! (mut output))))
+        (let [(mut functions) (ArrayList::new [Function] a)
+              (mut indices) (HashMap::new-scalar [u64 u32] a)
+              (mut costs) (ArrayList::new [u64] a)
+              (mut f) (LLVMGetFirstFunction module)
+              (mut edges) 0]
+          (loop (when (= (p/cast u64 f) 0) (break))
+            (let [(mut block) (LLVMGetFirstBasicBlock f)
+                  (mut cost) (: 0 u64)]
+              (loop (when (= (p/cast u64 block) 0) (break))
+                (let [(mut ins) (LLVMGetFirstInstruction block)]
+                  (loop (when (= (p/cast u64 ins) 0) (break))
+                    (set! cost (+ cost 1))
+                    (set! ins (LLVMGetNextInstruction ins))))
+                (set! block (LLVMGetNextBasicBlock block)))
+              (when (> cost 0)
+                (let [linkage (LLVMGetLinkage f)]
+                  (when (or (= linkage 8) (= linkage 9))
+                    (LLVMSetLinkage f 0)
+                    (LLVMSetVisibility f 1)))
+                (LLVMAddAttributeAtIndex f 4294967295 cpu-attr)
+                (LLVMAddAttributeAtIndex f 4294967295 feature-attr)
+                (let [id (cast u32 (len functions))]
+                  (set! (mut indices) (p/cast u64 f) id)
+                  (push! (mut functions)
+                         (Function
+                           :handle f
+                           :cost cost
+                           :parent id
+                           :size 1
+                           :slot 0))
+                  (push! (mut costs) (: 0 u64)))))
+            (set! f (LLVMGetNextFunction f)))
+          (for i (range 0 (len functions))
+            (let [(mut block)
+                    (LLVMGetFirstBasicBlock (.handle (get functions i)))]
+              (loop (when (= (p/cast u64 block) 0) (break))
+                (let [(mut ins) (LLVMGetFirstInstruction block)]
+                  (loop (when (= (p/cast u64 ins) 0) (break))
+                    (when (and (!= (p/cast u64 (LLVMIsACallInst ins)) 0)
+                               (= (LLVMGetTailCallKind ins) 2))
+                      (match (get indices (p/cast u64 (LLVMGetCalledValue ins)))
+                        (Some [callee]
+                              (unite! (mut functions) (cast u32 i) callee)
+                              (set! edges (+ edges 1)))
+                        (_ 0)))
+                    (set! ins (LLVMGetNextInstruction ins))))
+                (set! block (LLVMGetNextBasicBlock block)))))
+          (for i (range 0 (len functions))
+            (let [group (cast i64 (root functions (cast u32 i)))]
+              (set! (mut costs)
+                    group
+                    (+ (get costs group) (.cost (get functions i))))))
+          (for i (range 0 (len functions))
+            (when (= (get costs i) 0) (continue))
+            (let [(mut slot) 0]
+              (for j (range 1 (cast i64 parts))
+                (when (< (get loads j) (get loads slot)) (set! slot j)))
+              (set! (.slot (elem (mut functions) i)) (cast u32 slot))
+              (set! (mut loads) slot (+ (get loads slot) (get costs i)))))
+          (for i (range 0 (len functions))
+            (let [f (.handle (get functions i))
+                  slot
+                    (.slot (get functions
+                                (cast i64 (root functions (cast u32 i)))))
+                  (mut size) (: 0 usize)
+                  name (LLVMGetValueName2 f (mut size))
+                  (mut flag) (StrBuf::new a)]
+              (format! (mut flag)
+                       "--func={}"
+                       (slice::new [u8] (p/cast (ptr u8) name) (cast i64 size)))
+              (argument! (elem (mut jobs) (cast i64 slot)) (str flag))
+              (free! (mut flag))))
+
+          (free! (mut costs))
+          (free! (mut indices))
+          (free! (mut functions)))
+        (for i (range 1 (len loads))
+          (when (= (get loads i) 0) (set! (.program (elem (mut jobs) i)) "")))
+        (let [file (to-cstr a (str source))]
+          (when (!= (LLVMWriteBitcodeToFile module file) 0)
+            (fmt (stderr) "cannot write input bitcode\n")
+            (set! good false))
+          (free-cstr a file))))
+    (when (!= (p/cast u64 module) 0) (LLVMDisposeModule module))
+    (LLVMContextDispose ctx)
+    (when (and good (not serial)) (set! good (run! jobs)))
+
+    (free-jobs! (mut jobs))
+    (when (and good (not serial))
+      (set! jobs (ArrayList::new [Job] a))
+      (for i (range 0 (cast i64 parts))
+        (when (and (!= i 0) (= (get loads i) 0)) (continue))
+        (let [(mut j) (job "opt")
+              (mut input) (path prefix (cast u32 i) ".bc")
+              (mut output) (path prefix (cast u32 i) ".thin.bc")]
+          (argument! (mut j) "-passes=thinlto-pre-link<O2>")
+          (argument! (mut j) "-module-summary")
+          (argument! (mut j) (str input))
+          (argument! (mut j) "-o")
+          (argument! (mut j) (str output))
+          (push! (mut jobs) j)
+          (free! (mut input))
+          (free! (mut output))))
+      (set! good (run! jobs))
+      (free-jobs! (mut jobs)))
+    (when (and good (not serial))
+      (set! jobs (ArrayList::new [Job] a))
+      (let [(mut j) (job "llvm-lto2")
+            (mut threads) (StrBuf::new a)
+            (mut definitions) (names/new a)]
+        (argument! (mut j) "run")
+        (argument! (mut j) "-O2")
+        (argument! (mut j) "--cg-opt-level=2")
+        (format! (mut threads) "--thinlto-threads={}" parts)
+        (argument! (mut j) (str threads))
+        (argument! (mut j) "-o")
+        (argument! (mut j) prefix)
+        (for i (range 0 (cast i64 parts))
+          (when (and (!= i 0) (= (get loads i) 0)) (continue))
+          (let [(mut input) (path prefix (cast u32 i) ".thin.bc")
+                file (to-cstr a (str input))
+                table (lto_module_create file)]
+            (free-cstr a file)
+            (if (= (p/cast u64 table) 0)
+                (do
+                  (fmt (stderr) "cannot read LTO symbol table\n")
+                  (set! good false))
+                (do
+                  (argument! (mut j) (str input))
+                  (for symbol (range 0
+                                     (cast i64
+                                           (lto_module_get_num_symbols table)))
+                    (let [name
+                            (from-cstr (lto_module_get_symbol_name table
+                                                                   (cast u32
+                                                                         symbol)))
+                          flags
+                            (lto_module_get_symbol_attribute table
+                                                             (cast u32 symbol))
+                          definition (p/iand flags (: 1792 u32))
+                          defined
+                            (or (= definition 256)
+                                (= definition 512)
+                                (= definition 768))
+                          scope (p/iand flags (: 14336 u32))
+                          visible
+                            (or (= scope 6144) (= scope 8192) (= scope 10240))
+                          (mut resolution) (StrBuf::new a)]
+                      (when defined
+                        (when (!= (names/find definitions name) 0)
+                          (fmt (stderr)
+                               "duplicate partition definition: {}\n"
+                               name)
+                          (set! good false))
+                        (match (names/intern! (mut definitions) name)
+                          (Some [_] 0)
+                          (_ (fmt (stderr) "symbol interner exhausted\n")
+                             (set! good false))))
+                      (format! (mut resolution)
+                               "{},{},{}"
+                               (str input)
+                               name
+                               (if defined (if visible "plx" "pl") ""))
+                      (argument! (mut j) "-r")
+                      (argument! (mut j) (str resolution))
+                      (free! (mut resolution))))
+                  (lto_module_dispose table)))
+            (free! (mut input))))
+        (names/free-names! (mut definitions))
+        (let [(mut response) (StrBuf::new a)
+              (mut file) (path prefix 0 ".lto.rsp")
+              (mut option) (StrBuf::new a)]
+          (for i (range 1 (len (.args j)))
+            (push-str! (mut response) "\"")
+            (for byte (get (.args j) i)
+              (when (or (= byte 34) (= byte 92))
+                (push! (mut (.bytes response)) (: 92 u8)))
+              (push! (mut (.bytes response)) byte))
+            (push-str! (mut response) "\"\n"))
+          (match (fs/write-file a (str file) (str response))
+            (Ok [_] 0)
+            (Err [error]
+                 (fmt (stderr) "response file: {}\n" error)
+                 (set! good false)))
+          (free-job! (mut j))
+          (set! j (job "llvm-lto2"))
+          (argument! (mut j) "run")
+          (format! (mut option) "@{}" (str file))
+          (argument! (mut j) (str option))
+          (free! (mut response))
+          (free! (mut file))
+          (free! (mut option)))
+        (push! (mut jobs) j)
+        (free! (mut threads)))
+      (when good (set! good (run! jobs)))
+      (free-jobs! (mut jobs)))
+    (free! (mut source))
+    (free! (mut loads))
+    good))
+
+; Enumerate actual numbered backend objects; LLVM does not promise a particular
+; starting index or one output for every requested partition.
+(defn object-name? [(name (slice u8))] (-> bool)
+  (block :scan
+    (when (or (<= (len name) 5) (not (starts-with name "unit.")))
+      (break :scan false))
+    (for i (range 5 (len name))
+      (let [byte (get name i)]
+        (when (or (< byte 48) (> byte 57)) (break :scan false))))
+    true))
+
+(defn compile-file! [(input (slice u8))
+                     (directory (slice u8))
+                     (output (slice u8))
+                     (parts u32)
+                     (level u32)
+                     (linker (slice u8))] (-> bool)
+  (let [a (malloc-allocator)
+        (mut prefix) (StrBuf::new a)
+        (mut jobs) (ArrayList::new [Job] a)
+        (mut j) (job linker)
+        (mut good) (and (> parts 0) (<= parts 16) (<= level 3))
+        (mut found) false]
+    (format! (mut prefix) "{}/unit" directory)
+    (when good (set! good (split! input parts (str prefix) level)))
+    (argument! (mut j) "-r")
+    (argument! (mut j) "-o")
+    (argument! (mut j) output)
+    (when good
+      (match (fs/Directory::open a directory)
+        (Err [error]
+             (fmt (stderr) "backend output directory: {}\n" error)
+             (set! good false))
+        (Ok [opened]
+            (let [(mut opened) opened]
+              (loop (match (fs/Directory::next! (mut opened))
+                      (Err [error]
+                           (fmt (stderr)
+                                "backend output enumeration: {}\n"
+                                error)
+                           (set! good false)
+                           (break))
+                      (Ok [(None)] (break))
+                      (Ok [(Some [entry])]
+                          (when (object-name? (.name entry))
+                            (let [(mut file) (StrBuf::new a)]
+                              (format! (mut file)
+                                       "{}/{}"
+                                       directory
+                                       (.name entry))
+                              (argument! (mut j) (str file))
+                              (free! (mut file))
+                              (set! found true))))))
+              (match (fs/Directory::close! (mut opened))
+                (Err [error]
+                     (fmt (stderr) "backend directory close: {}\n" error)
+                     (set! good false))
+                (_ 0))))))
+    (when (and good (not found))
+      (fmt (stderr) "LLVM produced no native objects\n")
+      (set! good false))
+    ; Directory order must not choose native object layout/link order.
+    (for i (range 3 (len (.args j)))
+      (for other (range (+ i 1) (len (.args j)))
+        (when (< (cmp (get (.args j) other) (get (.args j) i)) 0)
+          (let [saved (get (.args j) i)]
+            (set! (mut (.args j)) i (get (.args j) other))
+            (set! (mut (.args j)) other saved)))))
+    (push! (mut jobs) j)
+    (when good (set! good (run! jobs)))
+    (free-jobs! (mut jobs))
+    (free! (mut prefix))
+    good))

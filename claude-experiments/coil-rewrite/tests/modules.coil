@@ -1,0 +1,279 @@
+(module rewrite.tests.modules)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.imports" :as imports)
+(import "rewrite.names" :as names)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+
+(defn add [(store (mut sources/Store)) (src (slice u8))] (-> u32)
+  (match (sources/add! (mut store)
+                       (malloc-allocator)
+                       "fixture.coil"
+                       src
+                       (reader/default-reader-config))
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn refers [(import imports/Import)
+              (tree syntax/Tree)
+              (src (slice u8))
+              (name (slice u8))
+              (exported bool)
+              (expected (slice u8))] (-> void)
+  (match (imports/refers import tree src name exported)
+    (None [] (assert-eq expected ""))
+    (Some [value] (assert-eq value expected))))
+
+(deftest multiple-modules-and-import-policy
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut graph) (modules/new a)
+        file
+          (add (mut store)
+               "42 (module a) (import \"b\" :as short :use [x] :exclude [hidden] :rename [[outside local] [x renamed]]) (defn f [] 1) (module b) (defn x [] 2) (module a) (import \"b\" :reexport)")]
+    (match (modules/scan! (mut graph) (mut symbols) store file)
+      (Err [_] (assert false))
+      (Ok [count] (assert-eq count 8)))
+    (assert-eq (len (.modules graph)) 3)
+    (assert-eq (.module (get (.forms graph) 0)) 0)
+    (assert-eq (.module (get (.forms graph) 1)) 1)
+    (assert-eq (.module (get (.forms graph) 4)) 2)
+    (assert-eq (.module (get (.forms graph) 6)) 1)
+    (assert-eq (modules/lookup graph (names/find symbols "b")) 2)
+    (let [source (get (.files store) (cast i64 file))
+          first (.import (get (.edges graph) 0))
+          second (.import (get (.edges graph) 1))]
+      (assert-eq (names/spelling symbols (.target first)) "b")
+      (assert-eq (names/spelling symbols (.alias first)) "short")
+      (assert-eq (.alias second) (.target second))
+      (assert (.explicit-alias first))
+      (assert (not (.explicit-alias second)))
+      (match (.tree source)
+        (None [] (assert false))
+        (Some [tree]
+              (let [src (slice (.bytes source))]
+                (refers first tree src "local" false "outside")
+                (refers first tree src "outside" false "")
+                (refers first tree src "renamed" false "x")
+                (refers first tree src "x" false "")
+                (refers first tree src "hidden" false "")
+                (refers first tree src "other" false "")
+                (refers first tree src "local" true "")
+                (refers second tree src "x" false "")
+                (refers second tree src "x" true "x")))))
+    (let [(mut index) (declarations/new a)]
+      (match (frontend/collect! (mut index) (mut symbols) graph store)
+        (Err [_] (assert false))
+        (Ok [count] (assert-eq count 2)))
+      (assert (!= (declarations/lookup index 1 (names/find symbols "f")) 0))
+      (assert-eq (declarations/lookup index 2 (names/find symbols "f")) 0)
+      (assert (!= (declarations/lookup index 2 (names/find symbols "x")) 0))
+      (assert-eq (len (.deferred index)) 6)
+      (declarations/free-index! (mut index)))
+    (modules/free-graph! (mut graph))
+    (names/free-names! (mut symbols))
+    (sources/free-store! (mut store))))
+
+(deftest invalid-imports-and-graph-rollback
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut graph) (modules/new a)
+        valid (add (mut store) "(module retained) (defn keep [] 1)")]
+    (match (modules/scan! (mut graph) (mut symbols) store valid)
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    (for src ["(import \"b\")"
+              "(module fresh) (import)"
+              "(module fresh) (import 42)"
+              "(module fresh) (import \"b\" :use)"
+              "(module fresh) (import \"b\" :as 1)"
+              "(module fresh) (import \"b\" :exclude *)"
+              "(module fresh) (import \"b\" :use 2)"
+              "(module fresh) (import \"b\" :rename [[x]])"
+              "(module fresh) (import \"b\" :unknown)"
+              "(module fresh) (import \"b\") (module)"]
+      (let [file (add (mut store) src)]
+        (match (modules/scan! (mut graph) (mut symbols) store file)
+          (Ok [_] (assert false))
+          (Err [diag] (assert-eq (.source diag) (cast i64 file)))))
+      (assert-eq (len (.modules graph)) 2)
+      (assert-eq (len (.forms graph)) 2)
+      (assert-eq (len (.edges graph)) 0)
+      (assert-eq (modules/lookup graph (names/find symbols "fresh")) 0))
+    (modules/free-graph! (mut graph))
+    (names/free-names! (mut symbols))
+    (sources/free-store! (mut store))))
+
+(deftest wildcard-selection-and-ordered-renames
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut graph) (modules/new a)
+        file
+          (add (mut store)
+               "(module a) (import \"b\" :use * :exclude [x z] :rename [[x new] [other x]] :reexport)")]
+    (match (modules/scan! (mut graph) (mut symbols) store file)
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    (let [source (get (.files store) (cast i64 file))
+          import (.import (get (.edges graph) 0))]
+      (match (.tree source)
+        (None [] (assert false))
+        (Some [tree]
+              (let [src (slice (.bytes source))]
+                (refers import tree src "x" false "")
+                (refers import tree src "new" false "x")
+                (refers import tree src "z" false "")
+                (refers import tree src "untouched" false "untouched")
+                (refers import tree src "new" true "x")
+                (refers import tree src "untouched" true "untouched")))))
+    (modules/free-graph! (mut graph))
+    (names/free-names! (mut symbols))
+    (sources/free-store! (mut store))))
+
+(deftest entry-import-scanning-is-explicit-and-rolls-back-on-failure
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut graph) (modules/new a)
+        file
+          (add (mut store) "(import \"origin\" :as source) (defn main [] 42)")
+        invalid
+          (add (mut store) "(defn prefix [] 0) (module temporary) (import 42)")]
+    (match (modules/scan! (mut graph) (mut symbols) store file)
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.forms graph)) 0)
+    (assert-eq (len (.edges graph)) 0)
+    (match (modules/scan-entry! (mut graph) (mut symbols) store file)
+      (Ok [count] (assert-eq count 2))
+      (_ (assert false)))
+    (assert-eq (.module (get (.edges graph) 0)) 0)
+    (match (modules/scan-imported! (mut graph) (mut symbols) store file)
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.modules graph)) 1)
+    (match (modules/scan-entry! (mut graph) (mut symbols) store invalid)
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.forms graph)) 2)
+    (assert-eq (len (.edges graph)) 1)
+    (match (modules/scan-imported! (mut graph) (mut symbols) store invalid)
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.modules graph)) 1)
+    (assert-eq (len (.forms graph)) 2)
+    (assert-eq (len (.edges graph)) 1)
+    (assert-eq (modules/lookup graph (names/find symbols "temporary")) 0)
+    (modules/free-graph! (mut graph))
+    (names/free-names! (mut symbols))
+    (sources/free-store! (mut store))))
+
+(deftest implicit-module-names-match-entry-identifier-normalization
+  (let [(mut symbols) (names/new (malloc-allocator))]
+    (let [a
+            (match (modules/implicit-name! (mut symbols)
+                                           "dir/2 strange.name.coil")
+              (Some [id] id)
+              (_ 0))
+          b
+            (match (modules/implicit-name! (mut symbols) "dir/one.other")
+              (Some [id] id)
+              (_ 0))
+          c
+            (match (modules/implicit-name! (mut symbols) "dir/.coil")
+              (Some [id] id)
+              (_ 0))
+          d
+            (match (modules/implicit-name! (mut symbols) "dir/a-b.scm")
+              (Some [id] id)
+              (_ 0))]
+      (assert-eq (names/spelling symbols a) "_2_strange_name")
+      (assert-eq (names/spelling symbols b) "one_other")
+      (assert-eq (names/spelling symbols c) "app")
+      (assert-eq (names/spelling symbols d) "a-b"))
+    (names/free-names! (mut symbols))))
+
+(deftest public-roots-own-namespaces-even-without-forms-and-scan-failures-roll-back
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut symbols) (names/new a)
+        (mut graph) (modules/new a)
+        (mut index) (declarations/new a)
+        empty
+          (match (sources/add! (mut store)
+                               a
+                               "dir/9 empty.coil"
+                               ""
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))
+        left
+          (match (sources/add! (mut store)
+                               a
+                               "left.coil"
+                               "(defn same [] (-> i64) 1)"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))
+        right
+          (match (sources/add! (mut store)
+                               a
+                               "right.coil"
+                               "(defn same [] (-> i64) 2)"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))
+        bad
+          (match (sources/add! (mut store)
+                               a
+                               "bad.coil"
+                               "(import 42)"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))]
+    (for file [empty left right]
+      (match (modules/scan-root! (mut graph) (mut symbols) store file)
+        (Ok [_] 0)
+        (_ (assert false))))
+    (let [empty-context (modules/lookup graph (names/find symbols "_9_empty"))
+          left-context (modules/lookup graph (names/find symbols "left"))
+          right-context (modules/lookup graph (names/find symbols "right"))
+          before-modules (len (.modules graph))
+          before-forms (len (.forms graph))
+          before-contexts (len (.contexts graph))]
+      (assert (!= empty-context 0))
+      (assert (!= left-context right-context))
+      (match (get (.contexts graph) empty)
+        (Some [context]
+              (assert-eq (.module context) empty-context)
+              (assert (.root context)))
+        (_ (assert false)))
+      (assert-eq (get (.owners graph) (cast i64 empty-context)) (Some empty))
+      (match (modules/scan-root! (mut graph) (mut symbols) store bad)
+        (Err [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.modules graph)) before-modules)
+      (assert-eq (len (.owners graph)) before-modules)
+      (assert-eq (len (.forms graph)) before-forms)
+      (assert-eq (len (.contexts graph)) before-contexts)
+      (assert-eq (modules/lookup graph (names/find symbols "bad")) 0)
+      (match (frontend/collect! (mut index) (mut symbols) graph store)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [name (names/find symbols "same")
+            left-owner (declarations/lookup index left-context name)
+            right-owner (declarations/lookup index right-context name)]
+        (assert (!= left-owner 0))
+        (assert (!= right-owner 0))
+        (assert (!= left-owner right-owner))))
+    (declarations/free-index! (mut index))
+    (modules/free-graph! (mut graph))
+    (names/free-names! (mut symbols))
+    (sources/free-store! (mut store))))

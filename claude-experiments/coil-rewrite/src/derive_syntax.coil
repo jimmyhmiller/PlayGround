@@ -1,0 +1,250 @@
+(module rewrite.derive_syntax)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defsum Error
+  (Invalid [(site sources/Site) (message (slice u8))])
+  (Code [(error code/Error)]))
+
+(defn checked [T] [(value (Result T code/Error))] (-> (Result T Error))
+  (match value (Ok [value] (Ok value)) (Err [error] (Err (Code error)))))
+
+; Desugared declaration names are ordinary source identifiers, independent of
+; the trait reference's lexical context. Body and binder handles stay unchanged.
+(defn symbol! [(context (mut code/Context))
+               (prototype (ptr i8))
+               (text (slice u8))] (-> (Result (ptr i8) Error))
+  (try (checked (code/syntax-to-datum! (mut context)
+                                       (try! (checked (code/atom! (mut context)
+                                                                  prototype
+                                                                  1
+                                                                  text)))))))
+
+(defn parameters! [(context (mut code/Context))
+                   (arm (ptr i8))
+                   (site sources/Site)] (-> (Result (ptr i8) Error))
+  (try (let [raw (try! (checked (code/nth! (mut context) arm 1)))
+             a (.alc (.regions context))
+             (mut values) (ArrayList::new [(ptr i8)] a)
+             result
+               (try
+                 (when (!= (try! (checked (code/tag (load context) raw))) 6)
+                   (break
+                     :try
+                       (Err [(ptr i8) Error]
+                            (Invalid site
+                                     "defderive: arm parameters must be a vector"))))
+                 (let [n (try! (checked (code/count! (mut context) raw)))
+                       (mut i) 0
+                       type (try! (symbol! (mut context) arm "Code"))]
+                   (loop (when (>= i n) (break))
+                     (let [(mut name)
+                             (try! (checked (code/nth! (mut context) raw i)))]
+                       (when (not (code/symbol? (try! (checked (code/tag (load context)
+                                                                         name)))))
+                         (break
+                           :try
+                             (Err [(ptr i8) Error]
+                                  (Invalid site
+                                           "defderive: parameter must be a symbol"))))
+                       (when (= (try! (checked (code/text (load context) name)))
+                                "&")
+                         (when (!= (+ i 2) n)
+                           (break
+                             :try
+                               (Err [(ptr i8) Error]
+                                    (Invalid site
+                                             "defderive: rest parameter must be last"))))
+                         (push! (mut values) name)
+                         (set! i (+ i 1))
+                         (set! name
+                               (try! (checked (code/nth! (mut context) raw i))))
+                         (when (or (not (code/symbol? (try! (checked (code/tag (load context)
+                                                                               name)))))
+                                   (= (try! (checked (code/text (load context)
+                                                                name)))
+                                      "&"))
+                           (break
+                             :try
+                               (Err [(ptr i8) Error]
+                                    (Invalid site
+                                             "defderive: rest parameter must be a symbol")))))
+                       (push! (mut values)
+                              (try! (checked (code/list! (mut context)
+                                                         arm
+                                                         [name type]
+                                                         false)))))
+                     (set! i (+ i 1))))
+                 (checked (code/list! (mut context) arm (slice values) true)))]
+         (free! (mut values))
+         result)))
+
+; First recognized arm wins, matching the original's syntax normalization.
+; Emitted function names are not a derivation protocol: registration is required.
+(defn expand! [(context (mut code/Context))
+               (form (ptr i8))
+               (module (slice u8))
+               (site sources/Site)]
+  (-> (Result (ptr i8) Error))
+  (try (let [n (try! (checked (code/count! (mut context) form)))]
+         (when (< n 3)
+           (break
+             :try
+               (Err (Invalid site
+                             "defderive: expected a trait and struct or sum arms"))))
+         (let [trait (try! (checked (code/nth! (mut context) form 1)))
+               (mut sa) (p/cast (ptr i8) 0)
+               (mut ua) (p/cast (ptr i8) 0)]
+           (when (not (code/symbol? (try! (checked (code/tag (load context)
+                                                             trait)))))
+             (break
+               :try (Err (Invalid site "defderive: expected a trait symbol"))))
+           (for i (range 2 n)
+             (let [arm (try! (checked (code/nth! (mut context) form i)))]
+               (when (and (= (try! (checked (code/tag (load context) arm))) 5)
+                          (>= (try! (checked (code/count! (mut context) arm)))
+                              2))
+                 (let [head (try! (checked (code/nth! (mut context) arm 0)))]
+                   (when (code/symbol? (try! (checked (code/tag (load context)
+                                                                head))))
+                     (let [name (try! (checked (code/text (load context) head)))]
+                       (when (and (= name "struct") (= (p/cast u64 sa) 0))
+                         (set! sa arm))
+                       (when (and (= name "sum") (= (p/cast u64 ua) 0))
+                         (set! ua arm))))))))
+           (when (and (= (p/cast u64 sa) 0) (= (p/cast u64 ua) 0))
+             (break
+               :try
+                 (Err (Invalid site
+                               "defderive: needs at least one struct or sum arm"))))
+           (let [a (.alc (.regions context))
+                 (mut forms) (ArrayList::new [(ptr i8)] a)
+                 (mut fields) (ArrayList::new [(ptr i8)] a)
+                 (mut registration) (ArrayList::new [(ptr i8)] a)
+                 (mut name) (StrBuf::new a)
+                 result
+                   (try
+                     (push! (mut registration)
+                            (try! (symbol! (mut context) form "register-derive")))
+                     (push! (mut registration) trait)
+                     (for which [(: 0 u32) 1]
+                       (let [arm (if (= which 0) sa ua)]
+                         (when (= (p/cast u64 arm) 0) (continue))
+                         (clear! (mut (.bytes name)))
+                         (push-str! (mut name)
+                                    (if (= which 0)
+                                        "__derive_struct_"
+                                        "__derive_sum_"))
+                         (push-str! (mut name)
+                                    (try! (checked (code/text (load context)
+                                                              trait))))
+                         (clear! (mut fields))
+                         (push! (mut fields)
+                                (try! (symbol! (mut context) form "defn*")))
+                         (push! (mut fields)
+                                (try! (symbol! (mut context) form (str name))))
+                         (push! (mut fields)
+                                (try! (parameters! (mut context) arm site)))
+                         (let [arrow (try! (symbol! (mut context) form "->"))
+                               type (try! (symbol! (mut context) form "Code"))]
+                           (push! (mut fields)
+                                  (try! (checked (code/list! (mut context)
+                                                             form
+                                                             [arrow type]
+                                                             false)))))
+                         (for i (range 2
+                                       (try! (checked (code/count! (mut context)
+                                                                   arm))))
+                           (push! (mut fields)
+                                  (try! (checked (code/nth! (mut context) arm i)))))
+                         (push! (mut forms)
+                                (try! (checked (code/list! (mut context)
+                                                           form
+                                                           (slice fields)
+                                                           false))))
+                         (push! (mut registration)
+                                (try! (checked (code/atom! (mut context)
+                                                           form
+                                                           10
+                                                           (if (= which 0)
+                                                               "struct"
+                                                               "sum")))))
+                         (when (!= (len module) 0)
+                           (let [(mut qualified) (StrBuf::new a)]
+                             (push-str! (mut qualified) module)
+                             (push-str! (mut qualified) ".")
+                             (push-str! (mut qualified) (str name))
+                             (clear! (mut (.bytes name)))
+                             (push-str! (mut name) (str qualified))
+                             (free! (mut qualified))))
+                         (push! (mut registration)
+                                (try! (symbol! (mut context) form (str name))))))
+                     (push! (mut forms)
+                            (try! (checked (code/list! (mut context)
+                                                       form
+                                                       (slice registration)
+                                                       false))))
+                     (checked (code/list! (mut context)
+                                          form
+                                          (slice forms)
+                                          false)))]
+             (free! (mut name))
+             (free! (mut registration))
+             (free! (mut fields))
+             (free! (mut forms))
+             result)))))
+
+(defn form? [(context (mut code/Context)) (form (ptr i8))]
+  (-> (Result bool Error))
+  (try
+    (when (!= (try! (checked (code/tag (load context) form))) 5)
+      (break :try (Ok false)))
+    (when (= (try! (checked (code/count! (mut context) form))) 0)
+      (break :try (Ok false)))
+    (let [head (try! (checked (code/nth! (mut context) form 0)))]
+      (Ok (and (code/symbol? (try! (checked (code/tag (load context) head))))
+               (= (try! (checked (code/text (load context) head))) "defderive"))))))
+
+(defn forest! [(context (mut code/Context))
+               (forest (ptr i8))
+               (module (slice u8))
+               (site sources/Site)]
+  (-> (Result (ptr i8) Error))
+  (try (let [n (try! (checked (code/count! (mut context) forest)))
+             (mut any) false]
+         (for i (range 0 n)
+           (when (try! (form? (mut context)
+                              (try! (checked (code/nth! (mut context) forest i)))))
+             (set! any true)
+             (break)))
+         (when (not any) (break :try (Ok forest)))
+         (let [(mut forms) (ArrayList::new [(ptr i8)] (.alc (.regions context)))
+               result
+                 (try
+                   (for i (range 0 n)
+                     (let [form
+                             (try! (checked (code/nth! (mut context) forest i)))]
+                       (if (try! (form? (mut context) form))
+                           (let [expanded
+                                   (try! (expand! (mut context)
+                                                  form
+                                                  module
+                                                  site))]
+                             (for j (range 0
+                                           (try! (checked (code/count! (mut context)
+                                                                       expanded))))
+                               (push! (mut forms)
+                                      (try! (checked (code/nth! (mut context)
+                                                                expanded
+                                                                j))))))
+                           (push! (mut forms) form))))
+                   (checked (code/list! (mut context)
+                                        forest
+                                        (slice forms)
+                                        false)))]
+           (free! (mut forms))
+           result))))

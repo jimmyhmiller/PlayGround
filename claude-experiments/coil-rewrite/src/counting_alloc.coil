@@ -1,0 +1,52 @@
+(module rewrite.counting_alloc)
+(import "coil.alloc" :as alloc :use [Allocator AllocRequest])
+(import "coil.primitive" :as p)
+
+; An allocator that forwards to INNER and keeps the bytes it holds: what a
+; traced compilation reports as its frontend's live load memory (`coil-profile
+; arena.live frontend.load`), the bytes loading left allocated.
+(defstruct Counting [(inner (dyn Allocator)) (live i64) (peak i64)])
+
+(defn new [(inner (dyn Allocator))] (-> Counting)
+  (Counting
+    :inner inner
+    :live 0
+    :peak 0))
+
+(defn grow! [(self (ptr Counting)) (bytes i64)] (-> void)
+  (set! (.live self) (+ (.live self) bytes))
+  (when (> (.live self) (.peak self)) (set! (.peak self) (.live self))))
+
+(impl Allocator Counting
+  (allocate [(self (ptr Counting)) (request (ref AllocRequest))]
+    (-> (Option (ptr i8)))
+    (match (allocate (.inner self) request)
+      (Some [memory] (grow! self (load (field request bytes))) (Some memory))
+      (_ (None))))
+  (resize [(self (ptr Counting))
+           (memory (ptr i8))
+           (old (ref AllocRequest))
+           (new (ref AllocRequest))] (-> bool)
+    (if (resize (.inner self) memory old new)
+        (do
+          (grow! self (- (load (field new bytes)) (load (field old bytes))))
+          true)
+        false))
+  (remap [(self (ptr Counting))
+          (memory (ptr i8))
+          (old (ref AllocRequest))
+          (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (match (remap (.inner self) memory old new)
+      (Some [moved]
+            (grow! self (- (load (field new bytes)) (load (field old bytes))))
+            (Some moved))
+      (_ (None))))
+  (deallocate [(self (ptr Counting))
+               (memory (ptr i8))
+               (request (ref AllocRequest))] (-> i64)
+    (set! (.live self) (- (.live self) (load (field request bytes))))
+    (deallocate (.inner self) memory request)))
+
+;; The meter of the compilation in progress, when it is traced; else null.
+(defn meter-cell [] (-> (ptr (ptr Counting)))
+  (p/alloc-static (ptr Counting)))

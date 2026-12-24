@@ -1,0 +1,55 @@
+(module llvmIrFixture)
+
+(defprimitive raw-ir :llvm-ir)
+
+(defprimitive fetch :load)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defn make-slice [(base (ptr u8)) (length i64)] (-> (slice u8))
+  (raw-ir (slice u8)
+          [base length]
+          "%s0 = insertvalue $ret undef, $t0 $0, 0\n%s1 = insertvalue $ret %s0, $t1 $1, 1\nret $ret %s1"))
+
+(defn slice-data [(s (slice u8))] (-> (ptr u8))
+  (raw-ir (ptr u8) [s] "%d = extractvalue $t0 $0, 0\nret $ret %d"))
+
+(defn slice-size [(s (slice u8))] (-> i64)
+  (raw-ir i64 [s] "%l = extractvalue $t0 $0, 1\nret $ret %l"))
+
+(defn population [(v i64)] (-> i64)
+  (raw-ir i64
+          [v]
+          "declare i64 @llvm.ctpop.i64(i64)\n%r = call $ret @llvm.ctpop.i64($t0 $0)\nret $ret %r"))
+
+(defn population-again [(v i64)] (-> i64)
+  (raw-ir i64
+          [v]
+          "declare i64 @llvm.ctpop.i64(i64)\n%r = call $ret @llvm.ctpop.i64($t0 $0)\nret $ret %r"))
+
+(defn make-vector [] (-> (vec i32 2))
+  (raw-ir (vec i32 2) [] "ret $ret <i32 40, i32 2>"))
+
+(defn vector-sum [(v (vec i32 2))] (-> i64)
+  (raw-ir i64
+          [v]
+          "%x = extractelement $t0 $0, i32 0\n%y = extractelement $t0 $0, i32 1\n%r = add i32 %x, %y\n%wide = sext i32 %r to $ret\nret $ret %wide"))
+
+(defn main [] (-> i64)
+  (let [text "A\0B"
+        data (slice-data text)
+        rebuilt (make-slice data (slice-size text))
+        (mut value) (: 40 i64)]
+    (raw-ir i64 [] "ret i64 0")
+    (raw-ir i64 [(mut value)] "store i64 42, $t0 $0\nret i64 0")
+    (raw-ir i64 [value] "%v = load i64, $t0 $0\nret i64 %v")
+    (puts c"LLVM templates")
+    (if (raw-ir bool
+                [rebuilt
+                 (fetch value)
+                 (population -1)
+                 (population-again -1)
+                 (vector-sum (if true (make-vector) (make-vector)))]
+                "%n = extractvalue $t0 $0, 1\n%p = extractvalue $t0 $0, 0\n%b = load i8, ptr %p\n%c0 = icmp eq i64 %n, 3\n%c1 = icmp eq i8 %b, 65\n%c2 = icmp eq i64 $1, 42\n%c3 = icmp eq i64 $2, 64\n%c4 = icmp eq i64 $3, 64\n%a = and i1 %c0, %c1\n%b0 = and i1 %c2, %c3\n%c = and i1 %a, %b0\n%d = and i1 %c, %c4\n%c5 = icmp eq i64 $4, 42\n%e = and i1 %d, %c5\nret i1 %e")
+        value
+        1)))

@@ -1,0 +1,5 @@
+(defn move-by [(x i64) (dx i64) (scale i64)] (-> i64)
+  (+ x (* dx scale)))
+
+(defn main [] (-> i64)
+  (move-by :scale 3 :x 1))

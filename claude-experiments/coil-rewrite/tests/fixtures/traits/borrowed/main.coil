@@ -1,0 +1,10 @@
+(module app)
+
+(deftrait Value [Self] (value [(x (ref Self))] (-> i64)))
+
+(impl Value i64
+  (value [(x (ref i64))] (-> i64)
+    x))
+
+(defn main [] (-> i64)
+  (let [x (: 42 i64)] (value x)))

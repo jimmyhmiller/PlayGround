@@ -1,0 +1,254 @@
+(module rewrite.tests.artifact_names)
+(import "rewrite.artifact_names" :as artifacts)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+
+(defstruct Case [(type u32) (expected (slice u8))])
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (_ (do (assert false) 0))))
+
+(deftest artifact-type-keys-follow-mono-contract-and-rollback-invalid-output
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module app) (defstruct Cell [T] [(value T)]) (deftrait Read [Self])")
+        (mut model) (types/new a)
+        (mut out) (StrBuf::new a)
+        module
+          (modules/lookup (.graph source) (names/find (.symbols source) "app"))
+        owner
+          (declarations/lookup (.index source)
+                               module
+                               (names/find (.symbols source) "Cell"))
+        trait
+          (declarations/lookup (.index source)
+                               module
+                               (names/find (.symbols source) "Read"))
+        keyword
+          (match (names/intern! (mut (.symbols source)) "meters")
+            (Some [id] id)
+            (_ (do (assert false) 0)))
+        integer (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        pointer (key (mut model) k/POINTER 0 [integer])
+        nominal (key (mut model) k/APPLICATION (cast u64 owner) [integer])
+        four (key (mut model) k/INTEGER-CONSTANT 4 [])
+        convention (key (mut model) k/RESOLVED-CONVENTION 0 [])
+        env (environment source)]
+    (for item [(Case :type integer :expected "i64")
+               (Case :type boolean :expected "bool")
+               (Case :type pointer :expected "ptr_i64")
+               (Case :type (key (mut model) k/UNSIGNED 8 []) :expected "u8")
+               (Case :type (key (mut model) k/FLOAT 32 []) :expected "f32")
+               (Case :type (key (mut model) k/VOID 0 []) :expected "void")
+               (Case :type (key (mut model) k/NEVER 0 []) :expected "never")
+               (Case :type (key (mut model) k/CODE 0 []) :expected "code")
+               (Case
+                 :type (key (mut model) k/CODE-BUILDER 0 [])
+                 :expected "codebuilder")
+               (Case
+                 :type (key (mut model) k/REFERENCE 0 [integer])
+                 :expected "ref_i64")
+               (Case
+                 :type (key (mut model) k/MUTABLE-REFERENCE 0 [integer])
+                 :expected "ref_i64")
+               (Case
+                 :type (key (mut model) k/SLICE 0 [pointer])
+                 :expected "slice_ptr_i64")
+               (Case
+                 :type (key (mut model) k/ARRAY 0 [pointer four])
+                 :expected "arr4_ptr_i64")
+               (Case
+                 :type (key (mut model) k/VECTOR 0 [integer four])
+                 :expected "vec4_i64")
+               (Case
+                 :type (key (mut model) k/NOMINAL (cast u64 owner) [])
+                 :expected "app.Cell")
+               (Case :type nominal :expected "app.Cell__i64")
+               (Case
+                 :type (key (mut model) k/DYNAMIC-TRAIT (cast u64 trait) [])
+                 :expected "app.Read-dyn")
+               (Case :type four :expected "const4")
+               (Case
+                 :type
+                   (key (mut model)
+                        k/INTEGER-CONSTANT
+                        (p/cast u64 (: -42 i64))
+                        [])
+                 :expected "const-42")
+               (Case
+                 :type (key (mut model) k/BOOLEAN-CONSTANT 1 [])
+                 :expected "consttrue")
+               (Case
+                 :type
+                   (key (mut model) k/KEYWORD-CONSTANT (cast u64 keyword) [])
+                 :expected "constkw_meters")
+               (Case
+                 :type (key (mut model) k/FUNCTION 0 [convention integer])
+                 :expected "fn_coil.cc.C_i64")
+               (Case
+                 :type
+                   (key (mut model)
+                        k/FUNCTION
+                        0
+                        [convention pointer integer nominal])
+                 :expected "fn_coil.cc.C_app.Cell__i64__ptr_i64__i64")]
+      (clear! (mut (.bytes out)))
+      (match (artifacts/key! (mut out) model env (.type item))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (str out) (.expected item)))
+    (clear! (mut (.bytes out)))
+    (push-str! (mut out) "keep:")
+    (match (artifacts/key! (mut out) model env (key (mut model) k/POINTER 0 []))
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (str out) "keep:")
+    (free! (mut out))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest artifact-type-key-traversal-is-stack-safe-and-does-not-copy-type-graphs
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(module app)")
+        (mut model) (types/new a)
+        (mut out) (StrBuf::new a)
+        (mut nested) (key (mut model) k/SIGNED 64 [])]
+    (for i (range 0 20000) (set! nested (key (mut model) k/POINTER 0 [nested])))
+    (let [count (len (.nodes model))]
+      (match (artifacts/key! (mut out) model (environment source) nested)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.bytes out)) 80003)
+      (assert-eq (len (.nodes model)) count))
+    (free! (mut out))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(import "rewrite.implementations" :as implementations)
+
+(deftest implementation-artifact-names-distinguish-general-specialized-and-blanket-patterns
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module app) (defstruct Pair [A B] []) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+           (impl [A B] Read (Pair A B) (read [(x (Pair A B))] (-> i64) 42))
+           (impl [T] Read (Pair i64 T) (read [(x (Pair i64 T))] (-> i64) 42))
+           (impl [T] Read (Pair T T) (read [(x (Pair T T))] (-> i64) 42))
+           (impl [T] Read T (read [(x T)] (-> i64) 42))
+           (impl [T] (ptr T) (get [(x (ptr T))] (-> i64) 42))
+           (impl (ptr i64) (get [(x (ptr i64))] (-> i64) 42))")
+        (mut model) (types/new a)
+        (mut definitions)
+          (match (implementations/build! (mut model)
+                                         (mut (.symbols source))
+                                         (environment source)
+                                         64)
+            (Ok [table] table)
+            (_ (do (assert false) (implementations/new a))))
+        (mut out) (StrBuf::new a)
+        env (environment source)
+        expected
+          ["app.Pair" "app.Pair<i64,T>" "app.Pair<T,T>" "*" "ptr" "ptr<i64>"]]
+    (assert-eq (len (.definitions definitions)) 7)
+    (for i (range 1 (len (.definitions definitions)))
+      (let [definition (get (.definitions definitions) i)]
+        (clear! (mut (.bytes out)))
+        (match (artifacts/implementation! (mut out) model env definition)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (assert-eq (str out) (get expected (- i 1)))
+        (match (artifacts/definition definitions (.owner definition))
+          (Some [found] (assert-eq (.target found) (.target definition)))
+          (_ (assert false)))
+        (for method (range 1 (len (.declarations (.index source))))
+          (let [decl (get (.declarations (.index source)) method)]
+            (when (!= (.kind decl) 17) (continue))
+            (let [owner
+                    (match (get (.members (.index source)) (cast u32 method))
+                      (Some [key] (cast u32 (p/udiv key 4294967296)))
+                      (_ (: 0 u32)))]
+              (when (!= owner (.owner definition)) (continue))
+              (clear! (mut (.bytes out)))
+              (match (artifacts/source! (mut out)
+                                        model
+                                        env
+                                        definitions
+                                        (cast u32 method))
+                (Ok [_] 0)
+                (_ (assert false)))
+              (let [(mut expected-name) (StrBuf::new a)]
+                (push-str! (mut expected-name)
+                           (if (= (.trait definition) 0)
+                               "inherent$"
+                               "app.Read$"))
+                (push-str! (mut expected-name) (get expected (- i 1)))
+                (push-str! (mut expected-name)
+                           (if (= (.trait definition) 0) "$get" "$read"))
+                (assert-eq (str out) (str expected-name))
+                (free! (mut expected-name))))))))
+    (free! (mut out))
+    (implementations/free-table! (mut definitions))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest artifact-patterns-preserve-reference-mutability-extents-and-function-order
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(module app) (defstruct Cell [T] [])")
+        (mut model) (types/new a)
+        (mut out) (StrBuf::new a)
+        module
+          (modules/lookup (.graph source) (names/find (.symbols source) "app"))
+        owner
+          (declarations/lookup (.index source)
+                               module
+                               (names/find (.symbols source) "Cell"))
+        integer (key (mut model) k/SIGNED 64 [])
+        four (key (mut model) k/INTEGER-CONSTANT 4 [])
+        parameter (key (mut model) k/PARAMETER (declarations/key owner 0) [])
+        convention (key (mut model) k/RESOLVED-CONVENTION 0 [])]
+    (for item [(Case
+                 :type (key (mut model) k/MUTABLE-REFERENCE 0 [integer])
+                 :expected "mut<i64>")
+               (Case
+                 :type (key (mut model) k/REFERENCE 0 [integer])
+                 :expected "ref<i64>")
+               (Case
+                 :type (key (mut model) k/ARRAY 0 [integer four])
+                 :expected "array<i64,4>")
+               (Case
+                 :type (key (mut model) k/ARRAY 0 [integer parameter])
+                 :expected "array<i64,T>")
+               (Case
+                 :type (key (mut model) k/FUNCTION 0 [convention integer])
+                 :expected "fn<coil.cc.C,,i64>")
+               (Case
+                 :type
+                   (key (mut model) k/FUNCTION 0 [convention parameter integer])
+                 :expected "fn<coil.cc.C,T,i64>")
+               (Case
+                 :type (key (mut model) k/INTEGER-CONSTANT 4 [])
+                 :expected "const:4")]
+      (clear! (mut (.bytes out)))
+      (match (artifacts/pattern! (mut out)
+                                 model
+                                 (environment source)
+                                 (.type item))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (str out) (.expected item)))
+    (free! (mut out))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

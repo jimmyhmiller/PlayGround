@@ -1,0 +1,63 @@
+(module poc.baseline)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as primitive)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "native.asm" :as asm)
+(import "native-backend.machine-a64" :as machine)
+(import "native-backend.rt.image" :as image)
+(import "native-backend.a64.macho" :as macho)
+(import "native-backend.a64.target" :as isa)
+
+;;; A reference implementation of the numeric loop written directly in CIR.
+;;; This emits an AArch64 Mach-O object without parsing or lowering guest code.
+(defn build-kernel! [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        head (cir/new-block! f)
+        body (cir/new-block! f)
+        done (cir/new-block! f)]
+    (cir/set-block! f entry)
+    (let [base (cir/arg! f op/T-I64 false)
+          length (cir/arg! f op/T-I64 false)
+          index (cir/new-var! f op/T-I64)
+          sum (cir/new-var! f op/T-F64)
+          zero (cir/iconst! f 0)
+          one (cir/iconst! f 1)
+          stride (cir/iconst! f 8)]
+      (cir/def-var! f index zero)
+      (cir/def-var! f sum (cir/const! f op/T-F64 0 0))
+      (cir/br! f head)
+      (cir/set-block! f head)
+      (let [i (cir/use-var! f index)]
+        (cir/condbr! f (cir/op2! f op/OP-ICMP op/T-I64 i length cir/P-SLT 0) body done))
+      (cir/set-block! f body)
+      (let [i (cir/use-var! f index)
+            off (cir/op2! f op/OP-MUL op/T-I64 i stride 0 0)
+            address (cir/op2! f op/OP-ADD op/T-I64 base off 0 0)
+            x (cir/load-mem! f op/T-F64 address 0 8 false)
+            square (cir/op2! f op/OP-FMUL op/T-F64 x x 0 0)]
+        (cir/def-var! f sum (cir/op2! f op/OP-FADD op/T-F64 (cir/use-var! f sum) square 0 0))
+        (cir/def-var! f index (cir/op2! f op/OP-ADD op/T-I64 i one 0 0)))
+      (cir/br! f head)
+      (cir/set-block! f done)
+      (cir/ret1! f (cir/use-var! f sum)))))
+
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut func) (cir/Func::new)
+        f (primitive/cast (ptr cir/Func) (mut func))
+        (mut compiled) (machine/compiled-none)
+        (mut out) (image/create a)]
+    (build-kernel! f)
+    (cir/finish! f)
+    (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (machine/settings-read) f
+                         (primitive/cast (ptr asm/Asm) 0) 0 (: 2 i32) -1 false (mut compiled))
+    (when (!= (len (.reloc-at compiled)) 0) (panic "unexpected relocation in packed loop"))
+    (let [symbol (image/symbol! (mut out) "ts_poc_baseline")]
+      (image/add-function! (mut out) symbol (slice (.code compiled)) (slice (.reloc-at compiled))
+                           (slice (.reloc-symbol compiled)) (slice (.reloc-kind compiled)) isa/ALIGN)
+      (let [(mut object) (macho/write out a)]
+        (match (fs/write-file-bytes a "build/baseline.o" (slice object))
+          (Ok [_] 0)
+          (Err [_] (panic "could not write build/baseline.o")))))))

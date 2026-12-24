@@ -1,0 +1,124 @@
+;;; A pipeline's plans checked against the `.rules` code its stages run. A plan may run a stage in
+;;; parallel only if every function the stage names, and everything they call, writes no shared
+;;; state (hl.rules.effects says what each does): a plan that breaks this does not compile, and the
+;;; error says what was written, and where. And `--threads=N`, which a `.rules` program gives with
+;;; the pipeline's `use-threads!`, gives N only to a stage shown to share no state: any other stays
+;;; on one thread (`unsafe` here, which the rules compiler applies after the call).
+;;;
+;;; The pipeline language says what its stages and plans are (hl.pipeline); what the code does is
+;;; the rules language's to know, so the check is made where the two meet: compiling a `.rules`
+;;; module that uses a pipeline.
+(module hl.rules.plans)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "hl.rt" :as rt)
+(import "hl.dsl" :as dsl)
+(import "hl.pipeline" :as pl)
+(import "hl.grammars.pipeline" :as g)
+(import "hl.rules.effects" :as fx)
+
+;;; What a pipeline's plans were checked to allow: the stages that may share state, by number,
+;;; which the run keeps on one thread whatever `--threads` says; and the files read to know it.
+(defstruct PlanCheck [(module (slice u8)) (unsafe (ArrayList i64)) (depends (ArrayList (slice u8)))])
+
+;;; A function named `module/name` in a pipeline, as its module and its name.
+(defn split-full [(full (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut cut) -1
+        (mut out) (fx/texts)]
+    (for i (range 0 (len full))
+      (when (= (get full i) #\/) (set! cut i)))
+    (push! (mut out) (subslice full 0 cut))
+    (push! (mut out) (subslice full (+ cut 1) (len full)))
+    out))
+
+;;; Whether every function stage `s` names, and all they call, writes no shared state: what a plan
+;;; must show before it runs the stage on many threads.
+(defn stage-safe? [(chk (mut fx/Checker)) (s pl/Stage)] (-> bool)
+  (let [(mut safe) true]
+    (for full (.functions s)
+      (let [parts (split-full full)
+            e (fx/fun-effect (mut chk) (get parts 0) (get parts 1))]
+        (when (or (> (len (.writes e)) 0) (> (len (.hooks e)) 0))
+          (set! safe false))))
+    safe))
+
+(defn check-stage! [(chk (mut fx/Checker))
+                    (c (mut dsl/Cur))
+                    (src (slice u8))
+                    (plan-name (slice u8))
+                    (s pl/Stage)
+                    (at g/Node)] (-> void)
+  (for full (.functions s)
+    (let [parts (split-full full)
+          e (fx/fun-effect (mut chk) (get parts 0) (get parts 1))]
+      (when (or (> (len (.writes e)) 0) (> (len (.hooks e)) 0))
+        (let [(mut msg)
+                (dsl/join3 "plan "
+                           plan-name
+                           (dsl/join3 " runs " (.name s) " in parallel, but "))]
+          (set! msg (dsl/join3 msg full ""))
+          (for w (.writes e)
+            (set! msg
+                  (dsl/join3 msg
+                             (dsl/join2 "\n  writes shared state " (.what w))
+                             (dsl/join2 ", in " (.where w)))))
+          (for h (.hooks e)
+            (set! msg
+                  (dsl/join3 msg
+                             "\n  "
+                             (dsl/join2 h
+                                        ", whose effects cannot be known here"))))
+          (dsl/die (mut c) (pl/tok-of src at) msg))))))
+
+;;; The pipeline in `path`, module `module`, checked against the program's `.rules` code (`entries`,
+;;; the manifest's modules): each stage that works in units is the work the rules make a list of
+;;; somewhere, and each plan runs in parallel only stages that share no state.
+(defn check-plans! [(entries (ArrayList dsl/Entry)) (module (slice u8)) (path (slice u8))] (-> PlanCheck)
+  (let [src (rt/read-all path)
+        tree
+          (match (g/parse-result src path 0)
+            (Ok [t] t)
+            (Err [e] (dsl/fail-at path (.line e) (.col e) (dsl/join2 "expected " (.want e)))))
+        (mut c) (dsl/cursor "" path "")
+        (mut chk) (fx/checker-new entries)
+        stages (pl/stages-of tree)
+        (mut unsafe) (ArrayList::new [i64] (rt/value-allocator))]
+    ;; What a stage makes is only read by the stages after it (see `fun-effect`).
+    (for m (pl/made-of tree) (push! (mut (.made chk)) m))
+    ;; Each function that is a stage's work has a list of its answers, or a walk of what it
+    ;; reaches, somewhere in the rules: a stage with none does nothing, whatever a plan gives it.
+    (let [(mut used) (fx/texts)]
+      (for e (.entries chk)
+        (when (or (rt/ends-with (.file e) ".rules") (rt/ends-with (.file e) ".attrs"))
+          (let [info (fx/info-of (mut chk) (.name e))]
+            (for f (.funs info) (fx/sites! info f (.body f) (mut used))))))
+      (for s stages
+        (unless (= (.unit s) "whole")
+          (for f (.functions s)
+            (unless (fx/has? used f)
+              (let [at (rt/line-col src (.lo s))]
+                (dsl/fail-at path
+                             (.line at)
+                             (.col at)
+                             (dsl/join3 f
+                                        " is the work of stage "
+                                        (dsl/join2 (.name s)
+                                                   ", but the rules make no list of its answers, `[f(x) for x in xs]`, and ask nothing of what it reaches: the stage would do nothing (a function its threads only make on the way is named after `also`)")))))))))
+    ;; Each plan's `parallel` stages (the pipeline compiler has checked that each is a stage, and
+    ;; not one that works on the whole program).
+    (for p (.kids (pl/kid-of tree 5))
+      (let [plan-name (.text (pl/kid-of p 0))]
+        (for item (.kids (pl/kid-of p 1))
+          (when (= (.kind item) (g/KParallel))
+            (match (pl/find-stage stages (.text (pl/kid-of item 0)))
+              (Some [s]
+                    (unless (= (.unit s) "whole")
+                      (check-stage! (mut chk) (mut c) src plan-name s (pl/kid-of item 0))))
+              (None [] 0))))))
+    (for i (range 0 (len stages))
+      (unless (= (.unit (get stages i)) "whole")
+        (unless (stage-safe? (mut chk) (get stages i))
+          (push! (mut unsafe) i))))
+    (PlanCheck :module module :unsafe unsafe :depends (fx/checker-depends (mut chk)))))

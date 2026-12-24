@@ -1,0 +1,108 @@
+(module rewrite.tests.phases)
+(import "rewrite.phases" :as phases)
+(import "rewrite.types" :as types)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest phase-closure-handles-deep-chains-and-recursive-components
+  (let [a (malloc-allocator)
+        (mut graph) (phases/new a)]
+    (for id (range 1 20000)
+      (assert (phases/link! (mut graph)
+                            (cast u32 id)
+                            (cast u32 (+ id 1))
+                            (cast u32 id))))
+    (assert (phases/link! (mut graph) 20000 15000 20000))
+    (phases/ensure! (mut graph) 20001)
+    (phases/seed! (mut graph) 20000 42)
+    (phases/close! (mut graph))
+    (for id (range 1 20001)
+      (assert-eq (phases/cause graph (cast u32 id)) (: 20000 u32)))
+    (assert-eq (phases/cause graph 20001) (: 0 u32))
+    (phases/free-graph! (mut graph))))
+
+(deftest phase-types-follow-nominal-cycles-and-phantom-code-arguments
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defstruct Left [(next (ptr Right))])
+           (defstruct Right [(next (ptr Left)) (syntax Code)])
+           (defstruct Plain [(x i64)]) (defstruct Phantom [T] [(x i64)])
+           (defn probe [(a (ptr Left)) (b (ptr (Phantom Code))) (c (ptr Plain))] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (compiler/environment s)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut source)
+          (match (fields/build! (mut model)
+                                (mut (.symbols s))
+                                (compiler/environment s)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (fields/new a))))
+        (mut table)
+          (match (phases/types! model source (len (.declarations (.index s))))
+            (Ok [table] table)
+            (_ (do (assert false) (phases/empty-types a))))
+        probe
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "probe"))
+        sig
+          (match (get (.functions sigs) probe)
+            (Some [sig] sig)
+            (_ (do (assert false) (zeroed signatures/Signature))))]
+    (for name ["Left" "Right"]
+      (assert (phases/nominal? table
+                               (declarations/lookup (.index s)
+                                                    0
+                                                    (names/find (.symbols s)
+                                                                name)))))
+    (for name ["Plain" "Phantom"]
+      (assert (not (phases/nominal? table
+                                    (declarations/lookup (.index s)
+                                                         0
+                                                         (names/find (.symbols s)
+                                                                     name))))))
+    (for i (range 0 3)
+      (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))]
+        (assert-eq (phases/type? table (.type parameter)) (< i 2))))
+    (phases/free-types! (mut table))
+    (fields/free-table! (mut source))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest dependency-closure-follows-callees-without-mutating-phase-causes
+  (let [a (malloc-allocator)
+        (mut graph) (phases/new a)]
+    (for id (range 1 20000)
+      (assert (phases/link! (mut graph)
+                            (cast u32 id)
+                            (cast u32 (+ id 1))
+                            (cast u32 id))))
+    (assert (phases/link! (mut graph) 20000 15000 0))
+    (assert (phases/link! (mut graph) 20001 1 0))
+    (assert (phases/link! (mut graph) 20002 20003 0))
+    (phases/seed! (mut graph) 20000 42)
+    (phases/close! (mut graph))
+    (match (phases/dependencies! graph [(: 1 u32) 20002 20004])
+      (None [] (assert false))
+      (Some [closure]
+            (let [(mut closure) closure]
+              (for id (range 1 20001)
+                (assert (!= (phases/cause closure (cast u32 id)) 0)))
+              (assert-eq (phases/cause closure 20001) (: 0 u32))
+              (for id [(: 20002 u32) 20003 20004]
+                (assert (!= (phases/cause closure id) 0)))
+              (assert-eq (phases/cause graph 1) (: 20000 u32))
+              (assert-eq (phases/cause graph 20003) (: 0 u32))
+              (phases/free-graph! (mut closure)))))
+    (phases/free-graph! (mut graph))))

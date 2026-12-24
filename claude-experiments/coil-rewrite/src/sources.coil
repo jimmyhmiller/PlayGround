@@ -1,0 +1,261 @@
+(module rewrite.sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as reader)
+(import "coil.alloc" :use [Allocator])
+(import "coil.alloc" :as alloc)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+
+; Node identity is (file, node), not its source span or an address into an arena.
+(defstruct Site [(file u32) (node u32)])
+
+(defstruct Location [(line u32) (column u32)])
+
+; A lease is allocated only when immutable file buffers are first shared.
+(defstruct FileLease [(references u64) (allocator (dyn Allocator))])
+
+(defstruct File
+  [(path (ArrayList u8))
+   (bytes (ArrayList u8))
+   (lines (ArrayList u32))
+   (tree (Option syntax/Tree))
+   (lease (ptr FileLease))
+   ; Admission role survives sharing; physical library paths remain available
+   ; for includes, independently of metaprogram user-source classification.
+   (user bool)])
+
+(defstruct Store [(files (ArrayList File))])
+
+(defn named-user? [(path (slice u8))] (-> bool)
+  (and (> (len path) 0) (!= (get path 0) 60)))
+
+(defn new [(a (dyn Allocator))] (-> Store)
+  (Store :files (ArrayList::new [File] a)))
+
+(defn copy-bytes [(a (dyn Allocator)) (src (slice u8))] (-> (ArrayList u8))
+  (let [(mut bytes) (ArrayList::new [u8] a)]
+    (extend! (mut bytes) (data src) (len src))
+    bytes))
+
+(defn room? [(count i64) (size i64)] (-> bool)
+  (and (<= count 4294967295) (syntax/valid-size? size)))
+
+;;; Transfer ownership of bytes on both success and failure; do not free or
+;;; mutate that ArrayList afterward. This avoids a second file-sized buffer in
+;;; loaders. A diagnostic's source ID always names a retained file.
+(defn adopt! [(store (mut Store))
+              (scratch (dyn Allocator))
+              (path (slice u8))
+              (bytes (ArrayList u8))
+              (cfg reader/ReaderConfig)]
+  (-> (Result u32 reader/Diag))
+  (if (not (room? (len (.files store)) (len bytes)))
+      (let [(mut owned) bytes]
+        (free! (mut owned))
+        (Err (reader/mk-diag-src -1
+                                 0
+                                 0
+                                 "source/file storage exceeds 32-bit limit")))
+      (let [a (.alc (.files store))
+            id (cast u32 (len (.files store)))
+            (mut lines) (ArrayList::new [u32] a)]
+        (push! (mut lines) (: 0 u32))
+        (for i (range 0 (len bytes))
+          (when (= (get bytes i) 10) (push! (mut lines) (cast u32 (+ i 1)))))
+        (let [parsed (syntax/read-source a scratch (slice bytes) cfg)
+              tree
+                (match parsed
+                  (Ok [value] (Some value))
+                  (Err [_] (None [syntax/Tree])))]
+          (push! (mut (.files store))
+                 (File
+                   :path (copy-bytes a path)
+                   :bytes bytes
+                   :lines lines
+                   :tree tree
+                   :lease (p/cast (ptr FileLease) 0)
+                   :user (named-user? path)))
+          (match parsed
+            (Ok [_] (Ok id))
+            (Err [d]
+                 (let [(mut diag) d]
+                   (set! (.source diag) (cast i64 id))
+                   (Err diag))))))))
+
+; Adopt a directly constructed frontend tree and its diagnostic spelling. Both
+; inputs transfer ownership on every outcome; no reader round trip loses metadata.
+(defn adopt-source! [(store (mut Store))
+                     (path (slice u8))
+                     (bytes (ArrayList u8))
+                     (tree (Option syntax/Tree))]
+  (-> (Option u32))
+  (if (not (room? (len (.files store)) (len bytes)))
+      (let [(mut text) bytes
+            (mut nodes) tree]
+        (free! (mut text))
+        (match nodes
+          (Some [tree] (let [(mut tree) tree] (syntax/free-tree! (mut tree))))
+          (_ 0))
+        (None))
+      (let [a (.alc (.files store))
+            id (cast u32 (len (.files store)))
+            (mut lines) (ArrayList::new [u32] a)]
+        (push! (mut lines) (: 0 u32))
+        (for i (range 0 (len bytes))
+          (when (= (get bytes i) 10) (push! (mut lines) (cast u32 (+ i 1)))))
+        (push! (mut (.files store))
+               (File
+                 :path (copy-bytes a path)
+                 :bytes bytes
+                 :lines lines
+                 :tree tree
+                 :lease (p/cast (ptr FileLease) 0)
+                 :user (named-user? path)))
+        (Some id))))
+
+(defn adopt-tree! [(store (mut Store))
+                   (path (slice u8))
+                   (bytes (ArrayList u8))
+                   (tree syntax/Tree)]
+  (-> (Option u32))
+  (adopt-source! (mut store) path bytes (Some tree)))
+
+; Raw reader inputs retain their bytes, line map and source identity without
+; treating foreign syntax as Coil or constructing a placeholder syntax tree.
+(defn adopt-raw! [(store (mut Store)) (path (slice u8)) (bytes (ArrayList u8))]
+  (-> (Option u32))
+  (adopt-source! (mut store) path bytes (None [syntax/Tree])))
+
+;;; Borrowed-input convenience: copy source once before parsing. Scratch is
+;;; lexer working storage and may be released after this call. Failed sources
+;;; remain available for diagnostics just like successfully parsed files.
+(defn add! [(store (mut Store))
+            (scratch (dyn Allocator))
+            (path (slice u8))
+            (src (slice u8))
+            (cfg reader/ReaderConfig)]
+  (-> (Result u32 reader/Diag))
+  (if (not (room? (len (.files store)) (len src)))
+      (Err (reader/mk-diag-src -1
+                               0
+                               0
+                               "source/file storage exceeds 32-bit limit"))
+      (adopt! (mut store)
+              scratch
+              path
+              (copy-bytes (.alc (.files store)) src)
+              cfg)))
+
+;;; One-based line and byte-column; EOF is a valid position. Binary search
+;;; avoids scanning source text for every diagnostic. CRLF is one line break.
+(defn location [(store Store) (file u32) (offset i64)] (-> (Option Location))
+  (if (or (>= (cast i64 file) (len (.files store))) (< offset 0))
+      (None [Location])
+      (let [source (get (.files store) (cast i64 file))]
+        (if (> offset (len (.bytes source)))
+            (None [Location])
+            (let [(mut lo) 0
+                  (mut hi) (len (.lines source))]
+              (loop (when (>= (+ lo 1) hi) (break))
+                (let [mid (+ lo (/ (- hi lo) 2))]
+                  (if (<= (cast i64 (get (.lines source) mid)) offset)
+                      (set! lo mid)
+                      (set! hi mid))))
+              (Some (Location
+                      :line (cast u32 (+ lo 1))
+                      :column
+                        (cast u32
+                              (+ (- offset (cast i64 (get (.lines source) lo)))
+                                 1)))))))))
+
+(defn node [(store Store) (site Site)] (-> (Option syntax/Node))
+  (if (>= (cast i64 (.file site)) (len (.files store)))
+      (None [syntax/Node])
+      (let [file (get (.files store) (cast i64 (.file site)))]
+        (match (.tree file)
+          (None [] (None [syntax/Node]))
+          (Some [tree]
+                (if (>= (cast i64 (.node site)) (len (.nodes tree)))
+                    (None [syntax/Node])
+                    (Some (get (.nodes tree) (cast i64 (.node site))))))))))
+
+(defsum ShareError (Missing) (Limit) (Allocation))
+
+; Sharing/release are serialized compiler operations. Buffers remain immutable.
+; The allocators backing buffers and leases must outlive all sharing stores,
+; just as they must outlive an ordinary retained File.
+; The stores themselves can close in any order. No file-sized data is copied.
+(defn share! [(destination (mut Store)) (source (mut Store)) (id u32)]
+  (-> (Result u32 ShareError))
+  (block :share
+    (when (>= (cast i64 id) (len (.files source)))
+      (break :share (Err (Missing))))
+    (when (= (p/cast (ptr Store) destination) (p/cast (ptr Store) source))
+      (break :share (Ok id)))
+    (let [file (elem (mut (.files source)) (cast i64 id))]
+      (when (!= (p/cast u64 (.lease file)) 0)
+        (for i (range 0 (len (.files destination)))
+          (when (= (.lease (get (.files destination) i)) (.lease file))
+            (break :share (Ok (cast u32 i))))))
+      (when (> (len (.files destination)) 4294967295)
+        (break :share (Err (Limit))))
+      (match (retain-file! (.alc (.files source)) file)
+        (Err [error] (Err error))
+        (Ok [shared]
+            (let [next (cast u32 (len (.files destination)))]
+              (push! (mut (.files destination)) shared)
+              (Ok next)))))))
+
+(defn retain-file! [(a (dyn Allocator)) (file (mut File))]
+  (-> (Result File ShareError))
+  (block :retain
+    (when (= (p/cast u64 (.lease file)) 0)
+      (let [lease
+              (match (alloc/create [FileLease] a)
+                (Some [p] p)
+                (_ (break :retain (Err (Allocation)))))]
+        (store! lease (FileLease :references 1 :allocator a))
+        (set! (.lease file) lease)))
+    (let [lease (.lease file)]
+      (when (= (.references lease) (: 18446744073709551615 u64))
+        (break :retain (Err (Limit))))
+      (set! (.references lease) (+ (.references lease) 1))
+      (Ok (load file)))))
+
+; A Store never holds a lease twice: share! deduplicates and adoption creates
+; owned buffers. Snapshot into an empty store therefore needs no per-file search.
+; File IDs and immutable buffer addresses survive either store's destruction.
+(defn snapshot! [(source (mut Store))] (-> (Result Store ShareError))
+  (let [(mut result) (new (.alc (.files source)))
+        (mut failure) (None [ShareError])]
+    (reserve! (mut (.files result)) (len (.files source)))
+    (for i (range 0 (len (.files source)))
+      (match (retain-file! (.alc (.files source))
+                           (elem (mut (.files source)) i))
+        (Ok [file] (push! (mut (.files result)) file))
+        (Err [error] (set! failure (Some error)) (break))))
+    (match failure
+      (Some [error] (free-store! (mut result)) (Err error))
+      (_ (Ok result)))))
+
+(defn release-file! [(file (mut File))] (-> void)
+  (let [lease (.lease file)
+        (mut release) true]
+    (when (!= (p/cast u64 lease) 0)
+      (assert (> (.references lease) 0))
+      (set! (.references lease) (- (.references lease) 1))
+      (set! release (= (.references lease) 0)))
+    (when release
+      (match (.tree file)
+        (None [] 0)
+        (Some [tree] (let [(mut owned) tree] (syntax/free-tree! (mut owned)))))
+      (free! (mut (.path file)))
+      (free! (mut (.bytes file)))
+      (free! (mut (.lines file)))
+      (when (!= (p/cast u64 lease) 0)
+        (alloc/destroy [FileLease] (.allocator lease) lease)))))
+
+(defn free-store! [(store (mut Store))] (-> void)
+  (for i (range 0 (len (.files store)))
+    (release-file! (elem (mut (.files store)) i)))
+  (free! (mut (.files store))))

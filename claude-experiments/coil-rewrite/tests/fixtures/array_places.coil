@@ -1,0 +1,89 @@
+(defprimitive raw :llvm-ir)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+
+(defprimitive same :icmp-eq)
+
+(defn make [(x i64) (y i64)] (-> (array i64 2))
+  (raw (array i64 2)
+       [x y]
+       "%a = insertvalue $ret undef, i64 $0, 0\n%b = insertvalue $ret %a, i64 $1, 1\nret $ret %b"))
+
+(defn sum [(a (array i64 2))] (-> i64)
+  (raw i64
+       [a]
+       "%v = load [2 x i64], $t0 $0, align 1\n%x = extractvalue [2 x i64] %v, 0\n%y = extractvalue [2 x i64] %v, 1\n%r = add i64 %x, %y\nret i64 %r"))
+
+(defn copy [(a (array i64 2))] (-> (array i64 2))
+  a)
+
+(defn write [(a (mut (array i64 2)))] (-> i64)
+  (set! a (make 40 2)))
+
+(defn observe [(a (array i64 2)) (ignored i64)] (-> i64)
+  (sum a))
+
+(defn same-place [(a (array i64 2)) (b (array i64 2))] (-> bool)
+  (raw bool [a b] "%same = icmp eq ptr $0, $1\nret i1 %same"))
+
+(defn big [(x i8) (y i8)] (-> (array i8 1024))
+  (raw (array i8 1024)
+       [x y]
+       "%a = insertvalue $ret zeroinitializer, i8 $0, 0\n%b = insertvalue $ret %a, i8 $1, 1023\nret $ret %b"))
+
+(defn big-sum [(a (array i8 1024))] (-> i64)
+  (raw i64
+       [a]
+       "%v = load [1024 x i8], ptr $0, align 1\n%x = extractvalue [1024 x i8] %v, 0\n%y = extractvalue [1024 x i8] %v, 1023\n%s = add i8 %x, %y\n%r = zext i8 %s to i64\nret i64 %r"))
+
+(defn nested [] (-> (array (array i64 2) 2))
+  (raw (array (array i64 2) 2)
+       []
+       "ret $ret [[2 x i64] [i64 10, i64 11], [2 x i64] [i64 20, i64 32]]"))
+
+(defn nested-sum [(a (array (array i64 2) 2))] (-> i64)
+  (raw i64
+       [a]
+       "%v = load [2 x [2 x i64]], ptr $0, align 1\n%x = extractvalue [2 x [2 x i64]] %v, 0, 0\n%y = extractvalue [2 x [2 x i64]] %v, 1, 1\n%r = add i64 %x, %y\nret i64 %r"))
+
+(defn empty [(a (array i64 0))] (-> i64)
+  0)
+
+(defn recurse [(a (array i64 2)) (n i64)] (-> (array i64 2))
+  (if (same n 0)
+      a
+      (recurse a (raw i64 [n] "%r = sub i64 $0, 1\nret i64 %r"))))
+
+(defn main [] (-> i64)
+  (let [(mut original) (make 10 2)
+        view original
+        (mut independent) original
+        fresh (copy original)
+        slot (allocate (array i64 2))
+        zero (raw (array i64 0) [] "ret $ret zeroinitializer")]
+    (put slot (make 20 2))
+    (if (and (same (big-sum (big 7 35)) 42)
+             (same (nested-sum (nested)) 42)
+             (same (empty zero) 0)
+             (same (sum (recurse original 3)) 12)
+             (same (sum fresh) 12)
+             (not (same-place original independent))
+             (same-place original view)
+             (same (observe original (write (mut original))) 42)
+             (same (sum view) 42)
+             (same (sum independent) 12)
+             (same (sum fresh) 12)
+             (same (sum (fetch slot)) 22)
+             (same (sum (if true original (make 1 2))) 42)
+             (same (sum (loop (if true (break original) (break (make 1 2)))))
+                   42)
+             (same (raw i64
+                        [(make 40 2)]
+                        "%x = extractvalue $t0 $0, 0\n%y = extractvalue $t0 $0, 1\n%r = add i64 %x, %y\nret i64 %r")
+                   42))
+        42
+        1)))

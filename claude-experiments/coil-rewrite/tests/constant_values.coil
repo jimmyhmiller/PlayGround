@@ -1,0 +1,137 @@
+(module rewrite.tests.constant_values)
+(import "rewrite.constant_values" :as values)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+
+(deftest byte-objects-own-data-across-source-release-and-arena-growth
+  (let [a (malloc-allocator)
+        (mut pool) (values/new a)
+        (mut source) (StrBuf::new a)]
+    (push-str! (mut source) "A\0*")
+    (let [value
+            (match (values/store-bytes! (mut pool) 1 (str source))
+              (Ok [value] value)
+              (_ (do (assert false) (zeroed values/Value))))]
+      (free! (mut source))
+      (for _ (range 0 100)
+        (match (values/store-bytes! (mut pool)
+                                    1
+                                    "another immutable byte object")
+          (Ok [_] 0)
+          (_ (assert false))))
+      (match (values/bytes pool value)
+        (Some [text] (assert-eq text "A\0*"))
+        (_ (assert false))))
+    (let [empty
+            (match (values/store-bytes! (mut pool) 1 "")
+              (Ok [value] value)
+              (_ (do (assert false) (zeroed values/Value))))]
+      (match (values/bytes pool empty)
+        (Some [text] (assert-eq (len text) 0))
+        (_ (assert false))))
+    (let [original
+            (match (values/store-bytes! (mut pool)
+                                        1
+                                        "overlapping source after growth")
+              (Ok [value] value)
+              (_ (do (assert false) (zeroed values/Value))))
+          text
+            (match (values/bytes pool original)
+              (Some [text] text)
+              (_ (do (assert false) "")))
+          capacity (cap (.data pool))]
+      (loop (when (< (- (cap (.data pool)) (len (.data pool))) (+ (len text) 1))
+              (break))
+        (match (values/store-bytes! (mut pool) 1 "")
+          (Ok [_] 0)
+          (_ (assert false))))
+      (let [copy
+              (match (values/store-bytes! (mut pool) 1 text)
+                (Ok [value] value)
+                (_ (do (assert false) (zeroed values/Value))))]
+        (assert (> (cap (.data pool)) capacity))
+        (match (values/bytes pool copy)
+          (Some [text] (assert-eq text "overlapping source after growth"))
+          (_ (assert false)))))
+    (values/free-table! (mut pool))))
+
+(deftest byte-aliases-share-pool-objects-and-invalid-objects-cannot-publish
+  (let [(mut pool) (values/new (malloc-allocator))
+        value
+          (match (values/store-bytes! (mut pool) 1 "*")
+            (Ok [value] value)
+            (_ (do (assert false) (zeroed values/Value))))]
+    (match (values/publish! (mut pool) 1 value) (Ok [_] 0) (_ (assert false)))
+    (match (values/publish! (mut pool) 2 value) (Ok [_] 0) (_ (assert false)))
+    (assert-eq (len (.data pool)) 2)
+    (for scenario (range 0 5)
+      (let [(mut invalid) value]
+        (cond (= scenario 0) (set! (.low invalid) (cast u64 (len (.data pool))))
+              (= scenario 1) (set! (.high invalid) 18446744073709551615)
+              (= scenario 2) (set! (.high invalid) 2)
+              (= scenario 3) (set! (.flags invalid) (: 4 u32))
+              :else (set! (.flags invalid) 8))
+        (match (values/publish! (mut pool) 3 invalid)
+          (Err [_] 0)
+          (_ (assert false)))))
+    (assert-eq (len (.entries pool)) 2)
+    (values/free-table! (mut pool))))
+
+(deftest captured-occurrences-retain-values-after-publication-replacement-and-pool-growth
+  (let [(mut pool) (values/new (malloc-allocator))
+        first
+          (values/Value
+            :low 21
+            :high 0
+            :type 1
+            :flags 0)
+        second
+          (values/Value
+            :low 22
+            :high 0
+            :type 1
+            :flags 0)
+        text
+          (match (values/store-bytes! (mut pool) 2 "A\0B")
+            (Ok [value] value)
+            (_ (do (assert false) (zeroed values/Value))))
+        one
+          (match (values/capture! (mut pool) first)
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        two
+          (match (values/capture! (mut pool) second)
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        bytes
+          (match (values/capture! (mut pool) text)
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (match (values/publish! (mut pool) 99 first) (Ok [_] 0) (_ (assert false)))
+    (set! (mut (.entries pool)) 99 second)
+    (for _ (range 0 100)
+      (match (values/store-bytes! (mut pool) 2 "force owned byte-pool growth")
+        (Ok [_] 0)
+        (_ (assert false))))
+    (match (values/snapshot pool one)
+      (Some [value] (assert-eq (.low value) 21))
+      (_ (assert false)))
+    (match (values/snapshot pool two)
+      (Some [value] (assert-eq (.low value) 22))
+      (_ (assert false)))
+    (match (values/value pool 99)
+      (Some [value] (assert-eq (.low value) 22))
+      (_ (assert false)))
+    (match (values/snapshot pool bytes)
+      (Some [value]
+            (match (values/bytes pool value)
+              (Some [text] (assert-eq text "A\0B"))
+              (_ (assert false))))
+      (_ (assert false)))
+    (for invalid [(: 0 u32) (+ bytes 1)]
+      (match (values/snapshot pool invalid) (None [] 0) (_ (assert false))))
+    (match (values/capture! (mut pool) (zeroed values/Value))
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.snapshots pool)) 3)
+    (values/free-table! (mut pool))))

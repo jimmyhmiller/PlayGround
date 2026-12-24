@@ -1,0 +1,14 @@
+(import "coil.primitive" :as p)
+
+(deftest unary-integer-reference-semantics
+  (assert-eq (p/inot (: 0 u8)) (: 255 u8))
+  (assert-eq (p/clz (: 0 u32)) (: 32 u32))
+  (assert-eq (p/ctz (: 0 u32)) (: 32 u32))
+  (assert-eq (p/clz (: 1 u32)) (: 31 u32))
+  (assert-eq (p/ctz (: 8 u32)) (: 3 u32))
+  (assert-eq (p/popcount (: 255 u32)) (: 8 u32))
+  (assert-eq (p/bswap (: 123 u8)) (: 123 u8))
+  (assert-eq (p/bswap (: 4660 u16)) (: 13330 u16))
+  (assert (p/icmp-eq (p/clz (: 0 i7)) (: 7 i7)))
+  (assert (p/icmp-eq (p/ctz (: 0 i7)) (: 7 i7)))
+  (assert (p/icmp-eq (p/bswap (: 1 u48)) (: 1099511627776 u48))))

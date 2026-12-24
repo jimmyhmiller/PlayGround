@@ -1,0 +1,518 @@
+(module rewrite.type_inference)
+(import "rewrite.type_constraints" :as constraints)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+(defstruct Frame
+  [(pattern u32) (actual u32) (cursor u32) (return-position bool)])
+
+(defstruct Solver
+  [(owner u32)
+   (bindings (HashMap u32 u32))
+   (work (ArrayList Frame))
+   (seen (HashMap u64 bool))])
+
+(defsum Error
+  (Conflict [(parameter u32) (first u32) (second u32)])
+  (Constant [(pattern u32) (actual u32)])
+  (Void)
+  (Invalid [(id u32)])
+  (Storage [(error types/Error)]))
+
+(defn new [(a (dyn Allocator)) (owner u32)] (-> Solver)
+  (Solver
+    :owner owner
+    :bindings (HashMap::new-scalar [u32 u32] a)
+    :work (ArrayList::new [Frame] a)
+    :seen (HashMap::new-scalar [u64 bool] a)))
+
+(defn free-solver! [(solver (mut Solver))] (-> void)
+  (free! (mut (.bindings solver)))
+  (free! (mut (.work solver)))
+  (free! (mut (.seen solver))))
+
+(defn reference? [(kind u32)] (-> bool)
+  (or (= kind k/REFERENCE) (= kind k/MUTABLE-REFERENCE)))
+
+(defn variable? [(solver Solver) (node types/Node)] (-> bool)
+  (and (= (.kind node) k/PARAMETER)
+       (= (p/udiv (.identity node) (: 4294967296 u64))
+          (cast u64 (.owner solver)))))
+
+(defn inner [(model types/Table) (id u32)] (-> u32)
+  (get (types/arguments model id) 0))
+
+(defn shape? [(node types/Node)] (-> bool)
+  (let [kind (.kind node)
+        count (.count node)]
+    (cond (or (= kind k/POINTER)
+              (reference? kind)
+              (= kind k/SLICE)
+              (= kind k/PACK))
+            (= count 1)
+          (or (= kind k/ARRAY) (= kind k/VECTOR)) (= count 2)
+          (= kind k/FUNCTION) (>= count 2)
+          :else true)))
+
+(defn numeric-bound? [(solver Solver) (model types/Table) (id u32)] (-> bool)
+  (let [(mut value) id
+        (mut applied) false]
+    (loop (let [node (get (.nodes model) (cast i64 value))]
+            (if (reference? (.kind node))
+                (if (= (.count node) 1)
+                    (set! value (inner model value))
+                    (break))
+                (if (and (not applied) (variable? solver node))
+                    (do
+                      (set! applied true)
+                      ; Bindings are parallel: an inserted caller parameter must not
+                      ; be substituted again, even for a recursive T/U swap.
+                      (match (get (.bindings solver) value)
+                        (Some [id] (set! value id))
+                        (None [] (break))))
+                    (break)))))
+    (let [kind (.kind (get (.nodes model) (cast i64 value)))]
+      (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT)))))
+
+; Group function parameters and logical type-pack sequences before matching.
+; Function convention/result stay scalar. Interning may relocate pools, so every
+; borrowed argument is copied before publishing either the pack or its wrapper.
+; None is an arity mismatch; multiple pattern splices are ambiguous.
+(defn sequence-pack! [(model (mut types/Table)) (pattern u32) (actual u32)]
+  (-> (Result (Option u32) Error))
+  (block :function
+    (when (= pattern actual) (break :function (Ok (Some actual))))
+    (let [decl (get (.nodes model) (cast i64 pattern))
+          arg (get (.nodes model) (cast i64 actual))
+          function (= (.kind decl) k/FUNCTION)
+          (mut found) (None [u32])]
+      (for i (range (if function 1 0)
+                    (- (cast i64 (.count decl)) (if function 1 0)))
+        (let [id (get (types/arguments model pattern) i)
+              node (get (.nodes model) (cast i64 id))]
+          (when (= (.kind node) k/PACK)
+            (when (or (match found (Some [_] true) (_ false))
+                      (!= (.count node) 1))
+              (break :function (Err (Invalid pattern))))
+            (set! found (Some (cast u32 i))))))
+      (let [position
+              (match found
+                (Some [position] position)
+                (_ (break :function (Ok (Some actual)))))]
+        (when (< (+ (cast i64 (.count arg)) 1) (cast i64 (.count decl)))
+          (break :function (Ok (None [u32]))))
+        (when (= (.count arg) (.count decl))
+          (let [middle (get (types/arguments model actual) (cast i64 position))
+                node (get (.nodes model) (cast i64 middle))]
+            (when (and (= (.kind node) k/PACK)
+                       (= (.count node) 1)
+                       (or (= middle
+                              (get (types/arguments model pattern)
+                                   (cast i64 position)))
+                           (= (.kind (get (.nodes model)
+                                          (cast i64 (inner model middle))))
+                              k/TYPE-PACK)))
+              (break :function (Ok (Some actual))))))
+        (let [(mut copied) (ArrayList::new [u32] (.alc (.nodes model)))
+              (mut grouped) (ArrayList::new [u32] (.alc (.nodes model)))
+              (mut result) (Ok [(Option u32) Error] (None [u32]))
+              suffix (- (.count decl) (+ position 1))]
+          (for type (types/arguments model actual) (push! (mut copied) type))
+          (match (types/intern! (mut model)
+                                k/TYPE-PACK
+                                0
+                                (subslice (slice copied)
+                                          (cast i64 position)
+                                          (- (len copied) (cast i64 suffix))))
+            (Err [error] (set! result (Err (Storage error))))
+            (Ok [pack]
+                (match (types/intern! (mut model) k/PACK 0 [pack])
+                  (Err [error] (set! result (Err (Storage error))))
+                  (Ok [wrapped]
+                      (for i (range 0 (cast i64 position))
+                        (push! (mut grouped) (get copied i)))
+                      (push! (mut grouped) wrapped)
+                      (for i (range (- (len copied) (cast i64 suffix))
+                                    (len copied))
+                        (push! (mut grouped) (get copied i)))
+                      (match (types/intern! (mut model)
+                                            (.kind arg)
+                                            (.identity arg)
+                                            (slice grouped))
+                        (Err [error] (set! result (Err (Storage error))))
+                        (Ok [id] (set! result (Ok (Some id)))))))))
+          (free! (mut copied))
+          (free! (mut grouped))
+          result)))))
+
+; Match only inference equations. Fixed runtime type mismatches are left to
+; coercion, while conflicting variable bindings/constants are source errors.
+; Cursor frames bound stack storage by depth. Memoized pairs are invalidated
+; when bindings change, since reference/pointer matching can depend on them.
+(defn unify-core! [(solver (mut Solver))
+                   (initial types/Table)
+                   (pattern u32)
+                   (actual u32)
+                   (exact bool)
+                   (storage (ptr types/Table))]
+  (-> (Result bool Error))
+  (let [(mut model) initial
+        (mut failure) (None [Error])
+        (mut matches) true]
+    (clear! (mut (.work solver)))
+    (push! (mut (.work solver))
+           (Frame
+             :pattern pattern
+             :actual actual
+             :cursor 0
+             :return-position false))
+    (loop (when (or (not matches)
+                    (= (len (.work solver)) 0)
+                    (match failure (Some [_] true) (None [] false)))
+            (break))
+      (let [position (- (len (.work solver)) 1)
+            frame (get (.work solver) position)
+            d (.pattern frame)
+            (mut a) (.actual frame)]
+        (if (or (= d 0)
+                (= a 0)
+                (>= (cast i64 d) (len (.nodes model)))
+                (>= (cast i64 a) (len (.nodes model))))
+            (set! failure
+                  (Some (Invalid (if (or (= d 0)
+                                         (>= (cast i64 d) (len (.nodes model))))
+                                     d
+                                     a))))
+            (do
+              (when (and (!= (p/cast u64 storage) 0)
+                         (= (.cursor frame) 0)
+                         (or (= (.kind (get (.nodes model) (cast i64 d)))
+                                k/FUNCTION)
+                             (= (.kind (get (.nodes model) (cast i64 d)))
+                                k/TYPE-PACK))
+                         (= (.kind (get (.nodes model) (cast i64 a)))
+                            (.kind (get (.nodes model) (cast i64 d))))
+                         (shape? (get (.nodes model) (cast i64 d)))
+                         (shape? (get (.nodes model) (cast i64 a))))
+                (match (sequence-pack! storage d a)
+                  (Err [error] (set! failure (Some error)) (continue))
+                  (Ok [(None)] (set! matches false) (continue))
+                  (Ok [(Some [id])]
+                      (set! a id)
+                      (set! (.actual (elem (mut (.work solver)) position)) id)
+                      (set! model (load storage)))))
+              (let [decl (get (.nodes model) (cast i64 d))
+                    arg (get (.nodes model) (cast i64 a))
+                    dk (.kind decl)
+                    ak (.kind arg)
+                    pair (declarations/key d a)
+                    (mut next-d) (: 0 u32)
+                    (mut next-a) (: 0 u32)]
+                (cond (not (shape? decl)) (set! failure (Some (Invalid d)))
+                      (not (shape? arg)) (set! failure (Some (Invalid a)))
+                      (contains? (.seen solver) pair)
+                        (pop! (mut (.work solver)))
+                      (and (= dk k/VOID) (= ak k/VOID))
+                        (pop! (mut (.work solver)))
+                      (and (not exact)
+                           (or (= dk k/VOID) (= ak k/VOID))
+                           (not (and (.return-position frame)
+                                     (variable? solver decl)
+                                     (= ak k/VOID))))
+                        (set! failure (Some (Void)))
+                      (variable? solver decl)
+                        (let [value
+                                (if (and (not exact) (reference? ak))
+                                    (inner model a)
+                                    a)]
+                          (match (get (.bindings solver) d)
+                            (None []
+                                  (set! (mut (.bindings solver)) d value)
+                                  (clear! (mut (.seen solver))))
+                            (Some [previous]
+                                  (when (!= previous value)
+                                    (cond (and (not exact)
+                                               (= (.kind (get (.nodes model)
+                                                              (cast i64
+                                                                    previous)))
+                                                  k/NEVER))
+                                            (do
+                                              (set! (mut (.bindings solver))
+                                                    d
+                                                    value)
+                                              (clear! (mut (.seen solver))))
+                                          (and (not exact)
+                                               (= (.kind (get (.nodes model)
+                                                              (cast i64 value)))
+                                                  k/NEVER))
+                                            0
+                                          :else
+                                            (set! failure
+                                                  (Some (Conflict d
+                                                                  previous
+                                                                  value)))))))
+                          (pop! (mut (.work solver))))
+                      (and exact
+                           (or (!= dk ak)
+                               (!= (.identity decl) (.identity arg))
+                               (!= (.count decl) (.count arg))))
+                        (set! matches false)
+                      (and (not exact) (= dk k/POINTER) (= ak k/POINTER))
+                        (do
+                          (set! next-d (inner model d))
+                          (set! next-a (inner model a)))
+                      (and (not exact)
+                           (= dk k/POINTER)
+                           (= ak k/MUTABLE-REFERENCE))
+                        (let [di (inner model d)
+                              ai (inner model a)
+                              din (get (.nodes model) (cast i64 di))
+                              ain (get (.nodes model) (cast i64 ai))]
+                          (if (and (= (.kind ain) k/POINTER)
+                                   (!= (.kind din) k/POINTER)
+                                   (not (variable? solver din)))
+                              (do (set! next-d d) (set! next-a ai))
+                              (do (set! next-d di) (set! next-a ai))))
+                      (and (not exact) (reference? dk))
+                        (let [di (inner model d)
+                              din (get (.nodes model) (cast i64 di))
+                              previous
+                                (match (get (.bindings solver) di)
+                                  (Some [id] id)
+                                  (None [] 0))]
+                          (set! next-d di)
+                          (set! next-a
+                                (if (and (= ak k/POINTER)
+                                         (or (and (not (variable? solver din))
+                                                  (not (and (= (.kind din)
+                                                               k/POINTER)
+                                                            (!= (.kind (get (.nodes model)
+                                                                            (cast i64
+                                                                                  (inner model
+                                                                                         a))))
+                                                                k/POINTER))))
+                                             (= previous (inner model a))))
+                                    (inner model a)
+                                    a)))
+                      (and (not exact) (reference? ak))
+                        (do (set! next-d d) (set! next-a (inner model a)))
+                      (and (not exact) (= dk k/SLICE) (= ak k/ARRAY))
+                        (do
+                          (set! next-d (inner model d))
+                          (set! next-a (inner model a)))
+                      (and (not exact)
+                           (= dk k/SLICE)
+                           (= ak k/POINTER)
+                           (= (.kind (get (.nodes model)
+                                          (cast i64 (inner model a))))
+                              k/ARRAY))
+                        (do
+                          (set! next-d (inner model d))
+                          (set! next-a (inner model (inner model a))))
+                      (and (>= dk k/INTEGER-CONSTANT)
+                           (<= dk k/KEYWORD-CONSTANT)
+                           (>= ak k/INTEGER-CONSTANT)
+                           (<= ak k/KEYWORD-CONSTANT)
+                           (!= d a))
+                        (set! failure (Some (Constant d a)))
+                      (and (= dk ak)
+                           (= (.identity decl) (.identity arg))
+                           (= (.count decl) (.count arg))
+                           (> (.count decl) 0))
+                        (if (< (.cursor frame) (.count decl))
+                            (let [index
+                                    (if (or (= dk k/ARRAY) (= dk k/VECTOR))
+                                        (if (= (.cursor frame) 0) 1 0)
+                                        (.cursor frame))]
+                              (set! (.cursor (elem (mut (.work solver))
+                                                   position))
+                                    (+ (.cursor frame) 1))
+                              ; Convention keys do not infer function type parameters.
+                              (when (not (and (not exact)
+                                              (= dk k/FUNCTION)
+                                              (= index 0)))
+                                (push! (mut (.work solver))
+                                       (Frame
+                                         :pattern
+                                           (get (types/arguments model d)
+                                                (cast i64 index))
+                                         :actual
+                                           (get (types/arguments model a)
+                                                (cast i64 index))
+                                         :cursor 0
+                                         :return-position
+                                           (and (= dk k/FUNCTION)
+                                                (= (+ index 1) (.count decl)))))))
+                            (do
+                              (set! (mut (.seen solver)) pair true)
+                              (pop! (mut (.work solver)))))
+                      :else
+                        (do
+                          (set! (mut (.seen solver)) pair true)
+                          (pop! (mut (.work solver)))))
+                (when (!= next-d 0)
+                  (set! (.pattern (elem (mut (.work solver)) position)) next-d)
+                  (set! (.actual (elem (mut (.work solver)) position)) next-a)
+                  (set! (.cursor (elem (mut (.work solver)) position)) 0)))))))
+    (match failure (Some [error] (Err error)) (None [] (Ok matches)))))
+
+(defn unify-mode! [(solver (mut Solver))
+                   (model types/Table)
+                   (pattern u32)
+                   (actual u32)
+                   (exact bool)]
+  (-> (Result bool Error))
+  (unify-core! (mut solver)
+               model
+               pattern
+               actual
+               exact
+               (p/cast (ptr types/Table) 0)))
+
+; Pack-capable equations share the same iterative matcher and binding rules.
+; The mutable model is compilation-local; existing immutable queries stay pure.
+(defn unify-expanded! [(solver (mut Solver))
+                       (model (mut types/Table))
+                       (pattern u32)
+                       (actual u32)]
+  (-> (Result bool Error))
+  (unify-core! (mut solver)
+               (load model)
+               pattern
+               actual
+               false
+               (p/cast (ptr types/Table) model)))
+
+(defn exact-expanded! [(solver (mut Solver))
+                       (model (mut types/Table))
+                       (pattern u32)
+                       (actual u32)]
+  (-> (Result bool Error))
+  (clear! (mut (.seen solver)))
+  (let [result
+          (unify-core! (mut solver)
+                       (load model)
+                       pattern
+                       actual
+                       true
+                       (p/cast (ptr types/Table) model))]
+    (clear! (mut (.seen solver)))
+    result))
+
+(defn unify! [(solver (mut Solver))
+              (model types/Table)
+              (pattern u32)
+              (actual u32)]
+  (-> (Result bool Error))
+  (unify-mode! (mut solver) model pattern actual false))
+
+; Exact matching preserves reference types and convention keys, with no call
+; coercions or bottom-type relaxation. Discard partial bindings after failure.
+; Exact and coercing equations cannot reuse each other's memoized pairs.
+(defn exact! [(solver (mut Solver))
+              (model types/Table)
+              (pattern u32)
+              (actual u32)]
+  (-> (Result bool Error))
+  (clear! (mut (.seen solver)))
+  (let [result (unify-mode! (mut solver) model pattern actual true)]
+    (clear! (mut (.seen solver)))
+    result))
+
+; Keep declaration-owned substitution parallel. Strong arguments survive as-is;
+; missing binders receive distinct checker variables for this constructor use.
+; A weak-literal solver contributes preferences, not early type equations.
+; The returned argument vector is owned by the caller. After failure the graph
+; follows the same discard/rollback contract as structural equations.
+(defn partial-arguments-mode! [(strong Solver)
+                               (defaults Solver)
+                               (graph (mut constraints/Graph))
+                               (model (mut types/Table))
+                               (count u32)
+                               (source bool)
+                               (context u32)
+                               (site u32)]
+  (-> (Result (ArrayList u32) constraints/Error))
+  (assert (= (.owner strong) (.owner defaults)))
+  (let [(mut arguments) (ArrayList::new [u32] (.alc (.nodes model)))
+        result
+          (try
+            (for i (range 0 (cast i64 count))
+              (let [parameter
+                      (match (types/intern! (mut model)
+                                            k/PARAMETER
+                                            (declarations/key (.owner strong)
+                                                              (cast u32 i))
+                                            [])
+                        (Ok [id] id)
+                        (Err [error]
+                             (break
+                               :try
+                                 (Err [bool constraints/Error]
+                                      (constraints/Storage error)))))
+                    argument
+                      (match (get (.bindings strong) parameter)
+                        (Some [type] type)
+                        (_ (match (if source
+                                      (constraints/source-variable! (mut model)
+                                                                    context
+                                                                    site
+                                                                    (cast u32 i))
+                                      (constraints/variable! (mut model)))
+                             (Ok [id] id)
+                             (Err [error]
+                                  (break
+                                    :try (Err [bool constraints/Error] error))))))]
+                (match (get (.bindings defaults) parameter)
+                  (Some [type]
+                        (match (constraints/numeric-default! (mut graph)
+                                                             model
+                                                             argument
+                                                             type)
+                          (Ok [_] 0)
+                          (Err [error]
+                               (break :try (Err [bool constraints/Error] error)))))
+                  (_ 0))
+                (push! (mut arguments) argument)))
+            (Ok [bool constraints/Error] true))]
+    (match result
+      (Ok [_] (Ok arguments))
+      (Err [error] (free! (mut arguments)) (Err error)))))
+
+(defn partial-arguments! [(strong Solver)
+                          (defaults Solver)
+                          (graph (mut constraints/Graph))
+                          (model (mut types/Table))
+                          (count u32)]
+  (-> (Result (ArrayList u32) constraints/Error))
+  (partial-arguments-mode! strong
+                           defaults
+                           (mut graph)
+                           (mut model)
+                           count
+                           false
+                           0
+                           0))
+
+(defn partial-arguments-at! [(strong Solver)
+                             (defaults Solver)
+                             (graph (mut constraints/Graph))
+                             (model (mut types/Table))
+                             (count u32)
+                             (context u32)
+                             (site u32)]
+  (-> (Result (ArrayList u32) constraints/Error))
+  (partial-arguments-mode! strong
+                           defaults
+                           (mut graph)
+                           (mut model)
+                           count
+                           true
+                           context
+                           site))

@@ -1,0 +1,113 @@
+(module rewrite.code_traits)
+(import "rewrite.code" :as code)
+(import "rewrite.code_syntax" :as syntax)
+(import "rewrite.code_type_syntax" :as writer)
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.trait_queries" :as queries)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Borrow the checked program's tables only for native execution. Staged field
+; metadata alone is deliberately insufficient evidence of a checked program.
+(defstruct View
+  [(model (ptr types/Table))
+   (impls (ptr impl/Table))
+   (bounds (ptr bounds/Table))
+   (index (ptr declarations/Index))
+   (bits u32)])
+
+(defn parse! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view View)
+              (node (ptr i8))]
+  (-> (Result u32 code/Error))
+  (try (let [model (.model view)
+             a (.alc (.nodes model))
+             (mut document)
+               (try! (syntax/document! (mut context) node a 4294967295 false))
+             (mut variables) (scopes/new a)
+             identities (.context (.tree document))]
+         ; type-of produces qualified datum syntax. Match the original semantic
+         ; query by discarding lexical identity, including quasiquote scopes.
+         (set! (.context (.tree document)) (p/cast (ptr lexical/Table) 0))
+         (let [result
+                 (try (let [ctx
+                              (reader/Context
+                                :module 0
+                                :file 0
+                                :word-bits (.bits view)
+                                :variables variables)
+                            root (.first (get (.nodes (.tree document)) 0))
+                            type
+                              (match (reader/parse! (mut model)
+                                                    (mut (.symbols source))
+                                                    (.tree document)
+                                                    (slice (.source document))
+                                                    ctx
+                                                    root)
+                                (Ok [type] type)
+                                (_ (break
+                                     :try
+                                       (Err [u32 code/Error]
+                                            (code/Expected (None))))))
+                            env
+                              (resolver/Environment
+                                :bindings
+                                  (match (.table source)
+                                    (Some [table] table)
+                                    (_ (break
+                                         :try
+                                           (Err [u32 code/Error]
+                                                (code/MissingEnvironment)))))
+                                :graph (.graph source)
+                                :store (.store source)
+                                :symbols (.symbols source)
+                                :index (load (.index view)))]
+                        (match (resolver/resolve-code! (mut model) env type)
+                          (Ok [type] (Ok [u32 code/Error] type))
+                          (_ (Err [u32 code/Error] (code/Expected (None)))))))]
+           (set! (.context (.tree document)) identities)
+           (scopes/free-scope! (mut variables))
+           (syntax/free-document! (mut document))
+           result))))
+
+(defn names! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view View)
+              (node (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [type (try! (parse! (mut context) source view node))
+             a (.alc (.nodes (.model view)))
+             (mut traits) (ArrayList::new [u32] a)
+             (mut items) (ArrayList::new [(ptr i8)] a)
+             result
+               (try
+                 (match (queries/implemented-expanded! (mut traits)
+                                                       (.model view)
+                                                       (load (.impls view))
+                                                       (load (.bounds view))
+                                                       type)
+                   (Err [_]
+                        (break
+                          :try
+                            (Err [(ptr i8) code/Error] (code/InvalidOperation))))
+                   (_ 0))
+                 (for trait traits
+                   (push! (mut items)
+                          (try! (writer/named! (mut context)
+                                               (load source)
+                                               (load (.index view))
+                                               trait))))
+                 (code/arguments! (mut context) (slice items)))]
+         (free! (mut items))
+         (free! (mut traits))
+         result)))

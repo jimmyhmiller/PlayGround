@@ -1,0 +1,54 @@
+(defprimitive same :icmp-eq)
+
+(defprimitive add :iadd)
+
+(defprimitive divide :idiv)
+
+(defsum Narrow (NoNumber) (Small [(x i8)]))
+
+(extern puts [(ptr i8)] (-> i32))
+
+(extern exit [i32] (-> never))
+
+(defstruct Pair [(x i64) (y i64)])
+
+(defsum Choice (Empty) (Number [(value i64)]) (Record [(value Pair)]))
+
+(defsum Maybe [T] (Absent) (Present [(value T)]))
+
+(defn observe [(c Choice)] (-> i64)
+  (match c (Number [n] n) (Record [p] (add (.x p) (.y p))) (Empty [] 0)))
+
+(defn generic [T] [(c (Maybe T))] (-> T)
+  (match c (Present [x] x) (Absent [] (exit 1))))
+
+(defn once [] (-> Choice)
+  (puts c"scrutinee")
+  (Number 42))
+
+(defn snapshot [(s (mut Choice))] (-> i64)
+  (match s
+    (Record [p] (set! s (Record (Pair :x 1 :y 2))) (add (.x p) (.y p)))
+    (_ 0)))
+
+(defn nested [(s (Maybe Choice))] (-> i64)
+  (match s (Present [c] (match c (Number [n] n) (_ 0))) (Absent [] 0)))
+
+(defn main [] (-> i64)
+  (let [(mut s) (Record (Pair :x 40 :y 2))]
+    (if (and (same (observe (once)) 42)
+             (same (snapshot (mut s)) 42)
+             (same (match (NoNumber)
+                     (NoNumber [] (divide (add 127 1) 2))
+                     (Small [x] x))
+                   (: 64 i8))
+             (same (observe s) 3)
+             (same (generic [i64] (Present 42)) 42)
+             (same (nested (Present (Number 42))) 42)
+             (same (match (Number 42) (Number [value] value) (_ 0)) 42)
+             (same (loop (match (Number 42)
+                           (Number [value] (break value))
+                           (_ (continue))))
+                   42))
+        42
+        1)))

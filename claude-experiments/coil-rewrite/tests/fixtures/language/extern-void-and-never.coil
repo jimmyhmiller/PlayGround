@@ -1,0 +1,7 @@
+(extern quit :as "exit" [i32] (-> void))
+
+(extern die :as "exit" [i64] (-> never))
+
+(defn main [] (-> i32)
+  (quit 3)
+  4)

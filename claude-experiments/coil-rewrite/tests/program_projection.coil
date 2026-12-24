@@ -1,0 +1,269 @@
+(module rewrite.tests.program_projection)
+(import "rewrite.modules" :as modules)
+(import "rewrite.program_projection" :as projection)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "rewrite.loader" :as loader)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as r)
+
+(defn output! [(source (mut loader/Session))
+               (context (mut code/Context))
+               (text (slice u8))] (-> (ptr i8))
+  (let [file
+          (match (sources/add! (mut (.store source))
+                               (malloc-allocator)
+                               "transform-result.coil"
+                               text
+                               (r/default-reader-config))
+            (Ok [file] file)
+            (_ (assert false) (: 0 u32)))
+        tree
+          (match (.tree (get (.files (.store source)) (cast i64 file)))
+            (Some [tree] tree)
+            (_ (zeroed syntax/Tree)))]
+    (match (code/admit! (mut context) file) (Ok [_] 0) (_ (assert false)))
+    (code/pointer (load context)
+                  (sources/Site :file file :node (.first (s/at tree 0))))))
+
+(deftest transformed-generation-replaces-declarations-and-preserves-import-context
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module app) (import \"dep\" :as dep) (export main)
+          (defn main [] (-> i64) (dep/answer)) (defn removed [] (-> i64) 1)
+          (module dep) (defn answer [] (-> i64) 42)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        result
+          (output! (mut source)
+                   (mut context)
+                   "((app (import \"dep\" :as dep) (export main) (defn* main [] (-> i64) (dep/answer))) (dep (defn* answer [] (-> i64) 42)))")
+        candidate
+          (match (projection/prepare! (mut source) (mut context) result)
+            (Ok [candidate] candidate)
+            (_ (assert false) (zeroed projection/Candidate)))
+        (mut machine) (zeroed target/Machine)]
+    ; The active generation still contains the declaration being removed.
+    (assert (!= (declarations/lookup (.index source)
+                                     1
+                                     (names/find (.symbols source) "removed"))
+                0))
+    (code/close! (mut context))
+    (projection/commit! (mut source) candidate)
+    (assert-eq (declarations/lookup (.index source)
+                                    1
+                                    (names/find (.symbols source) "removed"))
+               (: 0 u32))
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/check! (mut source) 0 machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (match (compiler/object! (mut source) 0 machine)
+      (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (target/close! (mut machine))
+    (loader/free-session! (mut source))))
+
+(deftest invalid-candidate-keeps-authoritative-bindings-and-declarations
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(module app) (defn main [] (-> i64) 42)")
+        before (len (.declarations (.index source)))
+        owner
+          (declarations/lookup (.index source)
+                               1
+                               (names/find (.symbols source) "main"))
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)]
+    (for text ["(do (app) 42)"
+               "((app (import 42)))"
+               "((app (import \"not.loaded\" :as absent)))"]
+      (let [root (output! (mut source) (mut context) text)]
+        (match (projection/prepare! (mut source) (mut context) root)
+          (Err [_] 0)
+          (Ok [candidate]
+              (let [(mut candidate) candidate]
+                (projection/free! (mut candidate)))
+              (assert false)))
+        (assert-eq (len (.declarations (.index source))) before)
+        (assert-eq (declarations/lookup (.index source)
+                                        1
+                                        (names/find (.symbols source) "main"))
+                   owner)))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(deftest uncommitted-candidates-release-their-shares-without-closing-authored-sources
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(defn main [] (-> i64) 42)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        root
+          (match (program/encode! (mut context) (mut source))
+            (Ok [root] root)
+            (_ (assert false) (p/cast (ptr i8) 0)))]
+    (for _ (range 0 8)
+      (match (projection/prepare! (mut source) (mut context) root)
+        (Ok [candidate]
+            (let [(mut candidate) candidate] (projection/free! (mut candidate))))
+        (_ (assert false)))
+      (assert-eq (.references (.lease (get (.files (.store source)) 0)))
+                 (: 1 u64)))
+    (match (code/count! (mut context) root)
+      (Ok [count] (assert-eq count 1))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(import "rewrite.modules" :as modules)
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest implicit-entry-records-preserve-name-and-context-through-projection
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(defn* main [] (-> i64) 42)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        root
+          (match (program/encode! (mut context) (mut source))
+            (Ok [root] root)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        (mut records)
+          (match (program/decode! (mut context) root)
+            (Ok [records] records)
+            (_ (do (assert false) (zeroed (ArrayList program/Record)))))
+        candidate
+          (match (projection/prepare! (mut source) (mut context) root)
+            (Ok [candidate] candidate)
+            (_ (do (assert false) (zeroed projection/Candidate))))]
+    (assert-eq (len records) 1)
+    (match (code/text context (.name (get records 0)))
+      (Ok [name] (assert-eq name "signature-fixture"))
+      (_ (assert false)))
+    (free! (mut records))
+    (code/close! (mut context))
+    (projection/commit! (mut source) candidate)
+    (assert-eq (modules/lookup-context (.graph source)
+                                       (names/find (.symbols source)
+                                                   "signature-fixture"))
+               (Some (: 0 u32)))
+    (assert (!= (declarations/lookup (.index source)
+                                     0
+                                     (names/find (.symbols source) "main"))
+                0))
+    (assert-eq (modules/definition-name (.graph source)
+                                        (.symbols source)
+                                        (.store source)
+                                        0
+                                        0)
+               "signature-fixture")
+    (loader/free-session! (mut source))))
+
+(deftest transformed-library-provenance-retains-language-admission-after-origin-compaction
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(module app) (defn main [] (-> i64) 42)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)]
+    (set! (.hermetic (.graph source)) true)
+    (match (get (.contexts (.graph source)) (: 0 u32))
+      (Some [prior]
+            (let [(mut prior) prior]
+              (set! (.bundled prior) true)
+              (set! (mut (.contexts (.graph source))) (: 0 u32) prior)))
+      (_ (assert false)))
+    (let [value
+            (output! (mut source)
+                     (mut context)
+                     "(app (defn main [] (-> i64) 42))")]
+      (match (projection/prepare! (mut source) (mut context) value)
+        (Ok [candidate] (projection/commit! (mut source) candidate))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (let [generated (.file (get (.forms (.graph source)) 0))
+          denied
+            (match (names/intern! (mut (.symbols source)) "coil.io")
+              (Some [name] name)
+              (_ (assert false) 0))]
+      ; The syntax-output source is user-owned: profile state must survive.
+      (match (loader/need! (mut source) denied (sources/Site :file 1 :node 0))
+        (Err [(loader/Unavailable [_ _])] 0)
+        (_ (assert false)))
+      ; Expansion compacts origins when retaining the replacement documents.
+      ; The resulting library document must still keep its original admission.
+      (remove! (mut (.source-files (.graph source))) generated)
+      (match (loader/need! (mut source)
+                           denied
+                           (sources/Site :file generated :node 0))
+        (Err [(loader/Missing [_ _])] 0)
+        (_ (assert false))))
+    (loader/free-session! (mut source))))
+
+(import "coil.str" :use [StrBuf format!])
+
+(deftest extension-reuse-preserves-existing-imported-name-resolution
+  (for name ["extra" "mark"]
+    (let [a (malloc-allocator)
+          (mut source)
+            (from-source "(module first) (defn* hold [] (-> i64) 1)
+            (module second) (defn* mark [] (-> i64) 2)
+            (module caller) (import \"first\" :use *) (import \"second\" :use *)
+            (defn* main [] (-> i64) (mark))")
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          root
+            (match (program/encode! (mut context) (mut source))
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          (mut text) (StrBuf::new a)
+          _text (format! (mut text) "(first (defn* {} [] (-> i64) 9))" name)
+          extra (output! (mut source) (mut context) (str text))
+          empty
+            (match (code/arguments! (mut context) [])
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          do-name
+            (match (code/atom! (mut context) empty 1 "do")
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          (mut parts) (ArrayList::new [(ptr i8)] a)]
+      (push! (mut parts) do-name)
+      (let [n
+              (match (code/count! (mut context) root)
+                (Ok [n] n)
+                (_ (assert false) 0))]
+        (for i (range 0 n)
+          (match (code/nth! (mut context) root i)
+            (Ok [node] (push! (mut parts) node))
+            (_ (assert false)))))
+      (push! (mut parts) extra)
+      (let [output
+              (match (code/arguments! (mut context) (slice parts))
+                (Ok [value] value)
+                (_ (assert false) (p/cast (ptr i8) 0)))
+            (mut candidate)
+              (match (projection/prepare! (mut source) (mut context) output)
+                (Ok [candidate] candidate)
+                (_ (assert false) (zeroed projection/Candidate)))]
+        ; The old declaration prefix is genuinely identical in both cases.
+        (for i (range 0 (len (.declarations (.index source))))
+          (let [old (get (.declarations (.index source)) i)
+                next (get (.declarations (.index candidate)) i)]
+            (assert-eq (.file old) (.file next))
+            (assert-eq (.node old) (.node next))))
+        ; Adding first.mark changes caller's formerly unique imported lookup.
+        (assert-eq (projection/extends-index? (mut source) candidate)
+                   (= name "extra"))
+        (projection/free! (mut candidate)))
+      (free! (mut parts))
+      (free! (mut text))
+      (code/close! (mut context))
+      (loader/free-session! (mut source)))))

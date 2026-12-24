@@ -1,0 +1,298 @@
+(module rewrite.foreign_symbols)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.conventions" :as conventions)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [sort])
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format! keyops])
+(import "coil.primitive" :as p)
+
+;; Every extern declaration of the program, the standard library's included, is a
+;; claim about one C symbol. As between C translation units, two claims about one
+;; symbol may differ in integer widths -- each call is built against its own
+;; declaration -- but not in register class, arity, variadicity or convention,
+;; which the callee cannot satisfy both ways. This is the reference's
+;; `setup-externs`: declarations are compared in program order, each against the
+;; first declaration of its symbol, and a conflict is reported at the later one.
+
+;; `module.name [params] -> ret`, as the reference names a declaration.
+(defn signature-text! [(out (mut StrBuf))
+                       (env resolver/Environment)
+                       (model types/Table)
+                       (sigs signatures/Table)
+                       (owner u32)
+                       (sig signatures/Signature)] (-> void)
+  (match (artifact-names/qualified! (mut out) env owner) (_ 0))
+  (push-str! (mut out) " [")
+  (for i (range 0 (cast i64 (.count sig)))
+    (when (> i 0) (push-str! (mut out) " "))
+    (match (type-text/write! (mut out)
+                             model
+                             env
+                             (.type (get (.parameters sigs)
+                                         (+ (cast i64 (.start sig)) i))))
+      (_ 0)))
+  (push-str! (mut out) (if (signatures/c-variadic? sig) " ...] -> " "] -> "))
+  (match (type-text/write! (mut out) model env (.result sig)) (_ 0)))
+
+;; A native convention reads as its constructor value, a defcc by its name.
+(defn convention-text! [(out (mut StrBuf))
+                        (env resolver/Environment)
+                        (model types/Table)
+                        (sig signatures/Signature)] (-> void)
+  (cond (= (.convention sig) 0) (push-str! (mut out) "(coil.cc.C)")
+        (!= (signatures/defined-convention model sig) 0)
+          (match (artifact-names/qualified! (mut out)
+                                            env
+                                            (signatures/defined-convention model
+                                                                           sig))
+            (_ 0))
+        :else
+          (let [native
+                  (match (signatures/native-cc model sig)
+                    (Some [_] true)
+                    (_ false))]
+            (when native (push-str! (mut out) "("))
+            (match (artifact-names/convention! (mut out)
+                                               model
+                                               env
+                                               (.convention sig))
+              (_ 0))
+            (when native (push-str! (mut out) ")")))))
+
+;; The written spelling of a convention no declaration answers.
+(defn unknown-convention [(env resolver/Environment)
+                          (model types/Table)
+                          (sig signatures/Signature)] (-> (Option (slice u8)))
+  (if (or (= (.convention sig) 0)
+          (>= (cast i64 (.convention sig)) (len (.nodes model))))
+      (None)
+      (let [node (get (.nodes model) (cast i64 (.convention sig)))]
+        (if (= (.kind node) k/WRITTEN-CONVENTION-NAME)
+            (Some (names/spelling (.symbols env)
+                                  (cast u32
+                                        (p/iand (.identity node) 4294967295))))
+            (None)))))
+
+;; A diagnostic about an extern points at its signature: from its parameter
+;; vector through its result.
+(defn located [(env resolver/Environment) (owner u32) (message (slice u8))]
+  (-> r/Diag)
+  (let [decl (get (.declarations (.index env)) (cast i64 owner))
+        file (get (.files (.store env)) (cast i64 (.file decl)))]
+    (match (.tree file)
+      (Some [tree]
+            (let [(mut cursor)
+                    (s/next tree
+                            (s/next tree (.first (s/at tree (.node decl)))))]
+              (loop (when (or (= cursor 0) (!= (.tag (s/at tree cursor)) 10))
+                      (break))
+                (set! cursor (s/next tree (s/next tree cursor))))
+              (if (or (= cursor 0) (= (s/next tree cursor) 0))
+                  (s/diagnostic tree (.file decl) (.node decl) message)
+                  ; Through the result type itself, short of the (-> …) form's
+                  ; closing paren, as the reference spans it.
+                  (let [returns (s/next tree cursor)
+                        arrow (s/at tree returns)
+                        result
+                          (if (and (= (.tag arrow) 5) (!= (.first arrow) 0))
+                              (s/next tree (.first arrow))
+                              0)
+                        (mut diag)
+                          (r/mk-diag-src (cast i64 (.file decl))
+                                         (cast i64 (.lo (s/at tree cursor)))
+                                         (cast i64
+                                               (.hi (s/at tree
+                                                          (if (= result 0)
+                                                              returns
+                                                              result))))
+                                         message)]
+                    (set! (.ctxt diag) s/PLAIN-CONTEXT)
+                    diag))))
+      (_ (r/mk-diag-src (cast i64 (.file decl)) 0 0 message)))))
+
+(defn key-order [(x u64) (y u64)] (-> i64)
+  (cond (< x y) -1 (> x y) 1 :else 0))
+
+;; The program's extern declarations in the reference's program order: the order
+;; its loader reads their forms, imports depth-first and the prelude before all.
+;; A declaration a form produced without being that form sorts with the form
+;; that holds it; one outside every form sorts after them all, in index order.
+(defn program-order [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (ArrayList u32))
+  (let [(mut forms)
+          (modules/load-order-forms (.graph env) (.symbols env) a true)
+        (mut ranks) (HashMap::new-scalar [u64 u32] a)
+        (mut keys) (ArrayList::new [u64] a)
+        (mut owners) (ArrayList::new [u32] a)]
+    (for i (range 0 (len forms))
+      (let [form (get forms i)]
+        (set! (mut ranks)
+              (modules/form-key (.file form) (.node form))
+              (cast u32 i))))
+    (for owner (range 1 (len (.declarations (.index env))))
+      (let [decl (get (.declarations (.index env)) owner)]
+        (when (= (.kind decl) 3)
+          (let [rank
+                  (match (get ranks
+                              (modules/form-key (.file decl) (.node decl)))
+                    (Some [rank] rank)
+                    (_ (enclosing-rank env (slice forms) decl)))]
+            (push! (mut keys)
+                   (p/ior (p/ishl (cast u64 rank) 32) (cast u64 owner)))))))
+    (sort [u64] (slice keys) (p/fnptr-of key-order))
+    (for key keys (push! (mut owners) (cast u32 (p/iand key 4294967295))))
+    (free! (mut forms))
+    (free! (mut ranks))
+    (free! (mut keys))
+    owners))
+
+;; Every signed declaration: the externs in program order, then the rest in
+;; the table's order.
+(defn declaration-order [(env resolver/Environment)
+                         (sigs signatures/Table)
+                         (a (dyn Allocator))] (-> (ArrayList u32))
+  (let [(mut externs) (program-order env a)
+        (mut owners) (ArrayList::new [u32] a)]
+    (for owner externs
+      (when (contains? (.functions sigs) owner) (push! (mut owners) owner)))
+    (for owner (.functions sigs)
+      (when (!= (.kind (get (.declarations (.index env)) (cast i64 owner))) 3)
+        (push! (mut owners) owner)))
+    (free! (mut externs))
+    owners))
+
+(defn enclosing-rank [(env resolver/Environment)
+                      (forms (slice modules/Form))
+                      (decl declarations/Declaration)] (-> u32)
+  (block
+    :rank
+      (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+            tree
+              (match (.tree file)
+                (Some [tree] tree)
+                (_ (break :rank (: 4294967295 u32))))
+            node (s/at tree (.node decl))]
+        (for i (range 0 (len forms))
+          (let [form (get forms i)]
+            (when (= (.file form) (.file decl))
+              (let [outer (s/at tree (.node form))]
+                (when (and (<= (.lo outer) (.lo node))
+                           (>= (.hi outer) (.hi node)))
+                  (break :rank (cast u32 i)))))))
+        (: 4294967295 u32))))
+
+(defn check! [(env resolver/Environment)
+              (model types/Table)
+              (sigs signatures/Table)
+              (a (dyn Allocator))] (-> (Result bool r/Diag))
+  (let [(mut first) (HashMap::new [(slice u8) u32] a (keyops))
+        (mut order) (program-order env a)
+        result
+          (block :check
+            (for owner order
+              (let [sig
+                      (match (get (.functions sigs) owner)
+                        (Some [sig] sig)
+                        (_ (continue)))]
+                (when (not (signatures/foreign? sig)) (continue))
+                ; An unknown convention first: compared with another declaration of
+                ; the symbol, it would read as a mismatch nothing on screen shows.
+                (match (unknown-convention env model sig)
+                  (Some [written]
+                        (let [(mut out) (StrBuf::new a)]
+                          (push-str! (mut out) "extern '")
+                          (match (artifact-names/qualified! (mut out) env owner)
+                            (_ 0))
+                          (format! (mut out)
+                                   "': unknown convention '{}"
+                                   written)
+                          (push-str! (mut out)
+                                     (if (= written "c")
+                                         "'; the C convention is (cc/C), with (import \"coil.cc\" :as cc)"
+                                         "'"))
+                          (break
+                            :check
+                              (Err [bool r/Diag] (located env owner (str out))))))
+                  (_ 0))
+                (let [symbol (signatures/extern-link-text sigs env owner)]
+                  (match (get first symbol)
+                    (Some [prior]
+                          (let [earlier
+                                  (match (get (.functions sigs) prior)
+                                    (Some [sig] sig)
+                                    (_ (zeroed signatures/Signature)))]
+                            (when (not (signatures/extern-abi-compatible? model
+                                                                          sigs
+                                                                          earlier
+                                                                          sig))
+                              (let [(mut out) (StrBuf::new a)
+                                    conventions
+                                      (signatures/convention-same? model
+                                                                   earlier
+                                                                   sig)]
+                                (format! (mut out)
+                                         "C symbol '{}' is declared twice with incompatible signatures: "
+                                         symbol)
+                                (signature-text! (mut out)
+                                                 env
+                                                 model
+                                                 sigs
+                                                 prior
+                                                 earlier)
+                                (when (not conventions)
+                                  (push-str! (mut out) " :cc ")
+                                  (convention-text! (mut out) env model earlier))
+                                (push-str! (mut out) " and ")
+                                (signature-text! (mut out)
+                                                 env
+                                                 model
+                                                 sigs
+                                                 owner
+                                                 sig)
+                                (when (not conventions)
+                                  (push-str! (mut out) " :cc ")
+                                  (convention-text! (mut out) env model sig))
+                                (break
+                                  :check
+                                    (Err [bool r/Diag]
+                                         (located env owner (str out))))))))
+                    (_ (set! (mut first) symbol owner))))
+                ; A defcc that lowers to a reset entry is the C convention to a caller.
+                (when (and (!= (signatures/defined-convention model sig) 0)
+                           (match (conventions/read env
+                                                    (signatures/defined-convention model
+                                                                                   sig))
+                             (Err [diag]
+                                  (break :check (Err [bool r/Diag] diag)))
+                             (Ok [convention]
+                                 (let [(mut convention) convention
+                                       shim
+                                         (= (.lowering convention)
+                                            conventions/SHIM)]
+                                   (conventions/free! (mut convention))
+                                   shim))))
+                  (let [(mut out) (StrBuf::new a)]
+                    (push-str! (mut out) "extern '")
+                    (match (artifact-names/qualified! (mut out) env owner)
+                      (_ 0))
+                    (push-str! (mut out)
+                               "': shim conventions for externs are not supported yet")
+                    (break
+                      :check (Err [bool r/Diag] (located env owner (str out))))))))
+            (Ok [bool r/Diag] true))]
+    (free! (mut first))
+    (free! (mut order))
+    result))

@@ -1,0 +1,575 @@
+(module gui.platform.macos)
+(import "coil.primitive" :as primitive)
+(import "live")
+(import "live.nrepl")
+(import "coil.fs" :as fs)
+(import "coil.time" :as time)
+(import "coil.alloc" :as alloc)
+(import "coil.str" :use [from-cstr])
+(import "gui.api" :use *)
+(import "gui.memory" :use [Arena arena-init push-array push-struct])
+(import "gui.math" :use [V2 v2])
+(import "gui.render.metal"
+        :use
+        [MetalRenderer metal-init metal-attach-view metal-render
+         metal-render-to-pixels])
+(import "gui.platform.objc" :use *)
+(import "gui.platform.files" :use [platform-api])
+(import "gui.platform.script" :as script)
+(import "gui.platform.png" :use [write-png])
+(import "gui.app.entry" :use [app-update-and-render])
+
+; The macOS platform layer: the process's main, and the only code that knows
+; it is on a Mac. It owns the window, the event pump, timing and memory, and
+; once per frame hands the app its memory, input and a render command buffer.
+(const WINDOW-WIDTH f64 1280.0)
+
+(const WINDOW-HEIGHT f64 720.0)
+
+(const TARGET-SECONDS-PER-FRAME f64 (/ 1.0 60.0))
+
+(const PLATFORM-STORAGE-SIZE i64 (* 32 (* 1024 1024)))
+
+; The app's block is requested at a fixed address (a hint, not MAP_FIXED), so
+; its addresses are the same from run to run.
+(const APP-MEMORY-BASE i64 (* 2 (* 1024 (* 1024 (* 1024 1024)))))
+
+(const PROT-READ-WRITE i32 3)
+
+(const MAP-PRIVATE-ANON i32 (primitive/ior 2 4096))  ; MAP_PRIVATE | MAP_ANON
+
+(const EVENT-LEFT-MOUSE-DOWN i64 1)
+
+(const EVENT-LEFT-MOUSE-UP i64 2)
+
+(const EVENT-RIGHT-MOUSE-DOWN i64 3)
+
+(const EVENT-RIGHT-MOUSE-UP i64 4)
+
+(const EVENT-KEY-DOWN i64 10)
+
+(const EVENT-KEY-UP i64 11)
+
+(const EVENT-FLAGS-CHANGED i64 12)
+
+(const EVENT-SCROLL-WHEEL i64 22)
+
+(const EVENT-OTHER-MOUSE-DOWN i64 25)
+
+(const EVENT-OTHER-MOUSE-UP i64 26)
+
+(const MODIFIER-SHIFT i64 (primitive/ishl 1 17))
+
+(const MODIFIER-CONTROL i64 (primitive/ishl 1 18))
+
+(const MODIFIER-OPTION i64 (primitive/ishl 1 19))
+
+(const MODIFIER-COMMAND i64 (primitive/ishl 1 20))
+
+; The virtual key code of Q (ANSI layout): command-Q quits.
+(const VK-Q i64 12)
+
+(defstruct CGRect [(x f64) (y f64) (w f64) (h f64)])
+
+(defstruct CGSize [(w f64) (h f64)])
+
+(defstruct CGPoint [(x f64) (y f64)])
+
+; ---------------------------------------------------------------- memory
+(defn map-memory [(hint i64) (size i64)] (-> (ptr u8))
+  (let [p
+          (fs/mmap (primitive/cast (ptr i8) hint)
+                   size
+                   PROT-READ-WRITE
+                   MAP-PRIVATE-ANON
+                   -1
+                   0)]
+    (if (= (primitive/cast i64 p) -1)
+        (primitive/cast (ptr u8) 0)
+        (primitive/cast (ptr u8) p))))
+
+; ---------------------------------------------------------------- time
+(defn now-seconds [] (-> f64)
+  (let [ts (primitive/alloc-stack time/Timespec)]
+    (time/clock_gettime (time/monotonic-clock-id) ts)
+    (+ (primitive/cast f64 (.sec ts))
+       (/ (primitive/cast f64 (.nsec ts)) 1000000000.0))))
+
+; ---------------------------------------------------------------- window
+(defn make-window [] (-> (ptr i8))
+  (let [window (msg (ptr i8) (class c"NSWindow") (sel c"alloc") [])
+        ; titled | closable | miniaturizable | resizable, buffered backing
+        window
+          (msg (ptr i8)
+               window
+               (sel c"initWithContentRect:styleMask:backing:defer:")
+               [CGRect i64 i64 bool]
+               (CGRect
+                 :x 200.0
+                 :y 200.0
+                 :w WINDOW-WIDTH
+                 :h WINDOW-HEIGHT)
+               15
+               2
+               false)]
+    (msg void window (sel c"setReleasedWhenClosed:") [bool] false)
+    (msg void window (sel c"setTitle:") [(ptr i8)] (nsstring c"Live GUI"))
+    window))
+
+;;; Size the drawable to the view in pixels and tell the render commands.
+(defn fit-drawable [(window (ptr i8))
+                    (layer (ptr i8))
+                    (commands (ptr RenderCommands))] (-> i64)
+  (let [view (msg (ptr i8) window (sel c"contentView") [])
+        bounds (msg CGRect view (sel c"bounds") [])
+        scale (msg f64 window (sel c"backingScaleFactor") [])
+        width (primitive/cast i64 (* (.w bounds) scale))
+        height (primitive/cast i64 (* (.h bounds) scale))]
+    (msg void layer (sel c"setContentsScale:") [f64] scale)
+    (msg void
+         layer
+         (sel c"setDrawableSize:")
+         [CGSize]
+         (CGSize :w (primitive/cast f64 width) :h (primitive/cast f64 height)))
+    (set! (.width commands) width)
+    (set! (.height commands) height)
+    0))
+
+; ---------------------------------------------------------------- input
+(defn press [(button (ptr ButtonState)) (down bool)] (-> i64)
+  (if (!= (.ended-down button) down)
+      (do
+        (set! (.ended-down button) down)
+        (set! (.half-transitions button)
+              (+ (.half-transitions button) (: 1 i32)))
+        0)
+      0))
+
+;;; The gui.api KEY code for a virtual key code (ANSI layout), or -1 for a
+;;; key the app has no code for.
+(defn key-code [(vk i64)] (-> i64)
+  (case vk
+    0 #\a
+    1 #\s
+    2 #\d
+    3 #\f
+    4 #\h
+    5 #\g
+    6 #\z
+    7 #\x
+    8 #\c
+    9 #\v
+    11 #\b
+    12 #\q
+    13 #\w
+    14 #\e
+    15 #\r
+    16 #\y
+    17 #\t
+    18 #\1
+    19 #\2
+    20 #\3
+    21 #\4
+    22 #\6
+    23 #\5
+    24 #\=
+    25 #\9
+    26 #\7
+    27 #\-
+    28 #\8
+    29 #\0
+    30 #\]
+    31 #\o
+    32 #\u
+    33 #\[
+    34 #\i
+    35 #\p
+    36 KEY-RETURN
+    37 #\l
+    38 #\j
+    39 #\'
+    40 #\k
+    41 #\;
+    42 #\\
+    43 #\,
+    44 #\/
+    45 #\n
+    46 #\m
+    47 #\.
+    48 KEY-TAB
+    49 KEY-SPACE
+    50 #\`
+    51 KEY-BACKSPACE
+    53 KEY-ESCAPE
+    122 KEY-F1
+    120 (+ KEY-F1 1)
+    99 (+ KEY-F1 2)
+    118 (+ KEY-F1 3)
+    96 (+ KEY-F1 4)
+    97 (+ KEY-F1 5)
+    98 (+ KEY-F1 6)
+    100 (+ KEY-F1 7)
+    101 (+ KEY-F1 8)
+    109 (+ KEY-F1 9)
+    103 (+ KEY-F1 10)
+    111 (+ KEY-F1 11)
+    115 KEY-HOME
+    116 KEY-PAGE-UP
+    117 KEY-DELETE
+    119 KEY-END
+    121 KEY-PAGE-DOWN
+    123 KEY-LEFT
+    124 KEY-RIGHT
+    125 KEY-DOWN
+    126 KEY-UP
+    -1))
+
+(defn raw-key [(input (ptr AppInput)) (code i64)] (-> (ptr ButtonState))
+  (primitive/index (primitive/cast (ptr ButtonState)
+                                   (field (field input keys) keys))
+                   code))
+
+(defn clear-transitions [(button (ptr ButtonState))] (-> i64)
+  (set! (.half-transitions button) (: 0 i32))
+  0)
+
+(defn begin-input-frame [(input (ptr AppInput))] (-> i64)
+  (let [raw (field input keys)
+        mouse (field input mouse)]
+    (for [i 0 KEY-COUNT] (clear-transitions (raw-key input i)))
+    (clear-transitions (field raw command))
+    (clear-transitions (field raw shift))
+    (clear-transitions (field raw option))
+    (clear-transitions (field raw control))
+    (set! (.text-count raw) 0)
+    (clear-transitions (field mouse left))
+    (clear-transitions (field mouse right))
+    (clear-transitions (field mouse middle))
+    (set! (.wheel mouse) 0.0)
+    0))
+
+(defn modifier-held? [(event (ptr i8)) (mask i64)] (-> bool)
+  (!= (primitive/iand (msg i64 event (sel c"modifierFlags") []) mask) 0))
+
+;;; Append what a key-down typed to the frame's text: printable ASCII, and
+;;; KEY-BACKSPACE for the delete key. Anything else (arrows, accented
+;;; letters) types nothing; the app's font is ASCII.
+(defn type-text [(raw (ptr KeyboardInput)) (event (ptr i8))] (-> i64)
+  (let [chars (cstring (msg (ptr i8) event (sel c"characters") []))
+        text (primitive/cast (ptr u8) (field raw text))]
+    (if (nil? chars)
+        0
+        (let [(mut i) 0]
+          (loop (let [b
+                        (primitive/cast i64
+                                        (primitive/cast u8
+                                                        (load (primitive/index chars
+                                                                               (load i)))))]
+                  (if (= b 0)
+                      (break)
+                      (let [typed
+                              (cond (and (>= b 32) (<= b 126)) b
+                                    (= b KEY-DELETE) KEY-BACKSPACE
+                                    :else -1)]
+                        (if (and (>= typed 0) (< (.text-count raw) 32))
+                            (do
+                              (set! (primitive/index text (.text-count raw))
+                                    (primitive/cast u8 typed))
+                              (set! (.text-count raw) (+ (.text-count raw) 1))
+                              0)
+                            0)
+                        (set! i (+ (load i) 1))))))
+          0))))
+
+(defn press-modifiers [(input (ptr AppInput)) (event (ptr i8))] (-> i64)
+  (let [raw (field input keys)]
+    (press (field raw shift) (modifier-held? event MODIFIER-SHIFT))
+    (press (field raw command) (modifier-held? event MODIFIER-COMMAND))
+    (press (field raw option) (modifier-held? event MODIFIER-OPTION))
+    (press (field raw control) (modifier-held? event MODIFIER-CONTROL))))
+
+(defn key-event [(input (ptr AppInput)) (event (ptr i8)) (down bool)] (-> i64)
+  (let [vk (msg i64 event (sel c"keyCode") [])
+        repeat (and down (msg bool event (sel c"isARepeat") []))
+        code (key-code vk)]
+    (if (and down (not (modifier-held? event MODIFIER-COMMAND)))
+        (type-text (field input keys) event)
+        0)
+    (if repeat
+        0
+        (do
+          (if (>= code 0) (press (raw-key input code) down) 0)))))
+
+(defn mouse-button [(input (ptr AppInput)) (kind i64) (event (ptr i8))]
+  (-> i64)
+  (let [mouse (field input mouse)]
+    (cond (= kind EVENT-LEFT-MOUSE-DOWN) (press (field mouse left) true)
+          (= kind EVENT-LEFT-MOUSE-UP) (press (field mouse left) false)
+          (= kind EVENT-RIGHT-MOUSE-DOWN) (press (field mouse right) true)
+          (= kind EVENT-RIGHT-MOUSE-UP) (press (field mouse right) false)
+          ; the middle button is button 2; further buttons are ignored
+          (= (msg i64 event (sel c"buttonNumber") []) 2)
+            (press (field mouse middle) (= kind EVENT-OTHER-MOUSE-DOWN))
+          :else 0)))
+
+;;; Scroll in lines. Trackpads report points; a line is about 10 of them.
+(defn scroll [(input (ptr AppInput)) (event (ptr i8))] (-> i64)
+  (let [dy (msg f64 event (sel c"scrollingDeltaY") [])
+        precise (msg bool event (sel c"hasPreciseScrollingDeltas") [])
+        lines (if precise (/ dy 10.0) dy)]
+    (set! (.wheel (field input mouse))
+          (+ (.wheel (field input mouse)) (primitive/cast f32 lines)))
+    0))
+
+;;; Where the pointer is, in drawable pixels from the top-left.
+(defn poll-mouse [(window (ptr i8)) (input (ptr AppInput))] (-> i64)
+  (let [view (msg (ptr i8) window (sel c"contentView") [])
+        bounds (msg CGRect view (sel c"bounds") [])
+        scale (msg f64 window (sel c"backingScaleFactor") [])
+        at (msg CGPoint window (sel c"mouseLocationOutsideOfEventStream") [])
+        x (.x at)
+        y (- (.h bounds) (.y at))
+        mouse (field input mouse)]
+    (set! (.p mouse)
+          (v2 (primitive/cast f32 (* x scale)) (primitive/cast f32 (* y scale))))
+    (set! (.inside mouse)
+          (and (>= x 0.0) (>= y 0.0) (< x (.w bounds)) (< y (.h bounds))))
+    0))
+
+;;; Drain pending events into `input`. Returns false when the user asked to quit.
+;;; Mouse events are also passed on to AppKit, so the title bar and the resize
+;;; edges keep working.
+(defn pump-events [(app (ptr i8)) (mode (ptr i8)) (input (ptr AppInput))]
+  (-> bool)
+  (let [(mut quit) false]
+    (loop (let [event
+                  (msg (ptr i8)
+                       app
+                       (sel c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+                       [i64 (ptr i8) (ptr i8) bool]
+                       -1
+                       (nil)
+                       mode
+                       true)]
+            (if (nil? event)
+                (break)
+                (let [kind (msg i64 event (sel c"type") [])]
+                  (cond (or (= kind EVENT-KEY-DOWN) (= kind EVENT-KEY-UP))
+                          ; keys are the app's input: not forwarded to AppKit (no beeps)
+                          (if (and (= kind EVENT-KEY-DOWN)
+                                   (modifier-held? event MODIFIER-COMMAND)
+                                   (= (msg i64 event (sel c"keyCode") []) VK-Q))
+                              (do (set! quit true) 0)
+                              (key-event input event (= kind EVENT-KEY-DOWN)))
+                        ; modifiers arrive as flag changes, not keys
+                        (= kind EVENT-FLAGS-CHANGED)
+                          (press-modifiers input event)
+                        :else
+                          (do
+                            (cond (or (= kind EVENT-LEFT-MOUSE-DOWN)
+                                      (= kind EVENT-LEFT-MOUSE-UP)
+                                      (= kind EVENT-RIGHT-MOUSE-DOWN)
+                                      (= kind EVENT-RIGHT-MOUSE-UP)
+                                      (= kind EVENT-OTHER-MOUSE-DOWN)
+                                      (= kind EVENT-OTHER-MOUSE-UP))
+                                    (mouse-button input kind event)
+                                  (= kind EVENT-SCROLL-WHEEL)
+                                    (scroll input event)
+                                  :else 0)
+                            (msg void app (sel c"sendEvent:") [(ptr i8)] event)
+                            0))))))
+    (not (load quit))))
+
+; -------------------------------------------------------------- frames
+(defn setup-memory [(memory (ptr AppMemory))
+                    (commands (ptr RenderCommands))
+                    (app-block (ptr u8))
+                    (platform-arena (mut Arena))] (-> i64)
+  (set! memory
+        (AppMemory
+          :permanent app-block
+          :permanent-size PERMANENT-STORAGE-SIZE
+          :transient (primitive/index app-block PERMANENT-STORAGE-SIZE)
+          :transient-size TRANSIENT-STORAGE-SIZE
+          :platform (platform-api)))
+  (let [entries
+          (push-array [RenderEntry] (mut platform-arena) MAX-RENDER-ENTRIES)]
+    (set! commands (primitive/zeroed RenderCommands))
+    (set! (.entries commands) entries)
+    (set! (.capacity commands) MAX-RENDER-ENTRIES))
+  0)
+
+;;; What the window's loop carries from one frame to the next. It is storage
+;;; the platform owns (`the-loop`), not the loop's locals: the program is live
+;;; (`live`), and an edit that changes one of these types builds what a global
+;;; holds again, which it cannot do for a local carried between two frames.
+;;; The renderer, memory and commands are in the platform's block, which
+;;; lasts as long as the program.
+(defstruct WindowLoop
+  [(app (ptr i8))
+   (window (ptr i8))
+   (mode (ptr i8))
+   (renderer (ptr MetalRenderer))
+   (memory (ptr AppMemory))
+   (commands (ptr RenderCommands))
+   (input AppInput)
+   (running bool)
+   (cursor-hidden bool)
+   (frame-start f64)])
+
+(defn the-loop [] (-> (ptr WindowLoop))
+  (primitive/alloc-static WindowLoop))
+
+(defn begin-window-loop [(app (ptr i8))
+                         (window (ptr i8))
+                         (renderer (ptr MetalRenderer))
+                         (memory (ptr AppMemory))
+                         (commands (ptr RenderCommands))] (-> i64)
+  (let [l (the-loop)]
+    (set! l (primitive/zeroed WindowLoop))
+    (set! (.app l) app)
+    (set! (.window l) window)
+    (set! (.mode l) (nsstring c"kCFRunLoopDefaultMode"))
+    (set! (.renderer l) renderer)
+    (set! (.memory l) memory)
+    (set! (.commands l) commands)
+    (set! (.dt (field l input)) (primitive/cast f32 TARGET-SECONDS-PER-FRAME))
+    (set! (.running l) true)
+    (set! (.frame-start l) (now-seconds))
+    0))
+
+;;; One frame: events, the app, the picture. False once the window has gone
+;;; or the app was asked to quit.
+(defn window-frame [] (-> bool)
+  (let [l (the-loop)
+        window (.window l)
+        renderer (.renderer l)
+        memory (.memory l)
+        commands (.commands l)
+        input (field l input)
+        pool (autorelease-push)]
+    (begin-input-frame input)
+    (if (pump-events (.app l) (.mode l) input) 0 (do (set! (.running l) false) 0))
+    (poll-mouse window input)
+    (script/script-mouse input)
+    (if (msg bool window (sel c"isVisible") [])
+        0
+        (do (set! (.running l) false) 0))
+    (fit-drawable window (.layer renderer) commands)
+    (set! (.count commands) 0)
+    (set! (.hide-cursor commands) false)
+    (app-update-and-render memory input commands)
+    ; NSCursor counts hides, so only switch on a change
+    (if (!= (.hide-cursor commands) (.cursor-hidden l))
+        (do
+          (if (.hide-cursor commands)
+              (msg void (class c"NSCursor") (sel c"hide") [])
+              (msg void (class c"NSCursor") (sel c"unhide") []))
+          (set! (.cursor-hidden l) (.hide-cursor commands))
+          0)
+        0)
+    (metal-render renderer commands)
+    (autorelease-pop pool)
+    (.running l)))
+
+;;; Save the window's last frame to PATH as a PNG, drawn again offscreen at
+;;; the window's size: the picture does not depend on the window being in
+;;; front. For the REPL. False if the file could not be written.
+(defn snapshot! [(path (slice u8))] (-> bool)
+  (let [l (the-loop)
+        commands (.commands l)
+        width (.width commands)
+        height (.height commands)
+        heap (alloc/malloc-allocator)]
+    (match (alloc/alloc-bytes heap (* 4 (* width height)) 16)
+      (None [] false)
+      (Some [pixels]
+            (metal-render-to-pixels (.renderer l) commands (data pixels))
+            (let [ok (write-png path (data pixels) width height)]
+              (alloc/free-bytes heap pixels 16)
+              ok)))))
+
+;;; How long until the next frame's boundary, in seconds.
+(defn frame-wait [] (-> f64)
+  (let [elapsed (- (now-seconds) (.frame-start (the-loop)))]
+    (if (< elapsed TARGET-SECONDS-PER-FRAME)
+        (- TARGET-SECONDS-PER-FRAME elapsed)
+        0.0)))
+
+(defn frame-started [] (-> i64)
+  (set! (.frame-start (the-loop)) (now-seconds))
+  0)
+
+;;; Sleep SECONDS. It runs between two regions, where a thread calls nothing
+;;; of the program's live code, so it is a `defn*` and calls the OS itself.
+(defn* doze [(seconds f64)] (-> i64)
+  (let [ts (primitive/alloc-stack time/Timespec)
+        whole (primitive/cast i64 seconds)]
+    (set! ts
+          (time/Timespec :sec whole
+            :nsec
+              (primitive/cast i64
+                              (* (- seconds (primitive/cast f64 whole))
+                                 1000000000.0))))
+    (time/nanosleep ts (primitive/cast (ptr time/Timespec) 0))
+    0))
+
+;;; Between two frames: sleep to the frame boundary. Edits land while the
+;;; loop sleeps here.
+(defn* pace-frame [] (-> i64)
+  (let [wait (live/steady (frame-wait))]
+    (if (> wait 0.0) (doze wait) 0)
+    (live/steady (frame-started))))
+
+;;; The window's loop. It never returns while the app runs, and a function
+;;; that never returns cannot be edited, so it is a `defn*` holding nothing but
+;;; the loop: each frame is a region (`live/steady`), and edits land between.
+(defn* run-window [] (-> i64)
+  (while (live/steady (window-frame))
+    (pace-frame))
+  0)
+
+(defn start [] (-> i64)
+  (let [app-block
+          (map-memory APP-MEMORY-BASE
+                      (+ PERMANENT-STORAGE-SIZE TRANSIENT-STORAGE-SIZE))
+        platform-block (map-memory 0 PLATFORM-STORAGE-SIZE)]
+    (if (or (= (primitive/cast i64 app-block) 0)
+            (= (primitive/cast i64 platform-block) 0))
+        (do (println "platform: could not map memory") 1)
+        (let [(mut platform-arena) (primitive/zeroed Arena)
+              _ (arena-init (mut platform-arena) platform-block PLATFORM-STORAGE-SIZE)
+              ; in the platform's block: these outlive `start`
+              memory (push-struct [AppMemory] (mut platform-arena))
+              commands (push-struct [RenderCommands] (mut platform-arena))
+              renderer (push-struct [MetalRenderer] (mut platform-arena))]
+          (setup-memory memory commands app-block (mut platform-arena))
+          (set! renderer (primitive/zeroed MetalRenderer))
+          (if (not (metal-init renderer MAX-RENDER-ENTRIES))
+              1
+              (let [app
+                      (msg (ptr i8)
+                           (class c"NSApplication")
+                           (sel c"sharedApplication")
+                           [])
+                    window (make-window)]
+                (msg void app (sel c"setActivationPolicy:") [i64] 0)
+                (metal-attach-view renderer
+                                   (msg (ptr i8) window (sel c"contentView") []))
+                (msg void window (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil))
+                (msg void app (sel c"activateIgnoringOtherApps:") [bool] true)
+                (msg void app (sel c"finishLaunching") [])
+                (begin-window-loop app window renderer memory commands)
+                (let [port (live/start-nrepl! "127.0.0.1" 0)]
+                  (if (< port 0)
+                      (println "platform: nREPL could not be served")
+                      (println "nREPL on {}" port)))
+                0))))))
+
+;;; The process's entry. Setting up is a region, then the window's loop runs
+;;; a region a frame; `main` itself is a `defn*`, since it holds the loop.
+(defn* main [] (-> i64)
+  (let [status (live/steady (start))]
+    (if (and (= status 0) (live/steady (.running (the-loop))))
+        (run-window)
+        status)))

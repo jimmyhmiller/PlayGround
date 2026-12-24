@@ -1,0 +1,8 @@
+(module macrodefs)
+
+(export inc)
+
+(defprimitive plus :iadd)
+
+(defn inc [(value Code)] (-> Code)
+  `(plus ~value 1))

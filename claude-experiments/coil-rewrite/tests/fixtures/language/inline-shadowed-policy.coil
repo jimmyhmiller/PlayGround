@@ -1,0 +1,4 @@
+(defsum InlinePolicy (Always) (Hint) (Never))
+
+(defn main :inline (Always) [] (-> i64)
+  42)

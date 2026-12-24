@@ -1,0 +1,50 @@
+(module rewrite.code_unquote)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "rewrite.code_ops" :as ops)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Inputs have already been evaluated. Integer/float bits are widened to 64 bits
+; by native lowering. Byte strings are copied before the caller can return.
+(defn convert! [(context (mut code/Context))
+                (op u32)
+                (node (ptr i8))
+                (bits i64)
+                (length i64)]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (cond (= op ops/UNQUOTE-CODE)
+            (match (storage/builder-state (.generated context) node)
+              (Some [_] (code/freeze! (mut context) node))
+              (_ (let [_ (try! (code/origin-of context node))] (Ok node))))
+          (or (= op ops/UNQUOTE-INT) (= op ops/UNQUOTE-FLOAT))
+            (code/publish! (mut context)
+                           (None [sources/Site])
+                           (if (= op ops/UNQUOTE-INT) 8 9)
+                           (p/cast u64 bits)
+                           0)
+          (= op ops/UNQUOTE-BOOL)
+            (let [text (if (= bits 0) "false" "true")]
+              (code/publish! (mut context)
+                             (None [sources/Site])
+                             1
+                             (p/cast u64 (data text))
+                             (cast u32 (len text))))
+          (= op ops/UNQUOTE-TEXT)
+            (if (or (< length 0)
+                    (> length 4294967295)
+                    (and (> length 0) (= bits 0)))
+                (Err (code/InvalidOperation))
+                (match (storage/atom! (mut (.generated context))
+                                      (None [sources/Site])
+                                      2
+                                      (slice::new [u8]
+                                                  (p/cast (ptr u8) bits)
+                                                  length))
+                  (Some [value] (Ok value))
+                  (_ (Err (code/Capacity)))))
+          (= op ops/UNQUOTE-FAIL) (Err (code/Unquote))
+          :else (Err (code/InvalidOperation)))))

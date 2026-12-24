@@ -1,0 +1,15 @@
+(import "coil.mem" :use [f64-bits])
+
+(defn narrow [] (-> f32)
+  1.000000059604644775390625)
+
+(defn wide [] (-> f64)
+  1.000000059604644775390625)
+
+(defn negzero [] (-> f64)
+  -0.0)
+
+(deftest literal-context-and-rounding
+  (assert-eq (narrow) (: 1.0 f32))
+  (assert-eq (f64-bits (wide)) (: 4607182419068452864 i64))
+  (assert-eq (f64-bits (negzero)) (: -9223372036854775808 i64)))

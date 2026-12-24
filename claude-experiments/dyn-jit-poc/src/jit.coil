@@ -1,0 +1,455 @@
+;;; The JIT: a function's bytecode and the interpreter's feedback, as CIR, then
+;;; machine code from Coil's native backend, made runnable in this process.
+;;;
+;;; Compiled code has the interpreter's calling convention: (ctx, fn, frame)
+;;; -> value, with the function's registers in the frame. It reads them into
+;;; CIR variables as it starts, and from then on keeps them there. Where the
+;;; feedback says what an operand has been, the code checks that it still is
+;;; (a guard) and does the fast thing; when a guard fails the code stores the
+;;; registers the interpreter will read back into the frame, says where the
+;;; interpreter is to carry on, and returns DEOPT. That is the whole of deopt:
+;;; ordinary stores and a return, written into the CIR.
+;;;
+;;; Every address the code needs (the runtime's routines, shapes, nil, the
+;;; functions it calls) is a constant in it, so it needs no relocations.
+(module dyn.jit)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "declarative.rt.jit" :as djit)
+(import "declarative.rt.clock" :as clock)
+(import "declarative.target" :as target)
+(target/machine-pick (import "declarative.machine-a64" :as machine) (import "declarative.machine-x64" :as machine))
+(import "dyn.rt" :as rt)
+(import "declarative.dump" :as dump)
+(import "coil.os" :as os)
+
+(defstruct State
+  [(fp (ptr cir/Func))
+   (work (ptr machine/Work))
+   (ta asm/Asm)
+   (fresh machine/Compiled)
+   (count i64)
+   (translate-ns i64)
+   (backend-ns i64)
+   (load-ns i64)
+   (code-bytes i64)
+   (cir-insts i64)
+   (guards i64)])
+
+(defn state-new [] (-> (ptr i8))
+  (let [a (malloc-allocator)]
+    (primitive/cast (ptr i8)
+                    (alloc/box! a State
+                                (State :fp (alloc/box! a cir/Func (cir/Func::new)) :work (machine/work-create)
+                                       :ta (asm/Asm::new) :fresh (machine/compiled-none)
+                                       :count 0 :translate-ns 0 :backend-ns 0 :load-ns 0 :code-bytes 0
+                                       :cir-insts 0 :guards 0)))))
+
+(defn state [(ctx (ptr rt/Ctx))] (-> (ptr State)) (primitive/cast (ptr State) (.jit ctx)))
+
+;;; One translation.
+(defstruct Tr
+  [(ctx (ptr rt/Ctx))
+   (f (ptr rt/Fn))
+   (fp (ptr cir/Func))
+   (code (ptr i32))
+   (n i64)
+   (nregs i64)
+   (vars (ArrayList u32))
+   (blocks (ArrayList u32))       ; by pc: the block a leader starts, else none
+   (exits (ArrayList u32))        ; by pc: the block that gives up there, once made
+   (live (ArrayList bool))        ; by pc * nregs + reg: read before written from pc on
+   (ctxv u32)
+   (fnv u32)
+   (regsv u32)
+   ; A comparison whose result the next instruction branches on: its register and its condition.
+   (cond-reg i64)
+   (cond-val u32)
+   (args (ArrayList u32))
+   (flags (ArrayList u32))
+   (types (ArrayList u8))
+   (guards i64)])
+
+(defn none [] (-> u32) (cir/none))
+
+(defn word [(t (ptr Tr)) (pc i64) (i i64)] (-> i64) (cast i64 (load (index (.code t) (+ (* pc 4) i)))))
+
+(defn k [(t (ptr Tr)) (n i64)] (-> u32) (cir/iconst! (.fp t) n))
+(defn ku [(t (ptr Tr)) (n u64)] (-> u32) (cir/iconst! (.fp t) (primitive/cast i64 n)))
+(defn kp [(t (ptr Tr)) (p (ptr i8))] (-> u32) (cir/iconst! (.fp t) (primitive/cast i64 p)))
+
+(defn op2 [(t (ptr Tr)) (op i64) (a u32) (b u32)] (-> u32) (cir/op2! (.fp t) op cop/T-I64 a b 0 0))
+(defn cmp [(t (ptr Tr)) (pred i64) (a u32) (b u32)] (-> u32) (cir/op2! (.fp t) cop/OP-ICMP cop/T-I64 a b pred 0))
+(defn ld [(t (ptr Tr)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp t) cop/T-I64 p off 8 false))
+(defn st! [(t (ptr Tr)) (p u32) (v u32) (off i64)] (-> void) (cir/store-mem! (.fp t) p v off 8) (do))
+
+(defn use [(t (ptr Tr)) (r i64)] (-> u32) (cir/use-var! (.fp t) (get (.vars t) r)))
+(defn def! [(t (ptr Tr)) (r i64) (v u32)] (-> void) (cir/def-var! (.fp t) (get (.vars t) r) v))
+
+(defn live? [(t (ptr Tr)) (pc i64) (r i64)] (-> bool) (get (.live t) (+ (* pc (.nregs t)) r)))
+
+(defn fresh-block! [(t (ptr Tr))] (-> u32) (cir/new-block! (.fp t)))
+
+(defn routine [(f (ptr i8))] (-> i64) (primitive/cast i64 f))
+
+;;; A call of the C function at `target` with these arguments.
+(defn call-c! [(t (ptr Tr)) (target u32) (args (slice u32))] (-> u32)
+  (clear! (mut (.args t)))
+  (clear! (mut (.flags t)))
+  (clear! (mut (.types t)))
+  (for a args (push! (mut (.args t)) a) (push! (mut (.flags t)) 0))
+  (push! (mut (.types t)) (cast u8 cop/T-I64))
+  (cir/call! (.fp t) (none) target (primitive/cast (ptr (ArrayList u32)) (field t args))
+             (primitive/cast (ptr (ArrayList u32)) (field t flags))
+             (primitive/cast (ptr (ArrayList u8)) (field t types)) false))
+
+(defn helper! [(t (ptr Tr)) (f (ptr i8)) (args (slice u32))] (-> u32)
+  (call-c! t (k t (routine f)) args))
+
+;;; The block that gives up at `pc`: it stores every register the
+;;; interpreter reads from `pc` on, says where to carry on, and returns DEOPT.
+;;; The current block must already be terminated when it is first made.
+(defn fill-exit! [(t (ptr Tr)) (pc i64) (b u32)] (-> void)
+  (cir/set-block! (.fp t) b)
+  (for r (range 0 (.nregs t))
+    (when (live? t pc r) (st! t (.regsv t) (use t r) (* r 8))))
+  (st! t (.ctxv t) (k t pc) 0)
+  (cir/ret1! (.fp t) (ku t rt/DEOPT)))
+
+;;; Carry on only if `ok`; otherwise give up at `pc`.
+(defn guard! [(t (ptr Tr)) (ok u32) (pc i64)] (-> void)
+  (set! (.guards t) (+ (.guards t) 1))
+  (let [cont (fresh-block! t)
+        existing (get (.exits t) pc)
+        exit (if (= existing (none)) (fresh-block! t) existing)]
+    (cir/condbr! (.fp t) ok cont exit)
+    (when (= existing (none))
+      (set! (mut (.exits t)) pc exit)
+      (fill-exit! t pc exit))
+    (cir/set-block! (.fp t) cont)))
+
+;;; Give up at `pc` whatever happens: the interpreter never ran this
+;;; instruction, so nothing is known of it. What follows is unreachable.
+(defn give-up! [(t (ptr Tr)) (pc i64)] (-> void)
+  (set! (.guards t) (+ (.guards t) 1))
+  (let [existing (get (.exits t) pc)
+        exit (if (= existing (none)) (fresh-block! t) existing)]
+    (cir/br! (.fp t) exit)
+    (when (= existing (none))
+      (set! (mut (.exits t)) pc exit)
+      (fill-exit! t pc exit))
+    (cir/set-block! (.fp t) (fresh-block! t))))
+
+(defn is-smi [(t (ptr Tr)) (v u32)] (-> u32) (cmp t cir/P-EQ (op2 t cop/OP-AND v (k t 1)) (k t 0)))
+(defn both-smi [(t (ptr Tr)) (a u32) (b u32)] (-> u32)
+  (cmp t cir/P-EQ (op2 t cop/OP-AND (op2 t cop/OP-OR a b) (k t 1)) (k t 0)))
+(defn is-heap [(t (ptr Tr)) (v u32)] (-> u32) (cmp t cir/P-NE (op2 t cop/OP-AND v (k t 1)) (k t 0)))
+
+;;; The shape of a value known to be on the heap: the word at its address,
+;;; which is the value less one.
+(defn shape-of [(t (ptr Tr)) (v u32)] (-> u32) (ld t v -1))
+
+(defn guard-shape! [(t (ptr Tr)) (v u32) (s (ptr rt/Shape)) (pc i64)] (-> void)
+  (guard! t (is-heap t v) pc)
+  (guard! t (cmp t cir/P-EQ (shape-of t v) (kp t (primitive/cast (ptr i8) s))) pc))
+
+(defn bool-of [(t (ptr Tr)) (c u32)] (-> u32)
+  (cir/op3! (.fp t) cop/OP-SELECT cop/T-I64 c (ku t (.true (.ctx t))) (ku t (.false (.ctx t))) 0 0))
+
+(defn falsy [(t (ptr Tr)) (v u32)] (-> u32)
+  (op2 t cop/OP-OR (cmp t cir/P-EQ v (ku t (.nil (.ctx t)))) (cmp t cir/P-EQ v (ku t (.false (.ctx t))))))
+
+(defn feedback [(t (ptr Tr)) (pc i64) (i i64)] (-> u64) (get (.feedback (.f t)) (+ (* pc 2) i)))
+
+(defn compare-pred [(op i64)] (-> i64)
+  (cond (= op rt/OP-LT) cir/P-SLT (= op rt/OP-LE) cir/P-SLE (= op rt/OP-EQ) cir/P-EQ :else cir/P-NE))
+
+;;; ---- liveness: which registers the interpreter would read from each pc on ----
+
+(defn uses [(t (ptr Tr)) (pc i64) (out (mut (ArrayList i64)))] (-> void)
+  (clear! (mut out))
+  (let [op (word t pc 0) a (word t pc 1) b (word t pc 2) d (word t pc 3)]
+    (cond (= op rt/OP-MOVE) (push! (mut out) b)
+          (and (>= op rt/OP-ADD) (<= op rt/OP-NE)) (do (push! (mut out) b) (push! (mut out) d))
+          (= op rt/OP-NOT) (push! (mut out) b)
+          (or (= op rt/OP-JUMPIFNOT) (= op rt/OP-JUMPIF)) (push! (mut out) a)
+          (= op rt/OP-CALL)
+            (for i (range 0 (.nparams (get (.fns (.ctx t)) b))) (push! (mut out) (+ d i)))
+          (= op rt/OP-PRINT) (for i (range 0 b) (push! (mut out) (+ a i)))
+          (= op rt/OP-GETPROP) (push! (mut out) b)
+          (= op rt/OP-SETPROP) (do (push! (mut out) a) (push! (mut out) d))
+          (= op rt/OP-NEWARR) (push! (mut out) b)
+          (= op rt/OP-AGET) (do (push! (mut out) b) (push! (mut out) d))
+          (= op rt/OP-ASET) (do (push! (mut out) a) (push! (mut out) b) (push! (mut out) d))
+          (= op rt/OP-ALEN) (push! (mut out) b)
+          (= op rt/OP-RET) (push! (mut out) a)
+          :else (do))))
+
+(defn defines [(t (ptr Tr)) (pc i64)] (-> i64)
+  (let [op (word t pc 0)]
+    (if (or (= op rt/OP-JUMP) (= op rt/OP-JUMPIFNOT) (= op rt/OP-JUMPIF) (= op rt/OP-PRINT)
+            (= op rt/OP-SETPROP) (= op rt/OP-ASET) (= op rt/OP-RET))
+        -1
+        (word t pc 1))))
+
+(defn target-of [(t (ptr Tr)) (pc i64)] (-> i64)
+  (let [op (word t pc 0)]
+    (cond (= op rt/OP-JUMP) (word t pc 1)
+          (or (= op rt/OP-JUMPIFNOT) (= op rt/OP-JUMPIF)) (word t pc 2)
+          :else -1)))
+
+(defn falls-through? [(t (ptr Tr)) (pc i64)] (-> bool)
+  (let [op (word t pc 0)] (and (!= op rt/OP-JUMP) (!= op rt/OP-RET))))
+
+(defn liveness! [(t (ptr Tr))] (-> void)
+  (let [n (.n t)
+        nregs (.nregs t)
+        (mut used) (ArrayList::new [i64] (malloc-allocator))
+        (mut changed) true]
+    (clear! (mut (.live t)))
+    (for _ (range 0 (* n nregs)) (push! (mut (.live t)) false))
+    (while changed
+      (set! changed false)
+      (let [(mut pc) (- n 1)]
+        (while (>= pc 0)
+          (uses t pc (mut used))
+          (let [def (defines t pc)
+                target (target-of t pc)]
+            (for r (range 0 nregs)
+              (let [out (or (and (falls-through? t pc) (< (+ pc 1) n) (live? t (+ pc 1) r))
+                            (and (>= target 0) (live? t target r)))
+                    now (or (and out (!= r def)) (any-is? used r))]
+                (when (and now (not (live? t pc r)))
+                  (set! (mut (.live t)) (+ (* pc nregs) r) true)
+                  (set! changed true)))))
+          (set! pc (- pc 1)))))
+    (free! (mut used))))
+
+(defn any-is? [(xs (ArrayList i64)) (x i64)] (-> bool)
+  (block :found (for y xs (when (= y x) (return-from :found true))) false))
+
+;;; ---- translation ----
+
+(defn arith! [(t (ptr Tr)) (pc i64) (op i64) (d i64) (a i64) (b i64)] (-> void)
+  (let [fb (feedback t pc 0)
+        x (use t a)
+        y (use t b)
+        ctx (.ctx t)]
+    (cond
+      (= fb 0) (give-up! t pc)
+      (and (= fb (cast u64 rt/FB-SMI)) (!= op rt/OP-DIV))
+        (do (guard! t (both-smi t x y) pc)
+            (cond
+              (or (= op rt/OP-ADD) (= op rt/OP-SUB))
+                (let [over (cir/op2! (.fp t) (if (= op rt/OP-ADD) cop/OP-ADDO cop/OP-SUBO) cop/T-I64 x y 64 1)]
+                  (guard! t (cmp t cir/P-EQ over (k t 0)) pc)
+                  (def! t d (op2 t (if (= op rt/OP-ADD) cop/OP-ADD cop/OP-SUB) x y)))
+              (= op rt/OP-MUL)
+                (let [h (op2 t cop/OP-ASHR x (k t 1))
+                      over (cir/op2! (.fp t) cop/OP-MULO cop/T-I64 h y 64 1)]
+                  (guard! t (cmp t cir/P-EQ over (k t 0)) pc)
+                  (def! t d (op2 t cop/OP-MUL h y)))
+              (= op rt/OP-MOD)
+                (do (guard! t (cmp t cir/P-NE y (k t 0)) pc)
+                    (def! t d (op2 t cop/OP-SREM x y)))
+              :else
+                (let [c (cmp t (compare-pred op) x y)]
+                  (def! t d (bool-of t c))
+                  (set! (.cond-reg t) d)
+                  (set! (.cond-val t) c))))
+      :else
+        (def! t d (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-arith)) [(.ctxv t) (k t op) x y])))))
+
+;;; A call of a function of the program: its arguments stored where its
+;;; frame starts, a call of whatever its entry holds now, and if that gave
+;;; up partway, the interpreter finishing it.
+(defn call! [(t (ptr Tr)) (pc i64) (d i64) (callee (ptr rt/Fn)) (base i64)] (-> void)
+  (let [ctx (.ctx t)
+        regs (.regsv t)]
+    (for i (range 0 (.nparams callee)) (st! t regs (use t (+ base i)) (* (+ base i) 8)))
+    (let [frame (cir/addi! (.fp t) regs (* base 8))
+          limit (- (primitive/cast i64 (.stack-end ctx)) (* (.nregs callee) 8))
+          room (fresh-block! t)
+          over (fresh-block! t)]
+      (cir/condbr! (.fp t) (cmp t cir/P-ULE frame (k t limit)) room over)
+      (cir/set-block! (.fp t) over)
+      (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-overflow)) [(.ctxv t)])
+      (cir/unreachable! (.fp t))
+      (cir/set-block! (.fp t) room)
+      (let [fnv (kp t (primitive/cast (ptr i8) callee))
+            entry (ld t fnv 0)
+            r (call-c! t entry [(.ctxv t) fnv frame])
+            slow (fresh-block! t)
+            join (fresh-block! t)]
+        (def! t d r)
+        (cir/condbr! (.fp t) (cmp t cir/P-EQ r (ku t rt/DEOPT)) slow join)
+        (cir/set-block! (.fp t) slow)
+        (def! t d (call-c! t (kp t (.resume-entry ctx)) [(.ctxv t) fnv frame]))
+        (cir/br! (.fp t) join)
+        (cir/set-block! (.fp t) join)))))
+
+(defn instruction! [(t (ptr Tr)) (pc i64)] (-> void)
+  (let [op (word t pc 0) a (word t pc 1) b (word t pc 2) d (word t pc 3)
+        ctx (.ctx t)
+        f (.f t)
+        cv (.ctxv t)
+        cond-reg (.cond-reg t)]
+    (set! (.cond-reg t) -1)
+    (cond
+      (= op rt/OP-CONST) (def! t a (ku t (get (.consts f) b)))
+      (= op rt/OP-MOVE) (def! t a (use t b))
+      (and (>= op rt/OP-ADD) (<= op rt/OP-NE)) (arith! t pc op a b d)
+      (= op rt/OP-NOT) (def! t a (bool-of t (falsy t (use t b))))
+      (= op rt/OP-JUMP) (cir/br! (.fp t) (get (.blocks t) a))
+      (or (= op rt/OP-JUMPIFNOT) (= op rt/OP-JUMPIF))
+        (let [truth (if (= cond-reg a)
+                        (.cond-val t)
+                        (cmp t cir/P-EQ (falsy t (use t a)) (k t 0)))
+              there (get (.blocks t) b)
+              next (get (.blocks t) (+ pc 1))]
+          (if (= op rt/OP-JUMPIF)
+              (cir/condbr! (.fp t) truth there next)
+              (cir/condbr! (.fp t) truth next there)))
+      (= op rt/OP-CALL) (call! t pc a (get (.fns ctx) b) d)
+      (= op rt/OP-PRINT)
+        (do (for i (range 0 b) (st! t (.regsv t) (use t (+ a i)) (* (+ a i) 8)))
+            (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-print))
+                     [cv (cir/addi! (.fp t) (.regsv t) (* a 8)) (k t b)]))
+      (= op rt/OP-NEWOBJ) (def! t a (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-newobj)) [cv]))
+      (= op rt/OP-GETPROP)
+        (let [state (feedback t pc 0)
+              o (use t b)]
+          (cond (= state (cast u64 rt/PROP-NONE)) (give-up! t pc)
+                (= state (cast u64 rt/PROP-MONO))
+                  (let [s (primitive/cast (ptr rt/Shape) (feedback t pc 1))
+                        slot (rt/slot-of s d)]
+                    (guard-shape! t o s pc)
+                    (def! t a (if (< slot 0) (ku t (.nil ctx)) (ld t (ld t o 7) (* slot 8)))))
+                :else (def! t a (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-getprop)) [cv o (k t d)]))))
+      (= op rt/OP-SETPROP)
+        (let [state (feedback t pc 0)
+              o (use t a)
+              v (use t d)]
+          (cond (= state (cast u64 rt/PROP-NONE)) (give-up! t pc)
+                (= state (cast u64 rt/PROP-MONO))
+                  (let [s (primitive/cast (ptr rt/Shape) (feedback t pc 1))]
+                    (guard-shape! t o s pc)
+                    (st! t (ld t o 7) v (* (rt/slot-of s b) 8)))
+                :else (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-setprop)) [cv o (k t b) v])))
+      (= op rt/OP-NEWARR) (def! t a (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-newarr)) [cv (use t b)]))
+      (or (= op rt/OP-AGET) (= op rt/OP-ASET))
+        (let [fb (feedback t pc 0)
+              arr (use t (if (= op rt/OP-AGET) b a))
+              i (use t (if (= op rt/OP-AGET) d b))]
+          (cond (= fb 0) (give-up! t pc)
+                (= fb (cast u64 rt/FB-SMI))
+                  (do (guard-shape! t arr (.array-shape ctx) pc)
+                      (guard! t (is-smi t i) pc)
+                      (let [at (op2 t cop/OP-ASHR i (k t 1))]
+                        (guard! t (cmp t cir/P-ULT at (ld t arr 7)) pc)
+                        (let [p (op2 t cop/OP-ADD (ld t arr 15) (op2 t cop/OP-SHL at (k t 3)))]
+                          (if (= op rt/OP-AGET)
+                              (def! t a (ld t p 0))
+                              (st! t p (use t d) 0)))))
+                (= op rt/OP-AGET) (def! t a (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-aget)) [cv arr i]))
+                :else (helper! t (primitive/cast (ptr i8) (fnptr-of rt/rt-aset)) [cv arr i (use t d)])))
+      (= op rt/OP-ALEN)
+        (let [arr (use t b)]
+          (guard-shape! t arr (.array-shape ctx) pc)
+          (def! t a (op2 t cop/OP-SHL (ld t arr 7) (k t 1))))
+      (= op rt/OP-RET) (cir/ret1! (.fp t) (use t a))
+      :else (panic "dyn: the JIT has no translation for bytecode {} at {} in {}" op pc (.name f)))))
+
+(defn translate! [(t (ptr Tr)) (entry i64)] (-> void)
+  (let [fp (.fp t)
+        n (.n t)
+        b0 (cir/new-block! fp)]
+    (cir/set-block! fp b0)
+    (set! (.ctxv t) (cir/arg! fp cop/T-I64 false))
+    (set! (.fnv t) (cir/arg! fp cop/T-I64 false))
+    (set! (.regsv t) (cir/arg! fp cop/T-I64 false))
+    (for _ (range 0 (.nregs t)) (push! (mut (.vars t)) (cir/new-var! fp cop/T-I64)))
+    ; The leaders: where the code starts, every jump's target, and what follows a jump.
+    (for _ (range 0 n) (push! (mut (.blocks t)) (none)) (push! (mut (.exits t)) (none)))
+    (set! (mut (.blocks t)) 0 (cir/new-block! fp))
+    (set! (mut (.blocks t)) entry (if (= (get (.blocks t) entry) (none)) (cir/new-block! fp) (get (.blocks t) entry)))
+    (for pc (range 0 n)
+      (let [target (target-of t pc)]
+        (when (and (>= target 0) (= (get (.blocks t) target) (none))) (set! (mut (.blocks t)) target (cir/new-block! fp)))
+        (when (and (>= target 0) (< (+ pc 1) n) (= (get (.blocks t) (+ pc 1)) (none)))
+          (set! (mut (.blocks t)) (+ pc 1) (cir/new-block! fp)))
+        (when (and (= (word t pc 0) rt/OP-RET) (< (+ pc 1) n) (= (get (.blocks t) (+ pc 1)) (none)))
+          (set! (mut (.blocks t)) (+ pc 1) (cir/new-block! fp)))))
+    ; The registers, from the frame where the interpreter reads them at `entry`.
+    (for r (range 0 (.nregs t))
+      (def! t r (if (if (= entry 0) (< r (.nparams (.f t))) (live? t entry r))
+                    (ld t (.regsv t) (* r 8))
+                    (ku t (.nil (.ctx t))))))
+    (cir/br! fp (get (.blocks t) entry))
+    (for pc (range 0 n)
+      (let [b (get (.blocks t) pc)]
+        (if (!= b (none))
+            (do (unless (cir/terminated? fp) (cir/br! fp b))
+                (cir/set-block! fp b)
+                (set! (.cond-reg t) -1))
+            (when (cir/terminated? fp) (cir/set-block! fp (fresh-block! t)))))
+      (instruction! t pc))
+    (unless (cir/terminated? fp) (cir/unreachable! fp))
+    (cir/finish! fp)))
+
+;;; Compiles `f` to be entered at `entry` (0, or a loop's head for code the
+;;; interpreter jumps into mid-loop) and returns the code's address.
+(defn compile! [(ctx (ptr rt/Ctx)) (f (ptr rt/Fn)) (entry i64)] (-> (ptr i8))
+  (let [js (state ctx)
+        a (malloc-allocator)
+        started (clock/now)
+        fp (.fp js)
+        (mut t) (Tr :ctx ctx :f f :fp fp :code (primitive/cast (ptr i32) (.data (.code f)))
+                    :n (/ (len (.code f)) 4) :nregs (.nregs f)
+                    :vars (ArrayList::new [u32] a) :blocks (ArrayList::new [u32] a) :exits (ArrayList::new [u32] a)
+                    :live (ArrayList::new [bool] a) :ctxv 0 :fnv 0 :regsv 0 :cond-reg -1 :cond-val 0
+                    :args (ArrayList::new [u32] a) :flags (ArrayList::new [u32] a) :types (ArrayList::new [u8] a)
+                    :guards 0)]
+    (cir/reset! fp (.name f))
+    (liveness! (mut t))
+    (translate! (mut t) entry)
+    (when (!= (primitive/cast u64 (os/getenv c"DYN_DUMP")) 0) (dump/cir fp))
+    (let [translated (clock/now)
+          level (cast i32 (.jit-level ctx))
+          out (if (< (.jit-level ctx) 2)
+                  (do (machine/compile-quick! (.work js) fp (field js ta) false) (field (.work js) out))
+                  (do (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (.settings (.work js)) fp
+                                           (field js ta) 0 level -1 false (field js fresh))
+                      (field js fresh)))
+          compiled (clock/now)]
+      (unless (= (len (.reloc-at out)) 0)
+        (panic "dyn: the code compiled for {} has {} relocations; this JIT loads only code that needs none"
+               (.name f) (len (.reloc-at out))))
+      (let [mapped (djit/map-bytes (.code out))
+            loaded (clock/now)]
+        (set! (.count js) (+ (.count js) 1))
+        (set! (.translate-ns js) (+ (.translate-ns js) (- translated started)))
+        (set! (.backend-ns js) (+ (.backend-ns js) (- compiled translated)))
+        (set! (.load-ns js) (+ (.load-ns js) (- loaded compiled)))
+        (set! (.code-bytes js) (+ (.code-bytes js) (len (.code out))))
+        (set! (.cir-insts js) (+ (.cir-insts js) (len (.insts fp))))
+        (set! (.guards js) (+ (.guards js) (.guards t)))
+        (set! (.compiles f) (+ (.compiles f) 1))
+        (when (.trace ctx)
+          (println "; compiled {}{} at -O{}: {} bytecodes, {} CIR instructions, {} guards, {} bytes; {} us translate, {} us backend, {} us load"
+                   (.name f) (if (= entry 0) "" " (entered mid-loop)") (.jit-level ctx) (.n t) (len (.insts fp))
+                   (.guards t) (len (.code out)) (/ (- translated started) 1000) (/ (- compiled translated) 1000)
+                   (/ (- loaded compiled) 1000)))
+        (free! (mut (.vars t)))
+        (free! (mut (.blocks t)))
+        (free! (mut (.exits t)))
+        (free! (mut (.live t)))
+        (free! (mut (.args t)))
+        (free! (mut (.flags t)))
+        (free! (mut (.types t)))
+        (primitive/cast (ptr i8) (.base mapped))))))

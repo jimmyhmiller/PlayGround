@@ -1,0 +1,295 @@
+(module rewrite.tests.parameter_kinds)
+(import "rewrite.parameter_kinds" :as params)
+(import "rewrite.tests.type_fixtures"
+        :use
+        [session environment parse resolved from-source])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn collect [(model (mut types/Table)) (s (mut loader/Session)) (bits u32)]
+  (-> params/Table)
+  (match (params/build! (mut model) (mut (.symbols s)) (environment s) bits)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed params/Table)))))
+
+(defn owner [(s loader/Session) (name (slice u8))] (-> u32)
+  (declarations/lookup (.index s)
+                       (modules/lookup (.graph s)
+                                       (names/find (.symbols s)
+                                                   "rewriteAliasOrigin"))
+                       (names/find (.symbols s) name)))
+
+(defn key [(model (mut types/Table)) (kind u32) (identity u64)] (-> u32)
+  (match (types/intern! (mut model) kind identity [])
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn argument [(model (mut types/Table))
+                (s (mut loader/Session))
+                (text (slice u8))]
+  (-> u32)
+  (let [id (parse (mut model) (mut s) "rewriteAliasApp" text)]
+    (resolved (mut model) (environment s) id)))
+
+(deftest source-parameter-kinds-check-literals-and-narrow-integers
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s) 64)]
+    (for text ["-64" "0" "63"]
+      (let [id (argument (mut model) (mut s) text)]
+        (match (params/check table model (owner s "Narrow") 0 id)
+          (Ok [complete] (assert complete))
+          (Err [_] (assert false)))))
+    (for text ["-65" "64"]
+      (let [id (argument (mut model) (mut s) text)]
+        (match (params/check table model (owner s "Narrow") 0 id)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (params/OutOfRange [_ _ _ arg] (assert-eq arg id))
+                 (_ (assert false)))))))
+    (for text ["0" "127"]
+      (let [id (argument (mut model) (mut s) text)]
+        (match (params/check table model (owner s "Unsigned") 0 id)
+          (Ok [complete] (assert complete))
+          (Err [_] (assert false)))))
+    (for text ["-1" "128"]
+      (let [id (argument (mut model) (mut s) text)]
+        (match (params/check table model (owner s "Unsigned") 0 id)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (params/OutOfRange [_ _ _ _] (assert true))
+                 (_ (assert false)))))))
+    (types/free-table! (mut model))
+    (params/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest type-boolean-and-constant-reference-kinds-stay-distinct
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s) 64)
+        type (argument (mut model) (mut s) "i64")
+        boolean (argument (mut model) (mut s) "true")
+        integer (argument (mut model) (mut s) "4")
+        reference (argument (mut model) (mut s) "(const Size)")]
+    (match (params/check table model (owner s "Flagged") 0 boolean)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (for id [integer reference boolean]
+      (match (params/check table model (owner s "Box") 0 id)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (params/Mismatch [_ _ _ _] (assert true))
+               (_ (assert false))))))
+    (for id [type integer]
+      (match (params/check table model (owner s "Flagged") 0 id)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (params/Mismatch [_ _ _ _] (assert true))
+               (_ (assert false))))))
+    (match (params/check table model (owner s "Box") 0 type)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (match (params/check table model (owner s "Sized") 0 reference)
+      (Ok [complete] (assert (not complete)))
+      (Err [_] (assert false)))
+    (types/free-table! (mut model))
+    (params/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest target-word-size-controls-value-parameter-width
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut narrow) (collect (mut model) (mut s) 32)
+        (mut wide) (collect (mut model) (mut s) 64)
+        id (argument (mut model) (mut s) "4294967296")]
+    (match (params/check narrow model (owner s "WordSized") 0 id)
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error
+             (params/OutOfRange [_ _ _ _] (assert true))
+             (_ (assert false)))))
+    (match (params/check wide model (owner s "WordSized") 0 id)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (types/free-table! (mut model))
+    (params/free-table! (mut narrow))
+    (params/free-table! (mut wide))
+    (loader/free-session! (mut s))))
+
+(deftest scoped-function-parameters-retain-their-declared-kinds
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s) 64)
+        type
+          (key (mut model)
+               k/PARAMETER
+               (declarations/key (owner s "identityGeneric") 0))
+        value
+          (key (mut model)
+               k/PARAMETER
+               (declarations/key (owner s "sameSized") 0))]
+    (match (params/check table model (owner s "Box") 0 type)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (match (params/check table model (owner s "Sized") 0 value)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (for id [type value]
+      (let [target (if (= id type) "Sized" "Box")]
+        (match (params/check table model (owner s target) 0 id)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (params/Mismatch [_ _ _ _] (assert true))
+                 (_ (assert false)))))))
+    (types/free-table! (mut model))
+    (params/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest integer-range-boundaries-do-not-shift-by-the-host-width
+  (assert (params/integer-fits? 1 true -1))
+  (assert (params/integer-fits? 1 true 0))
+  (assert (not (params/integer-fits? 1 true 1)))
+  (assert (params/integer-fits? 1 false 1))
+  (assert (not (params/integer-fits? 1 false 2)))
+  (assert (not (params/integer-fits? 64 false -1)))
+  (assert (params/integer-fits? 63 true -4611686018427387904))
+  (assert (params/integer-fits? 63 true 4611686018427387903))
+  (assert (not (params/integer-fits? 63 true 4611686018427387904)))
+  (assert (params/integer-fits? 63 false 9223372036854775807))
+  (assert (params/integer-fits? 64 true -9223372036854775808))
+  (assert (params/integer-fits? 64 true 9223372036854775807))
+  (assert (params/integer-fits? 128 true -9223372036854775808))
+  (assert (params/integer-fits? 65535 false 9223372036854775807))
+  (assert (not (params/integer-fits? 0 true 0)))
+  (assert (not (params/integer-fits? 65536 true 0))))
+
+(deftest application-checks-and-pending-evaluation
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s) 64)]
+    (for text ["(facade/BoxPublic i64)"
+               "(rewriteAliasOrigin.Flagged true)"
+               "(rewriteAliasOrigin.Narrow -64)"]
+      (let [root (argument (mut model) (mut s) text)]
+        (match (params/check-application table model root)
+          (Ok [complete] (assert complete))
+          (Err [_] (assert false)))))
+    (for text ["(facade/BoxPublic 4)" "(rewriteAliasOrigin.Narrow 64)"]
+      (let [root (argument (mut model) (mut s) text)]
+        (match (params/check-application table model root)
+          (Ok [_] (assert false))
+          (Err [error]
+               (match error
+                 (params/Mismatch [_ _ _ _] (assert true))
+                 (params/OutOfRange [_ _ _ _] (assert true))
+                 (_ (assert false)))))))
+    (let [root
+            (argument (mut model)
+                      (mut s)
+                      "(rewriteAliasOrigin.Sized (const Size))")]
+      (match (params/check-application table model root)
+        (Ok [complete] (assert (not complete)))
+        (Err [_] (assert false))))
+    (types/free-table! (mut model))
+    (params/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest keyword-kinds-invalid-value-types-and-unknown-scopes
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s) 64)
+        keyword-type (key (mut model) k/NOMINAL 999)
+        floating (key (mut model) k/FLOAT 32)
+        keyword (argument (mut model) (mut s) ":unit")
+        unknown (key (mut model) k/PARAMETER 4294967296000)
+        reference (argument (mut model) (mut s) "(const Size)")]
+    ; The collector normally supplies the resolved core Keyword ID. Supplying
+    ; an explicit ID isolates this semantic check from a core source dependency.
+    (set! (.keyword table) keyword-type)
+    (set! (mut (.entries table)) (declarations/key 999 0) keyword-type)
+    (set! (mut (.entries table)) (declarations/key 999 1) floating)
+    (match (params/check table model 999 0 keyword)
+      (Ok [complete] (assert complete))
+      (Err [_] (assert false)))
+    (match (params/check table model 999 1 reference)
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error
+             (params/InvalidValueType [_ _ type] (assert-eq type floating))
+             (_ (assert false)))))
+    (match (params/check table model (owner s "Box") 0 unknown)
+      (Ok [complete] (assert (not complete)))
+      (Err [_] (assert false)))
+    (types/free-table! (mut model))
+    (params/free-table! (mut table))
+    (loader/free-session! (mut s))))
+
+(deftest type-pack-binders-use-canonical-kind-descriptors-and-reject-values
+  (let [(mut s)
+          (from-source "(module app) (defn f [Head Ts... Ret (const N i64)] [] (-> i64) 0)")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s) 64)
+        module (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        f (declarations/lookup (.index s) module (names/find (.symbols s) "f"))
+        integer (key (mut model) k/SIGNED 64)
+        literal (key (mut model) k/INTEGER-CONSTANT 42)
+        packed
+          (match (types/intern! (mut model) k/TYPE-PACK 0 [integer])
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))
+        empty (key (mut model) k/TYPE-PACK 0)
+        bad
+          (match (types/intern! (mut model) k/TYPE-PACK 0 [literal])
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))]
+    (match (params/pack-layout table model f)
+      (Some [layout] (assert-eq layout (declarations/key 1 2)))
+      (_ (assert false)))
+    (for id [packed empty]
+      (match (params/check table model f 1 id)
+        (Ok [ready] (assert ready))
+        (_ (assert false))))
+    (for id [integer literal bad]
+      (match (params/check table model f 1 id)
+        (Err [(params/Mismatch [_ _ _ _])] 0)
+        (_ (assert false))))
+    (match (params/check table model f 0 packed)
+      (Err [(params/Mismatch [_ _ _ _])] 0)
+      (_ (assert false)))
+    (params/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest inference-variables-remain-pending-for-type-value-and-pack-obligations
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module app) (defn f [Head Ts... Ret (const N i64)] [] (-> i64) 0)")
+        (mut model) (types/new a)
+        (mut table) (collect (mut model) (mut s) 64)
+        module (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        f (declarations/lookup (.index s) module (names/find (.symbols s) "f"))
+        hole (key (mut model) k/INFERENCE (cast u64 (len (.nodes model))))
+        packed
+          (match (types/intern! (mut model) k/TYPE-PACK 0 [hole])
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))]
+    (for position [(: 0 u32) 1 2 3]
+      (match (params/check table model f position hole)
+        (Ok [ready] (assert (not ready)))
+        (_ (assert false))))
+    (match (params/check table model f 1 packed)
+      (Ok [ready] (assert (not ready)))
+      (_ (assert false)))
+    (params/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))

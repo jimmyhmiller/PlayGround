@@ -1,0 +1,3 @@
+(module value-use)
+(import "coil.hashmap" :use [hm-get])
+(defn f [] (-> i64) (let [g (fnptr-of hm-get [i64 i64])] 0))

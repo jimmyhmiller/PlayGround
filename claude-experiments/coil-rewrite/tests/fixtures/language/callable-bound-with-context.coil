@@ -1,0 +1,11 @@
+(defstruct Scale [(factor i64)])
+
+(impl Callable Scale
+  (call [(self Scale) (x i64)] (-> i64)
+    (* (.factor self) x)))
+
+(defn apply-callable [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64)
+  (Callable::call f x))
+
+(defn main [] (-> i64)
+  (apply-callable (Scale :factor 3) 5))

@@ -1,0 +1,263 @@
+(module rewrite.tests.llvm_jit_ownership)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.str" :use [from-cstr starts-with])
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(deftest orc-transfer-releases-lowering-caches-and-preserves-rejected-inputs
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut executable) (zeroed jit/Session)
+        (mut machine) (zeroed target/Machine)]
+    (match (llvm/init! (mut state) (p/cast (ptr types/Table) (mut model)) a)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [integer
+            (match (types/intern! (mut model) k/SIGNED 64 [])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (match (llvm/get! (mut state) integer) (Ok [_] 0) (_ (assert false))))
+    (assert (> (len (.cache state)) 0))
+    (let [(mut module)
+            (LLVMModuleCreateWithNameInContext c"transfer" (.context state))
+          context (.context state)]
+      (match (jit/add! executable a (mut state) (mut module))
+        (Ok [_] (assert false))
+        (Err [e] (target/free-error! a e)))
+      (assert (target/present? module))
+      (assert-eq (.context state) context)
+      (match (jit/open-native! (mut executable) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a 0)
+        (Ok [_] (assert false))
+        (Err [e] (target/free-error! a e)))
+      ; Missing target/layout reject without consuming either owner.
+      (match (jit/add! executable a (mut state) (mut module))
+        (Ok [_] (assert false))
+        (Err [e] (target/free-error! a e)))
+      (assert (target/present? module))
+      (assert-eq (.context state) context)
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (target/configure! machine module)
+      (let [other (llvm/LLVMContextCreate)
+            (mut foreign) (LLVMModuleCreateWithNameInContext c"other" other)]
+        (target/configure! machine foreign)
+        (match (jit/add! executable a (mut state) (mut foreign))
+          (Ok [_] (assert false))
+          (Err [e] (target/free-error! a e)))
+        (assert (target/present? foreign))
+        (assert-eq (.context state) context)
+        (LLVMDisposeModule foreign)
+        (llvm/LLVMContextDispose other))
+      (let [type
+              (llvm/LLVMFunctionType (llvm/LLVMVoidTypeInContext context)
+                                     (p/cast (ptr (ptr i8)) 0)
+                                     0
+                                     0)
+            function (emit/LLVMAddFunction module c"empty" type)
+            block (LLVMAppendBasicBlockInContext context function c"entry")]
+        (match (jit/add! executable a (mut state) (mut module))
+          (Ok [_] (assert false))
+          (Err [e] (target/free-error! a e)))
+        (assert (target/present? module))
+        (assert-eq (.context state) context)
+        (let [builder (emit/LLVMCreateBuilderInContext context)]
+          (emit/LLVMPositionBuilderAtEnd builder block)
+          (emit/LLVMBuildRetVoid builder)
+          (emit/LLVMDisposeBuilder builder))
+        (let [triple (from-cstr (.triple machine))]
+          (when (or (starts-with triple "arm64-")
+                    (starts-with triple "aarch64-"))
+            (emit/LLVMSetFunctionCallConv function 9)
+            (match (jit/add! executable a (mut state) (mut module))
+              (Ok [_] (assert false))
+              (Err [e] (target/free-error! a e)))
+            (assert (target/present? module))
+            (assert-eq (.context state) context)
+            (emit/LLVMSetFunctionCallConv function 0))))
+      (match (jit/add! executable a (mut state) (mut module))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert (not (target/present? module)))
+      (assert (not (target/present? (.context state))))
+      (assert-eq (len (.cache state)) 0)
+      (assert-eq (len (.checked state)) 0)
+      (assert-eq (p/cast u64 (.model state)) 0)
+      (llvm/close! (mut state))
+      ; Reuse the released lowering state while ORC still owns the old context.
+      (match (llvm/init! (mut state) (p/cast (ptr types/Table) (mut model)) a)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert (!= (.context state) context))
+      (llvm/close! (mut state))
+      (types/free-table! (mut model))
+      (match (jit/add! executable a (mut state) (mut module))
+        (Ok [_] (assert false))
+        (Err [e] (target/free-error! a e)))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine)))))
+
+(deftest jit-compile-rejects-level-mismatch-and-duplicate-symbols-with-owned-errors
+  (let [a (malloc-allocator)
+        (mut executable) (zeroed jit/Session)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (jit/open-native! (mut executable) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut s) (from-source "(defn main [] (-> i64) 42)")]
+      (match (compiler/jit! (mut s) 0 machine executable)
+        (Ok [_] (assert false))
+        (Err [e] (compiler/free-error! a e)))
+      (target/close! (mut machine))
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit! (mut s) 0 machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit! (mut s) 0 machine executable)
+        (Ok [_] (assert false))
+        (Err [e] (compiler/free-error! a e)))
+      (loader/free-session! (mut s)))
+    (match (jit/lookup! executable a c"main")
+      (Ok [address] (assert (!= address 0)))
+      (_ (assert false)))
+    (match (jit/lookup! executable a c"missing")
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+    (match (jit/lookup! executable a c"main")
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (target/close! (mut machine))))
+
+(deftest selected-function-roots-reject-invalid-ids-types-and-export-collisions
+  (let [a (malloc-allocator)
+        (mut executable) (zeroed jit/Session)
+        (mut machine) (zeroed target/Machine)
+        (mut mode) 0]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (jit/open-native! (mut executable) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defn stage [(c Code)] (-> (ptr i8)) c)"
+                 "(defn stage [(p (ptr i8))] (-> Code) p)"
+                 "(defn stage [(c CodeBuilder)] (-> Code) c)"
+                 "(defn stage [T] [(x T)] (-> T) x)"
+                 "(extern stage [] (-> i64))"
+                 "(extern foreign :as \"rewrite.entry\" [] (-> i64)) (defn stage [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (assert (!= owner 0))
+        (for invalid [(: 0 u32) 4294967295]
+          (match (compiler/jit-function! (mut s) invalid machine executable)
+            (Ok [_] (assert false))
+            (Err [e] (compiler/free-error! a e))))
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] (assert false))
+          (Err [e]
+               ; A Code-shaped root whose body has the wrong type is that
+               ; function's checking error, in the reference's words.
+               (let [e (compiler/sole-error! a e)]
+                 (if (< mode 3)
+                     (match e
+                       (compiler/Body [(bodies/Source [diag])]
+                                      (assert-eq (.msg diag)
+                                                 (cond (= mode 0)
+                                                         "function 'signature-fixture.stage': body has type code but the declared return type is (ptr i8)"
+                                                       (= mode 1)
+                                                         "function 'signature-fixture.stage': body has type (ptr i8) but the declared return type is code"
+                                                       :else
+                                                         "function 'signature-fixture.stage': body has type codebuilder but the declared return type is code")))
+                       (_ (assert false)))
+                     (match e
+                       (compiler/Entry [message]
+                                       (assert-eq message
+                                                  (if (= mode 3)
+                                                      "selected function requires a monomorphic supported native signature"
+                                                      "selected-function export conflicts with an existing symbol"))
+                                       (assert (!= mode 4)))
+                       (compiler/State [] (assert-eq mode 4))
+                       (_ (assert false))))
+                 (compiler/free-error! a e))))
+        (set! mode (+ mode 1))
+        (loader/free-session! (mut s))))
+    ; A failed root selection must not install a partial executable module.
+    (match (jit/lookup! executable a c"rewrite.entry")
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+    (target/close! (mut machine))))
+
+(deftest absolute-bindings-borrow-host-storage-and-clean-up-rejected-definitions
+  (let [a (malloc-allocator)
+        (mut executable) (zeroed jit/Session)
+        token (p/alloc-stack i64)
+        other (p/alloc-stack i64)]
+    (store! token 42)
+    (store! other 1)
+    (match (jit/bind! executable a c"token" (p/cast u64 token) false)
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/open-native! (mut executable) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for name [(p/cast (ptr i8) 0) c""]
+      (match (jit/bind! executable a name (p/cast u64 token) false)
+        (Ok [_] (assert false))
+        (Err [e] (target/free-error! a e))))
+    (match (jit/bind! executable a c"bad" 0 false)
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/bind! executable a c"token" (p/cast u64 token) false)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (jit/bind! executable a c"token" (p/cast u64 other) false)
+      (Ok [_] (assert false))
+      (Err [e] (target/free-error! a e)))
+    (match (jit/lookup! executable a c"token")
+      (Ok [address]
+          (assert-eq address (p/cast u64 token))
+          (assert-eq (load (p/cast (ptr i64) address)) 42))
+      (_ (assert false)))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+    (assert-eq (load token) 42)))

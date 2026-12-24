@@ -1,0 +1,124 @@
+(module rewrite.code_field_syntax)
+(import "rewrite.code" :as code)
+(import "rewrite.code_fields" :as headers)
+(import "rewrite.code_field_types" :as types)
+(import "rewrite.code_type_syntax" :as syntax)
+(import "rewrite.nominal_headers" :as nominal)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as model)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defn build! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view types/View)
+              (request headers/Request)
+              (node (ptr i8))
+              (ordinal i64)
+              (qualified bool)
+              (variables (mut scopes/Scope))
+              (replacements (mut (HashMap u64 (ptr i8))))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [selected (try! (types/select! source view request ordinal))
+             raw (.type selected)
+             model (.model view)
+             decl
+               (get (.declarations (.index view)) (cast i64 (.owner request)))
+             file (get (.files (.store source)) (cast i64 (.file request)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break :try (Err (code/MissingSource)))))
+             header
+               (match (nominal/read tree (slice (.bytes file)) decl)
+                 (Ok [header] header)
+                 (_ (break :try (Err (code/Expected (None))))))
+             _scope
+               (match (kinds/bind-scope! (mut model)
+                                         (mut variables)
+                                         tree
+                                         (slice (.bytes file))
+                                         (.file request)
+                                         (.owner request)
+                                         (.parameters header))
+                 (Ok [_] 0)
+                 (_ (break :try (Err (code/Expected (None))))))
+             tag (try! (code/tag context node))
+             (mut supplied) false]
+         (when (or (= tag 5) (= tag 6))
+           (let [(mut cursor) (try! (code/cursor (mut context) node))
+                 (mut position) (: 0 u32)]
+             (code/next! context (mut cursor))
+             (loop (match (code/next! context (mut cursor))
+                     (Some [argument]
+                           (set! supplied true)
+                           (when (< position (.arity selected))
+                             (set! (mut replacements)
+                                   (declarations/key (.owner request) position)
+                                   argument))
+                           (set! position (+ position 1)))
+                     (_ (break))))))
+         (let [type (get (.nodes model) (cast i64 raw))
+               kind (.kind type)]
+           (when (and qualified (not supplied))
+             (when (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+               (break
+                 :try
+                   (syntax/named! (mut context)
+                                  (load source)
+                                  (load (.index view))
+                                  (cast u32 (.identity type)))))
+             (when (= kind k/UNRESOLVED-APPLICATION)
+               (break
+                 :try
+                   (syntax/written! (mut context)
+                                    (load source)
+                                    (load (.index view))
+                                    (.identity type)
+                                    48)))
+             (when (= kind k/PARAMETER-APPLICATION)
+               (break
+                 :try
+                   (syntax/write! (mut context)
+                                  (load source)
+                                  view
+                                  (load variables)
+                                  (load replacements)
+                                  (get (model/arguments (load model) raw) 0)))))
+           (syntax/write! (mut context)
+                          (load source)
+                          view
+                          (load variables)
+                          (load replacements)
+                          raw)))))
+
+(defn query! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view (ptr types/View))
+              (request headers/Request)
+              (node (ptr i8))
+              (ordinal i64)
+              (qualified bool)] (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 view) 0) (break :try (Err (code/MissingEnvironment))))
+    (let [a (.alc (.regions context))
+          (mut variables) (scopes/new a)
+          (mut replacements) (HashMap::new-scalar [u64 (ptr i8)] a)
+          result
+            (build! (mut context)
+                    source
+                    (load view)
+                    request
+                    node
+                    ordinal
+                    qualified
+                    (mut variables)
+                    (mut replacements))]
+      (scopes/free-scope! (mut variables))
+      (free! (mut replacements))
+      result)))

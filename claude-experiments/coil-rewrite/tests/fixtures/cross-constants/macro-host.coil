@@ -1,0 +1,8 @@
+;; A macro runs on the host: its isize is the host's.
+(module t.w5)
+
+(defn wordm [] (-> Code)
+  (let [n (cast i64 (sizeof isize))] `(+ ~n 0)))
+
+(defn main [] (-> i64)
+  (wordm))

@@ -1,0 +1,16 @@
+# The scopes language alone: where a grammar's names bind, read as a name resolver, used from Coil.
+[package]
+name = "scopes-example"
+entry = "main.coil"
+source-roots = ["."]
+
+[dependencies]
+hl-scopes = { path = ".." }
+
+[readers]
+".syntax" = "hl.syntax"
+".scopes" = "hl.scopes"
+
+[modules]
+"let.grammar" = "../../syntax/example/let.syntax"
+"let.scopes" = "let.scopes"

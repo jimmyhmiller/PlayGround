@@ -1,0 +1,86 @@
+(defprimitive at :index)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive plus :iadd)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive raw :llvm-ir)
+
+(defn identity [T] [(x T)] (-> T)
+  x)
+
+(defn forward [T] [(x T)] (-> T)
+  (identity [T] x))
+
+(defn saved [T] [(x T) (alias (mut T)) (next T)] (-> T)
+  (let [copy x] (put alias next) copy))
+
+(defn late [T] [(x T) (alias (mut T)) (next T)] (-> T)
+  (put alias next)
+  x)
+
+(defn borrowed [T] [(x (ref T)) (alias (mut T)) (next T)] (-> T)
+  (put alias next)
+  x)
+
+(defn declared-array [T (const N i64)] [(x (array T N))
+                                        (alias (mut (array T N)))
+                                        (next (array T N))] (-> (array T N))
+  (put alias next)
+  x)
+
+(defn choose [T] [(x T) (ignored i64)] (-> T)
+  x)
+
+(defn plain [(x (array i64 2)) (ignored i64)] (-> (array i64 2))
+  x)
+
+(defn write [(p (mut (array i64 2)))] (-> i64)
+  (put p [40 2]))
+
+(defn sum [(x (array i64 2))] (-> i64)
+  (plus (fetch (at x 0)) (fetch (at x 1))))
+
+(defn empty [T] [(x T)] (-> i64)
+  (raw i64 [x] "ret i64 42"))
+
+(defn ends [T] [(x T)] (-> i64)
+  (raw i64
+       [x]
+       "%a = extractvalue $t0 $0, 0\n%b = extractvalue $t0 $0, 127\n%c = add i64 %a, %b\nret i64 %c"))
+
+(defn main [] (-> i64)
+  (let [(mut a) [1 2]
+        first (saved [(array i64 2)] a (mut a) [40 2])]
+    (set! a [1 2])
+    (let [second (late [(array i64 2)] a (mut a) [40 2])]
+      (set! a [1 2])
+      (let [third (choose [(array i64 2)] a (write (mut a)))]
+        (set! a [1 2])
+        (let [view (plain a (write (mut a)))]
+          (set! a [1 2])
+          (let [explicit (borrowed [(array i64 2)] a (mut a) [40 2])]
+            (set! a [1 2])
+            (let [declared (declared-array [i64 2] a (mut a) [40 2])
+                  nested (forward [(array (array i64 2) 2)] [[1 2] [40 2]])
+                  large
+                    (raw (array i64 128)
+                         []
+                         "%a = insertvalue $ret zeroinitializer, i64 40, 0\n%b = insertvalue $ret %a, i64 2, 127\nret $ret %b")]
+              (if (and (same (sum first) 3)
+                       (same (sum second) 3)
+                       (same (sum third) 3)
+                       (same (sum view) 42)
+                       (same (sum explicit) 42)
+                       (same (sum declared) 42)
+                       (same (sum (at nested 1)) 42)
+                       (same (empty [(array i64 0)] []) 42)
+                       (same (ends [(array i64 128)]
+                                   (forward [(array i64 128)] large))
+                             42))
+                  42
+                  1))))))))

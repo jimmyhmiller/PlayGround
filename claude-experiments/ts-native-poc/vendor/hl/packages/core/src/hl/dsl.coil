@@ -1,0 +1,234 @@
+;;; What every reader in the tower shares: a token cursor over a DSL file and
+;;; errors that name the guest file's line and column. Compile-time only.
+;;;
+;;; Each helper that builds Code takes a non-Code argument. A helper whose
+;;; arguments are all Code is staged as a macro inside a reader entry (filed with
+;;; Coil; see experiments/repros/g-code-read-in-helper).
+(module hl.dsl)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :as str)
+(import "hl.rt" :as rt)
+(import "coil.project" :as project)
+
+(defn source-of [(context Code)] (-> (slice u8))
+  (primitive/code-str (get context 2)))
+
+(defn path-of [(context Code)] (-> (slice u8))
+  (primitive/code-str (get context 1)))
+
+;;; Stop the build with a located message.
+(defn fail-at [(path (slice u8)) (line i64) (col i64) (msg (slice u8))]
+  (-> never)
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut b) path)
+    (push-str! (mut b) ":")
+    (push-i64! (mut b) line)
+    (push-str! (mut b) ":")
+    (push-i64! (mut b) col)
+    (push-str! (mut b) ": ")
+    (push-str! (mut b) msg)
+    (primitive/error (finish! (mut b)))
+    (unreachable)))
+
+(defn join2 [(a (slice u8)) (b (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (rt/value-allocator))]
+    (push-str! (mut sb) a)
+    (push-str! (mut sb) b)
+    (finish! (mut sb))))
+
+;;; A string literal's content, with its escapes resolved.
+(defn unescape [(raw (slice u8))] (-> (slice u8))
+  (let [(mut b) (str/StrBuf::new (rt/value-allocator))
+        (mut i) 0]
+    (while (< i (len raw))
+      (let [c (get raw i)]
+        (if (and (= c #\\) (< (+ i 1) (len raw)))
+            (let [e (get raw (+ i 1))]
+              (cond (= e #\n) (push! (mut (.bytes b)) #\newline)
+                    (= e #\t) (push! (mut (.bytes b)) #\tab)
+                    (= e #\r) (push! (mut (.bytes b)) #\return)
+                    (= e #\0) (push! (mut (.bytes b)) (: 0 u8))
+                    :else (push! (mut (.bytes b)) e))
+              (set! i (+ i 2)))
+            (do (push! (mut (.bytes b)) c) (set! i (+ i 1))))))
+    (finish! (mut b))))
+
+(defn join3 [(a (slice u8)) (b (slice u8)) (c (slice u8))] (-> (slice u8))
+  (join2 (join2 a b) c))
+
+;;; Split on single spaces: how readers spell their punctuation tables.
+(defn words [(s (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (rt/value-allocator))
+        (mut start) 0]
+    (for i (range 0 (+ (len s) 1))
+      (when (or (= i (len s)) (= (get s i) #\space))
+        (when (> i start) (push! (mut out) (subslice s start i)))
+        (set! start (+ i 1))))
+    out))
+
+;; ---------------------------------------------------------------- cursor
+
+(defstruct Cur [(toks (ArrayList rt/Tok)) (pos i64) (path (slice u8))])
+
+(defn cursor [(src (slice u8)) (path (slice u8)) (puncts (slice u8))] (-> Cur)
+  (match (rt/lex src
+                 (rt/LexConfig
+                   :comment "#"
+                   :puncts (words puncts)
+                   :dsl-names true
+                   :classes false))
+    (Ok [toks]
+        (Cur
+          :toks toks
+          :pos 0
+          :path path))
+    (Err [e] (fail-at path (.line e) (.col e) (.msg e)))))
+
+;;; A cursor for grammars: `[a-z]` is one token and names are plain identifiers.
+(defn grammar-cursor [(src (slice u8)) (path (slice u8)) (puncts (slice u8))]
+  (-> Cur)
+  (match (rt/lex src
+                 (rt/LexConfig
+                   :comment "#"
+                   :puncts (words puncts)
+                   :dsl-names false
+                   :classes true))
+    (Ok [toks]
+        (Cur
+          :toks toks
+          :pos 0
+          :path path))
+    (Err [e] (fail-at path (.line e) (.col e) (.msg e)))))
+
+(defn peek [(c (mut Cur))] (-> rt/Tok)
+  (get (.toks c) (.pos c)))
+
+(defn advance! [(c (mut Cur))] (-> rt/Tok)
+  (let [t (peek (mut c))]
+    (set! (.pos c) (+ (.pos c) 1))
+    t))
+
+(defn die [(c (mut Cur)) (t rt/Tok) (msg (slice u8))] (-> never)
+  (fail-at (.path c) (.line t) (.col t) msg))
+
+(defn eof? [(c (mut Cur))] (-> bool)
+  (= (.kind (peek (mut c))) (rt/TEof)))
+
+;;; The current token is this word or punctuation.
+(defn at? [(c (mut Cur)) (s (slice u8))] (-> bool)
+  (let [t (peek (mut c))]
+    (and (or (= (.kind t) (rt/TIdent)) (= (.kind t) (rt/TPunct)))
+         (= (.text t) s))))
+
+(defn accept! [(c (mut Cur)) (s (slice u8))] (-> bool)
+  (if (at? (mut c) s)
+      (do (advance! (mut c)) true)
+      false))
+
+(defn expect! [(c (mut Cur)) (s (slice u8))] (-> rt/Tok)
+  (if (at? (mut c) s)
+      (advance! (mut c))
+      (let [t (peek (mut c))]
+        (die (mut c) t (join3 (join3 "expected " s ", found ") (.text t) "")))))
+
+(defn name! [(c (mut Cur)) (what (slice u8))] (-> rt/Tok)
+  (let [t (peek (mut c))]
+    (if (= (.kind t) (rt/TIdent))
+        (advance! (mut c))
+        (die (mut c) t (join3 (join2 "expected " what) ", found " (.text t))))))
+
+(defn string! [(c (mut Cur)) (what (slice u8))] (-> rt/Tok)
+  (let [t (peek (mut c))]
+    (if (= (.kind t) (rt/TStr))
+        (advance! (mut c))
+        (die (mut c) t (join3 (join2 "expected " what) ", found " (.text t))))))
+
+;;; A template's value as source text. The reader entry reads it back with
+;;; (code-read text `(reader-config)), so nothing of the template's hygiene
+;;; survives and the module means exactly what this text says.
+(defn render [(f Code)] (-> (slice u8))
+  (primitive/code-source f))
+
+;; ---------------------------------------------------------------- modules, from the manifest
+
+;;; A module named in a manifest's [modules], and its file, from that manifest's directory. `own`
+;;; is false for one a path dependency's manifest names.
+(defstruct Entry [(name (slice u8)) (file (slice u8)) (own bool)])
+
+;;; The modules one manifest names itself, and the manifests of its path dependencies, as Coil
+;;; reads a manifest (coil.project).
+(defn add-manifest-entries! [(manifest (slice u8)) (own bool) (seen (mut (ArrayList (slice u8))))
+                             (out (mut (ArrayList Entry)))] (-> void)
+  (let [base (rt/dir-of manifest)
+        m (project/parse-manifest (rt/value-allocator) (rt/read-all manifest))
+        (mut mine) (ArrayList::new [Entry] (rt/value-allocator))
+        (mut deps) (ArrayList::new [(slice u8)] (rt/value-allocator))]
+    (push! (mut seen) manifest)
+    (for e (load (.modules m))
+      (push! (mut mine) (Entry :name (.key e) :file (join3 base "/" (.value e)) :own own)))
+    (for d (load (.deps m))
+      (when (> (len (.path d)) 0)
+        (push! (mut deps)
+               (join2 (if (rt/at? (.path d) 0 "/") (.path d) (join3 base "/" (.path d))) "/Coil.toml"))))
+    ;; A dependency's modules first and the manifest's own last: the last a name is given wins
+    ;; (`module-file`), so a program can map a name a dependency maps.
+    (for dep deps
+      (let [(mut known) false]
+        (for x (load seen) (when (= x dep) (set! known true)))
+        (unless known (add-manifest-entries! dep false (mut seen) (mut out)))))
+    (for e mine (push! (mut out) e))))
+
+;;; The modules a manifest names: its own and those its path dependencies' manifests name,
+;;; transitively.
+(defn manifest-entries [(manifest (slice u8))] (-> (ArrayList Entry))
+  (let [(mut out) (ArrayList::new [Entry] (rt/value-allocator))
+        (mut seen) (ArrayList::new [(slice u8)] (rt/value-allocator))]
+    (add-manifest-entries! manifest true (mut seen) (mut out))
+    out))
+
+;;; The file of a module the manifest names.
+(defn module-file [(entries (ArrayList Entry)) (name (slice u8))]
+  (-> (Option (slice u8)))
+  (let [(mut out) (None [(slice u8)])]
+    (for e entries (when (= (.name e) name) (set! out (Some (.file e)))))
+    out))
+
+;; ---------------------------------------------------------------- what a module offers others
+
+;;; What a module in one of the languages offers code in another: its types, its records, its
+;;; functions with what they take and give, and a `.facts` module's relations, in the types a
+;;; `.rules` file writes (`Int`, `Text`, `Bool`, `[T]`, `{K:V}`, `T?`, a module's `module.Type`).
+;;; Each language says this of its own modules (its `interface-of`), so a language that uses
+;;; another's modules knows them without knowing the language: `.rules` uses them all. `needs`:
+;;; the modules whose types it names, to be known as well (a rewrite's grammar).
+(defstruct SigParam [(name (slice u8)) (ty (slice u8)) (by-ref bool)])
+(defstruct Signature [(name (slice u8)) (coil (slice u8)) (params (ArrayList SigParam)) (ret (slice u8))])
+(defstruct IField [(name (slice u8)) (ty (slice u8))])
+(defstruct IRec [(name (slice u8)) (fields (ArrayList IField))])
+(defstruct Relation [(name (slice u8)) (arity i64)])
+(defstruct Interface
+  [(module (slice u8))
+   (types (ArrayList (slice u8)))
+   (recs (ArrayList IRec))
+   (funcs (ArrayList Signature))
+   (rels (ArrayList Relation))
+   (needs (ArrayList (slice u8)))])
+
+(defn interface-new [(module (slice u8))] (-> Interface)
+  (Interface
+    :module module
+    :types (ArrayList::new [(slice u8)] (rt/value-allocator))
+    :recs (ArrayList::new [IRec] (rt/value-allocator))
+    :funcs (ArrayList::new [Signature] (rt/value-allocator))
+    :rels (ArrayList::new [Relation] (rt/value-allocator))
+    :needs (ArrayList::new [(slice u8)] (rt/value-allocator))))
+
+;;; A function called `name` in the language and in Coil, giving `ret`, with no parameters yet.
+(defn sig [(name (slice u8)) (ret (slice u8))] (-> Signature)
+  (Signature :name name :coil name :params (ArrayList::new [SigParam] (rt/value-allocator)) :ret ret))
+
+(defn sig-param! [(f (mut Signature)) (name (slice u8)) (ty (slice u8)) (by-ref bool)] (-> void)
+  (push! (mut (.params f)) (SigParam :name name :ty ty :by-ref by-ref)))

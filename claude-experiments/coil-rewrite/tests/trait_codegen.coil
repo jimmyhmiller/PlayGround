@@ -1,0 +1,562 @@
+(module rewrite.tests.trait_codegen)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.types" :as types)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.io" :use [stderr])
+(import "coil.str" :use [StrBuf format! from-cstr starts-with])
+(import "coil.cc" :as cc)
+
+; Exercise public source validation, specialization and native code generation.
+; Unsupported trait phases retain explicit errors in that public path.
+; ORC executable addresses require running without upstream --debug-checks.
+(defn execute! [(text (slice u8)) (level u32) (expected i32)] (-> void)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut machine) (zeroed target/Machine)
+        (mut executable) (zeroed jit/Session)]
+    (match (target/open-native! (mut machine) a level)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (jit/open-native! (mut executable) a level)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/jit! (mut source) 0 machine executable)
+      (Ok [_] 0)
+      (Err [error]
+           (fmt (stderr) "native source failed: {}\n" text)
+           (match error
+             (compiler/Body [body-error]
+                            (match body-error
+                              (bodies/Source [diag]
+                                             (fmt (stderr) "{}\n" (.msg diag)))
+                              (bodies/Unsupported [owner site]
+                                                  (fmt (stderr)
+                                                       "body unsupported owner{} site{}\n"
+                                                       owner
+                                                       site))
+                              (bodies/Conversion [owner site wanted actual]
+                                                 (fmt (stderr)
+                                                      "conversion owner{} site{} expected{} actual{}\n"
+                                                      owner
+                                                      site
+                                                      wanted
+                                                      actual))
+                              (bodies/InvalidSignature [owner]
+                                                       (fmt (stderr)
+                                                            "invalid signature{}\n"
+                                                            owner))
+                              (_ (fmt (stderr) "other body error\n"))))
+             (compiler/Instance [owner _]
+                                (fmt (stderr) "instance owner{}\n" owner))
+             (compiler/Lowering [owner _]
+                                (fmt (stderr) "lowering owner{}\n" owner))
+             (compiler/Layout [owner site _]
+                              (fmt (stderr)
+                                   "layout owner{} site{}\n"
+                                   owner
+                                   site))
+             (compiler/Types [_] (fmt (stderr) "types\n"))
+             (compiler/Cleanup [owner _]
+                               (fmt (stderr) "cleanup owner{}\n" owner))
+             (compiler/Unsupported [file site]
+                                   (fmt (stderr)
+                                        "unsupported file{} site{}\n"
+                                        file
+                                        site))
+             (compiler/State [] (fmt (stderr) "compiler state error\n"))
+             (compiler/Phase [owner site seed]
+                             (fmt (stderr)
+                                  "phase owner{} site{} seed{}\n"
+                                  owner
+                                  site
+                                  seed))
+             (compiler/Entry [message] (fmt (stderr) "entry: {}\n" message))
+             (compiler/Target [error]
+                              (fmt (stderr) "target: {}\n" (.message error)))
+             (_ (fmt (stderr) "other compiler error\n")))
+           (compiler/free-error! a error)
+           (assert false)))
+    (loader/free-session! (mut source))
+    (let [address
+            (match (jit/lookup! executable a c"main")
+              (Ok [address] address)
+              (Err [error]
+                   (target/free-error! a error)
+                   (assert false)
+                   (: 0 u64)))
+          function
+            (p/cast (fnptr (cc/C) [i32 (ptr (ptr i8))] i32)
+                    (p/cast (ptr i8) address))]
+      (assert-eq (p/call-ptr function 0 (p/cast (ptr (ptr i8)) 0)) expected))
+    (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+    (target/close! (mut machine))))
+
+(deftest selected-trait-methods-execute-through-llvm-at-matched-levels
+  (for level [(: 0 u32) 2]
+    (for text ["(deftrait Tag [Self]) (impl Tag bool)
+                (defn take [(T Tag)] [(x T)] (-> i64) 42)
+                (defn main [] (-> i64) (take true))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (impl Read i64 (read [(x i64)] (-> i64) x))
+                (defn main [] (-> i64) (read 42))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (impl [T] Read T (read [(x T)] (-> i64) 42))
+                (defn main [] (-> i64) (read true))"
+               "(deftrait Read [Self] (read [(before i64) (x (ref Self))] (-> i64)))
+                (impl Read i64 (read [(before i64) (x (ref i64))] (-> i64) before))
+                (defn main [] (-> i64) (let [value 7] (read 42 value)))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (impl Read i64 (read [(x i64)] (-> i64) x))
+                (defn main [] (-> i64) (Read::read 42))"]
+      (execute! text level 42))))
+
+(deftest trait-codegen-rejects-contract-failures-and-missing-receivers
+  (for text ["(module app)\n(deftrait Value [Self] (value [(x Self) (a i64) (b i64)] (-> i64))) (impl Value i64 (value [(x i64) (a i64) (b i64)] (-> i64) 42))\n(defn value [(x i64) (y i64)] (-> i64) 42)\n(defn main [] (-> i64) (value 42))"
+
+             "(deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [(x i64)] (-> i64) x)) (defn apply [T] [(x T)] (-> i64) (read x)) (defn run [] (-> i64) (apply 42)) (defn main [] (-> i64) (run))"
+
+             "(defsum Maybe [T] (None) (Some [(x T)])) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl [T] Pick (Maybe T) (pick [(x (Maybe T)) (y (Maybe T))] (-> i64) 42)) (defn run [] (-> i64) (pick (None) (None))) (defn main [] (-> i64) (run))"
+             "(defprimitive raw :llvm-ir) (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\")) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick bool (pick [(x bool) (y bool)] (-> i64) 42)) (defn run [] (-> i64) (pick (zero) (zero))) (defn main [] (-> i64) (run))"
+
+             "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick i64 (pick [(x i64) (y i64)] (-> i64) 17)) (impl Pick i32 (pick [(x i32) (y i32)] (-> i64) 42)) (defn run [] (-> i64) (pick (: 1 i64) (: 2 i32))) (defn main [] (-> i64) (run))"
+             "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick i64 (pick [(x i64) (y i64)] (-> i64) 17)) (impl Pick i7 (pick [(x i7) (y i7)] (-> i64) 42)) (defn run [] (-> i64) (pick 1000 (: 2 i7))) (defn main [] (-> i64) (run))"
+             "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick f32 (pick [(x f32) (y f32)] (-> i64) 42)) (defn run [] (-> i64) (pick 1 (: 2.0 f32))) (defn main [] (-> i64) (run))"
+             "(deftrait Tag [Self])
+              (defn take [(T Tag)] [(x T)] (-> i64) 42)
+              (defn main [] (-> i64) (take true))"
+             "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read i64) (defn main [] (-> i64) 42)"
+             "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read i64 (read [(x i64)] (-> i64) x))
+              (defn main [] (-> i64) (read true))"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/object! (mut source) 0 machine)
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+        (Err [error]
+             (let [error (compiler/sole-error! a error)]
+               (match error
+                 (compiler/Traits [_] 0)
+                 (compiler/Body [_] 0)
+                 (_ (assert false)))
+               (compiler/free-error! a error))))
+      (target/close! (mut machine))
+      (loader/free-session! (mut source)))))
+
+(defstruct ExecutionCase [(source (slice u8)) (expected i32)])
+
+(deftest numeric-receivers-select-from-strong-self-peers-before-defaulting
+  (for level [(: 0 u32) 2]
+    (for entry [(ExecutionCase
+                  :source
+                    "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick i64 (pick [(x i64) (y i64)] (-> i64) 17)) (impl Pick i32 (pick [(x i32) (y i32)] (-> i64) 42)) (defn run [] (-> i64) (pick 1 (: 2 i32))) (defn main [] (-> i64) (run))"
+                  :expected 42)
+                (ExecutionCase
+                  :source
+                    "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick i64 (pick [(x i64) (y i64)] (-> i64) 17)) (impl Pick i32 (pick [(x i32) (y i32)] (-> i64) 42)) (defn run [] (-> i64) (pick 1 (: 2 i64))) (defn main [] (-> i64) (run))"
+                  :expected 17)
+                (ExecutionCase
+                  :source
+                    "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick i64 (pick [(x i64) (y i64)] (-> i64) 17)) (impl Pick i32 (pick [(x i32) (y i32)] (-> i64) 42)) (defn run [] (-> i64) (pick 1 2)) (defn main [] (-> i64) (run))"
+                  :expected 17)
+                (ExecutionCase
+                  :source
+                    "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick i64 (pick [(x i64) (y i64)] (-> i64) 17)) (impl Pick i32 (pick [(x i32) (y i32)] (-> i64) 42)) (defn run [] (-> i64) (pick (do 1) (: 2 i32))) (defn main [] (-> i64) (run))"
+                  :expected 42)
+                (ExecutionCase
+                  :source
+                    "(deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick f32 (pick [(x f32) (y f32)] (-> i64) 42)) (defn run [] (-> i64) (pick 1.0 (: 2.0 f32))) (defn main [] (-> i64) (run))"
+                  :expected 42)]
+      (execute! (.source entry) level (.expected entry)))))
+
+(deftest deferred-method-receivers-take-context-from-a-strong-self-peer
+  (for level [(: 0 u32) 2]
+    (for text ["(defsum Maybe [T] (None) (Some [(x T)])) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl [T] Pick (Maybe T) (pick [(x (Maybe T)) (y (Maybe T))] (-> i64) 42)) (defn run [] (-> i64) (pick (None) (Some 7))) (defn main [] (-> i64) (run))"
+               "(defsum Maybe [T] (None) (Some [(x T)])) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl [T] Pick (Maybe T) (pick [(x (Maybe T)) (y (Maybe T))] (-> i64) 42)) (defn run [] (-> i64) (pick (do (None)) (Some 7))) (defn main [] (-> i64) (run))"
+               "(defprimitive raw :llvm-ir) (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\")) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick bool (pick [(x bool) (y bool)] (-> i64) 42)) (defn run [] (-> i64) (pick (zero) true)) (defn main [] (-> i64) (run))"
+               "(defprimitive raw :llvm-ir) (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\")) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick bool (pick [(x bool) (y bool)] (-> i64) 42)) (defn marker [] (-> i64) 17) (defn run [] (-> i64) (pick (do (marker) (zero)) true)) (defn main [] (-> i64) (run))"
+               "(defprimitive raw :llvm-ir) (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\")) (deftrait Pick [Self] (pick [(x Self) (y Self)] (-> i64))) (impl Pick bool (pick [(x bool) (y bool)] (-> i64) 42)) (defn run [] (-> i64) (pick true (zero))) (defn main [] (-> i64) (run))"]
+      (execute! text level 42))))
+
+(deftest bound-trait-calls-specialize-after-concrete-self-substitution
+  (for level [(: 0 u32) 2]
+    (for text ["(deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [(x i64)] (-> i64) x)) (defn apply [(T Read)] [(x T)] (-> i64) (read x)) (defn run [] (-> i64) (apply 42)) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (defstruct Box [(x i64)]) (impl Read Box (read [(x Box)] (-> i64) (.x x))) (defn apply [(T Read)] [(x T)] (-> i64) (read x)) (defn run [] (-> i64) (apply (Box :x 42))) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (defstruct Box [T] [(x T)]) (impl [T] Read (Box T) (read [(x (Box T))] (-> i64) 42)) (defn apply [(T Read)] [(x T)] (-> i64) (read x)) (defn run [] (-> i64) (apply (Box :x true))) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (impl [T] Read T (read [(x T)] (-> i64) 17)) (impl Read i64 (read [(x i64)] (-> i64) x)) (defn apply [(T Read)] [(x T)] (-> i64) (read x)) (defn run [] (-> i64) (apply 42)) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (defstruct Box [(x i64)]) (impl Read Box (read [(x Box)] (-> i64) (.x x))) (defn apply [(T Read)] [(x T)] (-> i64) (loop (break (read x)))) (defn run [] (-> i64) (apply (Box :x 42))) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (defstruct Box [(x i64)]) (impl Read Box (read [(x Box)] (-> i64) (.x x))) (defn apply [(T Read)] [(x T)] (-> i64) (read x)) (defn relay [(U Read)] [(x U)] (-> i64) (apply x)) (defn run [] (-> i64) (relay (Box :x 42))) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (defstruct Box [(x i64)]) (impl Read Box (read [(x Box)] (-> i64) (.x x))) (deftrait Derived [Self] :requires [Read]) (impl Derived Box) (defn apply [(T Derived)] [(x T)] (-> i64) (read x)) (defn run [] (-> i64) (apply (Box :x 42))) (defn main [] (-> i64) (run))"
+               "(deftrait Identity [Self] (same [(x Self)] (-> Self))) (defstruct Box [(x i64)]) (impl Identity Box (same [(x Box)] (-> Box) x)) (defn apply [(T Identity)] [(x T)] (-> T) (same x)) (defn run [] (-> i64) (let [box (apply (Box :x 42))] (.x box))) (defn main [] (-> i64) (run))"
+               "(deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [(x i64)] (-> i64) x)) (defn apply [(T Read)] [(x (ref T))] (-> i64) (read x)) (defn run [] (-> i64) (let [x 42] (apply x))) (defn main [] (-> i64) (run))"]
+      (execute! text level 42))))
+
+(deftest semantic-index-compilation-also-refuses-unevaluated-annotations
+  (for text ["(defn main :mystery 42 [] (-> i64) 42)"
+             "(deftrait Read [Self] (read :cc 42 [(x Self)] (-> i64)))
+              (impl Read i64 (read [(x i64)] (-> i64) x))
+              (defn main [] (-> i64) (read 42))"
+             "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read i64 (read :mystery 42 [(x i64)] (-> i64) x))
+              (defn main [] (-> i64) (read 42))"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut machine) (zeroed target/Machine)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [sigs] sigs)
+              (_ (do (assert false) (signatures/new a))))]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      ; An annotation no schema declares is its function's error, in the
+      ; reference's words.
+      (match (compiler/compile-index! (mut source)
+                                      (.index source)
+                                      0
+                                      machine
+                                      (zeroed jit/Session)
+                                      0
+                                      false
+                                      (mut model)
+                                      sigs)
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+        (Err [error]
+             (let [error (compiler/sole-error! a error)]
+               (match error
+                 (compiler/Body [(bodies/Source [diag])]
+                                (assert-eq (.msg diag)
+                                           (if (starts-with text
+                                                            "(deftrait Read [Self] (read :cc 42")
+                                               "unknown annotation ':cc'"
+                                               "unknown annotation ':mystery'")))
+                 (_ (assert false)))
+               (compiler/free-error! a error))))
+      (target/close! (mut machine))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+; Upstream c228dd539b4d aborts before resolving explicit impl conventions.
+; Exercise the rewrite's resolved native headers without claiming parity with
+; that upstream crash (coil-bugs/explicit-trait-impl-cc-panics-before-resolution).
+(deftest implementation-native-conventions-survive-direct-and-bound-dispatch
+  (for level [(: 0 u32) 2]
+    (for text ["(module coil.cc) (export NativeCc C Fast) (defsum NativeCc (C) (Fast))
+                (module app) (import \"coil.cc\" :as cc)
+                (deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (impl Read i64 (read :cc (cc/C) [(x i64)] (-> i64) x))
+                (defn main [] (-> i64) (read 42))"
+               "(module coil.cc) (export NativeCc C Fast) (defsum NativeCc (C) (Fast))
+                (module app) (import \"coil.cc\" :as cc)
+                (deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (impl Read i64 (read :cc (cc/Fast) [(x i64)] (-> i64) x))
+                (defn apply [(T Read)] [(x T)] (-> i64) (read x))
+                (defn main [] (-> i64) (apply 42))"]
+      (execute! text level 42))))
+
+(deftest local-copy-and-drop-trait-names-do-not-trigger-core-ownership-guards
+  (for level [(: 0 u32) 2]
+    (for text ["(module app) (deftrait Copy [Self]) (impl Copy bool)
+                (defn take [(T Copy)] [(x T)] (-> i64) 42)
+                (defn main [] (-> i64) (take true))"
+               "(module app) (deftrait Drop [Self] (drop [(x Self)] (-> i64)))
+                (impl Drop bool (drop [(x bool)] (-> i64) 42))
+                (defn main [] (-> i64) (drop true))"]
+      (execute! text level 42))))
+
+(deftest ordinary-functions-and-trait-methods-share-spellings-with-call-precedence
+  (for level [(: 0 u32) 2]
+    (for entry [(ExecutionCase
+                  :source
+                    "(module app)\n(deftrait Value [Self] (value [(x Self)] (-> i64))) (impl Value i64 (value [(x i64)] (-> i64) 42))\n(defn value [(x i64)] (-> i64) 17)\n(defn main [] (-> i64) (value 42))"
+                  :expected 17)
+                (ExecutionCase
+                  :source
+                    "(module app)\n(deftrait Value [Self] (value [(x Self)] (-> i64))) (impl Value i64 (value [(x i64)] (-> i64) 42))\n(defn value [(x i64) (y i64)] (-> i64) 42)\n(defn main [] (-> i64) (value 42))"
+                  :expected 42)
+                (ExecutionCase
+                  :source
+                    "(module app)\n(deftrait Value [Self] (value [(x Self)] (-> i64))) (impl Value i64 (value [(x i64)] (-> i64) 42))\n(defn value [(x i64) (y i64)] (-> i64) 42)\n(defn main [] (-> i64) (value 40 2))"
+                  :expected 42)]
+      (execute! (.source entry) level (.expected entry)))))
+
+(deftest inherent-associated-calls-use-native-generic-lowering
+  (for level [(: 0 u32) 2]
+    (for text ["(defstruct Box []) (impl Box (new [] (-> i64) 42))
+                (defn main [] (-> i64) (Box::new))"
+               "(impl i64 (answer [] (-> i64) 42)) (defn main [] (-> i64) (i64::answer))"
+               "(defstruct Box [T] [(value T)])
+                (impl [T] (Box T) (new [(value T)] (-> (Box T)) (Box :value value)))
+                (defn main [] (-> i64) (.value (Box::new [i64] 42)))"
+               "(defstruct Box [T] [(value T)])
+                (impl [T] (Box T) (new [(value T)] (-> (Box T)) (Box :value value)))
+                (defn main [] (-> i64) (.value (Box::new 42)))"
+               "(defprimitive blank :zeroed) (defstruct Box [T] [(value T)])
+                (impl [T] (Box T) (new [] (-> (Box T)) (blank (Box T))))
+                (defn main [] (-> i64) (let [box (: (Box::new) (Box i64))] 42))"
+               "(module origin) (export Box) (defstruct Box []) (impl Box (new [] (-> i64) 42))
+                (module app) (import \"origin\" :rename [[Box Public]] :use [Box]) (defn main [] (-> i64) (Public::new))"
+               "(deftrait Tag [Self]) (impl Tag i64) (defstruct Box [T] [])
+                (impl [(T Tag)] (Box T) (new [] (-> i64) 42)) (defn main [] (-> i64) (Box::new [i64]))"]
+      (execute! text level 42))))
+
+(deftest dynamic-trait-values-preserve-storage-through-calls-generics-and-fields
+  (for level [(: 0 u32) 2]
+    (for text ["(defprimitive zero :zeroed) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))
+       (defn identity [(x (dyn Read))] (-> (dyn Read)) x)
+       (defn accept [(x (dyn Read))] (-> i64) 42)
+       (defn main [] (-> i64) (accept (identity (zero (dyn Read)))))"
+               "(defprimitive zero :zeroed) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))
+       (defstruct Holder [(object (dyn Read))])
+       (defn identity [T] [(x T)] (-> T) x)
+       (defn accept [(x (dyn Read))] (-> i64) 42)
+       (defn main [] (-> i64) (let [holder (Holder :object (identity (zero (dyn Read))))] (accept (.object holder))))"
+               "(defprimitive zero :zeroed) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))
+       (defn accept [(x (array (dyn Read) 2))] (-> i64) 42)
+       (defn main [] (-> i64) (accept (zero (array (dyn Read) 2))))"
+               "(defprimitive raw :llvm-ir) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))\n(defstruct Holder [(object (dyn Read))])\n(defn identity [T] [(x T)] (-> T) x)\n(defn relay [(x (dyn Read))] (-> (dyn Read)) x)\n(defn inspect [(x (dyn Read))] (-> i64)\n  (raw i64 [(: x (dyn Read))] \"%d = extractvalue $t0 $0, 0\\n%v = extractvalue $t0 $0, 1\\n%a = ptrtoint ptr %d to i64\\n%b = ptrtoint ptr %v to i64\\n%r = add i64 %a, %b\\nret i64 %r\"))\n(defn main [] (-> i64)\n  (let [seed (raw (dyn Read) [] \"ret $ret { ptr inttoptr (i64 17 to ptr), ptr inttoptr (i64 25 to ptr) }\")\n        holder (Holder :object (identity (relay seed)))] (inspect (.object holder))))"]
+      (execute! text level 42))))
+
+(deftest dynamic-trait-construction-selects-implementation-addresses
+  (for level [(: 0 u32) 2]
+    (execute! "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load) (defprimitive raw :llvm-ir)\n(deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))\n(impl Read i64 (read [(x (ptr i64))] (-> i64) (fetch x)))\n(defn main [] (-> i64) (let [p (stack i64)] (put p 42)\n  (raw i64 [(erase Read p)] \"%d = extractvalue $t0 $0, 0\\n%v = extractvalue $t0 $0, 1\\n%ok = icmp ne ptr %v, null\\n%n = load i64, ptr %d, align 1\\n%r = select i1 %ok, i64 %n, i64 1\\nret i64 %r\")))"
+              level
+              42)))
+
+(deftest dynamic-trait-methods-dispatch-through-selected-vtables
+  (for level [(: 0 u32) 2]
+    (for text ["(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load)\n(deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))\n(impl Read i64 (read [(x (ptr i64))] (-> i64) (fetch x)))\n(defn use [(x (dyn Read))] (-> i64) (read x))\n(defn main [] (-> i64) (let [p (stack i64)] (put p 42) (use (erase Read p))))"
+               "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load) (defprimitive add :iadd)\n(defstruct Box [T] [(value T)])\n(deftrait Read [Self] (first [(x (ptr Self)) (a i64)] (-> i64)) (second [(x (ptr Self))] (-> i64)))\n(impl [T] Read (Box T) (first [(x (ptr (Box T))) (a i64)] (-> i64) a) (second [(x (ptr (Box T)))] (-> i64) 2))\n(impl Read (Box bool) (first [(x (ptr (Box bool))) (a i64)] (-> i64) 17) (second [(x (ptr (Box bool)))] (-> i64) 25))\n(defn use [(x (dyn Read))] (-> i64) (add (first x 17) (second x)))\n(defn main [] (-> i64) (let [p (stack (Box bool))] (use (erase Read p))))"
+               "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load)\n(deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))\n(impl Read i64 (read [(x (ptr i64))] (-> i64) (fetch x)))\n(defn object [(T Read)] [(p (ptr T))] (-> (dyn Read)) (erase Read p))\n(defn use [(x (dyn Read))] (-> i64) (read x))\n(defn main [] (-> i64) (let [p (stack i64)] (put p 42) (use (object p))))"
+               "(defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load)\n(deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))\n(impl Read i64 (read [(x (ptr i64))] (-> i64) (fetch x)))\n(defstruct Holder [(object (dyn Read))])\n(defn object [(T Read)] [(p (ptr T))] (-> (dyn Read)) p)\n(defn use [(x (dyn Read))] (-> i64) (read x))\n(defn main [] (-> i64) (let [p (stack i64) (mut q) p] (put p 42)\n  (let [holder (Holder :object (object (fetch q)))] (use (.object holder)))))"
+               "(defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load) (defprimitive add :iadd) (defprimitive mul :imul)\n(deftrait Read [Self] (read [(x (ptr Self)) (value i64)] (-> i64)))\n(impl Read i64 (read [(x (ptr i64)) (value i64)] (-> i64) value))\n(defn receiver [(trace (ptr i64)) (p (ptr i64))] (-> (dyn Read)) (put trace (add (mul (fetch trace) 10) 1)) p)\n(defn argument [(trace (ptr i64))] (-> i64) (put trace (add (mul (fetch trace) 10) 2)) 30)\n(defn main [] (-> i64) (let [trace (stack i64) p (stack i64)] (put trace 0)\n  (let [result (read (receiver trace p) (argument trace))] (add result (fetch trace)))))"
+               "(defprimitive stack :alloc-stack) (defprimitive fetch :load)\n(defstruct Pair [(value i64)])\n(deftrait Factory [Self] (produce [(x (ptr Self))] (-> Pair)) (inspect [(x (ptr Self)) (value (ref Pair))] (-> i64)))\n(impl Factory i64 (produce [(x (ptr i64))] (-> Pair) (Pair :value 42)) (inspect [(x (ptr i64)) (value (ref Pair))] (-> i64) (.value value)))\n(defn use [(x (dyn Factory))] (-> i64) (inspect x (produce x)))\n(defn main [] (-> i64) (use (stack i64)))"]
+      (execute! text level 42))))
+
+(deftest dynamic-trait-erasure-rejects-unsafe-contracts-and-missing-implementations
+  (for text ["(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64))) (defn main [] (-> i64) (erase Read 1))"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64))) (defn main [] (-> i64) (erase Read (stack i64)) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read i64 (read [(x i64)] (-> i64) x)) (defn main [] (-> i64) (erase Read (stack i64)) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self)) (y Self)] (-> i64))) (impl Read i64 (read [(x (ptr i64)) (y i64)] (-> i64) y)) (defn main [] (-> i64) (erase Read (stack i64)) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self))] (-> Self))) (impl Read i64 (read [(x (ptr i64))] (-> i64) 42)) (defn main [] (-> i64) (erase Read (stack i64)) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self)) (y (slice Self))] (-> i64))) (impl Read i64 (read [(x (ptr i64)) (y (slice i64))] (-> i64) 42)) (defn main [] (-> i64) (erase Read (stack i64)) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (defn main [] (-> i64) (erase Missing (stack i64)) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64))) (defn main [] (-> i64) (erase Read) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64))) (defn main [] (-> i64) (erase Read (stack i64) 1) 42)"
+             "(defprimitive erase :make-dyn) (defprimitive stack :alloc-stack) (deftrait Read [Self] (read [(x (ptr Self))] (-> i64))) (impl Read i64 (read [(x (ptr i64))] (-> i64) 42)) (defn main [] (-> i64) (erase Read (stack (ptr i64))) 42)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/object! (mut source) 0 machine)
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+        (Err [error]
+             (let [error (compiler/sole-error! a error)]
+               (match error
+                 (compiler/Body [_] 0)
+                 (compiler/Traits [_] 0)
+                 (_ (assert false)))
+               (compiler/free-error! a error))))
+      (target/close! (mut machine))
+      (loader/free-session! (mut source)))))
+
+(deftest dynamic-erasure-keeps-generic-parameter-lookups-valid-while-registering-methods
+  (for level [(: 0 u32) 2]
+    (let [(mut text) (StrBuf::new (malloc-allocator))]
+      (push-str! (mut text)
+                 "(defprimitive stack :alloc-stack) (defprimitive add :iadd) (deftrait Read [Self] ")
+      (for i (range 0 40)
+        (format! (mut text) "(m{} [(x (ptr Self))] (-> i64)) " i))
+      (push-str! (mut text) ") (impl Read i64 ")
+      (for i (range 0 40)
+        (format! (mut text)
+                 "(m{} [(x (ptr i64))] (-> i64) {}) "
+                 i
+                 (if (= i 0) 17 (if (= i 39) 25 1))))
+      (push-str! (mut text)
+                 ") (defn apply [T] [(x (dyn Read)) (peer T) (y (dyn Read))] (-> i64) (add (m0 x) (m39 y))) (defn main [] (-> i64) (let [p (stack i64)] (apply p true p)))")
+      (execute! (str text) level 42)
+      (free! (mut text)))))
+
+(deftest native-machine-code-keeps-register-abi-and-memory-effects
+  (let [triple (target/LLVMGetDefaultTargetTriple)
+        arm
+          (or (starts-with (from-cstr triple) "arm64-")
+              (starts-with (from-cstr triple) "aarch64-"))]
+    (target/LLVMDisposeMessage triple)
+    (for level [(: 0 u32) 2]
+      (for mode (range 0 3)
+        (let [(mut text) (StrBuf::new (malloc-allocator))]
+          (push-str! (mut text)
+                     "(module coil.core) (export Arch Aarch64 X86_64) (defsum Arch (X86_64) (Aarch64))
+            (module app) (import \"coil.core\" :use [Arch Aarch64 X86_64])
+            (defprimitive raw :machine-code) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive fetch :load) ")
+          (if (= mode 0)
+              (format! (mut text)
+                       "(defn leaf [(x i64)] (-> i64) (raw ({}) {})) (defn main [] (-> i64) (leaf 41))"
+                       (if arm "Aarch64" "X86_64")
+                       (if arm "0 4 0 145" "72 141 71 1"))
+              (if (= mode 1)
+                  (format! (mut text)
+                           "(defn leaf [(p (ptr i64))] (-> void) (raw ({}) {})) (defn main [] (-> i64) (let [p (stack i64)] (put p 0) (leaf p) (fetch p)))"
+                           (if arm "Aarch64" "X86_64")
+                           (if arm "65 5 128 210 1 0 0 249" "72 199 7 42 0 0 0"))
+                  (format! (mut text)
+                           "(defn main [] (-> i64) (raw ({}) {}))"
+                           (if arm "Aarch64" "X86_64")
+                           (if arm "64 5 128 210" "184 42 0 0 0"))))
+          (execute! (str text) level 42)
+          (free! (mut text)))))))
+
+(deftest machine-code-rejects-invalid-bytes-placement-architectures-and-inlining
+  (let [triple (target/LLVMGetDefaultTargetTriple)
+        arm
+          (or (starts-with (from-cstr triple) "arm64-")
+              (starts-with (from-cstr triple) "aarch64-"))]
+    (target/LLVMDisposeMessage triple)
+    (for expression ["(raw (Aarch64))"
+                     "(raw (Aarch64) -1)"
+                     "(raw (Aarch64) 256)"
+                     "(raw (Aarch64) (add 1 2))"
+                     "(raw (Aarch64) 0)"
+                     "(raw (Riscv32) 31 0 0 0)"
+                     "(raw (Wasm32) 0)"
+                     "(do (raw (Aarch64) 0 4 0 145))"
+                     "(raw (Aarch64) 0 4 0 145) 42"
+                     "(raw (other) 0 4 0 145)"
+                     "(raw (OtherArch) 0 4 0 145)"]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            (mut machine) (zeroed target/Machine)]
+        (push-str! (mut text)
+                   "(module coil.core) (export Arch Aarch64 X86_64 Riscv32 Wasm32) (defsum Arch (X86_64) (Aarch64) (Riscv32) (Wasm32)) (module app) (import \"coil.core\" :use [Arch Aarch64 X86_64 Riscv32 Wasm32]) (defprimitive raw :machine-code) (defprimitive add :iadd) (defsum Other (OtherArch)) (defn other [] (-> Arch) (Aarch64)) ")
+        (format! (mut text) "(defn main [] (-> i64) {})" expression)
+        (let [(mut source) (from-source (str text))]
+          (match (target/open-native! (mut machine) a 0)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (compiler/object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error] (compiler/free-error! a error)))
+          (target/close! (mut machine))
+          (loader/free-session! (mut source)))
+        (free! (mut text))))
+    (for inline [false true]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            (mut machine) (zeroed target/Machine)]
+        (push-str! (mut text)
+                   "(module coil.core) (export Arch Aarch64 X86_64 InlinePolicy Always) (defsum Arch (X86_64) (Aarch64)) (defsum InlinePolicy (Always)) (module app) (import \"coil.core\" :use [Arch Aarch64 X86_64 InlinePolicy Always]) (defprimitive raw :machine-code) ")
+        (format! (mut text)
+                 "(defn main {} [] (-> i64) (raw ({}) {}))"
+                 (if inline ":inline (Always)" "")
+                 (if (if inline arm (not arm)) "Aarch64" "X86_64")
+                 (if (if inline arm (not arm)) "64 5 128 210" "184 42 0 0 0"))
+        (let [(mut source) (from-source (str text))]
+          (match (target/open-native! (mut machine) a 0)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (compiler/object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error] (compiler/free-error! a error)))
+          (target/close! (mut machine))
+          (loader/free-session! (mut source)))
+        (free! (mut text))))))
+
+(deftest type-reflection-counts-and-predicates-use-specialized-canonical-types
+  (for level [(: 0 u32) 2]
+    (for text ["(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive add :iadd)\n(defstruct Pair [(left i64) (right u8)]) (defsum Choice (Zero) (One [(n i64)]) (Two [(a i64) (b i64)]))\n(defn main [] (-> i64) (add 37 (add (fields Pair) (variants Choice))))"
+               "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive add :iadd)\n(defstruct Box [T] [(value T)]) (defsum Choice [T] (Empty) (Full [(value T)]))\n(defn count [T] [] (-> i64) (fields T)) (defn cases [T] [] (-> i64) (variants T))\n(defn main [] (-> i64) (add 39 (add (count [(Box i64)]) (cases [(Choice bool)]))))"
+               "(defprimitive structure :struct?) (defprimitive sum :sum?) (defprimitive integer :int?) (defprimitive float :float?) (defprimitive pointer :ptr?) (defprimitive array :array?)\n(defstruct Pair [(x i64)]) (defsum Choice (A) (B))\n(defn inspect [T] [] (-> bool) (pointer T))\n(defn main [] (-> i64) (if (and (structure Pair) (and (sum Choice) (and (integer u128) (and (float f32) (and (inspect [(ref Pair)]) (array (array i64 3))))))) 42 1))"
+               "(defprimitive structure :struct?) (defprimitive sum :sum?) (defprimitive integer :int?) (defprimitive float :float?) (defprimitive pointer :ptr?) (defprimitive array :array?)\n(defstruct Pair [(x i64)]) (defsum Choice (A) (B))\n(defn main [] (-> i64) (if (or (structure (ref Pair)) (or (sum Pair) (or (integer bool) (or (float i64) (or (pointer (slice i64)) (array (slice i64))))))) 1 42))"
+               "(defprimitive structure :struct?) (defprimitive pointer :ptr?) (defprimitive integer :int?)\n(defn main [] (-> i64) (if (or (structure Code) (or (pointer Code) (integer Code))) 1 42))"
+               "(defprimitive fields :field-count) (defprimitive structure :struct?) (defprimitive pointer :ptr?)\n(deftrait Read [Self] (read [(x (ptr Self))] (-> i64)))\n(defn main [] (-> i64) (if (and (structure (dyn Read)) (pointer (mut (dyn Read)))) (if (fields (dyn Read)) 42 1) 1))"
+               "(defprimitive fields :field-count) (defprimitive add :iadd) (defstruct Pair [(a i64) (b u8)]) (const N (fields Pair)) (defn main [] (-> i64) (add 40 N))"]
+      (execute! text level 42))))
+
+(deftest type-reflection-rejects-invalid-kinds-types-and-arity
+  (for text ["(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (fields i64) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (variants Pair) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (fields Choice) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (fields) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (variants Choice Choice) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (integer 3) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (pointer (ptr 3)) 42)"
+             "(defprimitive fields :field-count) (defprimitive variants :variant-count) (defprimitive integer :int?) (defprimitive pointer :ptr?) (defprimitive array :array?) (defstruct Pair [(n i64)]) (defsum Choice (A) (B)) (defn main [] (-> i64) (array (array i64 -1)) 42)"
+             "(defprimitive fields :field-count) (defprimitive structure :struct?) (defstruct Box [T] [(value T)]) (defstruct Sized [(const N u8)] [(value i64)]) (defn main [] (-> i64) (fields (Box i64 i64)) 42)"
+             "(defprimitive fields :field-count) (defprimitive structure :struct?) (defstruct Box [T] [(value T)]) (defstruct Sized [(const N u8)] [(value i64)]) (defn main [] (-> i64) (structure (Box 3)) 42)"
+             "(defprimitive fields :field-count) (defprimitive structure :struct?) (defstruct Box [T] [(value T)]) (defstruct Sized [(const N u8)] [(value i64)]) (defn main [] (-> i64) (fields (Sized 300)) 42)"
+             "(defprimitive fields :field-count) (defprimitive structure :struct?) (defstruct Box [T] [(value T)]) (defstruct Sized [(const N u8)] [(value i64)]) (defn main [] (-> i64) (structure (ptr (Box i64 i64))) 42)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/object! (mut source) 0 machine)
+        (Ok [buffer]
+            (target/LLVMDisposeMemoryBuffer buffer)
+            (fmt (stderr) "accepted invalid reflection: {}\n" text)
+            (assert false))
+        (Err [error] (compiler/free-error! a error)))
+      (target/close! (mut machine))
+      (loader/free-session! (mut source)))))
+
+(deftest per-field-reflection-computes-public-scalar-constants
+  (for level [(: 0 u32) 2]
+    (execute! "(defprimitive name :field-name) (defprimitive kind :field-type-kind)
+      (defprimitive typename :field-type-name) (defprimitive find :field-index) (defprimitive add :iadd)
+      (defstruct Pair [(left i64) (right (ptr u8))]) (defstruct TypeNames [(i64 i64) (ptr i64)])
+      (const N (find Pair (name Pair 1)))
+      (const K (kind Pair 1)) (const T (find TypeNames (typename Pair 0)))
+      (defn main [] (-> i64) (add 36 (add N (add K T))))"
+              level
+              42)))
+
+(deftest explicit-trait-method-vectors-use-selected-implementation-binders
+  (for level [(: 0 u32) 2]
+    (for source ["(module app) (defstruct Box [T] [(value T)]) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl [T] Extract (Box T) (extract [(x (Box T))] (-> T) (.value x))) (defn main [] (-> i64) (extract [i64] (Box :value 42)))"
+                 "(module app) (defstruct Box [T] [(value T)]) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl [T] Extract (Box T) (extract [(x (Box T))] (-> T) (.value x))) (defn relay [T] [(x (Box T))] (-> T) (extract [T] x)) (defn main [] (-> i64) (relay (Box :value 42)))"
+                 "(module app) (defstruct Pair [A B] [(a A) (b B)]) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl [B A] Extract (Pair A B) (extract [(x (Pair A B))] (-> A) (.a x))) (defn main [] (-> i64) (extract [bool i64] (Pair :a 42 :b false)))"
+                 "(module app) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive address :field) (defstruct Cell [T] [(value T)]) (deftrait Replace [Self E] (replace [(x (mut Self)) (v E)] (-> i64))) (impl [T] Replace (Cell T) (replace [(x (mut (Cell T))) (v T)] (-> i64) (put (address x value) v) 0)) (defn main [] (-> i64) (let [p (stack (Cell i64))] (put p (Cell :value 0)) (replace [i64] p 42) (.value p)))"]
+      (execute! source level 42))))
+
+(deftest explicit-trait-method-vectors-retain-arity-kind-and-borrow-errors
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for text ["(module app) (defstruct Box [T] [(value T)]) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl [T] Extract (Box T) (extract [(x (Box T))] (-> T) (.value x))) (defn main [] (-> i64) (extract [bool] (Box :value 42)) 42)"
+                 "(module app) (defstruct Box [T] [(value T)]) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl [T] Extract (Box T) (extract [(x (Box T))] (-> T) (.value x))) (defn main [] (-> i64) (extract [i64 bool] (Box :value 42)))"
+                 "(module app) (defstruct Pair [A B] [(a A) (b B)]) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl [B A] Extract (Pair A B) (extract [(x (Pair A B))] (-> A) (.a x))) (defn main [] (-> i64) (extract [i64 bool] (Pair :a 42 :b false)) 42)"
+                 "(module app) (defstruct Cell [(const N i64)] [(value i64)]) (deftrait Extract [Self] (extract [(x Self)] (-> i64))) (impl [(const N i64)] Extract (Cell N) (extract [(x (Cell N))] (-> i64) (.value x))) (defn main [] (-> i64) (extract [4] (Cell [4] :value 42)))"
+                 "(module app) (defstruct Cell [(const N i64)] [(value i64)]) (deftrait Extract [Self] (extract [(x Self)] (-> i64))) (impl [(const N i64)] Extract (Cell N) (extract [(x (Cell N))] (-> i64) (.value x))) (defn main [] (-> i64) (extract [i64] (Cell [4] :value 42)))"
+                 "(module app) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defprimitive address :field) (defstruct Cell [T] [(value T)]) (deftrait Replace [Self E] (replace [(x (mut Self)) (v E)] (-> i64))) (impl [T] Replace (Cell T) (replace [(x (mut (Cell T))) (v T)] (-> i64) (put (address x value) v) 0)) (defn main [] (-> i64) (let [(mut cell) (Cell :value 0)] (replace [i64] cell 42) (.value cell)))"
+                 "(module app) (deftrait Extract [Self] (extract [(x Self)] (-> i64))) (impl Extract i64 (extract [(x i64)] (-> i64) x)) (defn main [] (-> i64) (extract [i64] 42))"
+                 "(module app) (deftrait Extract [Self E] (extract [(x Self)] (-> E))) (impl Extract i64 (extract [(x i64)] (-> i64) x)) (defn main [] (-> i64) (extract [i64] 42))"]
+        (let [(mut source) (from-source text)]
+          (match (compiler/object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error] (compiler/free-error! a error)))
+          (loader/free-session! (mut source))))
+      (target/close! (mut machine)))))

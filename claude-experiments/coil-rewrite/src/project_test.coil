@@ -1,0 +1,418 @@
+(module rewrite.project_test)
+(import "rewrite.cli_format" :as format)
+(import "coil.os" :as os)
+(import "rewrite.test_arguments" :as arguments)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_test" :as tests)
+(import "rewrite.cli_unit" :as cli-unit)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_profiles" :as profiles)
+(import "rewrite.workspace_fanout" :as workspace)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format! to-cstr from-cstr starts-with])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :use [parse-int])
+(import "coil.io" :use [stderr])
+(import "coil.process" :as process)
+(import "coil.time" :as time)
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.primitive" :as p)
+
+(defstruct Plan
+  [(forward arguments/Plan)
+   (want (ArrayList (slice u8)))
+   (selectors (ArrayList (slice u8)))
+   (list bool)
+   (jobs i64)])
+
+(defn parse [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> Plan)
+  (let [(mut plan)
+          (Plan
+            :forward
+              (arguments/Plan
+                :compiler (ArrayList::new [(ptr i8)] a)
+                :compiler-prefix 0
+                :runner (ArrayList::new [(slice u8)] a)
+                :no-run false
+                :error (None [(slice u8)]))
+            :want (ArrayList::new [(slice u8)] a)
+            :selectors (ArrayList::new [(slice u8)] a)
+            :list false
+            :jobs 1)
+        (mut i) 2]
+    (while (< i (cast i64 argc))
+      (let [text (arguments/arg argv i)
+            inline (arguments/inline-name text)]
+        (cond (= text "--suite")
+                (if (>= (+ i 1) (cast i64 argc))
+                    (do
+                      (arguments/error! (mut (.forward plan))
+                                        "--suite needs a suite name")
+                      (break))
+                    (do
+                      (push! (mut (.want plan)) (arguments/arg argv (+ i 1)))
+                      (set! i (+ i 2))))
+              (= text "--list") (do (set! (.list plan) true) (set! i (+ i 1)))
+              (= text "--no-run")
+                (do (set! (.no-run (.forward plan)) true) (set! i (+ i 1)))
+              (or (= text "--jobs") (starts-with text "--jobs="))
+                (let [separate (= text "--jobs")
+                      value
+                        (if separate
+                            (if (< (+ i 1) (cast i64 argc))
+                                (arguments/arg argv (+ i 1))
+                                "")
+                            (subslice text 7 (len text)))
+                      count (match (parse-int value) (Some [n] n) (_ 0))]
+                  (when (<= count 0)
+                    (arguments/error! (mut (.forward plan))
+                                      "--jobs needs a positive count")
+                    (break))
+                  (set! (.jobs plan) count)
+                  (set! i (+ i (if separate 2 1))))
+              (arguments/switch? text)
+                (do
+                  (push! (mut (.runner (.forward plan))) text)
+                  (set! i (+ i 1)))
+              (> (len inline) 0)
+                (do
+                  (arguments/runner-value! a
+                                           (mut (.forward plan))
+                                           inline
+                                           (subslice text
+                                                     (+ (len inline) 1)
+                                                     (len text)))
+                  (set! i (+ i 1)))
+              (arguments/value-flag? text)
+                (if (or (>= (+ i 1) (cast i64 argc))
+                        (io/is-flag? (arguments/arg argv (+ i 1))))
+                    (do
+                      (arguments/error! (mut (.forward plan))
+                                        (project/sconcat a
+                                                         text
+                                                         " needs a value"))
+                      (break))
+                    (do
+                      (arguments/runner-value! a
+                                               (mut (.forward plan))
+                                               text
+                                               (arguments/arg argv (+ i 1)))
+                      (set! i (+ i 2))))
+              (= text "-o")
+                (do
+                  (arguments/error! (mut (.forward plan))
+                                    "coil test owns its output path; -o is not allowed")
+                  (break))
+              (inputs/known? text)
+                (do
+                  (push! (mut (.compiler (.forward plan)))
+                         (load (index argv i)))
+                  (when (options/flag-takes-value? text)
+                    (when (>= (+ i 1) (cast i64 argc))
+                      (arguments/error! (mut (.forward plan))
+                                        (project/sconcat a
+                                                         "flag needs a value: "
+                                                         text))
+                      (break))
+                    (set! i (+ i 1))
+                    (push! (mut (.compiler (.forward plan)))
+                           (load (index argv i))))
+                  (set! i (+ i 1)))
+              (io/is-flag? text)
+                (do
+                  (arguments/error! (mut (.forward plan))
+                                    (project/sconcat3 a
+                                                      "unknown project test flag '"
+                                                      text
+                                                      "'"))
+                  (break))
+              :else (do (push! (mut (.selectors plan)) text) (set! i (+ i 1))))))
+    plan))
+
+(defn contains-name? [(values (slice (slice u8))) (name (slice u8))] (-> bool)
+  (block :found
+    (for value values (when (= value name) (break :found true)))
+    false))
+
+(defn select-suites! [(a (dyn Allocator))
+                      (manifest (ptr project/Manifest))
+                      (want (slice (slice u8)))]
+  (-> (Result (ArrayList (ptr project/ManifestSuite)) (slice u8)))
+  (block
+    :select
+      (let [(mut selected) (ArrayList::new [(ptr project/ManifestSuite)] a)]
+        (for name want
+          (when (and (!= name "all")
+                     (= (p/cast u64
+                                (project/m-find-suite (.suites manifest) name))
+                        0))
+            (let [(mut error) (StrBuf::new a)
+                  (mut first) true]
+              (format! (mut error) "unknown test suite '{}' (known: " name)
+              (for suite (load (.suites manifest))
+                (when (not first) (push-str! (mut error) ", "))
+                (set! first false)
+                (push-str! (mut error) (.name suite)))
+              (push-str! (mut error) ")")
+              (free! (mut selected))
+              (break :select (Err (slice (.bytes error)))))))
+        (for suite (load (.suites manifest))
+          (when (if (= (len want) 0)
+                    (.is-default suite)
+                    (or (contains-name? want "all")
+                        (contains-name? want (.name suite))))
+            (push! (mut selected) suite)))
+        (Ok selected))))
+
+(defn sort! [(files (mut (ArrayList (slice u8))))] (-> void)
+  (for i (range 1 (len (load files)))
+    (let [value (get (load files) i)
+          (mut j) i]
+      (while (and (> j 0) (project/slice-lt? value (get (load files) (- j 1))))
+        (set! (mut files) j (get (load files) (- j 1)))
+        (set! j (- j 1)))
+      (set! (mut files) j value))))
+
+; Use the same find predicates as the reference, as an argv vector. In
+; particular, hidden directories are included and symlink children are not
+; followed. Selectors are literal arguments to find's path-pattern grammar.
+(defn discover! [(a (dyn Allocator))
+                 (suite (ptr project/ManifestSuite))
+                 (selectors (slice (slice u8)))]
+  (-> (Result (ArrayList (slice u8)) i64))
+  (block
+    :discover
+      (let [(mut args) (ArrayList::new [(slice u8)] a)
+            (mut files) (ArrayList::new [(slice u8)] a)]
+        (for root (load (.roots suite))
+          (if (project/dir? (to-cstr a root))
+              (push! (mut args) root)
+              (when (.roots-declared suite)
+                (fmt (stderr)
+                     "error: Coil.toml:{}: test suite '{}': root '{}' does not exist\n"
+                     (.line suite)
+                     (.name suite)
+                     root)
+                (break :discover (Err (: 2 i64))))))
+        (when (= (len args) 0) (break :discover (Ok files)))
+        (for arg ["-type" "f" "("] (push! (mut args) arg))
+        (let [(mut first) true]
+          (for suffix (load (.suffixes suite))
+            (when (not first) (push! (mut args) "-o"))
+            (set! first false)
+            (push! (mut args) "-name")
+            (push! (mut args) (project/sconcat a "*" suffix))))
+        (push! (mut args) ")")
+        (when (> (len selectors) 0)
+          (push! (mut args) "(")
+          (let [(mut first) true]
+            (for selector selectors
+              (when (not first) (push! (mut args) "-o"))
+              (set! first false)
+              (push! (mut args) "-path")
+              (push! (mut args) (project/sconcat3 a "*" selector "*"))))
+          (push! (mut args) ")"))
+        (push! (mut args) "-print0")
+        (let [(mut result) (zeroed process/RunResult)
+              (mut settings) (zeroed process/RunOptions)]
+          (set! (.program settings) "find")
+          (set! (.args settings) (slice args))
+          (set! (.stdout-limit settings) 9223372036854775807)
+          (set! (.stderr-limit settings) 9223372036854775807)
+          (set! (.deadline settings) (None [time/Instant]))
+          (match (process/run a (mut result) settings)
+            (Err [error]
+                 (fmt (stderr) "error: {}\n" error)
+                 (break :discover (Err (: 1 i64))))
+            (Ok [_]
+                (fmt (stderr) "{}" (.stderr result))
+                (let [status
+                        (match (.status result)
+                          (process/Exited [code] code)
+                          (process/Signaled [signal] (+ 128 signal)))
+                      (mut start) 0]
+                  (when (= status 0)
+                    (for i (range 0 (len (.stdout result)))
+                      (when (= (get (.stdout result) i) 0)
+                        (push! (mut files)
+                               (project/sconcat a
+                                                (subslice (.stdout result)
+                                                          start
+                                                          i)
+                                                ""))
+                        (set! start (+ i 1)))))
+                  (process/RunResult::free a (mut result))
+                  (when (!= status 0) (break :discover (Err status)))))))
+        (sort! (mut files))
+        (Ok files))))
+
+(defn unmatched! [(selectors (slice (slice u8))) (files (slice (slice u8)))]
+  (-> bool)
+  (let [(mut missing) false]
+    (for selector selectors
+      (let [(mut found) false]
+        (for file files
+          (match (find file selector) (Some [_] (set! found true)) (_ 0)))
+        (when (not found)
+          (fmt (stderr) "error: no test file path contains '{}'\n" selector)
+          (set! missing true))))
+    missing))
+
+(defstruct Group
+  [(suite (ptr project/ManifestSuite)) (files (ArrayList (slice u8)))])
+
+; Command allocations belong to the invocation arena. Temporary files are
+; invocation-owned and removed on every returned build/runner failure.
+(defn run! [(a (dyn Allocator))
+            (command (slice u8))
+            (argc i32)
+            (argv (ptr (ptr i8)))
+            (manifest (ptr project/Manifest))] (-> i64)
+  (profiles/m-select-profile! a argc argv manifest)
+  (let [plan (parse a argc argv)]
+    (block :command
+      (match (.error (.forward plan))
+        (Some [error] (fmt (stderr) "error: {}\n" error) (break :command 2))
+        (_ 0))
+      (let [chosen
+              (match (select-suites! a manifest (slice (.want plan)))
+                (Ok [chosen] chosen)
+                (Err [error]
+                     (fmt (stderr) "error: {}\n" error)
+                     (break :command 2)))
+            grouped
+              (block :grouped
+                (for suite (load (.suites manifest))
+                  (when (!= (.name suite) "default") (break :grouped true)))
+                false)
+            (mut groups) (ArrayList::new [Group] a)
+            (mut files) (ArrayList::new [(slice u8)] a)]
+        (when (= (len chosen) 0)
+          (println "no test suites selected")
+          (break :command 0))
+        ; Validate and collect all suites before any list output is published.
+        (for suite chosen
+          (let [found
+                  (match (discover! a suite (slice (.selectors plan)))
+                    (Ok [found] found)
+                    (Err [status] (break :command status)))]
+            (push! (mut groups) (Group :suite suite :files found))
+            (for file found
+              (if (.list plan)
+                  (push! (mut files) file)
+                  (project/m-push-unique! (mut files) file)))))
+        (sort! (mut files))
+        (when (.list plan)
+          (if grouped
+              (for group groups
+                (let [suite (.suite group)
+                      (mut live) false]
+                  (for root (load (.roots suite))
+                    (when (project/dir? (to-cstr a root)) (set! live true)))
+                  (when live
+                    (println "{}{}:"
+                             (.name suite)
+                             (if (.is-default suite) "" " [opt-in]"))
+                    (for file (.files group) (println "  {}" file)))))
+              (for file files (println "{}" file)))
+          (break :command 0))
+        (when (unmatched! (slice (.selectors plan)) (slice files))
+          (break :command 1))
+        (when (= (len files) 0)
+          (println "no test files found; nothing to run")
+          (break :command 0))
+        (let [directory
+                (match (temp/path "test-batch")
+                  (Ok [directory] directory)
+                  (Err [error]
+                       (fmt (stderr) "error: {}\n" error)
+                       (break :command 1)))
+              status
+                (block :batch
+                  (match (fs/create-dir a directory 493)
+                    (Err [error]
+                         (fmt (stderr) "error: {}\n" error)
+                         (break :batch 1))
+                    (_ 0))
+                  (let [harness (project/path-join a directory "suite.coil")
+                        roots (project/path-join a directory "roots")
+                        (mut paths) (ArrayList::new [u8] a)
+                        (mut args) (ArrayList::new [(slice u8)] a)]
+                    (for file files
+                      (extend! (mut paths) (data file) (len file))
+                      (push! (mut paths) (: 0 u8)))
+                    (when (!= (io/d-write-file a
+                                               harness
+                                               "(module coil_project_test_harness)\n")
+                              0)
+                      (break :batch 1))
+                    (when (!= (io/d-write-file a roots (slice paths)) 0)
+                      (break :batch 1))
+                    (push! (mut args) "test")
+                    (push! (mut args) harness)
+                    (for flag (.compiler (.forward plan))
+                      (push! (mut args) (from-cstr flag)))
+                    (push! (mut args) "--test-roots-file")
+                    (push! (mut args) roots)
+                    (push! (mut args) "--jobs")
+                    (let [(mut count) (StrBuf::new a)]
+                      (format! (mut count) "{}" (.jobs plan))
+                      (push! (mut args) (str count)))
+                    (when (.no-run (.forward plan))
+                      (push! (mut args) "--no-run"))
+                    (for flag (.runner (.forward plan)) (push! (mut args) flag))
+                    (tests/spawn! a command (slice args) "test compiler")))]
+          (temp/remove! directory)
+          (temp/free directory)
+          (if (= status 0)
+              (do (println "all test suites passed") 0)
+              (do
+                (fmt (stderr) "one or more test suites failed\n")
+                (if (= status 123) 1 status))))))))
+
+(defn command! [(a (dyn Allocator))
+                (command (slice u8))
+                (argc i32)
+                (argv (ptr (ptr i8)))] (-> i64)
+  (block :project
+    ; At a workspace root, every member's tests, each in the member's directory.
+    (match (workspace/command! a "test" argc argv 0)
+      (Some [status] (break :project status))
+      (_ 0))
+    (match (format/project-pointer a ".")
+      (Some [path]
+            (format/require-project-target! a "." path)
+            (match (os/change-dir a path)
+              (Err [error]
+                   (fmt (stderr) "error: {}\n" error)
+                   (break :project 1))
+              (_ 0)))
+      (_ 0))
+    (let [text (project/read-file a c"Coil.toml")]
+      (when (= (len text) 0)
+        (fmt (stderr) "error: no Coil.toml in the current directory\n")
+        (break :project 1))
+      (let [manifest (project/parse-manifest a text)
+            _profile (profiles/m-select-profile! a argc argv manifest)
+            (mut scope) (environment/new a)
+            inherited (environment/inherited?)
+            status
+              (match (environment/configure! (mut scope) manifest)
+                (Err [error] (fmt (stderr) "error: {}\n" error) 1)
+                (Ok [_]
+                    ; The project's prebuilt dependencies, for the test compilers.
+                    (unless inherited
+                      (cli-unit/prebuilt-children! a
+                                                   manifest
+                                                   argc
+                                                   argv
+                                                   (mut scope)))
+                    (run! a command argc argv manifest)))]
+        (if (environment/close! (mut scope))
+            status
+            (do (fmt (stderr) "error: cannot restore project environment\n") 1))))))

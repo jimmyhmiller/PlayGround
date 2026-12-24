@@ -1,0 +1,497 @@
+(module gui.render.group)
+(import "coil.primitive" :as primitive)
+(import "gui.api"
+        :use
+        [RenderCommands RenderEntry Clear Rect Sprite Light MAX-LIGHTS])
+(import "gui.math" :use *)
+(import "gui.memory" :use [Arena push-array push-array-unzeroed])
+(import "gui.assert" :use [invalid-code-path])
+
+; The app side of rendering: describe the frame; nothing here draws.
+;
+; World units are pixels, y down (south). The camera is a float world point
+; at the center of the view; the canvas is aligned to whole world pixels and
+; the fractional remainder becomes RenderCommands.view-origin, so the camera
+; glides while every sprite stays on the pixel grid.
+;
+; Layers, in draw order:
+;   ground  — floor tiles, in push order
+;   decals  — things lying on the floor (rugs, bones, stairs), in push order
+;   world   — sorted by `sort-y` (feet position): further south draws on top
+;   overlay — above the world (alert marks, motes), in push order
+;   lights  — collected, culled to the view, capped at MAX-LIGHTS
+;   ui      — UI pixels, drawn after scaling (never scrolls)
+
+;;; A sprite's place in the atlas and its anchor (the pixel that sits on the
+;;; world position, usually the feet).
+(defstruct AtlasRect
+  [(x i64) (y i64) (w i64) (h i64) (anchor-x i64) (anchor-y i64)])
+
+(defstruct SortEntry [(sort-y f32) (order i64) (entry RenderEntry)])
+
+(defstruct RenderGroup
+  [(commands (ptr RenderCommands))
+   (origin V2)  ; world pixel at canvas (0, 0): whole pixels
+   (view-size V2)  ; view size in canvas pixels
+   (view-min V2)  ; world rect visible this frame
+   (view-max V2)
+   (ui-size V2)  ; the UI's extent in UI pixels
+   (ground (ptr RenderEntry))
+   (ground-count i64)
+   (decals (ptr RenderEntry))
+   (decal-count i64)
+   (world (ptr SortEntry))
+   (world-count i64)
+   (overlay (ptr RenderEntry))
+   (overlay-count i64)
+   (lights (ptr RenderEntry))
+   (light-weights (ptr f32))
+   (light-count i64)
+   (ui (ptr RenderEntry))
+   (ui-count i64)
+   (capacity i64)])
+
+(const LIGHT-SLOTS i64 256)
+
+;;; The largest whole scale that keeps at least `min-height` pixels of height
+;;; visible (world art stays on the pixel grid only at whole scales).
+(defn whole-scale-for [(commands (ptr RenderCommands)) (min-height i64)]
+  (-> i64)
+  (max-i64 1 (/ (.height commands) min-height)))
+
+;;; Begin a frame at `pixel-scale` screen pixels per canvas pixel (the world)
+;;; and `ui-scale` per UI pixel: sizes the canvas and places the view around
+;;; `camera`. Buckets are pushed onto `frame-arena` (per-frame temp).
+(defn render-group-begin [(commands (ptr RenderCommands))
+                          (frame-arena (mut Arena))
+                          (camera V2)
+                          (pixel-scale i64)
+                          (ui-scale i64)
+                          (ambient V4)] (-> RenderGroup)
+  (let [view
+          (v2 (/ (f32-of (.width commands)) (f32-of pixel-scale))
+              (/ (f32-of (.height commands)) (f32-of pixel-scale)))
+        top-left (- camera (scale 0.5 view))
+        whole (v2 (floorf (.x top-left)) (floorf (.y top-left)))
+        ; one pixel of margin on each side so the fractional scroll never
+        ; samples outside the canvas
+        origin (- whole (v2 1.0 1.0))
+        capacity (.capacity commands)
+        ; the buckets are written before they're read (each has its count),
+        ; so they needn't be cleared: clearing them all at full capacity
+        ; every frame would cost more than drawing
+        ground (push-array-unzeroed [RenderEntry] (mut frame-arena) capacity)
+        decals (push-array-unzeroed [RenderEntry] (mut frame-arena) capacity)
+        world (push-array-unzeroed [SortEntry] (mut frame-arena) capacity)
+        overlay (push-array-unzeroed [RenderEntry] (mut frame-arena) capacity)
+        lights (push-array [RenderEntry] (mut frame-arena) LIGHT-SLOTS)
+        light-weights (push-array [f32] (mut frame-arena) LIGHT-SLOTS)
+        ui (push-array-unzeroed [RenderEntry] (mut frame-arena) capacity)]
+    (set! (.canvas-width commands) (+ (i64-of (ceilf (.x view))) 3))
+    (set! (.canvas-height commands) (+ (i64-of (ceilf (.y view))) 3))
+    (set! (.pixel-scale commands) pixel-scale)
+    (set! (.ui-scale commands) ui-scale)
+    (set! (.view-origin commands) (+ (v2 1.0 1.0) (- top-left whole)))
+    (set! (.ambient commands) ambient)
+    (set! (.vignette commands) 0.55)
+    (RenderGroup
+      :commands commands
+      :origin origin
+      :view-size view
+      :view-min top-left
+      :view-max (+ top-left view)
+      :ui-size
+        (v2 (/ (f32-of (.width commands)) (f32-of ui-scale))
+            (/ (f32-of (.height commands)) (f32-of ui-scale)))
+      :ground ground
+      :ground-count 0
+      :decals decals
+      :decal-count 0
+      :world world
+      :world-count 0
+      :overlay overlay
+      :overlay-count 0
+      :lights lights
+      :light-weights light-weights
+      :light-count 0
+      :ui ui
+      :ui-count 0
+      :capacity capacity)))
+
+(defn full [(what (slice u8))] (-> i64)
+  (invalid-code-path "render group bucket full"))
+
+;;; World point -> canvas point (whole pixels).
+(defn to-canvas [(group (ptr RenderGroup)) (p V2)] (-> V2)
+  (let [o (.origin group)]
+    (v2 (- (floorf (.x p)) (.x o)) (- (floorf (.y p)) (.y o)))))
+
+;;; True if a world-space box might be visible (with a margin in pixels).
+(defn visible? [(group (ptr RenderGroup)) (lo V2) (hi V2) (margin f32)]
+  (-> bool)
+  (let [vmin (.view-min group)
+        vmax (.view-max group)]
+    (and (< (.x lo) (+ (.x vmax) margin))
+         (> (.x hi) (- (.x vmin) margin))
+         (< (.y lo) (+ (.y vmax) margin))
+         (> (.y hi) (- (.y vmin) margin)))))
+
+(defn sprite-entry [(group (ptr RenderGroup))
+                    (rect AtlasRect)
+                    (p V2)
+                    (flip bool)
+                    (color V4)
+                    (lit bool)] (-> RenderEntry)
+  (let [lo
+          (- (to-canvas group p)
+             (v2 (f32-of (.anchor-x rect)) (f32-of (.anchor-y rect))))
+        hi (+ lo (v2 (f32-of (.w rect)) (f32-of (.h rect))))
+        u0 (f32-of (.x rect))
+        u1 (f32-of (+ (.x rect) (.w rect)))
+        v0 (f32-of (.y rect))
+        v1 (f32-of (+ (.y rect) (.h rect)))]
+    (Sprite
+      :min lo
+      :max hi
+      :uv-min (v2 (if flip u1 u0) v0)
+      :uv-max (v2 (if flip u0 u1) v1)
+      :color color
+      :lit lit)))
+
+;;; A floor tile mirrored horizontally and/or vertically (a conveyor running
+;;; the other way).
+(defn push-ground-flipped [(group (ptr RenderGroup))
+                           (rect AtlasRect)
+                           (p V2)
+                           (flip-x bool)
+                           (flip-y bool)
+                           (color V4)] (-> i64)
+  (if (>= (.ground-count group) (.capacity group)) (full "ground") 0)
+  (let [entry (sprite-entry group rect p flip-x color true)
+        v0 (f32-of (.y rect))
+        v1 (f32-of (+ (.y rect) (.h rect)))]
+    (set! (primitive/index (.ground group) (.ground-count group))
+          (match entry
+            (Sprite [lo hi uv-lo uv-hi c lit]
+                    (Sprite
+                      :min lo
+                      :max hi
+                      :uv-min (v2 (.x uv-lo) (if flip-y v1 v0))
+                      :uv-max (v2 (.x uv-hi) (if flip-y v0 v1))
+                      :color c
+                      :lit lit))
+            (_ entry))))
+  (set! (.ground-count group) (+ (.ground-count group) 1))
+  0)
+
+;;; A floor tile: drawn under everything, in push order.
+(defn push-ground [(group (ptr RenderGroup)) (rect AtlasRect) (p V2) (color V4)]
+  (-> i64)
+  (if (>= (.ground-count group) (.capacity group)) (full "ground") 0)
+  (set! (primitive/index (.ground group) (.ground-count group))
+        (sprite-entry group rect p false color true))
+  (set! (.ground-count group) (+ (.ground-count group) 1))
+  0)
+
+;;; Something lying on the floor: over every floor tile, under everything
+;;; standing. Decals may span several tiles.
+(defn push-decal [(group (ptr RenderGroup)) (rect AtlasRect) (p V2) (color V4)]
+  (-> i64)
+  (if (>= (.decal-count group) (.capacity group)) (full "decals") 0)
+  (set! (primitive/index (.decals group) (.decal-count group))
+        (sprite-entry group rect p false color true))
+  (set! (.decal-count group) (+ (.decal-count group) 1))
+  0)
+
+(defn push-world-entry [(group (ptr RenderGroup))
+                        (entry RenderEntry)
+                        (sort-y f32)] (-> i64)
+  (if (>= (.world-count group) (.capacity group)) (full "world") 0)
+  (set! (primitive/index (.world group) (.world-count group))
+        (SortEntry
+          :sort-y sort-y
+          :order (.world-count group)
+          :entry entry))
+  (set! (.world-count group) (+ (.world-count group) 1))
+  0)
+
+;;; A standing thing (character, wall, pillar), sorted by `sort-y`.
+(defn push-sprite [(group (ptr RenderGroup))
+                   (rect AtlasRect)
+                   (p V2)
+                   (sort-y f32)
+                   (flip bool)
+                   (color V4)
+                   (lit bool)] (-> i64)
+  (push-world-entry group (sprite-entry group rect p flip color lit) sort-y))
+
+;;; A sorted world-space rectangle (e.g. a shadow blob drawn as a rect).
+(defn push-world-rect [(group (ptr RenderGroup))
+                       (lo V2)
+                       (hi V2)
+                       (sort-y f32)
+                       (color V4)
+                       (lit bool)] (-> i64)
+  (push-world-entry group
+                    (Rect
+                      :min (to-canvas group lo)
+                      :max (to-canvas group hi)
+                      :color color
+                      :lit lit)
+                    sort-y))
+
+;;; Above the world, in push order.
+(defn push-overlay-sprite [(group (ptr RenderGroup))
+                           (rect AtlasRect)
+                           (p V2)
+                           (color V4)
+                           (lit bool)] (-> i64)
+  (if (>= (.overlay-count group) (.capacity group)) (full "overlay") 0)
+  (set! (primitive/index (.overlay group) (.overlay-count group))
+        (sprite-entry group rect p false color lit))
+  (set! (.overlay-count group) (+ (.overlay-count group) 1))
+  0)
+
+(defn push-overlay-rect [(group (ptr RenderGroup))
+                         (lo V2)
+                         (hi V2)
+                         (color V4)
+                         (lit bool)] (-> i64)
+  (if (>= (.overlay-count group) (.capacity group)) (full "overlay") 0)
+  (set! (primitive/index (.overlay group) (.overlay-count group))
+        (Rect
+          :min (to-canvas group lo)
+          :max (to-canvas group hi)
+          :color color
+          :lit lit))
+  (set! (.overlay-count group) (+ (.overlay-count group) 1))
+  0)
+
+;;; Index of the smallest weight among the first `n`.
+(defn weakest-slot [(weights (ptr f32)) (n i64)] (-> i64)
+  (let [(mut best) 0]
+    (for [i 1 n]
+      (if (< (load (primitive/index weights i))
+             (load (primitive/index weights (load best))))
+          (set! best i)
+          0))
+    (load best)))
+
+;;; A light at world point `p`. Lights whose reach misses the view are
+;;; dropped; past LIGHT-SLOTS a new light replaces the weakest held, and past
+;;; MAX-LIGHTS the weakest are dropped at the end of the frame.
+(defn push-light [(group (ptr RenderGroup))
+                  (p V2)
+                  (radius f32)
+                  (color V4)
+                  (direction f32)
+                  (cone f32)] (-> i64)
+  (if (visible? group (- p (v2 radius radius)) (+ p (v2 radius radius)) 0.0)
+      (let [weight (* radius (.w color))
+            ; when every slot is taken, a stronger light replaces the weakest
+            slot
+              (if (< (.light-count group) LIGHT-SLOTS)
+                  (.light-count group)
+                  (let [w (weakest-slot (.light-weights group) LIGHT-SLOTS)]
+                    (if (> weight
+                           (load (primitive/index (.light-weights group) w)))
+                        w
+                        -1)))
+            o (.origin group)]
+        (if (>= slot 0)
+            (do
+              (set! (primitive/index (.lights group) slot)
+                    (Light
+                      :p (v2 (- (.x p) (.x o)) (- (.y p) (.y o)))
+                      :radius radius
+                      :color color
+                      :direction direction
+                      :cone cone))
+              (set! (primitive/index (.light-weights group) slot) weight)
+              (if (= slot (.light-count group))
+                  (set! (.light-count group) (+ slot 1))
+                  0)
+              0)
+            0))
+      0))
+
+(defn push-omni-light [(group (ptr RenderGroup)) (p V2) (radius f32) (color V4)]
+  (-> i64)
+  (push-light group p radius color 0.0 4.0))
+
+; ---------------------------------------------------------------- ui
+(defn push-ui-entry [(group (ptr RenderGroup)) (entry RenderEntry)] (-> i64)
+  (if (>= (.ui-count group) (.capacity group)) (full "ui") 0)
+  (set! (primitive/index (.ui group) (.ui-count group)) entry)
+  (set! (.ui-count group) (+ (.ui-count group) 1))
+  0)
+
+;;; A UI sprite with its top-left at UI pixel `p`.
+(defn push-ui-sprite [(group (ptr RenderGroup))
+                      (rect AtlasRect)
+                      (p V2)
+                      (color V4)] (-> i64)
+  (let [lo (v2 (floorf (.x p)) (floorf (.y p)))
+        u0 (f32-of (.x rect))
+        v0 (f32-of (.y rect))]
+    (push-ui-entry group
+                   (Sprite
+                     :min lo
+                     :max (+ lo (v2 (f32-of (.w rect)) (f32-of (.h rect))))
+                     :uv-min (v2 u0 v0)
+                     :uv-max
+                       (v2 (+ u0 (f32-of (.w rect))) (+ v0 (f32-of (.h rect))))
+                     :color color
+                     :lit false))))
+
+;;; A UI sprite scaled by a whole factor (big titles, card reveals).
+(defn push-ui-sprite-scaled [(group (ptr RenderGroup))
+                             (rect AtlasRect)
+                             (p V2)
+                             (factor i64)
+                             (color V4)] (-> i64)
+  (let [lo (v2 (floorf (.x p)) (floorf (.y p)))
+        u0 (f32-of (.x rect))
+        v0 (f32-of (.y rect))
+        k (f32-of factor)]
+    (push-ui-entry group
+                   (Sprite
+                     :min lo
+                     :max
+                       (+ lo
+                          (v2 (* k (f32-of (.w rect))) (* k (f32-of (.h rect)))))
+                     :uv-min (v2 u0 v0)
+                     :uv-max
+                       (v2 (+ u0 (f32-of (.w rect))) (+ v0 (f32-of (.h rect))))
+                     :color color
+                     :lit false))))
+
+(defn push-ui-rect [(group (ptr RenderGroup)) (lo V2) (hi V2) (color V4)]
+  (-> i64)
+  (push-ui-entry group
+                 (Rect
+                   :min (v2 (floorf (.x lo)) (floorf (.y lo)))
+                   :max (v2 (floorf (.x hi)) (floorf (.y hi)))
+                   :color color
+                   :lit false)))
+
+;;; A UI rectangle placed to the screen pixel rather than the UI pixel (UI
+;;; coordinates, snapped to whole screen pixels): for what is finer than
+;;; the UI's grid, such as the editor's map.
+(defn push-ui-rect-fine [(group (ptr RenderGroup)) (lo V2) (hi V2) (color V4)]
+  (-> i64)
+  (let [per (f32-of (.ui-scale (.commands group)))]
+    (push-ui-entry group
+                   (Rect
+                     :min
+                       (v2 (/ (floorf (* (.x lo) per)) per)
+                           (/ (floorf (* (.y lo) per)) per))
+                     :max
+                       (v2 (/ (floorf (* (.x hi) per)) per)
+                           (/ (floorf (* (.y hi) per)) per))
+                     :color color
+                     :lit false))))
+
+; ---------------------------------------------------------------- end
+(defn sort-before? [(a (ptr SortEntry)) (b (ptr SortEntry))] (-> bool)
+  (or (< (.sort-y a) (.sort-y b))
+      (and (primitive/fcmp-eq (.sort-y a) (.sort-y b))
+           (< (.order a) (.order b)))))
+
+;;; Stable bottom-up merge sort of the world bucket by (sort-y, push order).
+(defn sort-world [(group (ptr RenderGroup)) (frame-arena (mut Arena))]
+  (-> (ptr SortEntry))
+  (let [n (.world-count group)
+        scratch (push-array [SortEntry] (mut frame-arena) (max-i64 n 1))
+        (mut src) (.world group)
+        (mut dst) scratch
+        (mut width) 1]
+    (while (< (load width) n)
+      (let [(mut lo) 0]
+        (while (< (load lo) n)
+          (let [mid (min-i64 (+ (load lo) (load width)) n)
+                hi (min-i64 (+ (load lo) (* 2 (load width))) n)
+                (mut i) (load lo)
+                (mut j) mid]
+            (for [k (load lo) hi]
+              (if (and (< (load i) mid)
+                       (or (>= (load j) hi)
+                           (not (sort-before? (primitive/index (load src)
+                                                               (load j))
+                                              (primitive/index (load src)
+                                                               (load i))))))
+                  (do
+                    (set! (primitive/index (load dst) k)
+                          (load (primitive/index (load src) (load i))))
+                    (set! i (+ (load i) 1))
+                    0)
+                  (do
+                    (set! (primitive/index (load dst) k)
+                          (load (primitive/index (load src) (load j))))
+                    (set! j (+ (load j) 1))
+                    0)))
+            (set! lo hi)
+            0)))
+      (let [t (load src)]
+        (set! src (load dst))
+        (set! dst t))
+      (set! width (* (load width) 2)))
+    (load src)))
+
+(defn emit [(commands (ptr RenderCommands)) (entry RenderEntry)] (-> i64)
+  (if (>= (.count commands) (.capacity commands))
+      (invalid-code-path "render command buffer full")
+      0)
+  (set! (primitive/index (.entries commands) (.count commands)) entry)
+  (set! (.count commands) (+ (.count commands) 1))
+  0)
+
+;;; Index of the weakest kept light, to replace when over MAX-LIGHTS.
+(defn weakest-light [(weights (ptr f32)) (keep (ptr i64)) (n i64)] (-> i64)
+  (let [(mut best) 0]
+    (for [i 1 n]
+      (if (< (load (primitive/index weights (load (primitive/index keep i))))
+             (load (primitive/index weights
+                                    (load (primitive/index keep (load best))))))
+          (set! best i)
+          0))
+    (load best)))
+
+;;; Write the frame into the command buffer: clear, ground, sorted world,
+;;; overlay, lights, then the UI.
+(defn render-group-end [(group (ptr RenderGroup))
+                        (frame-arena (mut Arena))
+                        (clear V4)] (-> i64)
+  (let [commands (.commands group)
+        sorted (sort-world group (mut frame-arena))
+        keep (push-array [i64] (mut frame-arena) MAX-LIGHTS)
+        (mut kept) 0]
+    (emit commands (Clear clear))
+    (for [i 0 (.ground-count group)]
+      (emit commands (load (primitive/index (.ground group) i))))
+    (for [i 0 (.decal-count group)]
+      (emit commands (load (primitive/index (.decals group) i))))
+    (for [i 0 (.world-count group)]
+      (emit commands (.entry (primitive/index sorted i))))
+    (for [i 0 (.overlay-count group)]
+      (emit commands (load (primitive/index (.overlay group) i))))
+    (for [i 0 (.light-count group)]
+      (if (< (load kept) MAX-LIGHTS)
+          (do
+            (set! (primitive/index keep (load kept)) i)
+            (set! kept (+ (load kept) 1))
+            0)
+          (let [w (weakest-light (.light-weights group) keep (load kept))]
+            (if (> (load (primitive/index (.light-weights group) i))
+                   (load (primitive/index (.light-weights group)
+                                          (load (primitive/index keep w)))))
+                (do (set! (primitive/index keep w) i) 0)
+                0))))
+    (for [i 0 (load kept)]
+      (emit commands
+            (load (primitive/index (.lights group)
+                                   (load (primitive/index keep i))))))
+    (set! (.ui-start commands) (.count commands))
+    (for [i 0 (.ui-count group)]
+      (emit commands (load (primitive/index (.ui group) i))))
+    0))

@@ -1,0 +1,65 @@
+;;; Spike: CIR built by hand, compiled by the native backend at -O1 and -O2,
+;;; loaded into this process and run. The function calls a helper through an
+;;; address held as a constant, so the code needs no relocations.
+(module dyn.spike)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "declarative.rt.jit" :as jit)
+(import "declarative.rt.clock" :as clock)
+(import "declarative.target" :as target)
+(target/machine-pick (import "declarative.machine-a64" :as machine) (import "declarative.machine-x64" :as machine))
+
+(defn helper :cc (cc/C) [(a u64)] (-> u64) (primitive/imul a 10))
+
+;;; f(p) = helper(p[0] + p[1])
+(defn build [] (-> cir/Func)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        b0 (cir/new-block! fp)
+        (mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut flags) (ArrayList::new [u32] (malloc-allocator))
+        (mut types) (ArrayList::new [u8] (malloc-allocator))]
+    (cir/set-block! fp b0)
+    (let [p (cir/arg! fp cop/T-I64 false)
+          a (cir/load-mem! fp cop/T-I64 p 0 8 false)
+          b (cir/load-mem! fp cop/T-I64 p 8 8 false)
+          s (cir/op2! fp cop/OP-ADD cop/T-I64 a b 0 0)
+          target (cir/iconst! fp (primitive/cast i64 (primitive/cast (ptr i8) (fnptr-of helper))))]
+      (push! (mut args) s)
+      (push! (mut flags) 0)
+      (push! (mut types) (cast u8 cop/T-I64))
+      (let [r (cir/call! fp (cir/none) target (primitive/cast (ptr (ArrayList u32)) (mut args))
+                         (primitive/cast (ptr (ArrayList u32)) (mut flags))
+                         (primitive/cast (ptr (ArrayList u8)) (mut types)) false)]
+        (cir/ret1! fp r)))
+    (cir/finish! fp)
+    f))
+
+(defn run [(level i32)] (-> void)
+  (let [(mut f) (build)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        (mut ta) (asm/Asm::new)
+        work (machine/work-create)
+        (mut fresh) (machine/compiled-none)
+        started (clock/now)
+        out (if (< (cast i64 level) 2)
+                (do (machine/compile-quick! work fp (mut ta) false) (field work out))
+                (do (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (.settings work) fp (mut ta)
+                                         0 level -1 false (mut fresh))
+                    (primitive/cast (ptr machine/Compiled) (mut fresh))))
+        took (- (clock/now) started)]
+    (println "-O{}: {} bytes, {} relocations, {} ns" level (len (.code out)) (len (.reloc-at out)) took)
+    (let [mapped (jit/map-bytes (.code out))
+          g (primitive/cast (fnptr (cc/C) [(ptr u64)] u64) (primitive/cast (ptr i8) (.base mapped)))
+          (mut words) [(: 3 u64) 4]]
+      (println "  f([3, 4]) = {}" (g (primitive/cast (ptr u64) (mut words)))))))
+
+(defn main [] (-> i64)
+  (run 1)
+  (run 2)
+  0)

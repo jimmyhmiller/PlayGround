@@ -1,0 +1,164 @@
+(module rewrite.unit_render)
+
+;;; The text `coil build-unit` compiles: each form of the entry as the reader
+;;; reads it, displayed one per line (the reference's sexp-display). Comments
+;;; and layout do not survive; a prefix form is its list (`(quasiquote …)`), a
+;;; string is re-escaped and a float is its shortest round-tripping decimal. The
+;;; interface copies source forms from this text, and a second build appends the
+;;; forwarding wrappers to it.
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader"
+        :use
+        [Sexp KInt KFloat KSym KKw KStr KCStr KList KVec KView KSeg])
+(import "coil.str" :use [StrBuf format! from-cstr])
+(import "coil.cc" :as cc)
+(import "coil.mem" :use [f64-bits bits->f64])
+
+(extern snprintf :cc (cc/C) [(ptr i8) i64 (ptr i8) ...] (-> i32))
+
+(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+
+(defn hex-digit [(d i64)] (-> u8)
+  (cast u8 (if (< d 10) (+ d 48) (+ d 87))))
+
+;; String Debug escaping: quote, backslash and the control characters, the rest
+;; as written.
+(defn escape! [(out (mut StrBuf)) (s (slice u8))] (-> void)
+  (for byte s
+    (let [b (cast i64 byte)]
+      (cond (= b 34) (push-str! (mut out) "\\\"")
+            (= b 92) (push-str! (mut out) "\\\\")
+            (= b 10) (push-str! (mut out) "\\n")
+            (= b 13) (push-str! (mut out) "\\r")
+            (= b 9) (push-str! (mut out) "\\t")
+            (= b 0) (push-str! (mut out) "\\0")
+            (or (< b 32) (= b 127))
+              (do
+                (push-str! (mut out) "\\u{")
+                (when (>= b 16) (push! (mut out) (hex-digit (p/udiv b 16))))
+                (push! (mut out) (hex-digit (p/urem b 16)))
+                (push-str! (mut out) "}"))
+            :else (push! (mut out) byte)))))
+
+(defn zeros! [(out (mut StrBuf)) (n i64)] (-> void)
+  (for _ (range 0 n) (push! (mut out) (: 48 u8))))
+
+;; The shortest decimal that reads back as the same f64: libc's correctly
+;; rounded `%.*e` at the fewest significant digits that round-trip, written in
+;; fixed notation with at least one fractional digit, or exponential when the
+;; leading digit's exponent is below -4 or at least 16.
+(defn float! [(out (mut StrBuf)) (bits i64)] (-> void)
+  (let [absbits (p/iand bits 9223372036854775807)
+        sign (= (p/ishr (cast u64 bits) 63) (: 1 u64))
+        expfield (p/iand (cast i64 (p/ishr (cast u64 bits) 52)) 2047)
+        mantissa (p/iand bits 4503599627370495)]
+    (cond (= expfield 2047)
+            (push-str! (mut out)
+                       (if (!= mantissa 0) "NaN" (if sign "-inf" "inf")))
+          (= absbits 0) (push-str! (mut out) (if sign "-0.0" "0.0"))
+          :else
+            (let [value (bits->f64 absbits)
+                  buffer (p/alloc-stack (array u8 64))
+                  text (p/cast (ptr i8) buffer)
+                  end (p/alloc-stack (ptr i8))
+                  (mut digits) 1]
+              (loop (when (> digits 17) (break))
+                (snprintf text 64 c"%.*e" (cast i32 (- digits 1)) value)
+                (when (= (f64-bits (strtod text end)) absbits) (break))
+                (set! digits (+ digits 1)))
+              (let [rendered (from-cstr text)
+                    (mut e) 0]
+                (loop (when (= (get rendered e) (: 101 u8)) (break))
+                  (set! e (+ e 1)))
+                (let [(mut significand)
+                        (ArrayList::new [u8] (.alc (.bytes out)))]
+                  (push! (mut significand) (get rendered 0))
+                  (for k (range 2 e) (push! (mut significand) (get rendered k)))
+                  (let [(mut magnitude) 0]
+                    (for k (range (+ e 2) (len rendered))
+                      (set! magnitude
+                            (+ (* magnitude 10)
+                               (- (cast i64 (get rendered k)) 48))))
+                    (let [exponent
+                            (if (= (get rendered (+ e 1)) (: 45 u8))
+                                (- 0 magnitude)
+                                magnitude)
+                          (mut count) (len significand)]
+                      ; the significand without its trailing zeros
+                      (loop (when (<= count 1) (break))
+                        (if (= (get significand (- count 1)) (: 48 u8))
+                            (set! count (- count 1))
+                            (break)))
+                      (let [point (+ exponent 1)]
+                        (when sign (push-str! (mut out) "-"))
+                        (cond (or (< exponent -4) (>= exponent 16))
+                                (do
+                                  (push! (mut out) (get significand 0))
+                                  (when (> count 1)
+                                    (push-str! (mut out) ".")
+                                    (for k (range 1 count)
+                                      (push! (mut out) (get significand k))))
+                                  (format! (mut out) "e{}" exponent))
+                              (<= point 0)
+                                (do
+                                  (push-str! (mut out) "0.")
+                                  (zeros! (mut out) (- 0 point))
+                                  (for k (range 0 count)
+                                    (push! (mut out) (get significand k))))
+                              (>= point count)
+                                (do
+                                  (for k (range 0 count)
+                                    (push! (mut out) (get significand k)))
+                                  (zeros! (mut out) (- point count))
+                                  (push-str! (mut out) ".0"))
+                              :else
+                                (do
+                                  (for k (range 0 point)
+                                    (push! (mut out) (get significand k)))
+                                  (push-str! (mut out) ".")
+                                  (for k (range point count)
+                                    (push! (mut out) (get significand k))))))
+                      (free! (mut significand))))))))))
+
+(defn items! [(out (mut StrBuf))
+              (items (ptr (ArrayList Sexp)))
+              (start i64)
+              (count i64)
+              (open u8)
+              (close u8)] (-> void)
+  (push! (mut out) open)
+  (for i (range 0 count)
+    (when (> i 0) (push-str! (mut out) " "))
+    (display! (mut out) (get (load items) (+ start i))))
+  (push! (mut out) close))
+
+(defn display! [(out (mut StrBuf)) (s Sexp)] (-> void)
+  (match (.kind s)
+    (KInt [v] (format! (mut out) "{}" v))
+    (KFloat [bits] (float! (mut out) bits))
+    (KSym [text] (push-str! (mut out) text))
+    (KKw [text] (push-str! (mut out) ":") (push-str! (mut out) text))
+    (KStr [text]
+          (push-str! (mut out) "\"")
+          (escape! (mut out) text)
+          (push-str! (mut out) "\""))
+    (KCStr [text]
+           (push-str! (mut out) "c\"")
+           (escape! (mut out) text)
+           (push-str! (mut out) "\""))
+    (KList [items]
+           (items! (mut out) items 0 (len (load items)) (: 40 u8) (: 41 u8)))
+    (KVec [items]
+          (items! (mut out) items 0 (len (load items)) (: 91 u8) (: 93 u8)))
+    (KView [items off count]
+           (items! (mut out) items off count (: 40 u8) (: 41 u8)))
+    (KSeg [_ _ _]
+          (panic "unit_render: a joined list exists only while a metaprogram runs, never in read source"))))
+
+;;; The forms, each displayed on a line of its own.
+(defn forms [(a (dyn Allocator)) (forms (ptr (ArrayList Sexp)))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (for form (load forms) (display! (mut out) form) (push-str! (mut out) "\n"))
+    (str out)))

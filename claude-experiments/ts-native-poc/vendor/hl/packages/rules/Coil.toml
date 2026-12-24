@@ -1,0 +1,24 @@
+# The rules language: typed functions, records, matches, comprehensions, memo functions, attribute grammars (.rules, .attrs), over every other language's modules (hl.rules).
+[package]
+name = "hl-rules"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }
+hl-syntax = { path = "../syntax" }
+hl-facts = { path = "../facts" }
+hl-rewrite = { path = "../rewrite" }
+hl-engine = { path = "../engine" }
+hl-pipeline = { path = "../pipeline" }
+hl-scopes = { path = "../scopes" }
+
+[modules]
+# The standard library, which every `.rules` and `.attrs` file calls by bare name (see
+# `std-modules` in hl.rules.effects for their order).
+"hl.chars" = "languages/std/chars.rules"
+"hl.numbers" = "languages/std/numbers.rules"
+"hl.text" = "languages/std/text.rules"
+"hl.paths" = "languages/std/paths.rules"
+# Library modules a program uses by name.
+"hl.graph" = "languages/graph.rules"
+"hl.doc" = "languages/doc.rules"

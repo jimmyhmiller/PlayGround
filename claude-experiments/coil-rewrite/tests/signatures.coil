@@ -1,0 +1,437 @@
+(module rewrite.tests.signatures)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as r)
+(import "rewrite.tests.type_fixtures"
+        :use
+        [session from-source environment introduce-types!])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn collect [(model (mut types/Table)) (s (mut loader/Session))]
+  (-> signatures/Table)
+  (match (signatures/build! (mut model) (mut (.symbols s)) (environment s) 64)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed signatures/Table)))))
+
+;; The error a signature build reports: the build's own, or the first
+;; declaration it rejected while every other signature resolved.
+(defn build-error [(model (mut types/Table))
+                   (s (mut loader/Session))
+                   (width u32)] (-> (Option signatures/Error))
+  (match (signatures/build! (mut model)
+                            (mut (.symbols s))
+                            (environment s)
+                            width)
+    (Ok [table]
+        (let [(mut owned) table
+              found (signatures/first-rejected owned)]
+          (signatures/free-table! (mut owned))
+          found))
+    (Err [error] (Some error))))
+
+(defn get-signature [(s loader/Session)
+                     (table signatures/Table)
+                     (module (slice u8))
+                     (name (slice u8))] (-> signatures/Signature)
+  (let [owner
+          (declarations/lookup (.index s)
+                               (modules/lookup (.graph s)
+                                               (names/find (.symbols s) module))
+                               (names/find (.symbols s) name))]
+    (match (get (.functions table) owner)
+      (Some [signature] signature)
+      (None [] (do (assert false) (zeroed signatures/Signature))))))
+
+(deftest shared-source-signatures-resolve-types-and-retain-body-sites
+  (let [(mut s) (session)
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s))
+        private (get-signature s table "rewriteAliasApp" "canonical-private")
+        parameter (get (.parameters table) (cast i64 (.start private)))
+        generic (get-signature s table "rewriteAliasOrigin" "identityGeneric")
+        generic-param (get (.parameters table) (cast i64 (.start generic)))]
+    (assert-eq (.count private) 1)
+    (assert-eq (.type parameter) (.result private))
+    (assert-eq (.kind (get (.nodes model) (cast i64 (.result private))))
+               k/NOMINAL)
+    (assert-eq (.type generic-param) (.result generic))
+    (assert-eq (.kind (get (.nodes model) (cast i64 (.result generic))))
+               k/PARAMETER)
+    (assert (!= (.body private) 0))
+    (assert (!= (.return-site private) 0))
+    (assert (!= (.generics generic) 0))
+    (assert-eq (.convention private) 0)
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest positional-pack-and-macro-variadic-signature-shapes
+  (let [(mut s)
+          (from-source "(module signatureShapes)
+          (defn positional [(:positional value i64)] (-> i64) value)
+          (defn packed [Ts...] [(values Ts...) ...] (-> void))
+          (defn macroShape [(first Code) & (rest (slice Code))] (-> Code) first)
+          (defn custom :cc (nativeConvention) [] (-> void))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s))
+        positional (get-signature s table "signatureShapes" "positional")
+        packed (get-signature s table "signatureShapes" "packed")
+        macro (get-signature s table "signatureShapes" "macroShape")
+        custom (get-signature s table "signatureShapes" "custom")
+        pack-param (get (.parameters table) (cast i64 (.start packed)))]
+    (assert-eq (.flags (get (.parameters table) (cast i64 (.start positional))))
+               1)
+    (assert-eq (.flags pack-param) 2)
+    (assert-eq (names/spelling (.symbols s) (.name pack-param)) "values...")
+    (assert-eq (.count packed) 1)
+    (assert-eq (.body packed) 0)
+    (assert-eq (.count macro) 2)
+    (assert-eq (.flags macro) 1)
+    (assert (!= (.convention custom) 0))
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest malformed-signatures-have-source-diagnostics
+  (for text ["(defn bad)"
+             "(defn bad [value] (-> i64) 0)"
+             "(defn bad [(value)] (-> i64) 0)"
+             "(defn bad [(42 i64)] (-> i64) 0)"
+             "(defn bad [] 0)"
+             "(defn bad [] (->))"
+             "(defn bad [Ts...] [(values Ts...)] (-> void))"]
+    (let [(mut s) (from-source text)
+          (mut model) (types/new (malloc-allocator))]
+      (match (build-error (mut model) (mut s) 64)
+        (Some [(signatures/Source [diag])]
+              (assert-eq (.source diag) 0)
+              (assert (> (.hi diag) (.lo diag))))
+        (_ (assert false)))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest target-width-and-resolution-error-context
+  (let [(mut s)
+          (from-source "(module signatureWord) (defn word [(x usize)] (-> isize) 0)")
+        (mut model) (types/new (malloc-allocator))]
+    (for width [(: 32 u32) (: 64 u32)]
+      (match (signatures/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                width)
+        (Err [_] (assert false))
+        (Ok [built]
+            (let [(mut table) built
+                  sig (get-signature s table "signatureWord" "word")
+                  param (get (.parameters table) (cast i64 (.start sig)))
+                  input (get (.nodes model) (cast i64 (.type param)))
+                  output (get (.nodes model) (cast i64 (.result sig)))]
+              (assert-eq (.kind input) k/UNSIGNED)
+              (assert-eq (.kind output) k/SIGNED)
+              (assert-eq (.identity input) (cast u64 width))
+              (assert-eq (.identity output) (cast u64 width))
+              (signatures/free-table! (mut table))))))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s)))
+  (let [(mut s)
+          (from-source "(module signatureMissing) (defn missing [(x Absent)] (-> void))")
+        (mut model) (types/new (malloc-allocator))
+        owner
+          (declarations/lookup (.index s)
+                               (modules/lookup (.graph s)
+                                               (names/find (.symbols s)
+                                                           "signatureMissing"))
+                               (names/find (.symbols s) "missing"))]
+    (match (build-error (mut model) (mut s) 64)
+      (Some [(signatures/Resolution [decl site _])]
+            (assert-eq decl owner)
+            (assert (!= site 0)))
+      (_ (assert false)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest foreign-signatures-retain-options-types-and-varargs-without-parameter-binders
+  (let [(mut s)
+          (from-source "(module foreignSignatures)
+          (extern absolute :as \"abs\" [i32] (-> i32))
+          (extern raw [usize (ptr i8) f32 f64] (-> void))
+          (extern variadic :cc custom [i32 ...] (-> i64))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s))
+        absolute (get-signature s table "foreignSignatures" "absolute")
+        raw (get-signature s table "foreignSignatures" "raw")
+        variadic (get-signature s table "foreignSignatures" "variadic")]
+    (assert (signatures/foreign? absolute))
+    (assert (signatures/direct? absolute))
+    (assert-eq (.count absolute) (: 1 u32))
+    (assert-eq (.body absolute) (: 0 u32))
+    (assert-eq (.convention absolute) (: 0 u32))
+    (assert-eq (.name (get (.parameters table) (cast i64 (.start absolute))))
+               (: 0 u32))
+    (assert-eq (.count raw) (: 4 u32))
+    (assert (signatures/direct? variadic))
+    (assert (signatures/c-variadic? variadic))
+    (assert (not (signatures/accepts-count? variadic 0)))
+    (assert (signatures/accepts-count? variadic 1))
+    (assert (signatures/accepts-count? variadic 2))
+    (assert (!= (.convention variadic) 0))
+    (assert-eq (.count variadic) (: 1 u32))
+    (assert-eq (len (.linkers table)) 1)
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest malformed-foreign-options-and-types-preserve-source-diagnostics
+  (for source ["(extern bad)"
+               "(extern bad :unknown 1 [] (-> i32))"
+               "(extern bad :cc [] [] (-> i32))"
+               "(extern bad :cc custom :cc other [] (-> i32))"
+               "(extern bad :as 1 [] (-> i32))"
+               "(extern bad :as \"\" [] (-> i32))"
+               "(extern bad :as \"ab\\0s\" [] (-> i32))"
+               "(extern bad :as \"abs\" :as \"labs\" [] (-> i32))"
+               "(extern bad [i32 ... i32] (-> i32))"
+               "(extern bad [] (->))"
+               "(extern bad [] (-> i32 i64))"
+               "(extern bad [] (-> i32) 42)"]
+    (let [(mut s) (from-source source)
+          (mut model) (types/new (malloc-allocator))]
+      (match (build-error (mut model) (mut s) 64)
+        (Some [(signatures/Source [_])] 0)
+        (_ (assert false)))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest native-conventions-use-canonical-keys-without-growing-signatures
+  (let [(mut s)
+          (from-source "(module coil.cc) (export NativeCc C Fast Cold Tail SwiftTail Quick)
+          (defsum NativeCc (C) (Fast) (Cold) (Tail) (SwiftTail)) (defalias Quick Fast)
+          (module app) (import \"coil.cc\" :as cc)
+          (defn implicit [] (-> i64) 0)
+          (defn c :cc (cc/C) [] (-> i64) 0) (defn fast :cc (cc/Fast) [] (-> i64) 0)
+          (defn cold :cc (cc/Cold) [] (-> i64) 0) (defn tail :cc (cc/Tail) [] (-> i64) 0)
+          (defn swift :cc (cc/SwiftTail) [] (-> i64) 0)
+          (defn generic :cc (cc/Quick) [T] [(x T)] (-> T) x)
+          (extern foreign :cc (cc/C) [i64] (-> i64))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s))
+        names ["implicit" "c" "fast" "cold" "tail" "swift" "generic" "foreign"]
+        expected [(: 0 u32) 0 8 9 18 20 8 0]]
+    (assert-eq (sizeof signatures/Signature) 32)
+    (for i (range 0 (len names))
+      (let [sig (get-signature s table "app" (get names i))]
+        (match (signatures/native-cc model sig)
+          (Some [id] (assert-eq id (get expected i)))
+          (_ (assert false)))
+        (when (!= i 0)
+          (assert-eq (.kind (get (.nodes model) (cast i64 (.convention sig))))
+                     k/RESOLVED-CONVENTION))))
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest generic-parameters-match-full-syntax-identities-instead-of-spelling
+  (let [a (malloc-allocator)
+        text "(module app) (defn f [T T] [(left T) (right T)] (-> T) right)"
+        (mut s) (from-source text)
+        (mut model) (types/new a)]
+    (introduce-types! (mut s) text [(: 7 u64) 8 7 8 8])
+    (let [(mut table) (collect (mut model) (mut s))
+          sig (get-signature s table "app" "f")
+          owner
+            (declarations/lookup (.index s)
+                                 (modules/lookup (.graph s)
+                                                 (names/find (.symbols s) "app"))
+                                 (names/find (.symbols s) "f"))]
+      (for i (range 0 2)
+        (let [parameter (get (.parameters table) (+ (cast i64 (.start sig)) i))
+              type (get (.nodes model) (cast i64 (.type parameter)))]
+          (assert-eq (.kind type) k/PARAMETER)
+          (assert-eq (.identity type) (declarations/key owner (cast u32 i)))))
+      (assert-eq (.result sig)
+                 (.type (get (.parameters table) (+ (cast i64 (.start sig)) 1))))
+      (signatures/free-table! (mut table)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest waiting-signatures-roll-back-partial-parameters-and-retry-after-declarations
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn waiting [(prefix i64) (value Wanted)] (-> Wanted) value)
+           (extern foreign :as \"foreign-copy\" [i64 (ptr Wanted)] (-> (ptr Wanted)))
+           (defn ready [(value i64)] (-> i64) value)")
+        (mut model) (types/new a)
+        (mut table)
+          (match (signatures/build-mode! (mut model)
+                                         (mut (.symbols s))
+                                         (environment s)
+                                         64
+                                         true)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))]
+    (assert-eq (len (.pending table)) 2)
+    (assert-eq (len (.functions table)) 1)
+    (assert-eq (len (.parameters table)) 1)
+    (assert-eq (len (.linkers table)) 0)
+    (match (signatures/pending-error table)
+      (Some [error] (assert (signatures/waiting? error)))
+      (_ (assert false)))
+    (let [start (len (.declarations (.index s)))
+          file
+            (match (sources/add! (mut (.store s))
+                                 a
+                                 "generated-type"
+                                 "(defstruct Wanted [(value i64)])"
+                                 (r/default-reader-config))
+              (Ok [file] file)
+              (_ (do (assert false) 0)))
+          source (get (.files (.store s)) (cast i64 file))
+          tree
+            (match (.tree source)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))]
+      (match (declarations/collect! (mut (.index s))
+                                    (mut (.symbols s))
+                                    0
+                                    file
+                                    tree
+                                    (slice (.bytes source)))
+        (Ok [count] (assert-eq count 1))
+        (_ (assert false)))
+      (match (signatures/extend-mode! (mut table)
+                                      (mut model)
+                                      (mut (.symbols s))
+                                      (environment s)
+                                      start
+                                      64
+                                      true)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.pending table)) 0)
+      (assert-eq (len (.functions table)) 3)
+      (assert-eq (len (.parameters table)) 5)
+      (assert-eq (len (.linkers table)) 1)
+      (match (signatures/extend-mode! (mut table)
+                                      (mut model)
+                                      (mut (.symbols s))
+                                      (environment s)
+                                      (len (.declarations (.index s)))
+                                      64
+                                      true)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.parameters table)) 5)
+      (let [(mut strict) (collect (mut model) (mut s))]
+        (for owner (.functions strict)
+          (let [left
+                  (match (get (.functions table) owner)
+                    (Some [sig] sig)
+                    (_ (do (assert false) (zeroed signatures/Signature))))
+                right
+                  (match (get (.functions strict) owner)
+                    (Some [sig] sig)
+                    (_ (do (assert false) (zeroed signatures/Signature))))]
+            (assert-eq (.count left) (.count right))
+            (assert-eq (.result left) (.result right))
+            (for i (range 0 (cast i64 (.count left)))
+              (assert-eq (.type (get (.parameters table)
+                                     (+ (cast i64 (.start left)) i)))
+                         (.type (get (.parameters strict)
+                                     (+ (cast i64 (.start right)) i)))))))
+        (signatures/free-table! (mut strict))))
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest trait-keywords-remain-annotation-data-while-impl-cc-is-a-header
+  (let [(mut s)
+          (from-source "(module coil.cc) (export NativeCc C Fast)
+          (defsum NativeCc (C) (Fast)) (module app) (import \"coil.cc\" :as cc)
+          (deftrait Read [Self] (read :cc 42 [(x Self)] (-> i64)))
+          (impl Read i64 (read :cc (cc/Fast) [(x i64)] (-> i64) x))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collect (mut model) (mut s))
+        (mut trait-seen) false
+        (mut impl-seen) false]
+    (for owner (.functions table)
+      (let [decl (get (.declarations (.index s)) (cast i64 owner))
+            sig
+              (match (get (.functions table) owner)
+                (Some [sig] sig)
+                (_ (zeroed signatures/Signature)))]
+        (when (= (.kind decl) 15)
+          (set! trait-seen true)
+          (assert-eq (.convention sig) (: 0 u32)))
+        (when (= (.kind decl) 17)
+          (set! impl-seen true)
+          (match (signatures/native-cc model sig)
+            (Some [id] (assert-eq id (: 8 u32)))
+            (_ (assert false))))))
+    (assert trait-seen)
+    (assert impl-seen)
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest staged-extern-redeclarations-publish-or-roll-back-the-complete-contract
+  (for source ["(extern f :as \"labs\" [i64] (-> i64))"
+               "(extern f :as \"labs\" [i32] (-> i64))"
+               "(extern f :as \"abs\" [i64] (-> i64))"]
+    (let [a (malloc-allocator)
+          (mut s) (from-source "(extern f :as \"labs\" [i64] (-> i64))")
+          (mut model) (types/new a)
+          (mut table) (collect (mut model) (mut s))
+          start (len (.declarations (.index s)))
+          file
+            (match (sources/add! (mut (.store s))
+                                 a
+                                 "generated-extern"
+                                 source
+                                 (r/default-reader-config))
+              (Ok [file] file)
+              (_ (do (assert false) 0)))
+          entry (get (.files (.store s)) (cast i64 file))
+          tree
+            (match (.tree entry)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))
+          equivalent (= source "(extern f :as \"labs\" [i64] (-> i64))")]
+      (match (declarations/collect! (mut (.index s))
+                                    (mut (.symbols s))
+                                    0
+                                    file
+                                    tree
+                                    (slice (.bytes entry)))
+        (Ok [count] (assert-eq count 1))
+        (_ (assert false)))
+      ; A conflicting redeclaration is that declaration's own error.
+      (match (signatures/extend-mode! (mut table)
+                                      (mut model)
+                                      (mut (.symbols s))
+                                      (environment s)
+                                      start
+                                      64
+                                      true)
+        (Ok [_]
+            (match (signatures/first-rejected table)
+              (Some [(signatures/Source [diag])]
+                    (assert (not equivalent))
+                    (assert-eq (.msg diag)
+                               "extern 'signature-fixture.f' declared with conflicting signatures"))
+              (None [] (assert equivalent))
+              (_ (assert false))))
+        (_ (assert false)))
+      (assert-eq (len (.functions table)) (if equivalent 2 1))
+      (assert-eq (len (.parameters table)) (if equivalent 2 1))
+      (assert-eq (len (.linkers table)) (if equivalent 2 1))
+      (assert-eq (len (.pending table)) 0)
+      (signatures/free-table! (mut table))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))

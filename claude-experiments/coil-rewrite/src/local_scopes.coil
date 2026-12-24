@@ -1,0 +1,197 @@
+(module rewrite.local_scopes)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.primitive" :as p)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+
+; One file per body. Names borrow symbol sites, so body checking need not copy
+; local names into the compilation's global interner. Bucket links are also an
+; undo trail: restoring a checkpoint restores every shadowed/colliding head.
+(defstruct Binding
+  [(site u32) (kind u32) (type u32) (value u32) (previous u32)])
+
+(defstruct Source [(tree syntax/Tree) (bytes (slice u8))])
+
+; A scope that keeps a trail appends every binding as a persistent LINK to the
+; innermost link in scope when it was made. Restores leave links in place, so
+; following parents from the tip at any moment visits exactly the bindings in
+; scope then, innermost first. ScopeLink zero is the empty scope. TIPS holds
+; each binding's link, in step with BINDINGS, while a trail is kept.
+(defstruct ScopeLink [(site u32) (parent u32)])
+
+(defstruct Scope
+  [(source (Option Source))
+   (bindings (ArrayList Binding))
+   (heads (HashMap u64 u32))
+   (trail (ptr (ArrayList ScopeLink)))
+   (tips (ArrayList u32))])
+
+(defn new [(a (dyn Allocator))] (-> Scope)
+  (let [(mut bindings) (ArrayList::new [Binding] a)]
+    (push! (mut bindings) (zeroed Binding))
+    (Scope
+      :source (None)
+      :bindings bindings
+      :heads (HashMap::new-scalar [u64 u32] a)
+      :trail (p/cast (ptr (ArrayList ScopeLink)) 0)
+      :tips (ArrayList::new [u32] a))))
+
+; The innermost link in scope, zero without a trail or a binding.
+(defn tip [(scope (ref Scope))] (-> u32)
+  (if (or (= (p/cast u64 (.trail scope)) 0) (= (len (.tips scope)) 0))
+      0
+      (get (.tips scope) (- (len (.tips scope)) 1))))
+
+(defn reset! [(scope (mut Scope))] (-> void)
+  (set! (.source scope) (None))
+  (clear! (mut (.bindings scope)))
+  (push! (mut (.bindings scope)) (zeroed Binding))
+  (clear! (mut (.heads scope)))
+  (clear! (mut (.tips scope)))
+  (when (!= (p/cast u64 (.trail scope)) 0)
+    (push! (mut (.tips scope)) (: 0 u32))))
+
+(defn free-scope! [(scope (mut Scope))] (-> void)
+  (free! (mut (.bindings scope)))
+  (free! (mut (.heads scope)))
+  (free! (mut (.tips scope))))
+
+(defn checkpoint [(scope (ptr Scope))] (-> u32)
+  (cast u32 (len (.bindings scope))))
+
+(defn key [(tree syntax/Tree) (site u32) (name (slice u8))] (-> u64)
+  (p/ixor (names/hash-name name) (lexical/hash (.context tree) site)))
+
+(defn find-mode [(scope (ref Scope))
+                 (tree syntax/Tree)
+                 (src (slice u8))
+                 (site u32)
+                 (name (slice u8))
+                 (type-syntax bool)]
+  (-> (Option Binding))
+  (let [origin
+          (match (.source scope)
+            (Some [source] source)
+            (_ (Source :tree tree :bytes src)))
+        (mut id)
+          (match (get (.heads scope) (key tree site name))
+            (Some [id] id)
+            (None [] 0))]
+    (loop (when (= id 0) (break))
+      (let [binding (get (.bindings scope) (cast i64 id))]
+        (when (and (lexical/compatible-across? (.context (.tree origin))
+                                               (.site binding)
+                                               (.context tree)
+                                               site
+                                               type-syntax)
+                   (= (s/symbol-name (.tree origin)
+                                     (.bytes origin)
+                                     (.site binding))
+                      name))
+          (break))
+        (set! id (.previous binding))))
+    (if (= id 0) (None [Binding]) (Some (get (.bindings scope) (cast i64 id))))))
+
+(defn find [(scope (ref Scope))
+            (tree syntax/Tree)
+            (src (slice u8))
+            (site u32)
+            (name (slice u8))]
+  (-> (Option Binding))
+  (find-mode scope tree src site name false))
+
+(defn find-type [(scope (ref Scope))
+                 (tree syntax/Tree)
+                 (src (slice u8))
+                 (site u32)
+                 (name (slice u8))]
+  (-> (Option Binding))
+  (find-mode scope tree src site name true))
+
+; Text-only clients ask for ordinary scope-zero source bindings.
+(defn lookup [(scope (ptr Scope))
+              (tree syntax/Tree)
+              (src (slice u8))
+              (name (slice u8))]
+  (-> (Option Binding))
+  (find (load scope) tree src 0 name))
+
+(defn lookup-site [(scope (ptr Scope))
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (site u32)]
+  (-> (Option Binding))
+  (find (load scope) tree src site (s/symbol-name tree src site)))
+
+(defn bind! [(scope (mut Scope))
+             (tree syntax/Tree)
+             (src (slice u8))
+             (site u32)
+             (kind u32)
+             (type u32)
+             (value u32)] (-> bool)
+  (if (>= (len (.bindings scope)) 4294967295)
+      false
+      (let [hash (key tree site (s/symbol-name tree src site))
+            previous
+              (match (get (.heads scope) hash) (Some [id] id) (None [] 0))
+            id (cast u32 (len (.bindings scope)))
+            trail (.trail scope)
+            link
+              (if (or (= (p/cast u64 trail) 0)
+                      (>= (len (load trail)) 4294967295))
+                  (: 0 u32)
+                  (let [parent (tip scope)]
+                    (when (= (len (load trail)) 0)
+                      (push! trail (zeroed ScopeLink)))
+                    (push! trail (ScopeLink :site site :parent parent))
+                    (cast u32 (- (len (load trail)) 1))))]
+        (push! (mut (.bindings scope))
+               (Binding
+                 :site site
+                 :kind kind
+                 :type type
+                 :value value
+                 :previous previous))
+        (when (!= (p/cast u64 trail) 0) (push! (mut (.tips scope)) link))
+        (set! (mut (.heads scope)) hash id)
+        true)))
+
+; Start a trail for SCOPE, linking the bindings it already holds in order.
+(defn attach-trail! [(scope (mut Scope)) (trail (ptr (ArrayList ScopeLink)))]
+  (-> bool)
+  (block :attach
+    (set! (.trail scope) trail)
+    (when (= (len (load trail)) 0) (push! trail (zeroed ScopeLink)))
+    (clear! (mut (.tips scope)))
+    (push! (mut (.tips scope)) (: 0 u32))
+    (let [(mut parent) (: 0 u32)]
+      (for i (range 1 (len (.bindings scope)))
+        (when (>= (len (load trail)) 4294967295) (break :attach false))
+        (push! trail
+               (ScopeLink
+                 :site (.site (get (.bindings scope) i))
+                 :parent parent))
+        (set! parent (cast u32 (- (len (load trail)) 1)))
+        (push! (mut (.tips scope)) parent)))
+    true))
+
+(defn restore! [(scope (mut Scope))
+                (tree syntax/Tree)
+                (src (slice u8))
+                (mark u32)] (-> void)
+  (assert (and (> mark 0) (<= (cast i64 mark) (len (.bindings scope)))))
+  (loop (when (<= (len (.bindings scope)) (cast i64 mark)) (break))
+    (let [binding (get (.bindings scope) (- (len (.bindings scope)) 1))
+          hash
+            (key tree (.site binding) (s/symbol-name tree src (.site binding)))]
+      (if (= (.previous binding) 0)
+          (remove! (mut (.heads scope)) hash)
+          (set! (mut (.heads scope)) hash (.previous binding)))
+      (pop! (mut (.bindings scope)))
+      (when (> (len (.tips scope)) (len (.bindings scope)))
+        (pop! (mut (.tips scope)))))))

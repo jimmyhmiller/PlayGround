@@ -1,0 +1,157 @@
+(module rewrite.lexer)
+(import "coil.alloc" :use [Allocator])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as r)
+
+; A cursor owns no token array. Text borrows source except decoded strings,
+; whose allocations belong to the supplied scratch allocator.
+(defstruct Cursor [(pos i64)])
+
+(defn whitespace? [(c i64)] (-> bool)
+  (or (= c 32) (and (>= c 9) (<= c 13))))
+
+(defn delimiter? [(c i64) (cfg r/ReaderConfig)] (-> bool)
+  (or (whitespace? c)
+      (or (= c 40)
+          (= c 41)
+          (= c 91)
+          (= c 93)
+          (= c 59)
+          (= c 39)
+          (= c 96)
+          (= c 34)
+          (= c (.unquote cfg))
+          (= c (.alternate-unquote cfg)))))
+
+(defn character [(src (slice u8))
+                 (start i64)
+                 (body i64)
+                 (cursor (mut Cursor))
+                 (canonical bool)] (-> (Result r/Tok r/Diag))
+  (if (>= body (len src))
+      (Err (r/mk-diag start (len src) "unterminated character literal"))
+      (let [first (cast i64 (get src body))
+            (mut end) (r/utf8-tail-end src (+ body 1) (r/utf8-need first))]
+        (when (r/sh-is-alpha first)
+          (loop (when (>= end (len src)) (break))
+            (when (not (r/sh-is-alnum (cast i64 (get src end)))) (break))
+            (set! end (+ end 1))))
+        (set! (.pos cursor) end)
+        (if canonical
+            (Ok (r/mk-tok (r/TAtom (subslice src start end)) start end))
+            (let [v
+                    (cond (= (- end body) 1) first
+                          (>= first 128) (r/utf8-decode (subslice src body end))
+                          :else (r/char-name-code (subslice src body end)))]
+              (if (< v 0)
+                  (Err (r/mk-diag start end "unknown character literal"))
+                  (Ok (r/mk-tok (r/TChar v) start end))))))))
+
+(defn string-token [(a (dyn Allocator))
+                    (src (slice u8))
+                    (start i64)
+                    (body i64)
+                    (cstring bool)
+                    (cursor (mut Cursor))] (-> (Result r/Tok r/Diag))
+  (match (r/read-string-body a src start body (if cstring 255 0))
+    (Err [d] (Err d))
+    (Ok [s]
+        (set! (.pos cursor) (.end s))
+        (Ok (r/mk-tok (if cstring (r/TCStr (.s s)) (r/TStr (.s s)))
+                      start
+                      (.end s))))))
+
+(defn next-token [(a (dyn Allocator))
+                  (src (slice u8))
+                  (cfg r/ReaderConfig)
+                  (cursor (mut Cursor))]
+  (-> (Result (Option r/Tok) r/Diag))
+  (let [n (len src)]
+    (loop (when (>= (.pos cursor) n) (break))
+      (let [c (cast i64 (get src (.pos cursor)))]
+        (cond (whitespace? c) (set! (.pos cursor) (+ (.pos cursor) 1))
+              (= c 59)
+                (loop (when (>= (.pos cursor) n) (break))
+                  (let [b (get src (.pos cursor))]
+                    (set! (.pos cursor) (+ (.pos cursor) 1))
+                    (when (= b 10) (break))))
+              :else (break))))
+    (if (>= (.pos cursor) n)
+        (Ok (None [r/Tok]))
+        (let [start (.pos cursor)
+              c (cast i64 (get src start))
+              following
+                (if (< (+ start 1) n) (cast i64 (get src (+ start 1))) -1)]
+          (set! (.pos cursor) (+ start 1))
+          (let [token
+                  (: (cond (or (= c 40) (= c 91))
+                             (Ok (r/mk-tok (r/TOpen c) start (+ start 1)))
+                           (and (= c 35) (= following 40))
+                             (do
+                               (set! (.pos cursor) (+ start 2))
+                               (Ok (r/mk-tok (r/TOpen 35) start (+ start 2))))
+                           (and (= c 35) (= following 39))
+                             (do
+                               (set! (.pos cursor) (+ start 2))
+                               (Ok (r/mk-tok (r/TPrefix "syntax")
+                                             start
+                                             (+ start 2))))
+                           (and (= c 35) (= following 92))
+                             (character src start (+ start 2) (mut cursor) true)
+                           (or (= c 41) (= c 93))
+                             (Ok (r/mk-tok (r/TClose c) start (+ start 1)))
+                           (or (= c 39) (= c 96))
+                             (Ok (r/mk-tok (r/TPrefix (if (= c 39)
+                                                          "quote"
+                                                          "quasiquote"))
+                                           start
+                                           (+ start 1)))
+                           (or (= c (.unquote cfg))
+                               (= c (.alternate-unquote cfg)))
+                             (let [splice (= following (.unquote-splicing cfg))
+                                   end (+ start (if splice 2 1))]
+                               (set! (.pos cursor) end)
+                               (Ok (r/mk-tok (r/TPrefix (if splice
+                                                            "unquote-splicing"
+                                                            "unquote"))
+                                             start
+                                             end)))
+                           (= c 92)
+                             (character src
+                                        start
+                                        (+ start 1)
+                                        (mut cursor)
+                                        false)
+                           (= c 34)
+                             (string-token a
+                                           src
+                                           start
+                                           (+ start 1)
+                                           false
+                                           (mut cursor))
+                           :else
+                             (do
+                               (loop (when (>= (.pos cursor) n) (break))
+                                 (when (delimiter? (cast i64
+                                                         (get src (.pos cursor)))
+                                                   cfg)
+                                   (break))
+                                 (set! (.pos cursor) (+ (.pos cursor) 1)))
+                               (if (and (= c 99)
+                                        (= (.pos cursor) (+ start 1))
+                                        (= following 34))
+                                   (string-token a
+                                                 src
+                                                 start
+                                                 (+ start 2)
+                                                 true
+                                                 (mut cursor))
+                                   (Ok (r/mk-tok (r/TAtom (subslice src
+                                                                    start
+                                                                    (.pos cursor)))
+                                                 start
+                                                 (.pos cursor))))))
+                     (Result r/Tok r/Diag))]
+            (match token
+              (Err [d] (Err d))
+              (Ok [t] (Ok (Some t)))))))))

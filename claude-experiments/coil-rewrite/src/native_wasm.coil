@@ -1,0 +1,697 @@
+(module rewrite.native_wasm)
+(import "rewrite.native_bytes" :as bytes)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [starts-with])
+(import "coil.result" :use [some? err?])
+(import "coil.primitive" :as p)
+
+; WebAssembly module writing. The native wasm backend builds sections with
+; section! and the LEB128 writers in rewrite.native_bytes. finalize turns one
+; LLVM relocatable object, whose code and data indices are already final for a
+; single unit, into a module: the imported linear memory, linker globals and
+; function table become definitions, table-index relocations are applied, main
+; and the export-c functions are exported, and linking metadata is dropped.
+(defn section! [(out (mut (ArrayList u8))) (id u64) (payload (slice u8))]
+  (-> void)
+  (bytes/u8! (mut out) id)
+  (bytes/uleb! (mut out) (cast u64 (len payload)))
+  (bytes/bytes! (mut out) payload))
+
+; The shadow stack the linker would otherwise provide sits above the static data
+; and grows down, with the heap above it (wasm-ld's 64 KiB is too small for
+; recursive programs; the compiler's own wasm build asks for more).
+(const STACK-DEFAULT (: 16777216 u64))
+
+(const PAGE (: 65536 u64))
+
+(defsum Error
+  (NotWasm)
+  (Malformed [(at u64)])
+  (Unsupported [(what (slice u8))])
+  (UnresolvedGlobal [(module (slice u8)) (name (slice u8))])
+  (NoTableSlot)
+  (NoMain))
+
+(impl Display Error
+  (display-fmt [(e Error) (f (ptr Formatter))] (-> i64)
+    (match e
+      (NotWasm [] (fmt (writer f) "wasm: LLVM did not emit a Wasm object"))
+      (Malformed [at] (fmt (writer f) "wasm: malformed object at byte {}" at))
+      (Unsupported [what] (fmt (writer f) "wasm: unsupported {}" what))
+      (UnresolvedGlobal [module name]
+                        (fmt (writer f)
+                             "wasm: unresolved global import {}.{}{}"
+                             module
+                             name
+                             (if (= module "GOT.mem")
+                                 ": the object defines no data symbol of that name"
+                                 " (env.__memory_base/__table_base/__stack_pointer and GOT.mem.* are supported)")))
+      (NoTableSlot []
+                   (fmt (writer f)
+                        "wasm: table-index relocation references a function with no table slot"))
+      (NoMain []
+              (fmt (writer f)
+                   "wasm: cannot find main in the object symbol table")))
+    0))
+
+(defstruct Reader [(data (slice u8)) (pos u64) (base u64)])
+
+(defn reader [(data (slice u8)) (base u64)] (-> Reader)
+  (Reader
+    :data data
+    :pos 0
+    :base base))
+
+(defn done? [(r Reader)] (-> bool)
+  (>= (.pos r) (cast u64 (len (.data r)))))
+
+(defn byte! [(r (mut Reader))] (-> (Result u64 Error))
+  (if (done? r)
+      (Err (Malformed (+ (.base r) (.pos r))))
+      (let [v (get (.data r) (cast i64 (.pos r)))]
+        (set! (.pos r) (+ (.pos r) 1))
+        (Ok (cast u64 v)))))
+
+(defn leb! [(r (mut Reader)) (signed bool)] (-> (Result u64 Error))
+  (try (let [(mut v) (: 0 u64)
+             (mut shift) (: 0 u64)
+             (mut b) (: 128 u64)]
+         (while (!= (& b 128) 0)
+           (when (>= shift 64)
+             (return-from :try (Err (Malformed (+ (.base r) (.pos r))))))
+           (set! b (try! (byte! (mut r))))
+           (set! v (| v (<< (& b 127) shift)))
+           (set! shift (+ shift 7)))
+         (Ok (if (and signed (< shift 64) (!= (& b 64) 0))
+                 (| v (<< (: 0xFFFFFFFFFFFFFFFF u64) shift))
+                 v)))))
+
+(defn uleb! [(r (mut Reader))] (-> (Result u64 Error))
+  (leb! (mut r) false))
+
+(defn sleb! [(r (mut Reader))] (-> (Result i64 Error))
+  (try (Ok (p/cast i64 (try! (leb! (mut r) true))))))
+
+(defn take! [(r (mut Reader)) (n u64)] (-> (Result (slice u8) Error))
+  (let [at (.pos r)]
+    (if (> n (- (cast u64 (len (.data r))) at))
+        (Err (Malformed (+ (.base r) at)))
+        (do
+          (set! (.pos r) (+ at n))
+          (Ok (subslice (.data r) (cast i64 at) (cast i64 (+ at n))))))))
+
+; A vector length, read once: a range bound is evaluated on every iteration.
+(defn count! [(r (mut Reader))] (-> (Result i64 Error))
+  (try (Ok (p/cast i64 (try! (uleb! (mut r)))))))
+
+(defn name! [(r (mut Reader))] (-> (Result (slice u8) Error))
+  (try (take! (mut r) (try! (uleb! (mut r))))))
+
+(defn limits! [(r (mut Reader))] (-> (Result bool Error))
+  (try (let [flags (try! (uleb! (mut r)))]
+         (try! (uleb! (mut r)))
+         (when (!= (& flags 1) 0) (try! (uleb! (mut r))))
+         (Ok true))))
+
+; i32.const or i64.const, then end
+(defn const-expr! [(r (mut Reader))] (-> (Result i64 Error))
+  (try (let [op (try! (byte! (mut r)))]
+         (unless (or (= op 0x41) (= op 0x42))
+           (return-from :try (Err (Unsupported "non-constant segment offset"))))
+         (let [v (try! (sleb! (mut r)))]
+           (unless (= (try! (byte! (mut r))) 0x0B)
+             (return-from :try (Err (Unsupported "segment offset expression"))))
+           (Ok v)))))
+
+; The parts of the object the finalizer reads, each parsed once.
+(defstruct Section [(id u64) (payload (slice u8)) (name (slice u8))])
+
+(defstruct Symbol
+  [(kind u64)
+   (flags u64)
+   (index u64)
+   (name (slice u8))
+   (segment u64)
+   (offset u64)])
+
+; entry is the whole import, desc what follows its kind byte
+(defstruct Import
+  [(module (slice u8))
+   (name (slice u8))
+   (kind u64)
+   (entry (slice u8))
+   (desc (slice u8))])
+
+(defstruct Segment [(passive bool) (offset i64) (length u64)])
+
+(defstruct Elem [(func u64) (slot i64)])
+
+(defstruct Reloc [(type u64) (offset u64) (index u64)])
+
+(defstruct Object
+  [(sections (ArrayList Section))
+   (symbols (ArrayList Symbol))
+   (imports (ArrayList Import))
+   (has-imports bool)
+   (segments (ArrayList Segment))
+   (elems (ArrayList Elem))
+   (relocs (ArrayList Reloc))])
+
+(defn free-parsed! [(o (mut Object))] (-> void)
+  (free! (mut (.sections o)))
+  (free! (mut (.symbols o)))
+  (free! (mut (.imports o)))
+  (free! (mut (.segments o)))
+  (free! (mut (.elems o)))
+  (free! (mut (.relocs o))))
+
+(defn defined? [(s Symbol)] (-> bool)
+  (= (& (.flags s) 0x10) 0))
+
+; A data symbol has a name and, when defined, a segment, offset and size; a
+; section symbol only an index; the rest an index and, when defined or
+; explicitly named (0x40), a name.
+(defn symbol! [(r (mut Reader))] (-> (Result Symbol Error))
+  (try (let [kind (try! (byte! (mut r)))
+             flags (try! (uleb! (mut r)))
+             (mut s)
+               (Symbol
+                 :kind kind
+                 :flags flags
+                 :index 0
+                 :name ""
+                 :segment 0
+                 :offset 0)]
+         (case kind
+           1
+             (do
+               (set! (.name s) (try! (name! (mut r))))
+               (when (defined? s)
+                 (set! (.segment s) (try! (uleb! (mut r))))
+                 (set! (.offset s) (try! (uleb! (mut r))))
+                 (try! (uleb! (mut r)))))
+           4 (set! (.index s) (try! (uleb! (mut r))))
+           (do
+             (set! (.index s) (try! (uleb! (mut r))))
+             (when (or (defined? s) (!= (& flags 0x40) 0))
+               (set! (.name s) (try! (name! (mut r)))))))
+         (Ok s))))
+
+(defn imports! [(o (mut Object)) (r (mut Reader))] (-> (Result bool Error))
+  (try
+    (let [n (try! (count! (mut r)))]
+      (for _ (range 0 n)
+        (let [start (.pos r)
+              module (try! (name! (mut r)))
+              name (try! (name! (mut r)))
+              kind (try! (byte! (mut r)))
+              desc (.pos r)]
+          (case kind
+            0 (try! (uleb! (mut r)))
+            1 (do (try! (byte! (mut r))) (try! (limits! (mut r))))
+            2 (try! (limits! (mut r)))
+            3 (do (try! (byte! (mut r))) (try! (byte! (mut r))))
+            (return-from :try (Err (Unsupported "import kind"))))
+          (push! (mut (.imports o))
+                 (Import
+                   :module module
+                   :name name
+                   :kind kind
+                   :entry
+                     (subslice (.data r) (cast i64 start) (cast i64 (.pos r)))
+                   :desc
+                     (subslice (.data r) (cast i64 desc) (cast i64 (.pos r))))))))
+    (Ok true)))
+
+(defn custom! [(o (mut Object)) (name (slice u8)) (r (mut Reader))]
+  (-> (Result bool Error))
+  (try
+    (cond (= name "linking")
+            (do
+              (try! (uleb! (mut r)))
+              (while (not (done? r))
+                (let [kind (try! (byte! (mut r)))
+                      size (try! (uleb! (mut r)))
+                      at (+ (.base r) (.pos r))
+                      (mut sr) (reader (try! (take! (mut r) size)) at)]
+                  ; the symbol table subsection
+                  (when (= kind 8)
+                    (let [n (try! (count! (mut sr)))]
+                      (for _ (range 0 n)
+                        (push! (mut (.symbols o)) (try! (symbol! (mut sr))))))))))
+          ; only the last reloc.CODE counts
+          (= name "reloc.CODE")
+            (do
+              (clear! (mut (.relocs o)))
+              (try! (uleb! (mut r)))
+              (let [n (try! (count! (mut r)))]
+                (for _ (range 0 n)
+                  (let [type (try! (byte! (mut r)))
+                        offset (try! (uleb! (mut r)))
+                        index (try! (uleb! (mut r)))]
+                    ; memory-address, function-offset and section-offset kinds carry an addend
+                    (when (case type
+                            3 true
+                            4 true
+                            5 true
+                            8 true
+                            9 true
+                            11 true
+                            14 true
+                            15 true
+                            16 true
+                            17 true
+                            21 true
+                            22 true
+                            23 true
+                            25 true
+                            false)
+                      (try! (sleb! (mut r))))
+                    (push! (mut (.relocs o))
+                           (Reloc
+                             :type type
+                             :offset offset
+                             :index index))))))
+          :else 0)
+    (Ok true)))
+
+; data segments: 0 active, 1 passive, 2 active with a memory index
+(defn data! [(o (mut Object)) (r (mut Reader))] (-> (Result bool Error))
+  (try
+    (let [n (try! (count! (mut r)))]
+      (for _ (range 0 n)
+        (let [flags (try! (uleb! (mut r)))]
+          (when (> flags 2)
+            (return-from :try (Err (Unsupported "data segment kind"))))
+          (when (= flags 2) (try! (uleb! (mut r))))
+          (let [offset (if (= flags 1) 0 (try! (const-expr! (mut r))))
+                size (try! (uleb! (mut r)))]
+            (try! (take! (mut r) size))
+            (push! (mut (.segments o))
+                   (Segment
+                     :passive (= flags 1)
+                     :offset offset
+                     :length size))))))
+    (Ok true)))
+
+; active funcref segments of table 0, the only form a single-unit object has
+(defn elems! [(o (mut Object)) (r (mut Reader))] (-> (Result bool Error))
+  (try
+    (let [n (try! (count! (mut r)))]
+      (for _ (range 0 n)
+        (unless (= (try! (uleb! (mut r))) 0)
+          (return-from :try (Err (Unsupported "element segment kind"))))
+        (let [slot (try! (const-expr! (mut r)))
+              entries (try! (count! (mut r)))]
+          (for j (range 0 entries)
+            (push! (mut (.elems o))
+                   (Elem :func (try! (uleb! (mut r))) :slot (+ slot j)))))))
+    (Ok true)))
+
+(defn parse! [(o (mut Object)) (obj (slice u8))] (-> (Result bool Error))
+  (try (let [(mut r) (reader obj 0)]
+         (set! (.pos r) 8)
+         (while (not (done? r))
+           (let [id (try! (byte! (mut r)))
+                 size (try! (uleb! (mut r)))
+                 at (.pos r)
+                 payload (try! (take! (mut r) size))
+                 (mut pr) (reader payload at)
+                 name (if (= id 0) (try! (name! (mut pr))) "")]
+             (push! (mut (.sections o))
+                    (Section
+                      :id id
+                      :payload payload
+                      :name name))
+             (case id
+               0 (try! (custom! (mut o) name (mut pr)))
+               2
+                 (do
+                   (when (.has-imports o)
+                     (return-from
+                       :try (Err (Unsupported "several import sections"))))
+                   (set! (.has-imports o) true)
+                   (try! (imports! (mut o) (mut pr))))
+               11 (try! (data! (mut o) (mut pr)))
+               9 (try! (elems! (mut o) (mut pr)))
+               0)))
+         (Ok true))))
+
+(defn import-is? [(i Import) (kind u64) (module (slice u8)) (name (slice u8))]
+  (-> bool)
+  (and (= (.kind i) kind) (= (.module i) module) (= (.name i) name)))
+
+(defn elem-slot [(o Object) (func i64)] (-> i64)
+  (block :found
+    (for e (.elems o)
+      (when (= (p/cast i64 (.func e)) func) (return-from :found (.slot e))))
+    -1))
+
+(defn symbol-func [(o Object) (index u64)] (-> i64)
+  (if (>= index (cast u64 (len (.symbols o))))
+      -1
+      (let [s (get (.symbols o) (cast i64 index))]
+        (if (= (.kind s) 0) (p/cast i64 (.index s)) -1))))
+
+; Highest byte any active data segment touches: the static-data high water.
+(defn data-end [(o Object)] (-> i64)
+  (let [(mut end) (: 0 i64)]
+    (for s (.segments o)
+      (let [e (+ (.offset s) (p/cast i64 (.length s)))]
+        (when (and (not (.passive s)) (> e end)) (set! end e))))
+    end))
+
+(defn align-up [(v i64) (a i64)] (-> i64)
+  (& (+ v (- a 1)) (- 0 a)))
+
+(defn stack-top [(o Object) (stack-size u64)] (-> i64)
+  (+ (align-up (data-end o) 16) (p/cast i64 stack-size)))
+
+; A data symbol's address is its segment's offset plus its own: __memory_base is 0 for one unit.
+(defn data-address [(o Object) (target (slice u8))] (-> (Result i64 Error))
+  (block :found
+    (for s (.symbols o)
+      (when (and (= (.kind s) 1) (defined? s) (= (.name s) target))
+        (when (>= (.segment s) (cast u64 (len (.segments o))))
+          (return-from :found (Err (Malformed 0))))
+        (let [seg (get (.segments o) (cast i64 (.segment s)))
+              addr
+                (+ (if (.passive seg) -1 (.offset seg))
+                   (p/cast i64 (.offset s)))]
+          (when (>= addr 0) (return-from :found (Ok addr))))))
+    (Ok -1)))
+
+; The value a linker-provided global import resolves to, or -1: __memory_base
+; and __table_base are 0, __stack_pointer the top of the shadow stack, and
+; GOT.mem.NAME the address of data symbol NAME.
+(defn global-value [(o Object) (i Import) (stack-size u64)]
+  (-> (Result i64 Error))
+  (cond (= (.module i) "env")
+          (Ok (cond (= (.name i) "__memory_base") 0
+                    (= (.name i) "__table_base") 0
+                    (= (.name i) "__stack_pointer") (stack-top o stack-size)
+                    :else -1))
+        (= (.module i) "GOT.mem") (data-address o (.name i))
+        :else (Ok -1)))
+
+(defn put-leb! [(buf (mut (ArrayList u8))) (at u64) (v i64) (n u64)]
+  (-> (Result bool Error))
+  (if (> (+ at n) (cast u64 (len buf)))
+      (Err (Malformed at))
+      (do
+        (for k (range 0 (cast i64 n))
+          (let [b (& (>> v (* 7 (cast i64 k))) 127)]
+            (set! (mut buf)
+                  (+ (cast i64 at) k)
+                  (p/cast u8 (if (< k (- (cast i64 n) 1)) (| b 128) b)))))
+        (Ok true))))
+
+; Rebuild obj as a module, appended to out (left as it was on an error). stack-size is the shadow stack
+; reservation in bytes (STACK-DEFAULT unless configured).
+(defn finalize [(a (dyn Allocator))
+                (obj (slice u8))
+                (stack-size u64)
+                (out (mut (ArrayList u8)))] (-> (Result bool Error))
+  (if (or (< (len obj) 8)
+          (not (and (= (get obj 0) 0)
+                    (= (get obj 1) 97)
+                    (= (get obj 2) 115)
+                    (= (get obj 3) 109))))
+      (Err (NotWasm))
+      (let [(mut o)
+              (Object
+                :sections (ArrayList::new [Section] a)
+                :symbols (ArrayList::new [Symbol] a)
+                :imports (ArrayList::new [Import] a)
+                :has-imports false
+                :segments (ArrayList::new [Segment] a)
+                :elems (ArrayList::new [Elem] a)
+                :relocs (ArrayList::new [Reloc] a))
+            (mut scratch) (ArrayList::new [u8] a)
+            (mut globals) (ArrayList::new [u8] a)
+            mark (len out)
+            result
+              (emit! (mut o)
+                     obj
+                     stack-size
+                     (mut scratch)
+                     (mut globals)
+                     (mut out))]
+        (free-parsed! (mut o))
+        (free! (mut scratch))
+        (free! (mut globals))
+        (when (err? result) (set! (.len out) mark))
+        result)))
+
+; b is scratch for section payloads, g the global section's payload.
+(defn emit! [(o (mut Object))
+             (obj (slice u8))
+             (stack-size u64)
+             (b (mut (ArrayList u8)))
+             (g (mut (ArrayList u8)))
+             (out (mut (ArrayList u8)))] (-> (Result bool Error))
+  (try
+    (try! (parse! (mut o) obj))
+    (for i (.imports o)
+      (when (and (= (.kind i) 3) (< (try! (global-value o i stack-size)) 0))
+        (return-from :try (Err (UnresolvedGlobal (.module i) (.name i))))))
+    (for r (.relocs o)
+      (when (and (case (.type r) 1 true 12 true 18 true 24 true false)
+                 (< (elem-slot o (symbol-func o (.index r))) 0))
+        (return-from :try (Err (NoTableSlot)))))
+    (unless (block :main
+              (for s (.symbols o)
+                (when (and (= (.kind s) 0)
+                           (= (& (.flags s) 0x12) 0)
+                           (= (.name s) "main"))
+                  (return-from :main true)))
+              false)
+      (return-from :try (Err (NoMain))))
+    (let [has-sp
+            (block :sp
+              (for i (.imports o)
+                (when (import-is? i 3 "env" "__stack_pointer")
+                  (return-from :sp true)))
+              false)
+          memory
+            (block :m
+              (for i (.imports o)
+                (when (import-is? i 2 "env" "__linear_memory")
+                  (return-from :m (Some i))))
+              (None [Import]))
+          mem64
+            (block :m64
+              (for i (.imports o)
+                (when (and (= (.kind i) 2) (!= (& (get (.desc i) 0) 4) 0))
+                  (return-from :m64 true)))
+              false)
+          ; the heap starts above the shadow stack when there is one, else above the static data
+          add-heap (or has-sp (some? memory))
+          heap-base
+            (if has-sp
+                (align-up (stack-top o stack-size) (p/cast i64 PAGE))
+                (align-up (data-end o) 16))
+          req-pages (if has-sp (/ heap-base (p/cast i64 PAGE)) 0)
+          (mut nglobals) (: 0 u64)
+          (mut sp-idx) (: -1 i64)
+          (mut max-slot) (: -1 i64)]
+      (for e (.elems o) (when (> (.slot e) max-slot) (set! max-slot (.slot e))))
+      ; every global import becomes a defined global, in import order so indices
+      ; hold. LLVM's wasm64 objects declare GOT.* globals as i32 though the code
+      ; uses them as i64, as wasm-ld defines them, so they are promoted.
+      (for i (.imports o)
+        (when (= (.kind i) 3)
+          (when (and (import-is? i 3 "env" "__stack_pointer") (< sp-idx 0))
+            (set! sp-idx (p/cast i64 nglobals)))
+          (let [valtype
+                  (if (and mem64 (starts-with (.module i) "GOT."))
+                      0x7E
+                      (cast u64 (get (.desc i) 0)))]
+            (bytes/u8! (mut b) valtype)
+            (bytes/u8! (mut b) (cast u64 (get (.desc i) 1)))
+            (bytes/u8! (mut b) (if (= valtype 0x7E) 0x42 0x41))
+            (bytes/sleb! (mut b) (try! (global-value o i stack-size)))
+            (bytes/u8! (mut b) 0x0B))
+          (set! nglobals (+ nglobals 1))))
+      ; an immutable __heap_base address for the host allocator
+      (when add-heap
+        (bytes/u8! (mut b) (if mem64 0x7E 0x7F))
+        (bytes/u8! (mut b) 0)
+        (bytes/u8! (mut b) (if mem64 0x42 0x41))
+        (bytes/sleb! (mut b) heap-base)
+        (bytes/u8! (mut b) 0x0B))
+      (when (or (> nglobals 0) add-heap)
+        (bytes/uleb! (mut g) (+ nglobals (if add-heap 1 0)))
+        (bytes/bytes! (mut g) (slice b)))
+      (set! (.len b) 0)
+      (bytes/bytes! (mut out) (subslice obj 0 8))
+      (let [(mut put-mem) false
+            (mut put-globals) false
+            (mut put-exports) false
+            (mut seen-imports) false
+            has-table (>= max-slot 0)]
+        ; each payload is written to b, emitted, and dropped
+        (for sec (.sections o)
+          (let [id (.id sec)]
+            ; table (4) and memory (5) precede globals, exports and elements (6 7 9), and 10 and 12
+            (when (and (not put-mem)
+                       (case id 6 true 7 true 9 true 10 true 12 true false))
+              (try! (table-memory! (mut b)
+                                   (mut out)
+                                   has-table
+                                   mem64
+                                   max-slot
+                                   (if seen-imports memory (None [Import]))
+                                   req-pages))
+              (set! put-mem true))
+            (when (and (not put-globals)
+                       (case id 7 true 9 true 10 true 12 true false))
+              (when (> (len g) 0) (section! (mut out) 6 (slice g)))
+              (set! put-globals true))
+            (when (and (not put-exports)
+                       (case id 7 true 9 true 10 true 12 true false))
+              (exports! (mut b)
+                        (mut out)
+                        o
+                        (and seen-imports (some? memory))
+                        add-heap
+                        nglobals
+                        sp-idx
+                        has-table)
+              (set! put-exports true))
+            (case id
+              2
+                (let [mark (cast i64 (len b))
+                      (mut n) (: 0 u64)]
+                  ; global and table imports are now definitions
+                  (for i (.imports o)
+                    (unless (or (= (.kind i) 3)
+                                (= (.kind i) 1)
+                                (import-is? i 2 "env" "__linear_memory"))
+                      (set! n (+ n 1))))
+                  (bytes/uleb! (mut b) n)
+                  (for i (.imports o)
+                    (unless (or (= (.kind i) 3)
+                                (= (.kind i) 1)
+                                (import-is? i 2 "env" "__linear_memory"))
+                      (bytes/bytes! (mut b) (.entry i))))
+                  (when (> (- (len b) mark) 1)
+                    (section! (mut out) 2 (subslice (slice b) mark (len b))))
+                  (set! (.len b) mark)
+                  (set! seen-imports true))
+              7 0
+              0
+                (unless (or (= (.name sec) "linking")
+                            (starts-with (.name sec) "reloc."))
+                  (section! (mut out) 0 (.payload sec)))
+              10
+                (if has-table
+                    (let [mark (cast i64 (len b))]
+                      (bytes/bytes! (mut b) (.payload sec))
+                      ; table-index relocations become the function's slot (__table_base is 0)
+                      (for r (.relocs o)
+                        ; the 5-byte (R_WASM_TABLE_INDEX_SLEB, _REL_SLEB) and 10-byte (_SLEB64, _REL_SLEB64) forms
+                        (let [slot (elem-slot o (symbol-func o (.index r)))
+                              width
+                                (case (.type r) 1 5 12 5 18 10 24 10 (: 0 u64))]
+                          (when (and (>= slot 0) (> width 0))
+                            (try! (put-leb! (mut b)
+                                            (+ (cast u64 mark) (.offset r))
+                                            slot
+                                            width)))))
+                      (section! (mut out) 10 (subslice (slice b) mark (len b)))
+                      (set! (.len b) mark))
+                    (section! (mut out) 10 (.payload sec)))
+              (section! (mut out) id (.payload sec)))))
+        (unless put-mem
+          (try! (table-memory! (mut b)
+                               (mut out)
+                               has-table
+                               mem64
+                               max-slot
+                               (if seen-imports memory (None [Import]))
+                               req-pages)))
+        (unless put-globals
+          (when (> (len g) 0) (section! (mut out) 6 (slice g))))
+        (unless put-exports
+          (exports! (mut b)
+                    (mut out)
+                    o
+                    (and seen-imports (some? memory))
+                    add-heap
+                    nglobals
+                    sp-idx
+                    has-table))
+        (Ok true)))))
+
+; One funcref table sized past the highest slot; one growable memory of at
+; least req-pages, keeping the object's 64-bit index flag.
+(defn table-memory! [(b (mut (ArrayList u8)))
+                     (out (mut (ArrayList u8)))
+                     (has-table bool)
+                     (mem64 bool)
+                     (max-slot i64)
+                     (memory (Option Import))
+                     (req-pages i64)] (-> (Result bool Error))
+  (try (let [mark (cast i64 (len b))]
+         (when has-table
+           (bytes/uleb! (mut b) 1)
+           (bytes/u8! (mut b) 0x70)
+           (bytes/u8! (mut b) (if mem64 4 0))
+           (bytes/uleb! (mut b) (p/cast u64 (+ max-slot 1)))
+           (section! (mut out) 4 (subslice (slice b) mark (len b)))
+           (set! (.len b) mark))
+         (when-let [(Some [m]) memory]
+           (let [(mut r) (reader (.desc m) 0)
+                 flags (try! (byte! (mut r)))
+                 min (p/cast i64 (try! (uleb! (mut r))))]
+             (bytes/uleb! (mut b) 1)
+             (bytes/u8! (mut b) (& flags 4))
+             (bytes/uleb! (mut b)
+                          (p/cast u64 (if (> req-pages min) req-pages min)))
+             (section! (mut out) 5 (subslice (slice b) mark (len b)))
+             (set! (.len b) mark)))
+         (Ok true))))
+
+(defn export! [(b (mut (ArrayList u8)))
+               (name (slice u8))
+               (kind u64)
+               (index u64)] (-> void)
+  (bytes/uleb! (mut b) (cast u64 (len name)))
+  (bytes/bytes! (mut b) name)
+  (bytes/u8! (mut b) kind)
+  (bytes/uleb! (mut b) index))
+
+; Each function export under its symbol name (kind 0), then memory (2),
+; __heap_base and __stack_pointer (globals, 3) and the function table (1), so a
+; host can restore the stack on unwind and call the pointers it is handed.
+(defn exports! [(b (mut (ArrayList u8)))
+                (out (mut (ArrayList u8)))
+                (o Object)
+                (has-mem bool)
+                (add-heap bool)
+                (heap-idx u64)
+                (sp-idx i64)
+                (has-table bool)] (-> void)
+  (let [mark (cast i64 (len b))
+        (mut n) (: 0 u64)]
+    (for s (.symbols o)
+      (when (and (= (.kind s) 0) (= (& (.flags s) 0x12) 0)) (set! n (+ n 1))))
+    (bytes/uleb! (mut b)
+                 (+ n
+                    (if has-mem 1 0)
+                    (if add-heap 1 0)
+                    (if (>= sp-idx 0) 1 0)
+                    (if has-table 1 0)))
+    (for s (.symbols o)
+      (when (and (= (.kind s) 0) (= (& (.flags s) 0x12) 0))
+        (export! (mut b) (.name s) 0 (.index s))))
+    (when has-mem (export! (mut b) "memory" 2 0))
+    (when add-heap (export! (mut b) "__heap_base" 3 heap-idx))
+    (when (>= sp-idx 0)
+      (export! (mut b) "__stack_pointer" 3 (p/cast u64 sp-idx)))
+    (when has-table (export! (mut b) "__indirect_function_table" 1 0))
+    (section! (mut out) 7 (subslice (slice b) mark (len b)))
+    (set! (.len b) mark)))

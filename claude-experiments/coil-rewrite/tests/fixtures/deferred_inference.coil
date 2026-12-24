@@ -1,0 +1,38 @@
+(defprimitive raw :llvm-ir)
+
+(defprimitive convert :cast)
+
+(defprimitive same :icmp-eq)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defn zero [T] [] (-> T)
+  (raw T [] "ret $ret zeroinitializer"))
+
+(defn second [T] [(x T) (y T)] (-> T)
+  y)
+
+(defn arrays [T (const N i64)] [(x (array T N)) (y (array T N))] (-> i64)
+  (raw i64 [x y] "ret i64 42"))
+
+(defn main [] (-> i64)
+  (let [typed (: 42 i32)
+        shadow (: 42 i32)
+        direct (second (zero) typed)
+        effects
+          (second (do (puts c"A") (loop (break 0)) (zero))
+                  (do (puts c"B") typed))
+        loop-value (second (loop (break (zero))) typed)
+        block-value (second (block* :inner (zero)) typed)
+        local-value (second (let [(mut shadow) (: 99 i64)] (zero)) shadow)
+        nested (second (second (zero) (zero)) typed)
+        empty (arrays [] (: [] (array i32 0)))]
+    (if (and (same (convert i64 direct) 42)
+             (same (convert i64 effects) 42)
+             (same (convert i64 loop-value) 42)
+             (same (convert i64 block-value) 42)
+             (same (convert i64 local-value) 42)
+             (same (convert i64 nested) 42)
+             (same empty 42))
+        42
+        1)))

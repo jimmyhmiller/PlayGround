@@ -1,0 +1,690 @@
+(module rewrite.signature_types)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+
+; The reference's validate-type over a resolved signature: each parameter's
+; type, and the return type, is a runtime type whose generic applications give
+; every parameter an argument of its kind. A failure is that function's own
+; error, worded as the reference's "function 'F' param 'p': ..." and placed on
+; the function, or on the name it is about.
+(defstruct Validation
+  [(model types/Table)
+   (env resolver/Environment)
+   (kinds kinds/Table)
+   (word-bits u32)])
+
+(defn spelled! [(out (mut StrBuf)) (v Validation) (type u32)] (-> void)
+  (match (type-text/write! (mut out) (.model v) (.env v) type)
+    (Err [_]
+         (push-str! (mut out)
+                    "<internal compiler error: type has no diagnostic spelling>"))
+    (_ 0)))
+
+;; A declaration as the reference's display-name shows it: the prelude's own
+;; declarations bare.
+(defn display! [(out (mut StrBuf)) (env resolver/Environment) (owner u32)]
+  (-> void)
+  (let [mark (len (.bytes out))]
+    (match (artifact-names/qualified! (mut out) env owner)
+      (Err [_]
+           (push-str! (mut out)
+                      "<internal compiler error: declaration has no diagnostic name>"))
+      (_ 0))
+    (let [size (- (len (.bytes out)) mark)]
+      (when (and (> size 10)
+                 (= (subslice (str out) mark (+ mark 10)) "coil.core."))
+        (for i (range mark (- (len (.bytes out)) 10))
+          (set! (mut (.bytes out)) i (get (.bytes out) (+ i 10))))
+        (set! (.len (.bytes out)) (- (len (.bytes out)) 10))))))
+
+(defn parameter-name! [(out (mut StrBuf))
+                       (env resolver/Environment)
+                       (identity u64)] (-> void)
+  (match (artifact-names/binder-name! (mut out) env identity)
+    (Err [_]
+         (push-str! (mut out)
+                    "<internal compiler error: parameter has no diagnostic name>"))
+    (_ 0)))
+
+;; The text after a name's last `.`, as the reference's unqualified-tail.
+(defn unqualified-tail [(name (slice u8))] (-> (slice u8))
+  (let [(mut start) 0]
+    (for i (range 0 (len name)) (when (= (get name i) 46) (set! start (+ i 1))))
+    (subslice name start (len name))))
+
+(defn node [(v Validation) (id u32)] (-> types/Node)
+  (get (.nodes (.model v)) (cast i64 id)))
+
+(defn constant-kind? [(kind u32)] (-> bool)
+  (or (= kind k/INTEGER-CONSTANT)
+      (= kind k/BOOLEAN-CONSTANT)
+      (= kind k/KEYWORD-CONSTANT)))
+
+(defn externref? [(v Validation) (id u32)] (-> bool)
+  (= (.kind (node v id)) k/EXTERNREF))
+
+;; The value type of the generic parameter a PARAMETER node names: 0 for a type
+;; parameter, or when the parameter has no recorded kind.
+(defn value-type [(v Validation) (parameter u32)] (-> u32)
+  (match (get (.entries (.kinds v)) (.identity (node v parameter)))
+    (Some [expected]
+          (if (and (!= expected 0)
+                   (< (cast i64 expected) (len (.nodes (.model v))))
+                   (!= (.kind (node v expected)) k/TYPE-PACK))
+              expected
+              0))
+    (_ 0)))
+
+(defn integer-type? [(v Validation) (id u32)] (-> bool)
+  (let [kind (.kind (node v id))] (or (= kind k/SIGNED) (= kind k/UNSIGNED))))
+
+;; How many generic parameters DECLARATION binds, and whether one is a pack.
+(defn arity [(v Validation) (declaration u32)] (-> u32)
+  (let [(mut count) (: 0 u32)]
+    (loop (match (get (.entries (.kinds v))
+                      (declarations/key declaration count))
+            (Some [_] (set! count (+ count 1)))
+            (_ (break))))
+    count))
+
+(defn packed? [(v Validation) (declaration u32)] (-> bool)
+  (match (kinds/pack-layout (.kinds v) (.model v) declaration)
+    (Some [_] true)
+    (_ false)))
+
+;; The reference's generic-arg-describe.
+(defn describe! [(out (mut StrBuf)) (v Validation) (arg u32)] (-> void)
+  (let [kind (.kind (node v arg))]
+    (cond (constant-kind? kind)
+            (do (push-str! (mut out) "constant ") (spelled! (mut out) v arg))
+          (and (= kind k/PARAMETER) (!= (value-type v arg) 0))
+            (do
+              (push-str! (mut out) "value parameter '")
+              (parameter-name! (mut out) (.env v) (.identity (node v arg)))
+              (push-str! (mut out) "'"))
+          :else (do (push-str! (mut out) "type ") (spelled! (mut out) v arg)))))
+
+;; The reference's check-generic-arg-kind message for a kind obligation the
+;; parameter-kind table rejects; false when the error is not about an argument's
+;; kind (a declaration's own value-parameter type, a missing position).
+(defn argument-error! [(out (mut StrBuf)) (v Validation) (error kinds/Error)]
+  (-> bool)
+  (match error
+    (kinds/Mismatch [owner position expected argument]
+                    (let [arg (node v argument)]
+                      (push-str! (mut out) "generic parameter '")
+                      (parameter-name! (mut out)
+                                       (.env v)
+                                       (declarations/key owner position))
+                      (push-str! (mut out) "' of '")
+                      (display! (mut out) (.env v) owner)
+                      (push-str! (mut out) "'")
+                      (if (or (= expected 0)
+                              (>= (cast i64 expected) (len (.nodes (.model v))))
+                              (= (.kind (node v expected)) k/TYPE-PACK))
+                          (do
+                            (push-str! (mut out) " expects a type, got ")
+                            (describe! (mut out) v argument))
+                          (do
+                            (push-str! (mut out) " expects a constant of type ")
+                            (spelled! (mut out) v expected)
+                            (push-str! (mut out) ", got ")
+                            (describe! (mut out) v argument)
+                            (when (= (.kind arg) k/PARAMETER)
+                              (let [actual (value-type v argument)]
+                                (if (!= actual 0)
+                                    (do
+                                      (push-str! (mut out) " of type ")
+                                      (spelled! (mut out) v actual))
+                                    (do
+                                      (push-str! (mut out)
+                                                 "; declare it as a value parameter, (const ")
+                                      (parameter-name! (mut out)
+                                                       (.env v)
+                                                       (.identity arg))
+                                      (push-str! (mut out)
+                                                 " i64), or run `coil lint --fix`")))))))
+                      true))
+    (kinds/OutOfRange [owner position expected argument]
+                      (push-str! (mut out) "generic parameter '")
+                      (parameter-name! (mut out)
+                                       (.env v)
+                                       (declarations/key owner position))
+                      (push-str! (mut out) "' of '")
+                      (display! (mut out) (.env v) owner)
+                      (push-str! (mut out) "' expects a constant of type ")
+                      (spelled! (mut out) v expected)
+                      (push-str! (mut out) ", got ")
+                      (spelled! (mut out) v argument)
+                      (push-str! (mut out) " (out of range)")
+                      true)
+    (_ false)))
+
+;; The reference's extent-valid? and extent-error for an array length (ZERO)
+;; or a vec width that the signature resolved: a literal is already checked by
+;; the type reader, a name either a value parameter or a constant's value.
+(defn extent! [(out (mut StrBuf)) (v Validation) (extent u32) (zero bool)]
+  (-> bool)
+  (let [shape (node v extent)
+        what (if zero "array length" "vec width")]
+    (cond (= (.kind shape) k/INTEGER-CONSTANT) true
+          (and (= (.kind shape) k/PARAMETER)
+               (!= (value-type v extent) 0)
+               (integer-type? v (value-type v extent)))
+            true
+          (and (= (.kind shape) k/PARAMETER)
+               (= (value-type v extent) 0)
+               (match (get (.entries (.kinds v)) (.identity shape))
+                 (Some [_] true)
+                 (_ false)))
+            (do
+              (push-str! (mut out) what)
+              (push-str! (mut out) " '")
+              (parameter-name! (mut out) (.env v) (.identity shape))
+              (push-str! (mut out)
+                         "' is a type parameter; declare it as a value parameter, (const ")
+              (parameter-name! (mut out) (.env v) (.identity shape))
+              (push-str! (mut out) " i64), or run `coil lint --fix`")
+              false)
+          :else
+            (do
+              (push-str! (mut out) what)
+              (push-str! (mut out)
+                         (if zero
+                             " must be a non-negative integer, an integer constant or an integer value parameter"
+                             " must be a positive integer or an integer value parameter"))
+              false))))
+
+(defn fail! [(out (mut StrBuf)) (message (slice u8))] (-> bool)
+  (push-str! (mut out) message)
+  false)
+
+(defn constant-type! [(out (mut StrBuf)) (v Validation) (type u32)] (-> bool)
+  (let [shape (node v type)]
+    (if (= (.kind shape) k/KEYWORD-CONSTANT)
+        (let [name
+                (names/spelling (.symbols (.env v))
+                                (cast u32 (.identity shape)))]
+          (match (reader/primitive name (.word-bits v))
+            (Some [_]
+                  (format! (mut out)
+                           ":{} is a Keyword constant, not a type; write the type as {}, or run `coil lint --fix`"
+                           name
+                           name))
+            (_ (format! (mut out) "the constant :{} is not a runtime type" name))))
+        (do
+          (push-str! (mut out) "the constant ")
+          (spelled! (mut out) v type)
+          (push-str! (mut out) " is not a runtime type")))
+    false))
+
+(defn valid! [(out (mut StrBuf)) (v Validation) (type u32)] (-> bool)
+  (let [shape (node v type)
+        kind (.kind shape)
+        args (types/arguments (.model v) type)]
+    (cond (= kind k/NEVER)
+            (fail! (mut out) "'never' is only valid as a return type")
+          (= kind k/VOID)
+            (fail! (mut out) "'void' is only valid as a return type")
+          (or (= kind k/SIGNED)
+              (= kind k/UNSIGNED)
+              (= kind k/FLOAT)
+              (= kind k/BOOL)
+              (= kind k/CODE)
+              (= kind k/CODE-BUILDER)
+              (= kind k/EXTERNREF)
+              (= kind k/ERROR))
+            true
+          (constant-kind? kind) (constant-type! (mut out) v type)
+          ; A constant left unevaluated in a type is one computed by running code.
+          (and (= kind k/CONSTANT-REFERENCE)
+               (= (.count shape) 0)
+               (> (.identity shape) 0)
+               (< (cast i64 (.identity shape))
+                  (len (.declarations (.index (.env v))))))
+            (do
+              (format! (mut out)
+                       "(const {}) names a constant whose value is computed by running code; in a type, a constant is an integer, or a bool or keyword written as its value"
+                       (names/spelling (.symbols (.env v))
+                                       (.name (get (.declarations (.index (.env v)))
+                                                   (cast i64 (.identity shape))))))
+              false)
+          (or (= kind k/POINTER)
+              (= kind k/REFERENCE)
+              (= kind k/MUTABLE-REFERENCE))
+            (if (externref? v (get args 0))
+                (fail! (mut out)
+                       "externref cannot be behind a pointer or reference: it cannot be stored in linear memory; pass the externref itself")
+                (valid! (mut out) v (get args 0)))
+          (= kind k/SLICE)
+            (if (externref? v (get args 0))
+                (fail! (mut out)
+                       "externref cannot be an array, slice or vec element: it cannot be stored in linear memory; hand it to a host table and store the index")
+                (valid! (mut out) v (get args 0)))
+          (= kind k/ARRAY)
+            (cond (not (extent! (mut out) v (get args 1) true)) false
+                  (externref? v (get args 0))
+                    (fail! (mut out)
+                           "externref cannot be an array, slice or vec element: it cannot be stored in linear memory; hand it to a host table and store the index")
+                  :else (valid! (mut out) v (get args 0)))
+          (= kind k/VECTOR)
+            (if (not (extent! (mut out) v (get args 1) false))
+                false
+                (let [element (get args 0)
+                      lane (.kind (node v element))]
+                  (if (or (= lane k/BOOL)
+                          (= lane k/SIGNED)
+                          (= lane k/UNSIGNED)
+                          (= lane k/FLOAT)
+                          (= lane k/PARAMETER))
+                      true
+                      (do
+                        (push-str! (mut out)
+                                   "vec element must be a scalar int/float, got ")
+                        (spelled! (mut out) v element)
+                        false))))
+          (= kind k/PARAMETER)
+            (if (!= (value-type v type) 0)
+                (do
+                  (push-str! (mut out) "'")
+                  (parameter-name! (mut out) (.env v) (.identity shape))
+                  (push-str! (mut out) "' is a value parameter, not a type")
+                  false)
+                true)
+          (= kind k/NOMINAL)
+            (let [owner (cast u32 (.identity shape))
+                  count (arity v owner)]
+              (if (or (= count 0) (packed? v owner))
+                  true
+                  (do
+                    (push-str! (mut out) "generic type '")
+                    (display! (mut out) (.env v) owner)
+                    (format! (mut out)
+                             "' expects {} type arguments, got 0"
+                             count)
+                    false)))
+          (= kind k/FUNCTION)
+            (block :function
+              ; A convention name that names no defcc stays as written.
+              (let [cc (node v (get args 0))]
+                (when (= (.kind cc) k/WRITTEN-CONVENTION-NAME)
+                  (let [name
+                          (names/spelling (.symbols (.env v))
+                                          (cast u32 (.identity cc)))]
+                    (format! (mut out)
+                             "fnptr type: unknown convention '{}{}"
+                             name
+                             (if (= name "c")
+                                 "'; the C convention is (cc/C), with (import \"coil.cc\" :as cc)"
+                                 "'"))
+                    (break :function false))))
+              (for i (range 1 (- (len args) 1))
+                (when (not (valid! (mut out) v (get args i)))
+                  (break :function false)))
+              (let [result (get args (- (len args) 1))
+                    tail (.kind (node v result))]
+                (or (= tail k/VOID)
+                    (= tail k/NEVER)
+                    (valid! (mut out) v result))))
+          (= kind k/APPLICATION) (application! (mut out) v type)
+          (or (= kind k/DYNAMIC)
+              (= kind k/DYNAMIC-TRAIT)
+              (= kind k/PACK)
+              (= kind k/TYPE-PACK)
+              (= kind k/PARAMETER-APPLICATION))
+            true
+          :else
+            (do
+              (format! (mut out)
+                       "internal compiler error: a signature's type of kind {} has no validation rule"
+                       kind)
+              false))))
+
+;; The reference's validate-app: an externref argument, each argument alone,
+;; the arity, then each argument's kind. Declared bounds are checked where
+;; the application is used.
+(defn application! [(out (mut StrBuf)) (v Validation) (type u32)] (-> bool)
+  (block
+    :application
+      (let [shape (node v type)
+            owner (cast u32 (.identity shape))]
+        (for arg (types/arguments (.model v) type)
+          (when (externref? v arg)
+            (break
+              :application
+                (fail! (mut out)
+                       "externref cannot be a type argument: a generic may store it in linear memory; hand it to a host table and pass the index"))))
+        (for arg (types/arguments (.model v) type)
+          (let [kind (.kind (node v arg))]
+            (when (not (or (constant-kind? kind)
+                           (= kind k/CONSTANT-REFERENCE)
+                           (= kind k/PARAMETER)))
+              (when (not (valid! (mut out) v arg)) (break :application false)))))
+        (let [count (arity v owner)
+              (mut packed) (packed? v owner)]
+          (for arg (types/arguments (.model v) type)
+            (when (= (.kind (node v arg)) k/PACK) (set! packed true)))
+          (when packed (break :application true))
+          (when (!= count (.count shape))
+            (push-str! (mut out) "generic type '")
+            (display! (mut out) (.env v) owner)
+            (format! (mut out)
+                     "' expects {} type arguments, got {}"
+                     count
+                     (.count shape))
+            (break :application false))
+          (for i (range 0 (cast i64 (.count shape)))
+            (match (kinds/check (.kinds v)
+                                (.model v)
+                                owner
+                                (cast u32 i)
+                                (get (types/arguments (.model v) type) i))
+              (Err [error]
+                   (when (argument-error! (mut out) v error)
+                     (break :application false)))
+              (_ 0)))
+          true))))
+
+;; The written name of the parameter whose type is at SITE, or the return
+;; type's "" when SITE is the signature's return type; None when SITE is
+;; neither.
+(defn parameter-at [(tree syntax/Tree) (src (slice u8)) (vector u32) (site u32)]
+  (-> (Option (slice u8)))
+  (block
+    :found
+      (let [(mut parameter) (if (= vector 0) 0 (.first (s/at tree vector)))]
+        (loop (when (= parameter 0) (break))
+          (let [shape (s/at tree parameter)
+                first (if (= (.tag shape) 5) (.first shape) 0)
+                second (if (= first 0) 0 (s/next tree first))
+                third (if (= second 0) 0 (s/next tree second))
+                positional
+                  (and (!= third 0)
+                       (= (s/next tree third) 0)
+                       (= (.tag (s/at tree first)) 10)
+                       (= (s/symbol-name tree src first) "positional"))
+                name (if positional second first)
+                type-site (if positional third second)]
+            (when (and (!= type-site 0) (= type-site site))
+              (break
+                :found
+                  (Some (if (and (!= name 0) (syntax/symbol? (s/at tree name)))
+                            (s/symbol-name tree src name)
+                            "pattern")))))
+          (set! parameter (s/next tree parameter)))
+        (let [returns (if (= vector 0) 0 (s/next tree vector))
+              arrow
+                (if (and (!= returns 0) (= (.tag (s/at tree returns)) 5))
+                    (.first (s/at tree returns))
+                    0)]
+          (when (and (!= arrow 0) (= (s/next tree arrow) site))
+            (break :found (Some ""))))
+        (None [(slice u8)]))))
+
+(defn prefix! [(out (mut StrBuf))
+               (env resolver/Environment)
+               (owner u32)
+               (parameter (slice u8))] (-> void)
+  (push-str! (mut out) "function '")
+  (match (artifact-names/diagnostic! (mut out) env owner)
+    (Err [_]
+         (push-str! (mut out)
+                    "<internal compiler error: function has no diagnostic name>"))
+    (_ 0))
+  (if (= (len parameter) 0)
+      (push-str! (mut out) "' return type: ")
+      (format! (mut out) "' param '{}': " parameter)))
+
+;; The `(array T NAME)` extent naming NAME in the type syntax at SITE, or 0.
+(defn extent-site [(tree syntax/Tree)
+                   (src (slice u8))
+                   (site u32)
+                   (name (slice u8))
+                   (array bool)] (-> u32)
+  (block
+    :found
+      (let [(mut work) (ArrayList::new [u32] (.alc (.nodes tree)))]
+        (push! (mut work) site)
+        (loop (when (= (len work) 0) (break))
+          (let [at (get work (- (len work) 1))
+                shape (s/at tree at)]
+            (pop! (mut work))
+            (when (or (= (.tag shape) 5) (= (.tag shape) 6))
+              (let [head (.first shape)
+                    element (if (= head 0) 0 (s/next tree head))
+                    extent (if (= element 0) 0 (s/next tree element))]
+                (when (and (!= extent 0)
+                           (= (s/next tree extent) 0)
+                           (syntax/symbol? (s/at tree head))
+                           (= (s/symbol-name tree src head)
+                              (if array "array" "vec"))
+                           (syntax/symbol? (s/at tree extent))
+                           (= (s/symbol-name tree src extent) name))
+                  (free! (mut work))
+                  (break :found extent))
+                (let [(mut child) head]
+                  (loop (when (= child 0) (break))
+                    (push! (mut work) child)
+                    (set! child (s/next tree child))))))))
+        (free! (mut work))
+        0)))
+
+;; A function's rejected name resolution as the reference's validate-type
+;; words it, when it is about generic arguments or lengths: a type applied to
+;; no arguments, or a length naming no constant. Other resolution failures
+;; keep their error.
+(defn resolution-diagnostic [(v Validation)
+                             (owner u32)
+                             (site u32)
+                             (error resolver/Error)] (-> (Option r/Diag))
+  (block
+    :diagnostic
+      (let [env (.env v)
+            decl (get (.declarations (.index env)) (cast i64 owner))
+            file (get (.files (.store env)) (cast i64 (.file decl)))
+            tree
+              (match (.tree file)
+                (Some [tree] tree)
+                (_ (break :diagnostic (None))))
+            src (slice (.bytes file))
+            header
+              (match (headers/scoped (.store env) tree src (.index env) owner)
+                (Ok [header] header)
+                (_ (break :diagnostic (None))))
+            parameter
+              (match (parameter-at tree src (.body header) site)
+                (Some [name] name)
+                (_ (break :diagnostic (None))))
+            (mut out) (StrBuf::new (.alc (.nodes (.model v))))]
+        (prefix! (mut out) env owner parameter)
+        (match error
+          (resolver/Invalid [id]
+                            (let [shape (node v id)]
+                              (when (or (!= (.kind shape)
+                                            k/UNRESOLVED-APPLICATION)
+                                        (!= (.count shape) 0))
+                                (break :diagnostic (None)))
+                              (let [module
+                                      (cast u32
+                                            (p/udiv (.identity shape)
+                                                    4294967296))
+                                    name
+                                      (cast u32
+                                            (p/iand (.identity shape)
+                                                    4294967295))]
+                                (match (resolver/declaration env
+                                                             module
+                                                             name
+                                                             (: 48 u32))
+                                  (Ok [target]
+                                      (let [count (arity v target)]
+                                        (if (= count 0)
+                                            (let [short
+                                                    (unqualified-tail (names/spelling (.symbols env)
+                                                                                      (.name (get (.declarations (.index env))
+                                                                                                  (cast i64
+                                                                                                        target)))))]
+                                              (format! (mut out)
+                                                       "'{}' is not generic; write {}, not ({})"
+                                                       short
+                                                       short
+                                                       short))
+                                            (do
+                                              (push-str! (mut out)
+                                                         "generic type '")
+                                              (display! (mut out) env target)
+                                              (format! (mut out)
+                                                       "' expects {} type arguments, got 0"
+                                                       count)))
+                                        (Some (s/plain-diagnostic tree
+                                                                  (.file decl)
+                                                                  (.node decl)
+                                                                  (str out)))))
+                                  (_ (None))))))
+          (resolver/Missing [_ name mask]
+                            (when (!= mask (: 256 u32))
+                              (break :diagnostic (None)))
+                            (let [text (names/spelling (.symbols env) name)
+                                  at (extent-site tree src site text true)]
+                              (if (!= at 0)
+                                  (do
+                                    (format! (mut out)
+                                             "array length '{}' names neither an integer constant nor an integer value parameter"
+                                             (unqualified-tail text))
+                                    (Some (s/plain-diagnostic tree
+                                                              (.file decl)
+                                                              at
+                                                              (str out))))
+                                  (if (!= (extent-site tree src site text false)
+                                          0)
+                                      (do
+                                        (push-str! (mut out)
+                                                   "vec width must be a positive integer or an integer value parameter")
+                                        (Some (s/plain-diagnostic tree
+                                                                  (.file decl)
+                                                                  (.node decl)
+                                                                  (str out))))
+                                      (None)))))
+          (_ (None))))))
+
+;; Validate every resolved source function's signature, moving each failure
+;; into REJECTED as its function's own error; and reword the rejected name
+;; resolutions validate-type describes.
+(defn validate! [(sigs (ptr signatures/Table)) (v Validation)] (-> void)
+  (let [env (.env v)
+        a (.alc (.nodes (.model v)))
+        (mut owners) (ArrayList::new [u32] a)]
+    (for owner (.rejected sigs) (push! (mut owners) owner))
+    (for owner owners
+      (match (get (.rejected sigs) owner)
+        (Some [(signatures/Resolution [_ site error])]
+              (match (resolution-diagnostic v owner site error)
+                (Some [diag]
+                      (set! (mut (.rejected sigs))
+                            owner
+                            (signatures/Source diag)))
+                (_ 0)))
+        (_ 0)))
+    (clear! (mut owners))
+    (for owner (.functions sigs) (push! (mut owners) owner))
+    (for owner owners
+      (let [decl (get (.declarations (.index env)) (cast i64 owner))
+            sig
+              (match (get (.functions sigs) owner)
+                (Some [sig] sig)
+                (_ (continue)))]
+        (when (or (not (or (= (.kind decl) 1) (= (.kind decl) 17)))
+                  (signatures/foreign? sig)
+                  (contains? (.rejected sigs) owner))
+          (continue))
+        ; A convention that names no defcc, or a value naming no native
+        ; convention, is the function's error before its types.
+        (when (and (!= (.convention sig) 0)
+                   (< (cast i64 (.convention sig)) (len (.nodes (.model v)))))
+          (let [cc (node v (.convention sig))
+                (mut text) (StrBuf::new a)
+                file (get (.files (.store env)) (cast i64 (.file decl)))]
+            (when (or (= (.kind cc) k/WRITTEN-CONVENTION-NAME)
+                      (= (.kind cc) k/WRITTEN-CONVENTION-VALUE))
+              (let [name
+                      (names/spelling (.symbols env)
+                                      (cast u32
+                                            (p/iand (.identity cc) 4294967295)))]
+                (if (= (.kind cc) k/WRITTEN-CONVENTION-NAME)
+                    (do
+                      (push-str! (mut text) "function '")
+                      (match (artifact-names/diagnostic! (mut text) env owner)
+                        (Err [_]
+                             (push-str! (mut text)
+                                        "<internal compiler error: function has no diagnostic name>"))
+                        (_ 0))
+                      (format! (mut text)
+                               "': unknown convention '{}{}"
+                               name
+                               (if (= name "c")
+                                   "'; the C convention is (cc/C), with (import \"coil.cc\" :as cc)"
+                                   "'")))
+                    (format! (mut text)
+                             "({}) is not a coil.cc.NativeCc constructor; a convention is (cc/C), (cc/Fast), (cc/Cold), (cc/Tail) or (cc/SwiftTail) with coil.cc imported :as cc, or the name of a defcc"
+                             name))
+                (match (.tree file)
+                  (Some [tree]
+                        (set! (mut (.rejected sigs))
+                              owner
+                              (signatures/Source (s/plain-diagnostic tree
+                                                                     (.file decl)
+                                                                     (.node decl)
+                                                                     (str text)))))
+                  (_ 0))
+                (continue)))))
+        (let [(mut out) (StrBuf::new a)
+              (mut failed) (None [(slice u8)])]
+          (for i (range 0 (cast i64 (.count sig)))
+            (let [parameter
+                    (get (.parameters sigs) (+ (cast i64 (.start sig)) i))]
+              (when (not (valid! (mut out) v (.type parameter)))
+                (set! failed
+                      (Some (if (= (.name parameter) 0)
+                                "pattern"
+                                (names/spelling (.symbols env)
+                                                (.name parameter)))))
+                (break))))
+          (when (match failed (None [] true) (_ false))
+            (let [result (.kind (node v (.result sig)))]
+              (when (and (!= result k/VOID)
+                         (!= result k/NEVER)
+                         (not (valid! (mut out) v (.result sig))))
+                (set! failed (Some "")))))
+          (match failed
+            (Some [parameter]
+                  (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+                        (mut text) (StrBuf::new a)]
+                    (match (.tree file)
+                      (Some [tree]
+                            (prefix! (mut text) env owner parameter)
+                            (push-str! (mut text) (str out))
+                            (set! (mut (.rejected sigs))
+                                  owner
+                                  (signatures/Source (s/plain-diagnostic tree
+                                                                         (.file decl)
+                                                                         (.node decl)
+                                                                         (str text)))))
+                      (_ 0))))
+            (_ (free! (mut out)))))))
+    (free! (mut owners))))

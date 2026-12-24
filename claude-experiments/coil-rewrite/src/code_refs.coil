@@ -1,0 +1,129 @@
+(module rewrite.code_refs)
+(import "rewrite.code" :as code)
+(import "rewrite.code_fields" :as fields)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; `code-variant-ref` and `code-type-ref` resolve a symbol where it was written,
+; through that module's imports. The answer's first arm carries the qualified
+; name as a generated symbol; the second says nothing of that kind is in scope.
+(const VARIANT (: 115 u32))
+
+(const TYPE (: 116 u32))
+
+(defn reported [(context (ref code/Context)) (text (slice u8))] (-> code/Error)
+  (match (code/message! (.alc (.regions context)) text)
+    (Some [message] (code/Reported message))
+    (_ (code/Capacity))))
+
+(defn module-name [(source (ptr loader/Session)) (module u32)] (-> (slice u8))
+  (let [owner
+          (match (get (.owners (.graph source)) (cast i64 module))
+            (Some [file] file)
+            (_ 0))]
+    (modules/definition-name (.graph source)
+                             (.symbols source)
+                             (.store source)
+                             module
+                             owner)))
+
+(defn declaration-module [(source (ptr loader/Session)) (decl u32)]
+  (-> (slice u8))
+  (let [d (get (.declarations (.index source)) (cast i64 decl))]
+    (modules/definition-name (.graph source)
+                             (.symbols source)
+                             (.store source)
+                             (.module d)
+                             (.file d))))
+
+; The declaration a variant belongs to: its sum.
+(defn sum-of [(source (ptr loader/Session)) (variant u32)] (-> u32)
+  (match (get (.members (.index source)) variant)
+    (Some [key] (cast u32 (p/udiv key 4294967296)))
+    (_ 0)))
+
+; Where the answer is qualified: a variant by its sum's module, a type by its own.
+(defn qualifier [(source (ptr loader/Session)) (op u32) (decl u32)]
+  (-> (slice u8))
+  (declaration-module source (if (= op VARIANT) (sum-of source decl) decl)))
+
+; The answer's Code, or 0 when nothing of that kind is in scope.
+(defn query! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (node (ptr i8))
+              (caller u32)
+              (op u32)]
+  (-> (Result u64 code/Error))
+  (try
+    (when (or (= (p/cast u64 node) 0)
+              (not (code/symbol? (try! (code/tag context node)))))
+      (break
+        :try
+          (Err (reported context
+                         (if (= op VARIANT)
+                             "code-variant-ref: expects (primitive/code-variant-ref SYMBOL)"
+                             "code-type-ref: expects (primitive/code-type-ref SYMBOL)")))))
+    (when (= (p/cast u64 source) 0)
+      (break :try (Err (code/MissingEnvironment))))
+    (let [bindings
+            (match (.table source)
+              (Some [table] table)
+              (_ (break :try (Err (code/MissingEnvironment)))))
+          env
+            (resolver/Environment
+              :bindings bindings
+              :graph (.graph source)
+              :store (.store source)
+              :symbols (.symbols source)
+              :index (.index source))
+          module (fields/namespace context source node caller)
+          text (try! (code/text context node))
+          identity (code/effective-identity context node)
+          (mut qualified) false
+          mask (if (= op VARIANT) (: 16384 u32) (: 48 u32))]
+      (for byte text (when (= byte (: 46 u8)) (set! qualified true)))
+      (let [found
+              (if qualified
+                  (resolver/lookup-direct-text env module text mask)
+                  (resolver/lookup-identity env
+                                            module
+                                            text
+                                            (.scope identity)
+                                            (code/definition-module identity)
+                                            (.datum identity)
+                                            mask))]
+        (when (= (.first found) 0) (break :try (Ok 0)))
+        (when (!= (.second found) 0)
+          (let [(mut message) (StrBuf::new (.alc (.regions context)))]
+            (format! (mut message)
+                     "in module '{}': '{}' is ambiguous — exported by :use'd modules '{}' and '{}'; :use only one, or reach it qualified via an :as alias"
+                     (module-name source module)
+                     text
+                     (qualifier source op (.first found))
+                     (qualifier source op (.second found)))
+            (let [error (reported context (str message))]
+              (free! (mut message))
+              (break :try (Err error)))))
+        (let [decl
+                (get (.declarations (.index source)) (cast i64 (.first found)))
+              (mut name) (StrBuf::new (.alc (.regions context)))]
+          (format! (mut name)
+                   "{}.{}"
+                   (qualifier source op (.first found))
+                   (names/spelling (.symbols source) (.name decl)))
+          (let [result
+                  (match (storage/atom! (mut (.generated context))
+                                        (None [sources/Site])
+                                        (p/ior (: 1 u32) storage/LEXICAL)
+                                        (str name))
+                    (Some [value] (Ok [u64 code/Error] (p/cast u64 value)))
+                    (_ (Err (code/Capacity))))]
+            (free! (mut name))
+            result))))))

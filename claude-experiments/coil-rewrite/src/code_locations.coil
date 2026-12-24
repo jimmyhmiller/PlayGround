@@ -1,0 +1,58 @@
+(module rewrite.code_locations)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+
+; Source buffers stay borrowed for one native invocation. A constructed datum
+; has no location; its empty text/zero coordinates are ordinary query results.
+(defn text! [(context (ref code/Context)) (node (ptr i8)) (op u32)]
+  (-> (Result (slice u8) code/Error))
+  (try (let [site
+               (match (try! (code/origin-of context node))
+                 (Some [site] site)
+                 (_ (break :try (Ok ""))))
+             store (.store context)]
+         (when (>= (cast i64 (.file site)) (len (.files store)))
+           (break :try (Ok "")))
+         (let [file (get (.files store) (cast i64 (.file site)))]
+           (when (= op 33) (break :try (Ok (slice (.path file)))))
+           (let [span
+                   (match (sources/node (load store) site)
+                     (Some [node] node)
+                     (_ (break :try (Ok ""))))
+                 lo (cast i64 (.lo span))
+                 hi (cast i64 (.hi span))]
+             (when (or (> lo hi) (> hi (len (.bytes file))))
+               (break :try (Ok "")))
+             (Ok (subslice (slice (.bytes file)) lo hi)))))))
+
+(defn coordinate! [(context (ref code/Context)) (node (ptr i8)) (op u32)]
+  (-> (Result u64 code/Error))
+  (try (let [site
+               (match (try! (code/origin-of context node))
+                 (Some [site] site)
+                 (_ (break :try (Ok 0))))
+             span
+               (match (sources/node (load (.store context)) site)
+                 (Some [node] node)
+                 (_ (break :try (Ok 0))))]
+         (match (sources/location (load (.store context))
+                                  (.file site)
+                                  (cast i64 (.lo span)))
+           (Some [location]
+                 (Ok (cast u64
+                           (if (= op 40) (.line location) (.column location)))))
+           (_ (Ok 0))))))
+
+(defn from-user! [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Result bool code/Error))
+  (try (let [site
+               (match (try! (code/origin-of context node))
+                 (Some [site] site)
+                 (_ (break :try (Ok false))))
+             store (.store context)]
+         (if (>= (cast i64 (.file site)) (len (.files store)))
+             (Ok false)
+             (Ok (.user (get (.files store) (cast i64 (.file site)))))))))

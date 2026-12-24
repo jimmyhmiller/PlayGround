@@ -1,0 +1,795 @@
+; Source migrations for typed compile-time generic parameters
+; (docs/design/COMPILE_TIME_PARAMETERS.md in the original):
+;
+;   * A keyword in type position is a Keyword constant, so the keyword spelling of a
+;     primitive type is gone: `(-> :i64)` becomes `(-> i64)`.
+;   * A generic parameter's kind comes from its declaration, so a parameter used as a
+;     width is declared as a value: `[T N]` with `(vec T N)` becomes
+;     `[T (const N i64)]`.
+;
+; Neither old program loads any more, so this works on read syntax, before loading,
+; as part of the lint syntax preflight and the build's breaking-change scan
+; (rewrite.breaking_changes). It edits only positions the core grammar makes types:
+; return types, parameter and field types, the type operands of `cast`/`sizeof`/
+; `alignof`/`zeroed`/`offsetof`/allocation and reflection forms, ascriptions, typed
+; `const`/`def`, extern parameter vectors, `:backing`, impl target types, explicit
+; type-argument vectors, and everything nested inside a type. A keyword in an
+; expression is a Keyword value and is never touched. A width is recognized where
+; it sizes a vector, mask or array, or where it is passed to a declared value
+; parameter of a struct, sum or function in this file or a module it imports.
+;
+; Ported from the original's src/compiler/generic_migration.coil at c228dd539b4d.
+; The modules a file imports are read by the caller: `gm-migrate` takes a
+; `GmNamespaceText` that answers a namespace's source text, and
+; `gm-namespace-text` is the original preflight's lookup (the bundled library, or
+; a project file the namespace index finds from the file's location).
+(module rewrite.generic_migration)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.reader"
+        :use
+        [Sexp SexpKind KInt KFloat KSym KKw KStr KCStr KList KVec KView KSeg
+         seg-force read-all])
+(import "rewrite.api_renames" :use [sconcat3])
+
+;;; One text edit: replace source bytes [lo, hi) with `text`. `what` is 0 for a
+;;; primitive keyword spelling and 1 for a width parameter declaration.
+(defstruct GmEdit [(lo i64) (hi i64) (text (slice u8)) (what i64)])
+
+;;; One `:rename` entry: the module's exported `from` is in scope as `to`.
+(defstruct GmRename [(from (slice u8)) (to (slice u8))])
+
+;;; One import form as read: what it names and how. `form` is the form itself, for
+;;; a migration that edits it. rewrite.api_migration reads imports through this
+;;; too, so it is the one reader of import syntax the preflight migrations share.
+(defstruct GmImport
+  [(module (slice u8))
+   (alias (slice u8))
+   (use_all bool)
+   (uses (ptr (ArrayList (slice u8))))
+   (excludes (ptr (ArrayList (slice u8))))
+   (renames (ptr (ArrayList GmRename)))
+   (reexport bool)
+   (form (ptr Sexp))])
+
+;;; One read source file: its module name, forms and imports.
+(defstruct GmFile
+  [(module (slice u8))
+   (forms (ptr (ArrayList Sexp)))
+   (imports (ptr (ArrayList GmImport)))])
+
+;;; A generic declaration and, per parameter, whether it is a value parameter.
+(defstruct GmDecl
+  [(module (slice u8))
+   (name (slice u8))
+   (kinds (ptr (ArrayList bool)))])
+
+(defstruct GmCx
+  [(a (dyn Allocator))
+   (file (ptr GmFile))
+   (decls (ptr (ArrayList GmDecl)))
+   ; collect mode gathers width uses into `uses`; edit mode appends to `edits`
+   (collect bool)
+   (uses (ptr (ArrayList (slice u8))))
+   (edits (ptr (ArrayList GmEdit)))])
+
+(defn gm-names [(a (dyn Allocator))] (-> (ptr (ArrayList (slice u8))))
+  (box! a (ArrayList (slice u8)) (ArrayList::new [(slice u8)] a)))
+
+(defn gm-bools [(a (dyn Allocator))] (-> (ptr (ArrayList bool)))
+  (box! a (ArrayList bool) (ArrayList::new [bool] a)))
+
+; ---- syntax access ----------------------------------------------------------------
+
+;;; The original parser's `sx-tag`: 0 int, 1 float, 2 symbol, 3 keyword, 4 string,
+;;; 5 C string, 6 list (a joined list is a list), 7 vector, 8 view.
+(defn gm-tag [(p (ptr Sexp))] (-> i64)
+  (match (.kind p)
+    (KInt [_] 0)
+    (KFloat [_] 1)
+    (KSym [_] 2)
+    (KKw [_] 3)
+    (KStr [_] 4)
+    (KCStr [_] 5)
+    (KList [_] 6)
+    (KVec [_] 7)
+    (KView [_ _ _] 8)
+    (KSeg [_ _ _] 6)))
+
+(defn gm-list? [(p (ptr Sexp))] (-> bool)
+  (= (gm-tag p) 6))
+
+(defn gm-vec? [(p (ptr Sexp))] (-> bool)
+  (= (gm-tag p) 7))
+
+(defn gm-sym? [(p (ptr Sexp))] (-> bool)
+  (= (gm-tag p) 2))
+
+(defn gm-kw? [(p (ptr Sexp))] (-> bool)
+  (= (gm-tag p) 3))
+
+(defn gm-int? [(p (ptr Sexp))] (-> bool)
+  (= (gm-tag p) 0))
+
+;;; A symbol's, keyword's or string's text; "" for anything else.
+(defn gm-text [(p (ptr Sexp))] (-> (slice u8))
+  (match (.kind p)
+    (KSym [text] text)
+    (KKw [text] text)
+    (KStr [text] text)
+    (KCStr [text] text)
+    (_ "")))
+
+;;; The items of a list or vector. A view is not exposed as its underlying list, as
+;;; in the original parser's `sx-items`; only a list or vector is asked for them.
+(defn gm-items [(p (ptr Sexp))] (-> (ptr (ArrayList Sexp)))
+  (match (.kind p)
+    (KList [items] items)
+    (KVec [items] items)
+    (KSeg [parts n flat] (seg-force parts n flat))
+    (_ (panic "rewrite.generic_migration: items of a form that is not a list or vector"))))
+
+(defn gm-count [(p (ptr Sexp))] (-> i64)
+  (if (or (gm-list? p) (gm-vec? p)) (len (gm-items p)) 0))
+
+(defn gm-at [(p (ptr Sexp)) (i i64)] (-> (ptr Sexp))
+  (elem (gm-items p) i))
+
+;;; The head symbol's text of a list, or "".
+(defn gm-head [(p (ptr Sexp))] (-> (slice u8))
+  (if (and (gm-list? p) (> (gm-count p) 0) (gm-sym? (gm-at p 0)))
+      (gm-text (gm-at p 0))
+      ""))
+
+(defn gm-arrow? [(p (ptr Sexp))] (-> bool)
+  (= (gm-head p) "->"))
+
+(defn gm-null? [(p (ptr Sexp))] (-> bool)
+  (= (cast i64 p) 0))
+
+(defn gm-no-form [] (-> (ptr Sexp))
+  (cast (ptr Sexp) 0))
+
+(defn gm-digits? [(s (slice u8)) (from i64)] (-> bool)
+  (let [(mut ok) (> (len s) from)]
+    (for [i from (len s)]
+      (let [c (cast i64 (get s i))]
+        (when (or (< c 48) (> c 57)) (set! ok false))))
+    ok))
+
+;;; The names `prim-type` in the original's parser.coil accepts.
+(defn gm-prim-name? [(s (slice u8))] (-> bool)
+  (or (= s "f32")
+      (= s "f64")
+      (= s "bool")
+      (= s "void")
+      (= s "never")
+      (= s "externref")
+      (= s "usize")
+      (= s "isize")
+      (and (> (len s) 1)
+           (or (= (cast i64 (get s 0)) 105) (= (cast i64 (get s 0)) 117))
+           (gm-digits? s 1))))
+
+(defn gm-prim-keyword? [(p (ptr Sexp))] (-> bool)
+  (and (gm-kw? p) (gm-prim-name? (gm-text p))))
+
+; ---- files and imports --------------------------------------------------------------
+
+(defn gm-import [(a (dyn Allocator)) (f (ptr Sexp))] (-> GmImport)
+  (let [uses (gm-names a)
+        excludes (gm-names a)
+        renames (box! a (ArrayList GmRename) (ArrayList::new [GmRename] a))
+        n (gm-count f)
+        (mut out)
+          (GmImport
+            :module (if (= (gm-tag (gm-at f 1)) 4) (gm-text (gm-at f 1)) "")
+            :alias ""
+            :use_all false
+            :uses uses
+            :excludes excludes
+            :renames renames
+            :reexport false
+            :form f)]
+    (for [i 2 n]
+      (let [k (gm-at f i)]
+        (when (and (gm-kw? k) (= (gm-text k) "reexport"))
+          (set! (.reexport out) true))
+        (when (and (gm-kw? k) (< (+ i 1) n))
+          (let [v (gm-at f (+ i 1))]
+            (cond (and (= (gm-text k) "as") (gm-sym? v))
+                    (set! (.alias out) (gm-text v))
+                  (= (gm-text k) "use")
+                    (cond (and (gm-sym? v) (= (gm-text v) "*"))
+                            (set! (.use_all out) true)
+                          (gm-vec? v)
+                            (for [j 0 (gm-count v)]
+                              (when (gm-sym? (gm-at v j))
+                                (push! uses (gm-text (gm-at v j)))))
+                          :else 0)
+                  (and (= (gm-text k) "exclude") (gm-vec? v))
+                    (for [j 0 (gm-count v)]
+                      (when (gm-sym? (gm-at v j))
+                        (push! excludes (gm-text (gm-at v j)))))
+                  (and (= (gm-text k) "rename") (gm-vec? v))
+                    (for [j 0 (gm-count v)]
+                      (let [pair (gm-at v j)]
+                        (when (and (gm-vec? pair)
+                                   (= (gm-count pair) 2)
+                                   (gm-sym? (gm-at pair 0))
+                                   (gm-sym? (gm-at pair 1)))
+                          (push! renames
+                                 (GmRename
+                                   :from (gm-text (gm-at pair 0))
+                                   :to (gm-text (gm-at pair 1)))))))
+                  :else 0)))))
+    out))
+
+;;; FORMS read: its `(module NAME)` (the last one with a symbol name, "" for none)
+;;; and its imports.
+(defn gm-read-file [(a (dyn Allocator)) (forms (ptr (ArrayList Sexp)))]
+  (-> GmFile)
+  (let [imports (box! a (ArrayList GmImport) (ArrayList::new [GmImport] a))
+        (mut out)
+          (GmFile
+            :module ""
+            :forms forms
+            :imports imports)]
+    (for [i 0 (len forms)]
+      (let [f (elem forms i)]
+        (cond (and (= (gm-head f) "module")
+                   (= (gm-count f) 2)
+                   (gm-sym? (gm-at f 1)))
+                (set! (.module out) (gm-text (gm-at f 1)))
+              (and (= (gm-head f) "import") (> (gm-count f) 1))
+                (push! imports (gm-import a f))
+              :else 0)))
+    out))
+
+;;; The namespaces a file imports, for the caller to read and pass back in.
+(defn gm-imported-modules [(a (dyn Allocator)) (f (ptr GmFile))]
+  (-> (ptr (ArrayList (slice u8))))
+  (let [out (gm-names a)]
+    (for [i 0 (len (.imports f))]
+      (let [m (.module (elem (.imports f) i))]
+        (when (> (len m) 0) (push! out m))))
+    out))
+
+; ---- declarations ---------------------------------------------------------------------
+
+(defn gm-find-slash [(s (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (len s)]
+      (when (and (< at 0) (= (cast i64 (get s i)) 47)) (set! at i)))
+    at))
+
+(defn gm-last-dot [(s (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (len s)]
+      (when (= (cast i64 (get s i)) 46) (set! at i)))
+    at))
+
+;;; Under which of the module's exported names does this import put the local NAME in
+;;; scope? `use-refers` in the original's loader.coil is the rule, and this is it on
+;;; read syntax: a `:rename` decides in both directions, then `:exclude`, then `:use`.
+(defn gm-refers [(imp (ptr GmImport)) (name (slice u8))]
+  (-> (Option (slice u8)))
+  (let [(mut out) (None [(slice u8)])
+        (mut done) false]
+    (for [i 0 (len (.renames imp))]
+      (let [r (get (.renames imp) i)]
+        (when (not done)
+          (cond (= (.to r) name)
+                  (do (set! out (Some (.from r))) (set! done true))
+                (= (.from r) name) (set! done true)
+                :else 0))))
+    (cond done out
+          (gm-names-contain? (.excludes imp) name) (None [(slice u8)])
+          (or (.use_all imp) (gm-names-contain? (.uses imp) name)) (Some name)
+          :else (None [(slice u8)]))))
+
+;;; The inverse of `gm-refers`: the local name, if any, under which this import puts
+;;; the module's exported NAME in scope.
+(defn gm-local-of [(imp (ptr GmImport)) (exported (slice u8))]
+  (-> (Option (slice u8)))
+  (let [(mut out) (None [(slice u8)])
+        (mut done) false]
+    (for [i 0 (len (.renames imp))]
+      (let [r (get (.renames imp) i)]
+        (when (and (not done) (= (.from r) exported))
+          (set! out (Some (.to r)))
+          (set! done true))))
+    (cond done out
+          (gm-names-contain? (.excludes imp) exported) (None [(slice u8)])
+          (or (.use_all imp) (gm-names-contain? (.uses imp) exported))
+            (Some exported)
+          :else (None [(slice u8)]))))
+
+(defn gm-names-contain? [(names (ptr (ArrayList (slice u8)))) (name (slice u8))]
+  (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len names)]
+      (when (= (get names i) name) (set! found true)))
+    found))
+
+(defn gm-no-kinds [] (-> (ptr (ArrayList bool)))
+  (cast (ptr (ArrayList bool)) 0))
+
+(defn gm-decl-kinds [(decls (ptr (ArrayList GmDecl)))
+                     (module (slice u8))
+                     (name (slice u8))] (-> (ptr (ArrayList bool)))
+  (let [(mut out) (gm-no-kinds)]
+    (for [i 0 (len decls)]
+      (let [d (elem decls i)]
+        (when (and (= (.module d) module) (= (.name d) name))
+          (set! out (.kinds d)))))
+    out))
+
+(defn gm-kinds-null? [(kinds (ptr (ArrayList bool)))] (-> bool)
+  (= (cast i64 kinds) 0))
+
+;;; The declared parameter kinds a spelling names from `cx.file`, or null.
+(defn gm-lookup [(cx (ptr GmCx)) (spelling (slice u8))]
+  (-> (ptr (ArrayList bool)))
+  (let [f (.file cx)
+        decls (.decls cx)
+        slash (gm-find-slash spelling)
+        (mut out) (gm-no-kinds)]
+    (if (>= slash 0)
+        (let [qual (subslice spelling 0 slash)
+              name (subslice spelling (+ slash 1) (len spelling))]
+          (set! out (gm-decl-kinds decls qual name))
+          (for [i 0 (len (.imports f))]
+            (let [imp (elem (.imports f) i)]
+              (when (and (gm-kinds-null? out) (= (.alias imp) qual))
+                (set! out (gm-decl-kinds decls (.module imp) name))))))
+        (let [dot (gm-last-dot spelling)]
+          (if (> dot 0)
+              (set! out
+                    (gm-decl-kinds decls
+                                   (subslice spelling 0 dot)
+                                   (subslice spelling (+ dot 1) (len spelling))))
+              (do
+                (set! out (gm-decl-kinds decls (.module f) spelling))
+                (for [i 0 (len (.imports f))]
+                  (let [imp (elem (.imports f) i)]
+                    (when (gm-kinds-null? out)
+                      (match (gm-refers imp spelling)
+                        (Some [exported]
+                              (set! out
+                                    (gm-decl-kinds decls (.module imp) exported)))
+                        (None [] 0)))))))))
+    out))
+
+(defn gm-kind-value? [(kinds (ptr (ArrayList bool))) (i i64)] (-> bool)
+  (and (not (gm-kinds-null? kinds))
+       (< i (len kinds))
+       (get kinds i)))
+
+;;; The generic parameter vector of a declaration, or null. The positions are the
+;;; original parser's: a defn's and defstruct's is the vector directly followed by
+;;; another vector; a defsum's is slot 2; an impl's is slot 1.
+(defn gm-param-vector [(f (ptr Sexp))] (-> (ptr Sexp))
+  (let [h (gm-head f)
+        n (gm-count f)
+        (mut out) (gm-no-form)]
+    (cond (and (= h "defsum") (> n 2) (gm-vec? (gm-at f 2)))
+            (set! out (gm-at f 2))
+          (and (= h "impl") (> n 1) (gm-vec? (gm-at f 1)))
+            (set! out (gm-at f 1))
+          (or (= h "defn") (= h "defn*") (= h "defstruct"))
+            (for [i 2 (- n 1)]
+              (when (and (gm-null? out)
+                         (gm-vec? (gm-at f i))
+                         (gm-vec? (gm-at f (+ i 1))))
+                (set! out (gm-at f i))))
+          :else 0)
+    out))
+
+(defn gm-const-entry? [(p (ptr Sexp))] (-> bool)
+  (and (= (gm-head p) "const") (= (gm-count p) 3)))
+
+; ---- width uses in a type ---------------------------------------------------------------
+
+(defn gm-push-use! [(cx (ptr GmCx)) (p (ptr Sexp))] (-> i64)
+  (when (gm-sym? p) (push! (.uses cx) (gm-text p)))
+  0)
+
+(defn gm-type-uses! [(cx (ptr GmCx)) (t (ptr Sexp))] (-> i64)
+  (let [h (gm-head t)
+        n (gm-count t)]
+    (cond (gm-vec? t) (for [i 0 n] (gm-type-uses! cx (gm-at t i)))
+          (not (gm-list? t)) 0
+          (= h "const") 0
+          (and (or (= h "vec") (= h "array")) (= n 3))
+            (do (gm-type-uses! cx (gm-at t 1)) (gm-push-use! cx (gm-at t 2)))
+          (and (= h "mask") (= n 2)) (gm-push-use! cx (gm-at t 1))
+          (= h "") (for [i 0 n] (gm-type-uses! cx (gm-at t i)))
+          :else
+            (let [kinds (gm-lookup cx h)]
+              (for [i 1 n]
+                (if (gm-kind-value? kinds (- i 1))
+                    (gm-push-use! cx (gm-at t i))
+                    (gm-type-uses! cx (gm-at t i)))))))
+  0)
+
+; ---- type positions -------------------------------------------------------------------
+
+(defn gm-type! [(cx (ptr GmCx)) (t (ptr Sexp))] (-> i64)
+  (cond (.collect cx) (gm-type-uses! cx t)
+        (gm-prim-keyword? t)
+          (push! (.edits cx)
+                 (GmEdit
+                   :lo (.lo t)
+                   :hi (.hi t)
+                   :text (gm-text t)
+                   :what 0))
+        (= (gm-head t) "const") 0
+        (or (gm-list? t) (gm-vec? t))
+          (for [i 0 (gm-count t)] (gm-type! cx (gm-at t i)))
+        :else 0)
+  0)
+
+;;; Field and parameter entries `(name TYPE option…)` and the bare types of an extern
+;;; parameter vector.
+(defn gm-entry-types! [(cx (ptr GmCx)) (v (ptr Sexp))] (-> i64)
+  (for [i 0 (gm-count v)]
+    (let [entry (gm-at v i)]
+      (cond (gm-prim-keyword? entry) (gm-type! cx entry)
+            (and (gm-list? entry)
+                 (> (gm-count entry) 1)
+                 (gm-sym? (gm-at entry 0))
+                 (not (= (gm-head entry) "const")))
+              (let [h (gm-head entry)]
+                ; `(ptr i8)` in an extern vector is itself a type
+                (if (or (= h "ptr")
+                        (= h "mut")
+                        (= h "ref")
+                        (= h "slice")
+                        (= h "array")
+                        (= h "vec")
+                        (= h "mask")
+                        (= h "fnptr")
+                        (= h "dyn"))
+                    (gm-type! cx entry)
+                    (do
+                      (for [k 1 (gm-count entry)] (gm-type! cx (gm-at entry k)))
+                      0)))
+            (gm-list? entry) (gm-type! cx entry)
+            :else 0)))
+  0)
+
+(defn gm-type-operand-head? [(h (slice u8))] (-> bool)
+  (let [slash (gm-find-slash h)
+        name (if (>= slash 0) (subslice h (+ slash 1) (len h)) h)]
+    (or (= name "cast")
+        (= name "sizeof")
+        (= name "alignof")
+        (= name "zeroed")
+        (= name "offsetof")
+        (= name "alloc-stack")
+        (= name "alloc-static")
+        (= name "alloc-heap")
+        (= name "llvm-ir")
+        (= name "field-count")
+        (= name "variant-count")
+        (= name "struct?")
+        (= name "sum?")
+        (= name "int?")
+        (= name "float?")
+        (= name "ptr?")
+        (= name "array?")
+        (= name "field-name")
+        (= name "field-type-kind")
+        (= name "field-type-name")
+        (= name "field-index"))))
+
+(defn gm-declaration-head? [(h (slice u8))] (-> bool)
+  (or (= h "defn")
+      (= h "defn*")
+      (= h "defstruct")
+      (= h "defsum")
+      (= h "deftrait")
+      (= h "impl")
+      (= h "extern")
+      (= h "declare")
+      (= h "defmacro")
+      (= h "import")
+      (= h "export")
+      (= h "module")))
+
+(defn gm-binding-head? [(h (slice u8))] (-> bool)
+  (or (= h "let")
+      (= h "let*")
+      (= h "loop")
+      (= h "for")
+      (= h "fn")
+      (= h "fn*")
+      (= h "when-let")
+      (= h "if-let")
+      (= h "binding")
+      (= h "with")))
+
+;;; The old parser's explicit type-argument test, with primitive keywords counted as
+;;; type forms: every item an integer or a type form, and at least one type form.
+(defn gm-type-args-vector? [(v (ptr Sexp))] (-> bool)
+  (and (gm-vec? v)
+       (> (gm-count v) 0)
+       (let [(mut ok) true
+             (mut has-type) false]
+         (for [i 0 (gm-count v)]
+           (let [item (gm-at v i)]
+             (cond (gm-int? item) 0
+                   (or (gm-sym? item)
+                       (gm-prim-keyword? item)
+                       (and (gm-list? item)
+                            (> (gm-count item) 0)
+                            (gm-sym? (gm-at item 0))))
+                     (set! has-type true)
+                   :else (set! ok false))))
+         (and ok has-type))))
+
+(defn gm-method-form? [(p (ptr Sexp))] (-> bool)
+  (and (gm-list? p)
+       (>= (gm-count p) 3)
+       (gm-vec? (gm-at p 1))
+       (gm-arrow? (gm-at p 2))))
+
+(defn gm-walk-from! [(cx (ptr GmCx)) (f (ptr Sexp)) (from i64)] (-> i64)
+  (for [i from (gm-count f)] (gm-walk! cx (gm-at f i)))
+  0)
+
+(defn gm-walk! [(cx (ptr GmCx)) (f (ptr Sexp))] (-> i64)
+  (let [h (gm-head f)
+        n (gm-count f)]
+    (cond (gm-vec? f) (gm-walk-from! cx f 0)
+          (not (gm-list? f)) 0
+          (gm-arrow? f) (for [i 1 n] (gm-type! cx (gm-at f i)))
+          (= h "defstruct")
+            (for [i 2 n]
+              (let [child (gm-at f i)]
+                (cond (and (= i (- n 1)) (gm-vec? child))
+                        (gm-entry-types! cx child)
+                      (and (gm-kw? child)
+                           (= (gm-text child) "backing")
+                           (< (+ i 1) n))
+                        (gm-type! cx (gm-at f (+ i 1)))
+                      :else 0)))
+          (= h "defsum")
+            (for [i 2 n]
+              (let [variant (gm-at f i)]
+                (when (gm-list? variant)
+                  (for [k 0 (gm-count variant)]
+                    (when (gm-vec? (gm-at variant k))
+                      (gm-entry-types! cx (gm-at variant k)))))))
+          (= h "impl")
+            (let [base (if (and (> n 1) (gm-vec? (gm-at f 1))) 2 1)]
+              (when (< base n)
+                (let [inherent
+                        (or (>= (+ base 1) n)
+                            (gm-method-form? (gm-at f (+ base 1))))
+                      type-at (if inherent base (+ base 1))]
+                  (when (< type-at n) (gm-type! cx (gm-at f type-at)))
+                  (gm-walk-from! cx f (+ type-at 1)))))
+          ; `(: value TYPE)`: the reader makes a bare `:` an empty keyword
+          (and (= n 3) (gm-kw? (gm-at f 0)) (= (len (gm-text (gm-at f 0))) 0))
+            (do (gm-walk! cx (gm-at f 1)) (gm-type! cx (gm-at f 2)))
+          (and (> n 1) (gm-type-operand-head? h))
+            (do (gm-type! cx (gm-at f 1)) (gm-walk-from! cx f 2))
+          ; (def NAME :key value … [TYPE] VALUE): annotation values are
+          ; expressions, and a type follows them only when two items remain.
+          (and (= h "def") (>= n 5) (gm-kw? (gm-at f 2)))
+            (let [(mut j) 2]
+              (loop (if (and (< (+ j 2) n) (gm-kw? (gm-at f j)))
+                        (do (gm-walk! cx (gm-at f (+ j 1))) (set! j (+ j 2)))
+                        (break)))
+              (when (= (- n j) 2) (gm-type! cx (gm-at f j)))
+              (gm-walk! cx (gm-at f (- n 1))))
+          (and (or (= h "const") (= h "def")) (= n 4))
+            (do (gm-type! cx (gm-at f 2)) (gm-walk! cx (gm-at f 3)))
+          (and (= h "defannotation") (= n 3)) (gm-type! cx (gm-at f 2))
+          :else
+            (for [i 1 n]
+              (let [child (gm-at f i)]
+                (cond ; parameter vectors, extern parameter vectors and method
+                      ; signatures: the vector right before `(-> R)`
+                      (and (gm-vec? child)
+                           (< (+ i 1) n)
+                           (gm-arrow? (gm-at f (+ i 1))))
+                        (gm-entry-types! cx child)
+                      ; explicit type arguments `(f [T 16] …)`
+                      (and (= i 1)
+                           (> (len h) 0)
+                           (not (gm-binding-head? h))
+                           (not (gm-declaration-head? h))
+                           (gm-type-args-vector? child))
+                        (if (.collect cx)
+                            (let [kinds (gm-lookup cx h)]
+                              (for [k 0 (gm-count child)]
+                                (if (gm-kind-value? kinds k)
+                                    (gm-push-use! cx (gm-at child k))
+                                    (gm-type! cx (gm-at child k))))
+                              0)
+                            (gm-type! cx child))
+                      :else (gm-walk! cx child))))))
+  0)
+
+; ---- kinds ----------------------------------------------------------------------------
+
+(defn gm-kinds [(cx (ptr GmCx)) (f (ptr Sexp)) (params (ptr Sexp))]
+  (-> (ptr (ArrayList bool)))
+  (let [a (.a cx)
+        uses (gm-names a)
+        (mut collect) (load cx)
+        out (gm-bools a)]
+    (set! (.collect collect) true)
+    (set! (.uses collect) uses)
+    (gm-walk! (mut collect) f)
+    (for [i 0 (gm-count params)]
+      (let [entry (gm-at params i)
+            (mut value) (gm-const-entry? entry)]
+        (when (gm-sym? entry)
+          (for [k 0 (len uses)]
+            (when (= (get uses k) (gm-text entry)) (set! value true))))
+        (push! out value)))
+    out))
+
+(defn gm-cx [(a (dyn Allocator))
+             (file (ptr GmFile))
+             (decls (ptr (ArrayList GmDecl)))] (-> GmCx)
+  (GmCx
+    :a a
+    :file file
+    :decls decls
+    :collect false
+    :uses (gm-names a)
+    :edits (box! a (ArrayList GmEdit) (ArrayList::new [GmEdit] a))))
+
+(defn gm-bools-eq [(x (ptr (ArrayList bool))) (y (ptr (ArrayList bool)))]
+  (-> bool)
+  (and (= (len x) (len y))
+       (let [(mut same) true]
+         (for [i 0 (len x)]
+           (when (not (= (get x i) (get y i))) (set! same false)))
+         same)))
+
+;;; Declarations of every file, with kinds propagated to a fixpoint: a parameter
+;;; passed where another declaration takes a value is a value parameter too.
+(defn gm-declarations [(a (dyn Allocator)) (files (ptr (ArrayList GmFile)))]
+  (-> (ptr (ArrayList GmDecl)))
+  (let [decls (box! a (ArrayList GmDecl) (ArrayList::new [GmDecl] a))
+        (mut changed) true]
+    (for [fi 0 (len files)]
+      (let [file (elem files fi)]
+        (for [i 0 (len (.forms file))]
+          (let [f (elem (.forms file) i)
+                h (gm-head f)
+                params (gm-param-vector f)]
+            (when (and (or (= h "defn")
+                           (= h "defn*")
+                           (= h "defstruct")
+                           (= h "defsum"))
+                       (> (gm-count f) 1)
+                       (gm-sym? (gm-at f 1))
+                       (not (gm-null? params)))
+              (let [kinds (gm-bools a)]
+                (for [k 0 (gm-count params)]
+                  (push! kinds (gm-const-entry? (gm-at params k))))
+                (push! decls
+                       (GmDecl
+                         :module (.module file)
+                         :name (gm-text (gm-at f 1))
+                         :kinds kinds))))))))
+    ; Each round can only turn a parameter into a value parameter, so the number of
+    ; parameters bounds the rounds.
+    (loop (if (not changed)
+              (break)
+              (do
+                (set! changed false)
+                (for [di 0 (len decls)]
+                  (let [d (elem decls di)]
+                    (for [fi 0 (len files)]
+                      (let [file (elem files fi)]
+                        (when (= (.module file) (.module d))
+                          (for [i 0 (len (.forms file))]
+                            (let [f (elem (.forms file) i)
+                                  params (gm-param-vector f)]
+                              (when (and (not (gm-null? params))
+                                         (> (gm-count f) 1)
+                                         (gm-sym? (gm-at f 1))
+                                         (= (gm-text (gm-at f 1)) (.name d))
+                                         (not (= (gm-head f) "impl")))
+                                (let [(mut cx) (gm-cx a file decls)
+                                      next (gm-kinds (mut cx) f params)]
+                                  (unless (gm-bools-eq next (.kinds d))
+                                    (set! (.kinds d) next)
+                                    (set! changed true))))))))))))))
+    decls))
+
+; ---- edits --------------------------------------------------------------------------------
+
+(defn gm-sort-desc! [(edits (ptr (ArrayList GmEdit)))] (-> i64)
+  (let [n (len edits)]
+    (for [i 1 n]
+      (let [(mut j) i]
+        (loop (if (or (<= j 0)
+                      (>= (.lo (elem edits (- j 1))) (.lo (elem edits j))))
+                  (break)
+                  (let [tmp (get edits j)]
+                    (set! (elem edits j) (get edits (- j 1)))
+                    (set! (elem edits (- j 1)) tmp)
+                    (set! j (- j 1))))))))
+  0)
+
+;;; The migration edits for `files[0]`, in descending source order. The other files
+;;; are the modules it imports, read only for their declarations.
+(defn gm-edits [(a (dyn Allocator)) (files (ptr (ArrayList GmFile)))]
+  (-> (ptr (ArrayList GmEdit)))
+  (let [decls (gm-declarations a files)
+        file (elem files 0)
+        (mut cx) (gm-cx a file decls)]
+    (for [i 0 (len (.forms file))]
+      (let [f (elem (.forms file) i)
+            params (gm-param-vector f)]
+        (when (not (gm-null? params))
+          (let [kinds (gm-kinds (mut cx) f params)]
+            (for [k 0 (gm-count params)]
+              (let [entry (gm-at params k)]
+                (when (and (gm-sym? entry) (get kinds k))
+                  (push! (.edits cx)
+                         (GmEdit
+                           :lo (.lo entry)
+                           :hi (.hi entry)
+                           :text (sconcat3 a "(const " (gm-text entry) " i64)")
+                           :what 1)))))))
+        (gm-walk! (mut cx) f)))
+    (gm-sort-desc! (.edits cx))
+    (.edits cx)))
+
+;;; Does this source use a removed spelling? Reads only the file itself: a width
+;;; passed to another module's declaration is found by the full migration.
+(defn gm-breaking? [(a (dyn Allocator)) (forms (ptr (ArrayList Sexp)))]
+  (-> bool)
+  (let [files (box! a (ArrayList GmFile) (ArrayList::new [GmFile] a))]
+    (push! files (gm-read-file a forms))
+    (> (len (gm-edits a files)) 0)))
+
+; ---- the preflight step ------------------------------------------------------------------
+
+;;; Answers the source text of an imported namespace, "" when it has none. `state`
+;;; is the caller's own, passed back to `text` unchanged; the text it answers is
+;;; the caller's, and must outlive the migration's result.
+(defstruct GmNamespaceText
+  [(state (ptr u8))
+   (text (fnptr (cc/C) [(ptr u8) (slice u8)] (slice u8)))])
+
+;;; The note the preflight prints for an edit of kind WHAT (`GmEdit.what`).
+(defn gm-edit-note [(what i64)] (-> (slice u8))
+  (if (= what 0)
+      "a keyword in type position is a Keyword constant; write the primitive type without `:`"
+      "a generic parameter used as a width is a value parameter; declare it `(const N i64)`"))
+
+;;; The generic migration of one file, as the original's `prelint-generic-run` does
+;;; it: FORMS read from the file, then each module it imports read from the text
+;;; NAMESPACES answers for it (a namespace with no text, or text that does not read,
+;;; adds no declarations), and the edits for the file in descending source order.
+(defn gm-migrate [(a (dyn Allocator))
+                  (forms (ptr (ArrayList Sexp)))
+                  (namespaces GmNamespaceText)] (-> (ptr (ArrayList GmEdit)))
+  (let [files (box! a (ArrayList GmFile) (ArrayList::new [GmFile] a))]
+    (push! files (gm-read-file a forms))
+    (let [imported (gm-imported-modules a (elem files 0))]
+      (for [i 0 (len imported)]
+        (let [text
+                (primitive/call-ptr (.text namespaces)
+                                    (.state namespaces)
+                                    (get imported i))]
+          (when (> (len text) 0)
+            (match (read-all a text 0)
+              (Ok [imported-forms]
+                  (do (push! files (gm-read-file a imported-forms)) 0))
+              (Err [_] 0))))))
+    (gm-edits a files)))

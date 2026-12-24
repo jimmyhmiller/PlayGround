@@ -1,0 +1,76 @@
+(module rewrite.tests.lexer)
+(import "rewrite.lexer" :as lexer)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [arena-new arena-view arena-release!])
+
+(defn same-kind? [(x r/TokKind) (y r/TokKind)] (-> bool)
+  (match x
+    (r/TOpen [a] (match y (r/TOpen [b] (= a b)) (_ false)))
+    (r/TClose [a] (match y (r/TClose [b] (= a b)) (_ false)))
+    (r/TPrefix [a] (match y (r/TPrefix [b] (= a b)) (_ false)))
+    (r/TStr [a] (match y (r/TStr [b] (= a b)) (_ false)))
+    (r/TCStr [a] (match y (r/TCStr [b] (= a b)) (_ false)))
+    (r/TChar [a] (match y (r/TChar [b] (= a b)) (_ false)))
+    (r/TAtom [a] (match y (r/TAtom [b] (= a b)) (_ false)))))
+
+(defn compare-lexers [(src (slice u8)) (cfg r/ReaderConfig)] (-> void)
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)
+        (mut cursor) (lexer/Cursor :pos 0)]
+    (match (r/tokenize-with a src cfg)
+      (Ok [tokens]
+          (for expected (load tokens)
+            (match (lexer/next-token a src cfg (mut cursor))
+              (Err [_] (assert false))
+              (Ok [got]
+                  (match got
+                    (None [] (assert false))
+                    (Some [t]
+                          (assert-eq (.lo t) (.lo expected))
+                          (assert-eq (.hi t) (.hi expected))
+                          (assert (same-kind? (.kind t) (.kind expected))))))))
+          (match (lexer/next-token a src cfg (mut cursor))
+            (Ok [got]
+                (match got (None [] (assert true)) (Some [_] (assert false))))
+            (Err [_] (assert false))))
+      (Err [expected]
+           (let [(mut failed) false]
+             (loop (match (lexer/next-token a src cfg (mut cursor))
+                     (Err [d]
+                          (assert-eq (.lo d) (.lo expected))
+                          (assert-eq (.hi d) (.hi expected))
+                          (assert-eq (.msg d) (.msg expected))
+                          (set! failed true)
+                          (break))
+                     (Ok [got] (match got (None [] (break)) (Some [_] 0)))))
+             (assert failed))))
+    (arena-release! ar)))
+
+(deftest lexical-features-and-diagnostics
+  (for src [""
+            " \t\r\n\x0b;\x0c;;ignored\nabc"
+            "#(a) #'x 'x `x ~x ~@x ,x ,@x"
+            "#\\space #\\) #\\é \\space \\λ \\x41"
+            "\\unknown \\"
+            "#\\"
+            "c\"a\\x41\" \"a\\n\\t\\r\\0\\\\\\\"\""
+            "\"bad\\q\""
+            "\"unterminated"
+            "c\"bad\\xQ0\""
+            "\"\\x41;\\x1f600;\" c\"\\xff;\""
+            "\"\\xd800;\""
+            "c\"\\x100;\""
+            "(a [b] :k 0xff -1.2 a/b) ; tail"
+            "a\\b foo#(x) ccc\"text\""]
+    (compare-lexers src (r/default-reader-config))
+    (compare-lexers src (r/scheme-reader-config))))
+
+(deftest lexical-short-input-differential
+  (for code (range 0 32768)
+    (let [(mut src) (zeroed (array u8 5))
+          alphabet "a\"\\#'~; "
+          (mut digits) code]
+      (for i (range 0 5)
+        (set! (mut src) i (get alphabet (% digits 8)))
+        (set! digits (/ digits 8)))
+      (compare-lexers src (r/default-reader-config)))))

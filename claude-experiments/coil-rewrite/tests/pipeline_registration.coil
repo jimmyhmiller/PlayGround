@@ -1,0 +1,121 @@
+(module rewrite.tests.pipeline_registration)
+(import "rewrite.pipeline_registration" :as registration)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn accepted-count [(text (slice u8))] (-> i64)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut model) (types/new a)
+        (mut table)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (assert false) (signatures/new a)))
+        (mut entries) (ArrayList::new [registration/Resolved] a)
+        count
+          (match (registration/collect! (mut entries)
+                                        (environment source)
+                                        model
+                                        table)
+            (Ok [_] (len entries))
+            (_ (assert-eq (len entries) 0) -1))]
+    (free! (mut entries))
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))
+    count))
+
+(deftest registrations-retain-order-duplicates-and-source-sites
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module passes)
+          (defn one [(program Code)] (-> Code) program)
+          (defn two [(program Code)] (-> Code) program)
+          (transform one) (checker two) (transform one) (transform-once two)")
+        (mut model) (types/new a)
+        (mut table)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (assert false) (signatures/new a)))
+        (mut entries) (ArrayList::new [registration/Resolved] a)]
+    (match (registration/collect! (mut entries)
+                                  (environment source)
+                                  model
+                                  table)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (len entries) 4)
+    (assert-eq (.owner (get entries 0)) (.owner (get entries 2)))
+    (assert-eq (.owner (get entries 1)) (.owner (get entries 3)))
+    (assert (!= (.owner (get entries 0)) (.owner (get entries 1))))
+    (assert (!= (.node (.site (.registration (get entries 0))))
+                (.node (.site (.registration (get entries 2))))))
+    (match (.kind (.registration (get entries 1)))
+      (registration/Checker [] 0)
+      (_ (assert false)))
+    (match (.kind (.registration (get entries 3)))
+      (registration/TransformOnce [] 0)
+      (_ (assert false)))
+    (free! (mut entries))
+    (signatures/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest phases-resolve-constructors-through-imports
+  (assert-eq (accepted-count "(module coil.phase)
+    (defsum Phase (BeforeExpand) (AfterExpand) (Ownership) (Read))
+    (module passes) (import \"coil.phase\" :as when :use [BeforeExpand])
+    (defn pass [(program Code)] (-> Code) program)
+    (transform pass :phase (BeforeExpand))
+    (transform pass :phase (when/AfterExpand))
+    (transform pass :phase (when/Ownership))
+    (checker pass :phase (when/BeforeExpand))
+    (transform nonexistent :phase (when/Read))
+    (transform-once nonexistent :phase (when/Read))")
+             6)
+  (for text ["(module coil.phase) (defsum Phase (BeforeExpand) (AfterExpand))
+              (module passes) (import \"coil.phase\" :as when)
+              (defn pass [(program Code)] (-> Code) program)
+              (checker pass :phase (when/AfterExpand))"
+             "(module coil.phase) (defsum Phase (BeforeExpand))
+              (module passes) (import \"coil.phase\" :as when)
+              (defn pass [(program Code)] (-> Code) program)
+              (transform-once pass :phase (when/BeforeExpand))"
+             "(module fake) (defsum Phase (BeforeExpand))
+              (module passes) (import \"fake\" :as when)
+              (defn pass [(program Code)] (-> Code) program)
+              (transform pass :phase (when/BeforeExpand))"
+             "(defn pass [(program Code)] (-> Code) program)
+              (transform pass :phase \"AfterExpand\")"]
+    (assert-eq (accepted-count text) -1)))
+
+(deftest invalid-callable-contracts-roll-back-the-complete-candidate
+  (for text ["(defn pass [(program Code)] (-> Code) program) (transform pass) (checker missing)"
+             "(defn pass [(program i64)] (-> i64) program) (transform pass)"
+             "(defn pass [(program Code)] (-> i64) 0) (transform pass)"]
+    (assert-eq (accepted-count text) -1))
+  ; A malformed application is not silently consumed as a registration.
+  (assert-eq (accepted-count "(transform) (transform a b) (checker a b c d)") 0))
+
+(deftest callable-arity-is-an-invocation-contract-not-a-registration-filter
+  (assert-eq (accepted-count "(defn pass [] (-> Code) `()) (transform pass)") 1)
+  (assert-eq (accepted-count "(defn pass [(one Code) (two Code)] (-> Code) one) (transform pass)")
+             1))
+
+(deftest phase-constructor-aliases-retain-the-reference-rejection
+  (assert-eq (accepted-count "(module coil.phase) (defsum Phase (AfterExpand))
+    (module passes) (import \"coil.phase\" :as when)
+    (defalias Late when/AfterExpand)
+    (defn pass [(program Code)] (-> Code) program)
+    (transform pass :phase (Late))")
+             -1))

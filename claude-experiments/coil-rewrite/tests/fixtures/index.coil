@@ -1,0 +1,61 @@
+(defprimitive at :index)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+
+(defprimitive convert :cast)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive plus :iadd)
+
+(defprimitive raw :llvm-ir)
+
+(defn sum [(a (array i64 2))] (-> i64)
+  (plus (at a 0) (at a 1)))
+
+(defn set-number [(p (mut i64)) (n i64)] (-> i64)
+  (set! p n))
+
+(defn redirect [(p (mut (ptr i64))) (next (ptr i64))] (-> i64)
+  (set! p next)
+  1)
+
+(defn size [(s (slice u8))] (-> i64)
+  (raw i64 [s] "%n = extractvalue $t0 $0, 1\nret i64 %n"))
+
+(defn data [(s (slice i64))] (-> (ptr i64))
+  (raw (ptr i64) [s] "%p = extractvalue $t0 $0, 0\nret ptr %p"))
+
+(defn main [] (-> i64)
+  (let [(mut a) [1 2]
+        (mut nested) [[1 2] [30 40]]
+        slot (allocate (array i64 2))
+        other (allocate (array i64 2))
+        (mut headers) ["a" "xyz"]]
+    (set! (at a 0) 40)
+    (set-number (mut (at a 1)) 2)
+    (set! (at (at nested 1) 1) 42)
+    (put slot [10 2])
+    (put other [100 200])
+    (let [(mut p) (convert (ptr i64) slot)
+          q (convert (ptr i64) other)
+          header-pointer (convert (ptr (slice u8)) headers)
+          captured (fetch (at p (redirect (mut p) q)))
+          first (fetch (at (at (convert (ptr i64) slot) 1) -1))]
+      (set! (at headers 0) "longer")
+      (if (and (same (sum a) 42)
+               (same (at (at nested 1) 1) 42)
+               (same (sum (at nested 0)) 3)
+               (same captured 2)
+               (same (fetch (at p 0)) 100)
+               (same first 10)
+               (same (fetch (at slot 1)) 2)
+               (same (size (fetch (at header-pointer 0))) 6)
+               (same (size (at headers 1)) 3)
+               (same (fetch (at (data (: [40 2] (slice i64))) 1)) 2))
+          42
+          1))))

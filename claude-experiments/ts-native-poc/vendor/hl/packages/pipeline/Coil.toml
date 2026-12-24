@@ -1,0 +1,9 @@
+# How a program divides its work: a .pipeline file's stages, plans of threads, and strategies of what to keep (hl.pipeline).
+[package]
+name = "hl-pipeline"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }
+hl-syntax = { path = "../syntax" }
+hl-engine = { path = "../engine" }

@@ -1,0 +1,87 @@
+(module rewrite.tests.code_storage_allocator)
+(import "rewrite.code_storage" :as storage)
+(import "coil.alloc" :as alloc)
+(import "coil.primitive" :as p)
+
+; Deterministic typed slab placement; unrelated allocations use the parent.
+; The fixture owns backing memory, while the pool owns each carved slab lease.
+(defstruct Allocator
+  [(parent (dyn alloc/Allocator))
+   (memory (slice storage/Node))
+   (mode u32)
+   (next i64)
+   (released i64)
+   (other-live i64)])
+
+(defn slot [(mode u32) (i i64) (n i64)] (-> i64)
+  (cond (= mode 0) i
+        (= mode 1) (- (- n 1) i)
+        (= mode 2) (if (= (% i 2) 0) (/ i 2) (- (- n 1) (/ i 2)))
+        :else (% (* i 257) n)))
+
+(defn contains? [(self (ptr Allocator)) (memory (ptr i8))] (-> bool)
+  (let [address (p/cast u64 memory)
+        base (p/cast u64 (data (.memory self)))]
+    (and (>= address base)
+         (< address
+            (+ base
+               (* (cast u64 (len (.memory self)))
+                  (cast u64 (sizeof storage/Node))))))))
+
+(impl alloc/Allocator Allocator
+  (allocate [(self (ptr Allocator)) (request (ref alloc/AllocRequest))]
+    (-> (Option (ptr i8)))
+    (if (and (= (.type-id request) (alloc/type-id [storage/Node]))
+             (= (.count request) 128))
+        (let [n (/ (len (.memory self)) 128)
+              i (.next self)]
+          (if (>= i n)
+              (None [(ptr i8)])
+              (let [slot (slot (.mode self) i n)]
+                (set! (.next self) (+ i 1))
+                (Some (p/cast (ptr i8)
+                              (p/index (data (.memory self)) (* slot 128)))))))
+        (match (alloc/raw-alloc (.parent self) (load request))
+          (Some [p] (set! (.other-live self) (+ (.other-live self) 1)) (Some p))
+          (_ (None [(ptr i8)])))))
+  (resize [(self (ptr Allocator))
+           (memory (ptr i8))
+           (old (ref alloc/AllocRequest))
+           (new (ref alloc/AllocRequest))] (-> bool)
+    (if (contains? self memory)
+        false
+        (alloc/raw-resize (.parent self) memory (load old) (load new))))
+  (remap [(self (ptr Allocator))
+          (memory (ptr i8))
+          (old (ref alloc/AllocRequest))
+          (new (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (if (contains? self memory)
+        (None [(ptr i8)])
+        (alloc/raw-remap (.parent self) memory (load old) (load new))))
+  (deallocate [(self (ptr Allocator))
+               (memory (ptr i8))
+               (request (ref alloc/AllocRequest))] (-> i64)
+    (if (contains? self memory)
+        (do (set! (.released self) (+ (.released self) 1)) 0)
+        (do
+          (set! (.other-live self) (- (.other-live self) 1))
+          (alloc/raw-free (.parent self) memory (load request))))))
+
+(defn new [(parent (dyn alloc/Allocator)) (blocks i64) (mode u32)]
+  (-> Allocator)
+  (let [memory
+          (match (alloc/alloc [storage/Node] parent (* blocks 128))
+            (Some [memory] memory)
+            (_ (do (assert false) (zeroed (slice storage/Node)))))]
+    (Allocator
+      :parent parent
+      :memory memory
+      :mode mode
+      :next 0
+      :released 0
+      :other-live 0)))
+
+(defn close! [(self (mut Allocator))] (-> void)
+  (assert-eq (.released self) (.next self))
+  (assert-eq (.other-live self) 0)
+  (alloc/free [storage/Node] (.parent self) (.memory self)))

@@ -1,0 +1,350 @@
+(module rewrite.cli_fuzz)
+
+; `coil fuzz <file.coil> [options]`, ported from pinned c228dd539b4d (driver.coil
+; fuzz-cmd and fuzz-build-and-run). SanitizerCoverage is a clang instrumentation
+; pass, so the instrumented build is: this compiler's `emit-ir` of the program
+; with the test runner loaded, handed to the clang beside `llvm-config --bindir`
+; with `-fsanitize-coverage`, linked; then run as a supervised campaign
+; (coil.prop.runner's fuzz mode). Every child is spawned directly; no shell
+; interprets a path.
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_info" :as info)
+(import "rewrite.cli_new" :use [make-dirs!])
+(import "rewrite.cli_project" :use [spawn-outcome])
+(import "rewrite.native_command" :use [signal-name])
+(import "rewrite.native_sources" :as native-sources)
+(import "rewrite.native_providers" :as providers)
+(import "rewrite.project_link" :as project-link)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [ps sconcat sconcat3 exit read-file parse-manifest i64->str])
+(import "rewrite.toolchain_layout" :as layout)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :as scratch)
+(import "coil.process" :as process)
+(import "coil.temp" :as temp)
+(import "coil.time" :as time)
+(import "coil.str" :use [from-cstr to-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stdout stderr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(extern getpid :cc (cc/C) [] (-> i32))
+
+; The instrumentation ignorelist. The coverage callbacks MUST be excluded or
+; `cov-guard` is instrumented with a call to itself; the rest of coil.prop, the
+; runner, argument parsing, `main` and the `coil-test$` wrappers are harness.
+(defn ignorelist [] (-> (slice u8))
+  "[*]\nfun:coil.prop.*\nfun:coil.arraylist.*\nfun:coil.alloc.*\nfun:coil.test-runner.*\nfun:coil.args.*\nfun:main\nfun:*.coil-test$*\n")
+
+; The runner flag a `coil fuzz` option that takes a value is forwarded as, or "".
+(defn value-flag [(arg (slice u8))] (-> (slice u8))
+  (cond (or (= arg "-n") (= arg "--iterations")) "--fuzz"
+        (= arg "--time") "--fuzz-time"
+        (= arg "--jobs") "--fuzz-jobs"
+        (= arg "--input-timeout") "--input-timeout"
+        (= arg "--status-every") "--status-every"
+        (= arg "--cases") "--cases"
+        (= arg "--seed") "--seed"
+        (= arg "--size") "--size"
+        (= arg "--filter") "--filter"
+        (= arg "--corpus") "--corpus"
+        (= arg "--fuzz-dir") "--fuzz-dir"
+        (= arg "--arena") "--arena"
+        :else ""))
+
+(defn usage! [] (-> i64)
+  (ps (stderr)
+      "usage: coil fuzz <file.coil> [--time SECS | -n ITERATIONS] [--jobs N] [--sanitize=address] [--filter NAME] [--minimize-corpus] …  (see coil fuzz --help)\n")
+  (exit 2)
+  2)
+
+; One line of a child's standard output, without its trailing newline.
+(defn capture-line! [(a (dyn Allocator))
+                     (program (slice u8))
+                     (args (slice (slice u8)))] (-> (slice u8))
+  (let [(mut result) (zeroed process/RunResult)
+        (mut settings) (zeroed process/RunOptions)]
+    (set! (.program settings) program)
+    (set! (.args settings) args)
+    (set! (.stdout-limit settings) 65536)
+    (set! (.stderr-limit settings) 65536)
+    (set! (.deadline settings) (None [time/Instant]))
+    (match (process/run a (mut result) settings)
+      (Err [_] "")
+      (Ok [_]
+          (let [ok
+                  (match (.status result)
+                    (process/Exited [code] (= code 0))
+                    (_ false))
+                text (.stdout result)
+                (mut end) 0]
+            (while (and (< end (len text)) (!= (get text end) 10))
+              (set! end (+ end 1)))
+            (let [line (if ok (sconcat a (subslice text 0 end) "") "")]
+              (process/RunResult::free a (mut result))
+              line))))))
+
+; The clang beside the LLVM `llvm-config --bindir` names: $LLVM_CONFIG, else
+; Homebrew's, else the `llvm-config` on PATH.
+(defn instrumenting-clang [(a (dyn Allocator))] (-> (slice u8))
+  (let [configured (getenv c"LLVM_CONFIG")
+        preferred
+          (if (= (p/cast u64 configured) 0)
+              "/opt/homebrew/opt/llvm/bin/llvm-config"
+              (from-cstr configured))
+        config
+          (if (= (access (to-cstr a preferred) 1) 0) preferred "llvm-config")
+        bindir (capture-line! a config ["--bindir"])]
+    (sconcat a bindir "/clang")))
+
+; A project's link inputs on the linker's own command line: clang IS the linker
+; here. With no compilation to say which dependency packages are loaded, every
+; dependency's inputs are taken, as the original does.
+(defn project-link-inputs! [(a (dyn Allocator))
+                            (m (ptr project/Manifest))
+                            (args (mut (ArrayList (slice u8))))]
+  (-> bool)
+  (block
+    :inputs
+      (let [(mut flags) (ArrayList::new [(slice u8)] a)
+            (mut objects) (ArrayList::new [(slice u8)] a)]
+        (project-link/append! a m (mut flags))
+        (match (providers/flags! a
+                                 (.name m)
+                                 (slice (load (.native-deps m)))
+                                 (mut flags))
+          (Err [error]
+               (ps (stderr) (sconcat3 a "error: " error "\n"))
+               (break :inputs false))
+          (_ 0))
+        (for package (load (.dep-packages m))
+          (project-link/append-set! a (.link package) (mut flags))
+          (match (providers/flags! a
+                                   (.name package)
+                                   (slice (load (.native-deps (.link package))))
+                                   (mut flags))
+            (Err [error]
+                 (ps (stderr) (sconcat3 a "error: " error "\n"))
+                 (break :inputs false))
+            (_ 0)))
+        (match (native-sources/prepare! a
+                                        (slice (load (.sources m)))
+                                        (slice (load (.include-dirs m)))
+                                        (slice (load (.ccflags m)))
+                                        (slice (load (.native-deps m)))
+                                        (mut objects))
+          (Err [error]
+               (ps (stderr) (sconcat3 a "error: " (.message error) "\n"))
+               (break :inputs false))
+          (_ 0))
+        (match (native-sources/prepare-dependencies! a m)
+          (Err [error]
+               (ps (stderr) (sconcat3 a "error: " (.message error) "\n"))
+               (break :inputs false))
+          (_ 0))
+        (for package (load (.dep-packages m))
+          (for object (load (.compiled-objects (.link package)))
+            (push! (mut objects) object)))
+        (for flag flags (push! (mut args) flag))
+        (for object objects (push! (mut args) object))
+        true)))
+
+(defn build-and-run! [(a (dyn Allocator))
+                      (self (slice u8))
+                      (file (slice u8))
+                      (run-args (slice (slice u8)))
+                      (asan bool)
+                      (debug-checks bool)
+                      (norun bool)
+                      (keep bool)] (-> i64)
+  (let [text (read-file a c"Coil.toml")
+        project-mode (> (len text) 0)
+        m
+          (if project-mode
+              (parse-manifest a text)
+              (p/cast (ptr project/Manifest) 0))
+        ; A runner the user asked to keep (`--keep`, or `--no-run`, which reports its
+        ; path) lives under .coil/build; any other is a temporary.
+        outdir
+          (if (or keep norun)
+              (sconcat a
+                       ".coil/build/fuzz/"
+                       (i64->str a (p/ixor (hash file) (cast i64 (getpid)))))
+              (match (temp/path "fuzz")
+                (Ok [path] path)
+                (Err [error] (fmt (stderr) "error: {}\n" error) (exit 1) "")))
+        ir (sconcat a outdir "/program.ll")
+        ignore (sconcat a outdir "/sancov-ignore.txt")
+        out (sconcat a outdir "/fuzz-runner")]
+    (make-dirs! a outdir)
+    (when (!= (io/d-write-file a ignore (ignorelist)) 0)
+      (ps (stderr) (sconcat3 a "error: coil fuzz: cannot write " ignore "\n"))
+      (exit 1))
+    (when project-mode (dependencies/prepare! a m))
+    (block :fuzz
+      ; 1. IR for the whole program, with the test transform loaded so the
+      ;    `defprop`s get a `main` to run them. In a project the manifest's
+      ;    metaprograms and dependencies apply to `emit-ir` as to `coil test`.
+      (let [(mut emit) (ArrayList::new [(slice u8)] a)]
+        (for arg ["emit-ir" file "--use" "coil.test-runner"]
+          (push! (mut emit) arg))
+        (when asan (push! (mut emit) "--sanitize=address"))
+        (when debug-checks (push! (mut emit) "--debug-checks"))
+        (let [(mut result) (zeroed process/RunResult)
+              (mut settings) (zeroed process/RunOptions)]
+          (set! (.program settings) self)
+          (set! (.args settings) (slice emit))
+          (set! (.stdout-limit settings) 9223372036854775807)
+          (set! (.stderr-limit settings) 9223372036854775807)
+          (set! (.deadline settings) (None [time/Instant]))
+          (let [status
+                  (match (process/run a (mut result) settings)
+                    (Err [_]
+                         (ps (stderr)
+                             (sconcat3 a "error: cannot start " self "\n"))
+                         127)
+                    (Ok [_]
+                        (ps (stderr) (.stderr result))
+                        (let [code
+                                (match (.status result)
+                                  (process/Exited [code] code)
+                                  (process/Signaled [signal] (+ 128 signal)))
+                              written
+                                (if (= code 0)
+                                    (io/d-write-file a ir (.stdout result))
+                                    0)]
+                          (process/RunResult::free a (mut result))
+                          (if (!= written 0) 1 code))))]
+            (when (!= status 0)
+              (unless keep (temp/remove! outdir))
+              (break :fuzz status)))))
+      ; 2. Instrument and link. -O1 deliberately: at higher levels more branches
+      ;    become branchless selects, and a branch with no block of its own has no
+      ;    edge for the search to discover.
+      (let [(mut link) (ArrayList::new [(slice u8)] a)]
+        (push! (mut link) (instrumenting-clang a))
+        (push! (mut link)
+               "-fsanitize-coverage=trace-pc-guard,trace-cmp,pc-table")
+        (push! (mut link) (sconcat a "-fsanitize-coverage-ignorelist=" ignore))
+        (when asan (push! (mut link) "-fsanitize=address"))
+        (for arg ["-O1" "-Wno-override-module" ir "-o" out]
+          (push! (mut link) arg))
+        (when (and project-mode (not (project-link-inputs! a m (mut link))))
+          (unless keep (temp/remove! outdir))
+          (break :fuzz 1))
+        (let [outcome (spawn-outcome a (slice link))]
+          (when (!= (.code outcome) 0)
+            (ps (stderr)
+                "error: instrumented build failed; see clang's error above")
+            (ps (stderr)
+                " (if clang itself was not found, check llvm-config --bindir)\n")
+            (unless keep (temp/remove! outdir))
+            (break :fuzz (.code outcome)))))
+      (when norun
+        (ps (stdout) (sconcat3 a "wrote " out "\n"))
+        (break :fuzz 0))
+      ; 3. Run it, handing the runner its knobs as flags. Under ASan every
+      ;    generated value gets its own allocation, or a one-byte overrun lands on
+      ;    the next value in the arena and the sanitizer sees nothing.
+      (let [(mut run) (ArrayList::new [(slice u8)] a)]
+        (push! (mut run) out)
+        (push! (mut run) "--verbose")
+        (for arg run-args (push! (mut run) arg))
+        (when asan (push! (mut run) "--alloc-tracked"))
+        (let [outcome (spawn-outcome a (slice run))]
+          (when (!= (.signal outcome) 0)
+            (let [name (signal-name (.signal outcome))]
+              (ps (stderr)
+                  (sconcat3 a
+                            "fuzz runner terminated by signal "
+                            (i64->str a (.signal outcome))
+                            (if (= (len name) 0)
+                                "\n"
+                                (sconcat3 a " (" name ")\n"))))))
+          (unless keep (temp/remove! outdir))
+          (.code outcome))))))
+
+(defn fuzz! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [self (layout/resolve-command a (from-cstr (load (index argv 0))))
+        (mut file) ""
+        (mut run-args) (ArrayList::new [(slice u8)] a)
+        (mut have-budget) false
+        (mut have-iterations) false
+        (mut norun) false
+        (mut keep) false
+        (mut asan) false
+        (mut debug-checks) false
+        (mut i) 2]
+    ; Every option is forwarded under the name the runner reads or handled here;
+    ; anything else is an error, so a typo never runs the default campaign.
+    (while (< i (cast i64 argc))
+      (let [arg (from-cstr (load (index argv i)))
+            forwarded (value-flag arg)]
+        (cond (> (len forwarded) 0)
+                (do
+                  (when (>= (+ i 1) (cast i64 argc))
+                    (ps (stderr)
+                        (sconcat3 a "error: coil fuzz: " arg " needs a value\n"))
+                    (exit 2))
+                  (when (or (= forwarded "--fuzz") (= forwarded "--fuzz-time"))
+                    (set! have-budget true))
+                  (when (= forwarded "--fuzz") (set! have-iterations true))
+                  (push! (mut run-args) forwarded)
+                  (push! (mut run-args) (from-cstr (load (index argv (+ i 1)))))
+                  (set! i (+ i 2)))
+              (= arg "--sanitize=address")
+                (do (set! asan true) (set! i (+ i 1)))
+              (= arg "--debug-checks")
+                (do (set! debug-checks true) (set! i (+ i 1)))
+              (= arg "--minimize-corpus")
+                (do
+                  (push! (mut run-args) "--fuzz-minimize")
+                  (set! have-budget true)
+                  (set! i (+ i 1)))
+              (= arg "--no-run") (do (set! norun true) (set! i (+ i 1)))
+              (= arg "--keep") (do (set! keep true) (set! i (+ i 1)))
+              (and (> (len arg) 0) (!= (get arg 0) 45))
+                (if (> (len file) 0)
+                    (do
+                      (ps (stderr)
+                          (sconcat3 a
+                                    "error: coil fuzz takes one file; got a second: "
+                                    arg
+                                    "\n"))
+                      (exit 2))
+                    (do (set! file arg) (set! i (+ i 1))))
+              :else
+                (do
+                  (ps (stderr)
+                      (sconcat3 a "error: coil fuzz: unknown option " arg "\n"))
+                  (usage!)))))
+    (when (= (len file) 0) (usage!))
+    ; No budget named: a minute per property. A campaign with no end is `--time 0`.
+    (unless have-budget
+      (push! (mut run-args) "--fuzz-time")
+      (push! (mut run-args) "60"))
+    ; `--fuzz` puts the runner in campaign mode; its value is the per-worker
+    ; iteration budget, 0 for none.
+    (unless have-iterations
+      (push! (mut run-args) "--fuzz")
+      (push! (mut run-args) "0"))
+    (build-and-run! a self file (slice run-args) asan debug-checks norun keep)))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (io/wants-help? argc argv)
+      (info/command argc argv)
+      (let [(mut storage) (zeroed scratch/ScratchArena)
+            arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+            status (fuzz! (allocator arena) argc argv)]
+        (scratch/ScratchArena::close! arena)
+        status)))

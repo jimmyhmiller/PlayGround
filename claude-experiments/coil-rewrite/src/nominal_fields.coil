@@ -1,0 +1,1900 @@
+(module rewrite.nominal_fields)
+(import "rewrite.modules" :as modules)
+(import "coil.primitive" :as p)
+(import "coil.str" :use [StrBuf format!])
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "coil.alloc" :use [Allocator])
+(import "coil.reader" :as r)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+
+; All source sites borrow the owning declaration's retained file. A struct has
+; one unnamed variant; sum variants retain source order (their future tag order).
+; annotations/options remain source obligations, never assertions about layout.
+(defstruct Field [(name u32) (type u32) (site u32) (annotations u32)])
+
+(defstruct Variant [(name u32) (start u32) (count u32) (site u32)])
+
+(defstruct Definition
+  [(header headers/Header) (start u32) (count u32) (options u32) (pending bool)])
+
+(defstruct BitLayout [(backing u32) (start u32)])
+
+; Sparse, resolved built-in policies. Source options remain retained for
+; diagnostics; an absent entry never grants native layout support.
+; Kind 0 C, 1 Packed, 2 Align, 3 Explicit. An Explicit policy keeps its written
+; :size and :align (0 when absent) and its fields' :at offsets from start.
+(defstruct LayoutPolicy [(kind u32) (alignment u64) (size u64) (start u32)])
+
+(defstruct Table
+  [(definitions (HashMap u32 Definition))
+   (variants (ArrayList Variant))
+   (fields (ArrayList Field))
+   (waiting (HashMap u32 signatures/Error))
+   (bits (HashMap u32 BitLayout))
+   (bit-offsets (ArrayList u32))
+   (policies (HashMap u32 LayoutPolicy))
+   (explicit-offsets (ArrayList u64))])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :definitions (HashMap::new-scalar [u32 Definition] a)
+    :variants (ArrayList::new [Variant] a)
+    :fields (ArrayList::new [Field] a)
+    :waiting (HashMap::new-scalar [u32 signatures/Error] a)
+    :bits (HashMap::new-scalar [u32 BitLayout] a)
+    :bit-offsets (ArrayList::new [u32] a)
+    :policies (HashMap::new-scalar [u32 LayoutPolicy] a)
+    :explicit-offsets (ArrayList::new [u64] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.definitions table)))
+  (free! (mut (.variants table)))
+  (free! (mut (.fields table)))
+  (free! (mut (.waiting table)))
+  (free! (mut (.bits table)))
+  (free! (mut (.bit-offsets table)))
+  (free! (mut (.policies table)))
+  (free! (mut (.explicit-offsets table))))
+
+(defn fields [(table Table) (variant Variant)] (-> (slice Field))
+  (subslice (slice (.fields table))
+            (cast i64 (.start variant))
+            (+ (cast i64 (.start variant)) (cast i64 (.count variant)))))
+
+(defn intern-name! [(symbols (mut names/Names))
+                    (tree syntax/Tree)
+                    (src (slice u8))
+                    (file u32)
+                    (site u32)] (-> (Result u32 signatures/Error))
+  (if (or (= site 0) (not (syntax/symbol? (s/at tree site))))
+      (Err (signatures/Source (s/diagnostic tree
+                                            file
+                                            site
+                                            "field or variant must name a symbol")))
+      (match (names/intern! (mut symbols) (s/symbol-name tree src site))
+        (Some [name] (Ok name))
+        (None []
+              (Err (signatures/Source (s/diagnostic tree
+                                                    file
+                                                    site
+                                                    "nominal names exceed 32-bit storage")))))))
+
+; Field type parsing uses exactly the function-signature reader/resolver and
+; canonical parameter scope. No private type grammar or copied syntax tree.
+(defn append-fields! [(table (mut Table))
+                      (model (mut types/Table))
+                      (symbols (mut names/Names))
+                      (env resolver/Environment)
+                      (owner u32)
+                      (tree syntax/Tree)
+                      (src (slice u8))
+                      (ctx reader/Context)
+                      (vector u32)
+                      (seen (mut (HashMap u32 bool)))]
+  (-> (Result bool signatures/Error))
+  (try
+    (when (and (!= vector 0) (!= (.tag (s/at tree vector)) 6))
+      (break
+        :try
+          (Err (signatures/Source (s/diagnostic tree
+                                                (.file ctx)
+                                                vector
+                                                "nominal fields require a vector")))))
+    (let [(mut entry) (if (= vector 0) 0 (.first (s/at tree vector)))
+          (mut pending) false
+          decl (get (.declarations (.index env)) (cast i64 owner))]
+      (clear! (mut seen))
+      (loop (when (= entry 0) (break))
+        (let [node (s/at tree entry)
+              first (if (= (.tag node) 5) (.first node) 0)
+              name
+                (try! (intern-name! (mut symbols) tree src (.file ctx) first))
+              type-site (s/next tree first)
+              (mut type) (: 0 u32)
+              bitfield
+                (and (= (.tag (s/at tree type-site)) 10)
+                     (= (s/symbol-name tree src type-site) "bits"))]
+          (when (= type-site 0)
+            (break
+              :try
+                (Err (signatures/Source (s/diagnostic tree
+                                                      (.file ctx)
+                                                      entry
+                                                      "field is missing its type")))))
+          ; A struct's field names are distinct; a variant's are not checked,
+          ; as the reference checks only structs.
+          (when (and (contains? (load seen) name) (= (.kind decl) 4))
+            (let [(mut message) (StrBuf::new (.alc (.fields table)))]
+              (format! (mut message)
+                       "struct '{}.{}': duplicate field '{}'"
+                       (modules/definition-name (.graph env)
+                                                (.symbols env)
+                                                (.store env)
+                                                (.module decl)
+                                                (.file decl))
+                       (names/spelling (.symbols env) (.name decl))
+                       (s/symbol-name tree src first))
+              (break
+                :try
+                  (Err (signatures/Source (s/plain-diagnostic tree
+                                                              (.file ctx)
+                                                              (.node decl)
+                                                              (str message)))))))
+          (set! (mut seen) name true)
+          (if bitfield
+              (do
+                (when (= (s/next tree type-site) 0)
+                  (break
+                    :try
+                      (Err (signatures/Source (s/diagnostic tree
+                                                            (.file ctx)
+                                                            (.node (get (.declarations (.index env))
+                                                                        (cast i64
+                                                                              owner)))
+                                                            "bitfield missing width/type")))))
+                (set! pending true))
+              (set! type
+                    (try! (signatures/type! (mut model)
+                                            (mut symbols)
+                                            env
+                                            owner
+                                            tree
+                                            src
+                                            ctx
+                                            type-site))))
+          (when (>= (len (.fields table)) 4294967295)
+            (break :try (Err (signatures/Storage (types/Limit)))))
+          (push! (mut (.fields table))
+                 (Field
+                   :name name
+                   :type type
+                   :site first
+                   :annotations (s/next tree type-site))))
+        (set! entry (s/next tree entry)))
+      (Ok pending))))
+
+(defn bits-policy? [(env resolver/Environment)
+                    (decl declarations/Declaration)
+                    (tree syntax/Tree)
+                    (src (slice u8))
+                    (site u32)] (-> bool)
+  (block
+    :policy
+      (let [node (s/at tree site)
+            head (if (= (.tag node) 5) (.first node) site)]
+        (when (or (not (syntax/symbol? (s/at tree head)))
+                  (and (= (.tag node) 5) (!= (s/next tree head) 0)))
+          (break :policy false))
+        (let [found
+                (resolver/lookup-site env
+                                      (.module decl)
+                                      tree
+                                      src
+                                      head
+                                      (: 16384 u32))
+              key
+                (match (get (.members (.index env)) (.first found))
+                  (Some [key] key)
+                  (_ (break :policy false)))
+              variant
+                (get (.declarations (.index env)) (cast i64 (.first found)))
+              owner
+                (get (.declarations (.index env))
+                     (cast i64 (p/udiv key 4294967296)))]
+          (let [file (get (.files (.store env)) (cast i64 (.file variant)))
+                source
+                  (match (.tree file)
+                    (Some [tree] tree)
+                    (_ (break :policy false)))
+                vector (s/next source (.first (s/at source (.node variant))))]
+            (when (and (!= vector 0) (!= (.first (s/at source vector)) 0))
+              (break :policy false)))
+          (and (= (.second found) 0)
+               (= (.kind owner) 5)
+               (= (names/spelling (.symbols env) (.name owner)) "Layout")
+               (= (names/spelling (.symbols env) (.name variant)) "Bits")
+               (= (modules/definition-name (.graph env)
+                                           (.symbols env)
+                                           (.store env)
+                                           (.module owner)
+                                           (.file owner))
+                  "coil.layout"))))))
+
+(defn known-layout? [(table Table) (owner u32) (definition Definition)]
+  (-> bool)
+  (or (= (.options definition) 0) (contains? (.policies table) owner)))
+
+; Layout constructors are recognized by resolved binding identity and arity,
+; never by a user-written alias spelling. Align accepts a power-of-two literal,
+; matching the language's layout-value contract.
+(defn simple-policy [(table Table)
+                     (model types/Table)
+                     (env resolver/Environment)
+                     (decl declarations/Declaration)
+                     (tree syntax/Tree)
+                     (src (slice u8))
+                     (first u32)] (-> (Option LayoutPolicy))
+  (block
+    :policy
+      (let [(mut at) first
+            (mut value) (: 0 u32)]
+        (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+          (let [key (s/symbol-name tree src at)]
+            (if (= key "layout")
+                (do
+                  (when (!= value 0) (break :policy (None)))
+                  (set! value (s/next tree at)))
+                (when (not (contains? (.annotations (.index env))
+                                      (names/find (.symbols env) key)))
+                  (break :policy (None))))
+            (set! at (s/next tree (s/next tree at)))))
+        (when (= value 0) (break :policy (None)))
+        (let [node (s/at tree value)
+              head (if (= (.tag node) 5) (.first node) value)
+              _symbol
+                (when (not (syntax/symbol? (s/at tree head)))
+                  (break :policy (None)))
+              found
+                (resolver/lookup-site env
+                                      (.module decl)
+                                      tree
+                                      src
+                                      head
+                                      (: 16384 u32))
+              key
+                (match (get (.members (.index env)) (.first found))
+                  (Some [key] key)
+                  (_ (break :policy (None))))
+              variant
+                (get (.declarations (.index env)) (cast i64 (.first found)))
+              owner
+                (get (.declarations (.index env))
+                     (cast i64 (p/udiv key 4294967296)))]
+          (when (or (!= (.second found) 0)
+                    (!= (.kind owner) 5)
+                    (!= (names/spelling (.symbols env) (.name owner)) "Layout")
+                    (!= (modules/definition-name (.graph env)
+                                                 (.symbols env)
+                                                 (.store env)
+                                                 (.module owner)
+                                                 (.file owner))
+                        "coil.layout"))
+            (break :policy (None)))
+          (let [name (names/spelling (.symbols env) (.name variant))
+                argument (if (= (.tag node) 5) (s/next tree head) 0)
+                definition
+                  (match (get (.definitions table)
+                              (cast u32 (p/udiv key 4294967296)))
+                    (Some [definition] definition)
+                    (_ (break :policy (None))))
+                _complete
+                  (when (or (.pending definition)
+                            (!= (.arity (.header definition)) 0)
+                            (>= (cast u32 key) (.count definition)))
+                    (break :policy (None)))
+                parameters
+                  (get (.variants table)
+                       (+ (cast i64 (.start definition))
+                          (cast i64 (cast u32 key))))]
+            (if (or (= name "C") (= name "Packed"))
+                (do
+                  (when (or (!= argument 0) (!= (.count parameters) 0))
+                    (break :policy (None)))
+                  (Some (LayoutPolicy
+                          :kind (if (= name "Packed") 1 0)
+                          :alignment 0
+                          :size 0
+                          :start 0)))
+                (if (= name "Align")
+                    (do
+                      (when (or (= argument 0)
+                                (!= (s/next tree argument) 0)
+                                (!= (.tag (s/at tree argument)) 8)
+                                (!= (.count parameters) 1))
+                        (break :policy (None)))
+                      (let [field
+                              (get (.fields table)
+                                   (cast i64 (.start parameters)))
+                            type (get (.nodes model) (cast i64 (.type field)))]
+                        (when (or (!= (.kind type) k/SIGNED)
+                                  (!= (.identity type) 64)
+                                  (!= (.count type) 0))
+                          (break :policy (None))))
+                      (let [bytes (syntax/number tree (s/at tree argument))]
+                        (when (or (<= bytes 0)
+                                  (!= (p/iand bytes (- bytes 1)) 0))
+                          (break :policy (None)))
+                        (Some (LayoutPolicy
+                                :kind 2
+                                :alignment (cast u64 bytes)
+                                :size 0
+                                :start 0))))
+                    (None))))))))
+
+(defn explicit? [(table Table) (owner u32)] (-> bool)
+  (match (get (.policies table) owner)
+    (Some [policy] (= (.kind policy) 3))
+    (_ false)))
+
+(defn explicit-offset [(table Table) (owner u32) (field u32)] (-> u64)
+  (match (get (.policies table) owner)
+    (Some [policy]
+          (get (.explicit-offsets table)
+               (+ (cast i64 (.start policy)) (cast i64 field))))
+    (_ 0)))
+
+; The layout constructor an option names, by binding identity.
+(defn layout-name [(env resolver/Environment)
+                   (decl declarations/Declaration)
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (value u32)] (-> (slice u8))
+  (block
+    :name
+      (let [node (s/at tree value)
+            head (if (= (.tag node) 5) (.first node) value)]
+        (when (not (syntax/symbol? (s/at tree head))) (break :name ""))
+        (let [found
+                (resolver/lookup-site env
+                                      (.module decl)
+                                      tree
+                                      src
+                                      head
+                                      (: 16384 u32))
+              key
+                (match (get (.members (.index env)) (.first found))
+                  (Some [key] key)
+                  (_ (break :name "")))
+              owner
+                (get (.declarations (.index env))
+                     (cast i64 (p/udiv key 4294967296)))]
+          (if (or (!= (.second found) 0)
+                  (!= (.kind owner) 5)
+                  (!= (names/spelling (.symbols env) (.name owner)) "Layout")
+                  (!= (modules/definition-name (.graph env)
+                                               (.symbols env)
+                                               (.store env)
+                                               (.module owner)
+                                               (.file owner))
+                      "coil.layout"))
+              ""
+              (names/spelling (.symbols env)
+                              (.name (get (.declarations (.index env))
+                                          (cast i64 (.first found))))))))))
+
+; A field's :at offset, or -1 when its options give none.
+(defn at-offset [(tree syntax/Tree) (src (slice u8)) (site u32)] (-> i64)
+  (let [value (if (= site 0) 0 (s/next tree site))]
+    (if (and (!= value 0)
+             (= (.tag (s/at tree site)) 10)
+             (= (s/symbol-name tree src site) "at")
+             (= (.tag (s/at tree value)) 8)
+             (= (s/next tree value) 0))
+        (syntax/number tree (s/at tree value))
+        -1)))
+
+; A struct is Explicit when it names (layout/Explicit), or names no layout and
+; gives its fields :at offsets: each field sits at its offset, and fields may
+; overlap. :size and :align belong to such a struct alone. The reference
+; spells the struct qualified when it names a layout, bare otherwise.
+(defn explicit-policy! [(table (mut Table))
+                        (env resolver/Environment)
+                        (decl declarations/Declaration)
+                        (tree syntax/Tree)
+                        (src (slice u8))
+                        (definition Definition)]
+  (-> (Result (Option LayoutPolicy) signatures/Error))
+  (try (let [(mut at) (.options definition)
+             (mut layout) (: 0 u32)
+             (mut size) (: 0 u32)
+             (mut align) (: 0 u32)]
+         (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+           (let [key (s/symbol-name tree src at)
+                 value (s/next tree at)]
+             (cond (= key "layout") (set! layout value)
+                   (= key "size") (set! size value)
+                   (= key "align") (set! align value)
+                   :else 0)
+             (set! at (if (= value 0) 0 (s/next tree value)))))
+         (let [variant (get (.variants table) (cast i64 (.start definition)))
+               (mut any) false
+               (mut all) true
+               name (if (= layout 0) "" (layout-name env decl tree src layout))
+               explicit
+                 (or (= name "Explicit")
+                     (and (= layout 0)
+                          (block :any
+                            (for i (range 0 (cast i64 (.count variant)))
+                              (when (>= (at-offset tree
+                                                   src
+                                                   (.annotations (get (.fields table)
+                                                                      (+ (cast i64
+                                                                               (.start variant))
+                                                                         i))))
+                                        0)
+                                (break :any true)))
+                            false)))
+               site (if (= layout 0) (.node decl) layout)
+               (mut text) (StrBuf::new (.alc (.fields table)))]
+           (for i (range 0 (cast i64 (.count variant)))
+             (if (>= (at-offset tree
+                                src
+                                (.annotations (get (.fields table)
+                                                   (+ (cast i64
+                                                            (.start variant))
+                                                      i))))
+                     0)
+                 (set! any true)
+                 (set! all false)))
+           (push-str! (mut text) "defstruct '")
+           (when (!= layout 0)
+             (format! (mut text)
+                      "{}."
+                      (modules/definition-name (.graph env)
+                                               (.symbols env)
+                                               (.store env)
+                                               (.module decl)
+                                               (.file decl))))
+           (format! (mut text)
+                    "{}': "
+                    (names/spelling (.symbols env) (.name decl)))
+           (let [message
+                   (cond (and explicit (not all))
+                           "explicit layout needs :at on every field"
+                         (and any (not explicit))
+                           ":at applies to the fields of a (layout/Explicit) struct"
+                         (and (or (!= size 0) (!= align 0)) (not explicit))
+                           ":size and :align apply to a (layout/Explicit) struct"
+                         :else "")]
+             (when (!= message "")
+               ; Diagnostics end the build; the message lives in the table's arena.
+               (push-str! (mut text) message)
+               (break
+                 :try
+                   (Err (signatures/Source (s/diagnostic tree
+                                                         (.file decl)
+                                                         site
+                                                         (str text)))))))
+           (free! (mut text))
+           (when (not explicit) (break :try (Ok (None [LayoutPolicy]))))
+           (let [start (cast u32 (len (.explicit-offsets table)))]
+             (for i (range 0 (cast i64 (.count variant)))
+               (let [field
+                       (elem (mut (.fields table))
+                             (+ (cast i64 (.start variant)) i))]
+                 (push! (mut (.explicit-offsets table))
+                        (cast u64 (at-offset tree src (.annotations field))))
+                 (set! (.annotations field) 0)))
+             (Ok (Some (LayoutPolicy
+                         :kind 3
+                         :start start
+                         :alignment
+                           (if (= align 0)
+                               0
+                               (cast u64 (syntax/number tree (s/at tree align))))
+                         :size
+                           (if (= size 0)
+                               0
+                               (cast u64 (syntax/number tree (s/at tree size))))))))))))
+
+;; ---- written layout validation (the original's parse-struct-opts,
+;; setup-layouts and finalize-layout) -------------------------------------
+; Whether V is a `:layout` value as Coil spelled it before coil.layout: a bare
+; c, packed, explicit or bits, or (align N). Read only to say what replaced it.
+(defn old-layout-spelling? [(tree syntax/Tree) (src (slice u8)) (value u32)]
+  (-> bool)
+  (let [node (s/at tree value)]
+    (if (syntax/symbol? node)
+        (let [text (syntax/text tree src node)]
+          (or (= text "c")
+              (= text "packed")
+              (= text "explicit")
+              (= text "bits")))
+        (and (= (.tag node) 5)
+             (!= (.first node) 0)
+             (syntax/symbol? (s/at tree (.first node)))
+             (= (syntax/text tree src (s/at tree (.first node))) "align")))))
+
+(defn layout-diag [(a (dyn Allocator))
+                   (tree syntax/Tree)
+                   (file u32)
+                   (site u32)
+                   (name (slice u8))
+                   (message (slice u8))]
+  (-> signatures/Error)
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text) "defstruct '{}': {}" name message)
+    (signatures/Source (s/diagnostic tree file site (str text)))))
+
+; What a written `:layout` value names: a coil.layout.Layout constructor (and an
+; Align byte count), the sum another constructor belongs to, or what checking
+; the value as an expression reports first.
+(defsum WrittenLayout
+  (NamedLayout [(name (slice u8)) (bytes i64)])
+  (OtherSum [(sum (slice u8))])
+  (WrongType [(type (slice u8))])
+  (Problem [(site u32) (message (slice u8))])
+  (NotLayout))
+
+(defn unbound [(a (dyn Allocator)) (site u32) (spelling (slice u8))]
+  (-> WrittenLayout)
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text) "unbound variable '{}'" spelling)
+    (Problem site (str text))))
+
+(defn written-layout [(env resolver/Environment)
+                      (decl declarations/Declaration)
+                      (tree syntax/Tree)
+                      (src (slice u8))
+                      (value u32)
+                      (a (dyn Allocator))] (-> WrittenLayout)
+  (block
+    :written
+      (let [node (s/at tree value)
+            call (= (.tag node) 5)
+            head (if call (.first node) value)
+            layouts
+              (modules/lookup (.graph env)
+                              (names/find (.symbols env) "coil.layout"))]
+        ; A program that does not hold coil.layout.Layout has no value to check
+        ; against, as the reference's sum-find decides first.
+        (when (or (= layouts 0)
+                  (= (.first (resolver/lookup-direct-text env
+                                                          layouts
+                                                          "Layout"
+                                                          (: 0 u32)))
+                     0))
+          (break :written (NotLayout)))
+        (when (= (.tag node) 8) (break :written (WrongType "i64")))
+        (when (or (= head 0) (not (syntax/symbol? (s/at tree head))))
+          (break :written (NotLayout)))
+        (let [found
+                (resolver/lookup-site env
+                                      (.module decl)
+                                      tree
+                                      src
+                                      head
+                                      (: 16384 u32))
+              key
+                (match (get (.members (.index env)) (.first found))
+                  (Some [key] key)
+                  (_ (break
+                       :written
+                         (if (and (not call)
+                                  (= (.first (resolver/lookup-site env
+                                                                   (.module decl)
+                                                                   tree
+                                                                   src
+                                                                   head
+                                                                   (: 0 u32)))
+                                     0))
+                             (unbound a value (syntax/text tree src node))
+                             (NotLayout)))))
+              variant
+                (get (.declarations (.index env)) (cast i64 (.first found)))
+              owner
+                (get (.declarations (.index env))
+                     (cast i64 (p/udiv key 4294967296)))
+              module
+                (modules/definition-name (.graph env)
+                                         (.symbols env)
+                                         (.store env)
+                                         (.module owner)
+                                         (.file owner))
+              sum (names/spelling (.symbols env) (.name owner))
+              name (names/spelling (.symbols env) (.name variant))]
+          (when (or (!= (.second found) 0) (!= (.kind owner) 5))
+            (break :written (NotLayout)))
+          ; A constructor is called, never named bare.
+          (when (not call)
+            (let [(mut text) (StrBuf::new a)]
+              (format! (mut text) "{}.{}" module name)
+              (break :written (unbound a value (str text)))))
+          (when (not (and (= sum "Layout") (= module "coil.layout")))
+            (let [(mut text) (StrBuf::new a)]
+              (format! (mut text) "{}.{}" module sum)
+              (break :written (OtherSum (str text)))))
+          (let [(mut count) (: 0 i64)
+                (mut argument) (s/next tree head)
+                expected (if (= name "Align") 1 0)]
+            (while (!= argument 0)
+              (set! count (+ count 1))
+              (set! argument (s/next tree argument)))
+            (when (!= count expected)
+              (let [(mut text) (StrBuf::new a)]
+                (format! (mut text)
+                         "variant 'coil.layout.{}' takes {} field(s), got {}"
+                         name
+                         expected
+                         count)
+                (break :written (Problem value (str text)))))
+            (cond (or (= name "C")
+                      (= name "Packed")
+                      (= name "Explicit")
+                      (= name "Bits"))
+                    (NamedLayout name 0)
+                  (= name "Align")
+                    (let [argument (s/next tree head)
+                          shape (s/at tree argument)]
+                      (cond (= (.tag shape) 8)
+                              (let [bytes (syntax/number tree shape)]
+                                (if (and (> bytes 0)
+                                         (= (p/iand bytes (- bytes 1)) 0))
+                                    (NamedLayout name bytes)
+                                    (NotLayout)))
+                            (and (syntax/symbol? shape)
+                                 (= (.first (resolver/lookup-site env
+                                                                  (.module decl)
+                                                                  tree
+                                                                  src
+                                                                  argument
+                                                                  (: 0 u32)))
+                                    0))
+                              (unbound a argument (syntax/text tree src shape))
+                            :else (NotLayout)))
+                  :else (NotLayout)))))))
+
+; A bitfield's width: `:bits N` or `:bits iN|uN`; -1 when the spec is neither.
+(defn bitfield-width [(model (mut types/Table))
+                      (symbols (mut names/Names))
+                      (env resolver/Environment)
+                      (owner u32)
+                      (tree syntax/Tree)
+                      (src (slice u8))
+                      (ctx reader/Context)
+                      (spec u32)] (-> (Result i64 signatures/Error))
+  (if (= spec 0)
+      (Ok -1)
+      (let [node (s/at tree spec)]
+        (if (= (.tag node) 8)
+            (let [width (syntax/number tree node)]
+              (Ok (if (> width 0) width -1)))
+            (match (signatures/type! (mut model)
+                                     (mut symbols)
+                                     env
+                                     owner
+                                     tree
+                                     src
+                                     ctx
+                                     spec)
+              (Err [error] (Err error))
+              (Ok [type]
+                  (let [shape (get (.nodes model) (cast i64 type))]
+                    (Ok (if (or (= (.kind shape) k/SIGNED)
+                                (= (.kind shape) k/UNSIGNED))
+                            (cast i64 (.identity shape))
+                            -1)))))))))
+
+; Validate a struct's written layout options against its fields, with the
+; original's messages, order and locations: option spellings and types as they
+; are read; then, with no layout named, a check at the struct's form under its
+; bare name, or the named layout's value checked as a coil.layout.Layout and
+; the struct's fields against it, at that value under its qualified name.
+(defn validate-layout! [(table Table)
+                        (model (mut types/Table))
+                        (symbols (mut names/Names))
+                        (env resolver/Environment)
+                        (owner u32)
+                        (tree syntax/Tree)
+                        (src (slice u8))
+                        (ctx reader/Context)
+                        (definition Definition)]
+  (-> (Result bool signatures/Error))
+  (try (let [a (.alc (.fields table))
+             decl (get (.declarations (.index env)) (cast i64 owner))
+             file (.file ctx)
+             (mut at)
+               (s/next tree (s/next tree (.first (s/at tree (.node decl)))))
+             (mut layout) (: 0 u32)
+             (mut has-size) false
+             (mut align) (: 0 i64)
+             (mut backing) (: -1 i64)]
+         (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+           (let [key (s/symbol-name tree src at)
+                 value (s/next tree at)]
+             (when (= value 0) (break))
+             (cond (= key "layout")
+                     (if (old-layout-spelling? tree src value)
+                         (let [(mut text) (StrBuf::new a)]
+                           (format! (mut text)
+                                    ":layout {} is now a coil.layout.Layout value, such as :layout (layout/Packed) or :layout (layout/Align 16), with (import \"coil.layout\" :as layout)"
+                                    (syntax/text tree src (s/at tree value)))
+                           (break
+                             :try
+                               (Err (signatures/Source (s/diagnostic tree
+                                                                     file
+                                                                     value
+                                                                     (str text))))))
+                         (set! layout value))
+                   (= key "size")
+                     (if (= (.tag (s/at tree value)) 8)
+                         (set! has-size true)
+                         (let [(mut text) (StrBuf::new a)]
+                           (format! (mut text)
+                                    "size: expected an integer, got {}"
+                                    (syntax/text tree src (s/at tree value)))
+                           (break
+                             :try
+                               (Err (signatures/Source (s/diagnostic tree
+                                                                     file
+                                                                     value
+                                                                     (str text)))))))
+                   (= key "align")
+                     (let [n
+                             (if (= (.tag (s/at tree value)) 8)
+                                 (syntax/number tree (s/at tree value))
+                                 0)]
+                       (when (or (<= n 0) (!= (p/iand n (- n 1)) 0))
+                         (break
+                           :try
+                             (Err (signatures/Source (s/diagnostic tree
+                                                                   file
+                                                                   (.node decl)
+                                                                   "alignment must be a positive power of two")))))
+                       (set! align n))
+                   (= key "backing")
+                     (let [type
+                             (try! (signatures/type! (mut model)
+                                                     (mut symbols)
+                                                     env
+                                                     owner
+                                                     tree
+                                                     src
+                                                     ctx
+                                                     value))
+                           shape (get (.nodes model) (cast i64 type))]
+                       (when (not (or (= (.kind shape) k/SIGNED)
+                                      (= (.kind shape) k/UNSIGNED)))
+                         (break
+                           :try
+                             (Err (signatures/Source (s/diagnostic tree
+                                                                   file
+                                                                   value
+                                                                   ":backing must be an integer type")))))
+                       (set! backing (cast i64 (.identity shape))))
+                   :else 0)
+             (set! at (s/next tree value))))
+         (let [variant (get (.variants table) (cast i64 (.start definition)))
+               (mut widths) (ArrayList::new [i64] a)
+               (mut ats) (ArrayList::new [bool] a)]
+           (let [(mut entry) (.first (s/at tree (.site variant)))]
+             (for field (fields table variant)
+               (let [type-site (s/next tree (.site field))
+                     entry-site entry
+                     _next (set! entry (s/next tree entry))
+                     bitfield
+                       (and (!= type-site 0)
+                            (= (.tag (s/at tree type-site)) 10)
+                            (= (s/symbol-name tree src type-site) "bits"))]
+                 (if bitfield
+                     (let [width
+                             (try! (bitfield-width (mut model)
+                                                   (mut symbols)
+                                                   env
+                                                   owner
+                                                   tree
+                                                   src
+                                                   ctx
+                                                   (s/next tree type-site)))]
+                       (when (< width 0)
+                         (let [(mut text) (StrBuf::new a)]
+                           (format! (mut text)
+                                    "field '{}' must be (name :bits N|iN|uN)"
+                                    (names/spelling (load symbols)
+                                                    (.name field)))
+                           (break
+                             :try
+                               (Err (signatures/Source (s/diagnostic tree
+                                                                     file
+                                                                     entry-site
+                                                                     (str text)))))))
+                       (push! (mut widths) width)
+                       (push! (mut ats) false))
+                     (do
+                       (push! (mut widths) -1)
+                       (push! (mut ats)
+                              (>= (at-offset tree src (.annotations field)) 0)))))))
+           (let [module
+                   (modules/definition-name (.graph env)
+                                            (load symbols)
+                                            (.store env)
+                                            (.module decl)
+                                            (.file decl))
+                 bare (names/spelling (load symbols) (.name decl))
+                 qualified
+                   (let [(mut text) (StrBuf::new a)]
+                     (format! (mut text) "{}.{}" module bare)
+                     (str text))
+                 name (if (= layout 0) bare qualified)
+                 site (if (= layout 0) (.node decl) layout)
+                 kind
+                   (if (= layout 0)
+                       ""
+                       (let [wrong
+                               (let [(mut text) (StrBuf::new a)]
+                                 (format! (mut text)
+                                          "defstruct '{}': :layout takes a coil.layout.Layout, such as (layout/Packed) or (layout/Align 16), the alignment a power-of-two literal, with coil.layout imported :as layout"
+                                          qualified)
+                                 (signatures/Source (s/diagnostic tree
+                                                                  file
+                                                                  layout
+                                                                  (str text))))]
+                         ; Reading the options' types may have grown the names table,
+                         ; which the copy ENV was made with still points into.
+                         (match (written-layout (let [(mut current) env]
+                                                  (set! (.symbols current)
+                                                        (load symbols))
+                                                  current)
+                                                decl
+                                                tree
+                                                src
+                                                layout
+                                                a)
+                           (NamedLayout [name _] name)
+                           (OtherSum [sum]
+                                     (let [(mut text) (StrBuf::new a)]
+                                       (format! (mut text)
+                                                "in '{}': defstruct '{}' :layout value has type {} but expected coil.layout.Layout"
+                                                qualified
+                                                qualified
+                                                sum)
+                                       (break
+                                         :try
+                                           (Err (signatures/Source (s/diagnostic tree
+                                                                                 file
+                                                                                 layout
+                                                                                 (str text)))))))
+                           (Problem [at message]
+                                    (let [(mut text) (StrBuf::new a)]
+                                      (format! (mut text)
+                                               "in '{}': {}"
+                                               qualified
+                                               message)
+                                      (break
+                                        :try
+                                          (Err (signatures/Source (s/diagnostic tree
+                                                                                file
+                                                                                at
+                                                                                (str text)))))))
+                           (WrongType [type]
+                                      (let [(mut text) (StrBuf::new a)]
+                                        (format! (mut text)
+                                                 "in '{}': defstruct '{}' :layout value has type {} but expected coil.layout.Layout"
+                                                 qualified
+                                                 qualified
+                                                 type)
+                                        (break
+                                          :try
+                                            (Err (signatures/Source (s/diagnostic tree
+                                                                                  file
+                                                                                  layout
+                                                                                  (str text)))))))
+                           (NotLayout [] (break :try (Err wrong))))))
+                 any-at
+                   (block :any (for x ats (when x (break :any true))) false)
+                 bitfield
+                   (block :first
+                     (for i (range 0 (len widths))
+                       (when (>= (get widths i) 0) (break :first i)))
+                     -1)
+                 explicit (if (= layout 0) any-at (= kind "Explicit"))
+                 bits (= kind "Bits")]
+             (when (and (>= bitfield 0) (not bits))
+               (let [(mut text) (StrBuf::new a)]
+                 (format! (mut text)
+                          "field '{}' is a bitfield, and only a (layout/Bits) struct has them"
+                          (names/spelling (load symbols)
+                                          (.name (get (fields table variant)
+                                                      bitfield))))
+                 (break
+                   :try (Err (layout-diag a tree file site name (str text))))))
+             (when (and (>= backing 0) (not bits))
+               (break
+                 :try
+                   (Err (layout-diag a
+                                     tree
+                                     file
+                                     site
+                                     name
+                                     ":backing applies to a (layout/Bits) struct"))))
+             (when (and (not explicit) (or has-size (> align 0)))
+               (break
+                 :try
+                   (Err (layout-diag a
+                                     tree
+                                     file
+                                     site
+                                     name
+                                     ":size and :align apply to a (layout/Explicit) struct"))))
+             (when (and any-at (not explicit))
+               (break
+                 :try
+                   (Err (layout-diag a
+                                     tree
+                                     file
+                                     site
+                                     name
+                                     ":at applies to the fields of a (layout/Explicit) struct"))))
+             (when bits
+               (let [(mut total) (: 0 i64)
+                     (mut offsets) (ArrayList::new [i64] a)]
+                 (for i (range 0 (len widths))
+                   (when (< (get widths i) 0)
+                     (let [(mut text) (StrBuf::new a)]
+                       (format! (mut text)
+                                "field '{}' of a (layout/Bits) struct must be a bitfield, (name :bits N|iN|uN)"
+                                (names/spelling (load symbols)
+                                                (.name (get (fields table
+                                                                    variant)
+                                                            i))))
+                       (break
+                         :try
+                           (Err (layout-diag a tree file site name (str text))))))
+                   (push! (mut offsets) total)
+                   (set! total (+ total (get widths i))))
+                 (let [width
+                         (cond (>= backing 0)
+                                 (if (>= backing total)
+                                     backing
+                                     (let [(mut text) (StrBuf::new a)]
+                                       (format! (mut text)
+                                                ":backing i{} too small for {} bits"
+                                                backing
+                                                total)
+                                       (break
+                                         :try
+                                           (Err (layout-diag a
+                                                             tree
+                                                             file
+                                                             site
+                                                             name
+                                                             (str text))))))
+                               (<= total 8) 8
+                               (<= total 16) 16
+                               (<= total 32) 32
+                               (<= total 64) 64
+                               :else
+                                 (let [(mut text) (StrBuf::new a)]
+                                   (format! (mut text)
+                                            "{} bits needs an explicit :backing"
+                                            total)
+                                   (break
+                                     :try
+                                       (Err (layout-diag a
+                                                         tree
+                                                         file
+                                                         site
+                                                         name
+                                                         (str text))))))]
+                   ; A field of a backing wider than 64 bits is read and written
+                   ; through the one 64-bit word that holds it.
+                   (when (> width 64)
+                     (for i (range 0 (len widths))
+                       (let [lo (get offsets i)
+                             hi (- (+ lo (get widths i)) 1)]
+                         (when (!= (/ lo 64) (/ hi 64))
+                           (let [(mut text) (StrBuf::new a)]
+                             (format! (mut text)
+                                      "field '{}' spans bits {}-{}, across a 64-bit word: in a backing wider than 64 bits each field lies within one 64-bit word; move it or put a padding field before it"
+                                      (names/spelling (load symbols)
+                                                      (.name (get (fields table
+                                                                          variant)
+                                                                  i)))
+                                      lo
+                                      hi)
+                             (break
+                               :try
+                                 (Err (layout-diag a
+                                                   tree
+                                                   file
+                                                   site
+                                                   name
+                                                   (str text))))))))))))
+             (when (and explicit
+                        (block :missing
+                          (for x ats (when (not x) (break :missing true)))
+                          false))
+               (break
+                 :try
+                   (Err (layout-diag a
+                                     tree
+                                     file
+                                     site
+                                     name
+                                     "explicit layout needs :at on every field"))))
+             (Ok true))))))
+
+; Bit layout metadata is sparse: ordinary structs retain no per-field offsets.
+; Resolve the policy by binding identity, then publish all widths/offsets at once.
+(defn finish-bits! [(table (mut Table))
+                    (model (mut types/Table))
+                    (symbols (mut names/Names))
+                    (env resolver/Environment)
+                    (owner u32)
+                    (tree syntax/Tree)
+                    (src (slice u8))
+                    (ctx reader/Context)
+                    (definition Definition)] (-> (Result bool signatures/Error))
+  (try (let [decl (get (.declarations (.index env)) (cast i64 owner))
+             (mut at) (.options definition)
+             (mut policy) (: 0 u32)
+             (mut backing-site) (: 0 u32)
+             (mut backing-width) (: 0 u32)]
+         (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+           (let [value (s/next tree at)
+                 key (s/symbol-name tree src at)]
+             (when (= key "layout") (set! policy value))
+             (when (= key "backing")
+               (let [type
+                       (try! (signatures/type! (mut model)
+                                               (mut symbols)
+                                               env
+                                               owner
+                                               tree
+                                               src
+                                               ctx
+                                               value))
+                     shape (get (.nodes model) (cast i64 type))]
+                 (when (not (or (= (.kind shape) k/SIGNED)
+                                (= (.kind shape) k/UNSIGNED)))
+                   (break
+                     :try
+                       (Err (signatures/Source (s/diagnostic tree
+                                                             (.file ctx)
+                                                             value
+                                                             "backing must be an integer type")))))
+                 (set! backing-width (cast u32 (.identity shape))))
+               (set! backing-site value))
+             (set! at (s/next tree value))))
+         (when (or (= policy 0)
+                   (not (let [(mut current) env]
+                          (set! (.symbols current) symbols)
+                          (bits-policy? current decl tree src policy))))
+           (break :try (Ok false)))
+         (when (or (!= (.kind decl) 4) (!= (.count definition) 1))
+           (break
+             :try
+               (Err (signatures/Source (s/diagnostic tree
+                                                     (.file ctx)
+                                                     policy
+                                                     "Bits layout requires a struct")))))
+         (set! at (.options definition))
+         (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+           (let [key (s/symbol-name tree src at)]
+             (when (not (or (= key "layout")
+                            (= key "backing")
+                            (contains? (.annotations (.index env))
+                                       (names/find (load symbols) key))))
+               (when (or (= key "size") (= key "align"))
+                 (break
+                   :try
+                     (Err (signatures/Source (s/diagnostic tree
+                                                           (.file ctx)
+                                                           at
+                                                           "size and align options require Explicit layout")))))
+               (break :try (Ok false))))
+           (set! at (s/next tree (s/next tree at))))
+         (let [variant (get (.variants table) (cast i64 (.start definition)))
+               a (.alc (.fields table))
+               (mut widths) (ArrayList::new [u32] a)
+               (mut total) (: 0 u64)
+               (mut backing) (: 0 u32)
+               (mut failure) (None [signatures/Error])]
+           (for field (fields (load table) variant)
+             (let [site (.annotations field)
+                   node (s/at tree site)
+                   (mut type) (: 0 u32)]
+               (when (or (!= (.type field) 0)
+                         (= site 0)
+                         (!= (s/next tree site) 0))
+                 (set! failure
+                       (Some (signatures/Source (s/diagnostic tree
+                                                              (.file ctx)
+                                                              (.site field)
+                                                              "Bits fields require exactly one :bits width or integer type"))))
+                 (break))
+               (if (= (.tag node) 8)
+                   (let [width (syntax/number tree node)]
+                     (if (or (<= width 0) (> width 65535))
+                         (set! failure
+                               (Some (signatures/Source (s/diagnostic tree
+                                                                      (.file ctx)
+                                                                      site
+                                                                      "bit width must be from 1 through 65535"))))
+                         (match (types/intern! (mut model)
+                                               k/UNSIGNED
+                                               (cast u64 width)
+                                               [])
+                           (Ok [id] (set! type id))
+                           (Err [error]
+                                (set! failure (Some (signatures/Storage error)))))))
+                   (match (signatures/type! (mut model)
+                                            (mut symbols)
+                                            env
+                                            owner
+                                            tree
+                                            src
+                                            ctx
+                                            site)
+                     (Ok [id] (set! type id))
+                     (Err [error] (set! failure (Some error)))))
+               (when (match failure (Some [_] true) (_ false)) (break))
+               (let [shape (get (.nodes model) (cast i64 type))]
+                 (when (not (or (= (.kind shape) k/SIGNED)
+                                (= (.kind shape) k/UNSIGNED)))
+                   (set! failure
+                         (Some (signatures/Source (s/diagnostic tree
+                                                                (.file ctx)
+                                                                site
+                                                                "bitfield type must be an integer"))))
+                   (break))
+                 (set! total (+ total (.identity shape))))
+               (push! (mut widths) type)))
+           (when (and (= (len widths) (cast i64 (.count variant)))
+                      (match failure (None [] true) (_ false)))
+             (if (!= backing-site 0)
+                 (if (>= (cast u64 backing-width) total)
+                     (set! backing backing-width)
+                     (set! failure
+                           (Some (signatures/Source (s/diagnostic tree
+                                                                  (.file ctx)
+                                                                  backing-site
+                                                                  "backing must be wide enough for all bitfields")))))
+                 (if (> total 64)
+                     (set! failure
+                           (Some (signatures/Source (s/diagnostic tree
+                                                                  (.file ctx)
+                                                                  policy
+                                                                  "more than 64 bits requires explicit :backing"))))
+                     (set! backing
+                           (cond (<= total 8) 8
+                                 (<= total 16) 16
+                                 (<= total 32) 32
+                                 :else 64))))
+             (let [(mut offset) (: 0 u32)]
+               (for type widths
+                 (let [width
+                         (cast u32
+                               (.identity (get (.nodes model) (cast i64 type))))]
+                   (when (and (> backing 64)
+                              (!= (/ offset 64) (/ (- (+ offset width) 1) 64)))
+                     (set! failure
+                           (Some (signatures/Source (s/diagnostic tree
+                                                                  (.file ctx)
+                                                                  policy
+                                                                  "wide backing fields may not cross 64-bit words")))))
+                   (set! offset (+ offset width)))))
+             (when (match failure (None [] true) (_ false))
+               (let [start (cast u32 (len (.bit-offsets table)))
+                     (mut offset) (: 0 u32)]
+                 (for i (range 0 (len widths))
+                   (let [type (get widths i)
+                         field
+                           (elem (mut (.fields table))
+                                 (+ (cast i64 (.start variant)) i))]
+                     (set! (.type field) type)
+                     (set! (.annotations field) 0)
+                     (push! (mut (.bit-offsets table)) offset)
+                     (set! offset
+                           (+ offset
+                              (cast u32
+                                    (.identity (get (.nodes model)
+                                                    (cast i64 type))))))))
+                 (set! (mut (.bits table))
+                       owner
+                       (BitLayout :backing backing :start start)))))
+           (free! (mut widths))
+           (match failure (Some [error] (Err error)) (None [] (Ok true)))))))
+
+; User annotations are semantic metadata, not storage options. Keep the
+; first actual layout option for the layout checker; source headers retain
+; every annotation for schema checking, publication and reflection.
+(defn storage-options [(tree syntax/Tree)
+                       (src (slice u8))
+                       (first u32)
+                       (symbols names/Names)
+                       (schemas (HashMap u32 u32))] (-> u32)
+  (block :options
+    (let [(mut at) first]
+      (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+        (let [key (s/symbol-name tree src at)]
+          ; Any other key is an annotation: an unknown one is that
+          ; declaration's own annotation diagnostic, not a storage option.
+          (when (or (= key "layout")
+                    (= key "backing")
+                    (= key "size")
+                    (= key "align"))
+            (break :options at)))
+        (set! at (s/next tree (s/next tree at)))))
+    0))
+
+(defn append! [(table (mut Table))
+               (model (mut types/Table))
+               (symbols (mut names/Names))
+               (env resolver/Environment)
+               (variables (mut scopes/Scope))
+               (owner u32)
+               (word-bits u32)
+               (seen-fields (mut (HashMap u32 bool)))
+               (seen-variants (mut (HashMap u32 bool)))]
+  (-> (Result Definition signatures/Error))
+  (try (let [decl (get (.declarations (.index env)) (cast i64 owner))
+             file (get (.files (.store env)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (None []
+                       (break
+                         :try
+                           (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                        (.file decl))
+                                                                  0
+                                                                  0
+                                                                  "nominal source is unavailable"))))))
+             src (slice (.bytes file))
+             header
+               (match (headers/read tree src decl)
+                 (Ok [header] header)
+                 (Err [diag] (break :try (Err (signatures/Source diag)))))
+             start (cast u32 (len (.variants table)))
+             option
+               (s/next tree (s/next tree (.first (s/at tree (.node decl)))))
+             (mut parameter-pending) false
+             (mut definition)
+               (Definition
+                 :header header
+                 :start start
+                 :count 0
+                 :options
+                   (storage-options tree
+                                    src
+                                    option
+                                    symbols
+                                    (.annotations (.index env)))
+                 :pending false)]
+         (match (kinds/bind-scope! (mut model)
+                                   (mut variables)
+                                   tree
+                                   src
+                                   (.file decl)
+                                   owner
+                                   (.parameters header))
+           (Err [error] (break :try (Err (signatures/Scope error))))
+           (Ok [_] 0))
+         (clear! (mut seen-variants))
+         ; Bounded parameters bind like plain ones; their bounds are trait metadata.
+         (let [ctx
+                 (reader/Context
+                   :module (.module decl)
+                   :file (.file decl)
+                   :word-bits word-bits
+                   :variables (load variables))
+               (mut entry) (: 0 u32)]
+           (set! parameter-pending (.pending definition))
+           (set! entry (.body header))
+           (loop (when (and (= (.kind decl) 5) (= entry 0)) (break))
+             (let [is-struct (= (.kind decl) 4)
+                   node (s/at tree entry)
+                   first (if is-struct 0 (if (= (.tag node) 5) (.first node) 0))
+                   name
+                     (if is-struct
+                         0
+                         (try! (intern-name! (mut symbols)
+                                             tree
+                                             src
+                                             (.file decl)
+                                             first)))
+                   vector (if is-struct entry (s/next tree first))
+                   field-start (cast u32 (len (.fields table)))]
+               (when (and (not is-struct)
+                          (!= vector 0)
+                          (!= (s/next tree vector) 0))
+                 (break
+                   :try
+                     (Err (signatures/Source (s/diagnostic tree
+                                                           (.file decl)
+                                                           entry
+                                                           "sum variant expects one field vector")))))
+               (when (contains? (load seen-variants) name)
+                 (let [(mut message) (StrBuf::new (.alc (.fields table)))]
+                   (format! (mut message)
+                            "variant '{}.{}' is declared in two sum types"
+                            (modules/definition-name (.graph env)
+                                                     (.symbols env)
+                                                     (.store env)
+                                                     (.module decl)
+                                                     (.file decl))
+                            (names/spelling (load symbols) name))
+                   (break
+                     :try
+                       (Err (signatures/Source (r/mk-diag-src -1
+                                                              0
+                                                              0
+                                                              (str message)))))))
+               (set! (mut seen-variants) name true)
+               (when (try! (append-fields! (mut table)
+                                           (mut model)
+                                           (mut symbols)
+                                           env
+                                           owner
+                                           tree
+                                           src
+                                           ctx
+                                           vector
+                                           (mut seen-fields)))
+                 (set! (.pending definition) true))
+               (when (>= (len (.variants table)) 4294967295)
+                 (break :try (Err (signatures/Storage (types/Limit)))))
+               (push! (mut (.variants table))
+                      (Variant
+                        :name name
+                        :start field-start
+                        :count (- (cast u32 (len (.fields table))) field-start)
+                        :site entry))
+               (set! (.count definition) (+ (.count definition) 1))
+               (when is-struct (break)))
+             (set! entry (s/next tree entry))))
+         (when (= (.kind decl) 4)
+           (try! (validate-layout! (load table)
+                                   (mut model)
+                                   (mut symbols)
+                                   env
+                                   owner
+                                   tree
+                                   src
+                                   (reader/Context
+                                     :module (.module decl)
+                                     :file (.file decl)
+                                     :word-bits word-bits
+                                     :variables (load variables))
+                                   definition)))
+         (when (try! (finish-bits! (mut table)
+                                   (mut model)
+                                   (mut symbols)
+                                   env
+                                   owner
+                                   tree
+                                   src
+                                   (reader/Context
+                                     :module (.module decl)
+                                     :file (.file decl)
+                                     :word-bits word-bits
+                                     :variables (load variables))
+                                   definition))
+           (set! (.pending definition) parameter-pending))
+         (Ok definition))))
+
+;; ---- by-value containment (the original's setup-validate-containment) ----
+; A struct or sum that contains itself by value -- as a field, an array element,
+; a variant payload, or through other structs, sums and generic instances --
+; would need infinite size. A pointer, reference, slice or function breaks the
+; chain. The walk follows type instances, so a cycle through a generic is found
+; here, at the declaration whose instance repeats.
+(defstruct Containment
+  [(keys (ArrayList u32))
+   (done (HashMap u32 bool))
+   (culprit u32)
+   (cycle (Option (slice u8)))])
+
+(defn containment-depth-limit [] (-> i64)
+  64)
+
+; A type as the original's cycle report spells it: nominals fully qualified, a
+; declaration's own parameters by name.
+(defn containment-name! [(out (mut StrBuf))
+                         (model types/Table)
+                         (env resolver/Environment)
+                         (type u32)] (-> void)
+  (let [node (get (.nodes model) (cast i64 type))]
+    (cond (= (.kind node) k/PARAMETER)
+            (match (artifact-names/binder-name! (mut out) env (.identity node))
+              (_ 0))
+          (= (.kind node) k/APPLICATION)
+            (do
+              (push-str! (mut out) "(")
+              (match (artifact-names/qualified! (mut out)
+                                                env
+                                                (cast u32 (.identity node)))
+                (_ 0))
+              (for arg (types/arguments model type)
+                (push-str! (mut out) " ")
+                (containment-name! (mut out) model env arg))
+              (push-str! (mut out) ")"))
+          :else (match (type-text/write! (mut out) model env type) (_ 0)))))
+
+(defn containment-visit! [(c (mut Containment))
+                          (table Table)
+                          (model (mut types/Table))
+                          (env resolver/Environment)
+                          (type u32)]
+  (-> (Result bool signatures/Error))
+  (try (let [node (get (.nodes model) (cast i64 type))]
+         (cond (= (.kind node) k/ARRAY)
+                 (containment-visit! (mut c)
+                                     table
+                                     (mut model)
+                                     env
+                                     (get (types/arguments model type) 0))
+               (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+                 (let [owner (cast u32 (.identity node))
+                       definition
+                         (match (get (.definitions table) owner)
+                           (Some [definition] definition)
+                           (_ (break :try (Ok false))))]
+                   (when (or (>= (len (.keys c)) (containment-depth-limit))
+                             (contains? (.done c) type))
+                     (break :try (Ok false)))
+                   (let [(mut at) -1]
+                     (for i (range 0 (len (.keys c)))
+                       (when (and (< at 0) (= (get (.keys c) i) type))
+                         (set! at i)))
+                     (when (>= at 0)
+                       (let [(mut text) (StrBuf::new (.alc (.fields table)))]
+                         (for i (range at (len (.keys c)))
+                           (containment-name! (mut text)
+                                              (load model)
+                                              env
+                                              (get (.keys c) i))
+                           (push-str! (mut text) " -> "))
+                         (containment-name! (mut text) (load model) env type)
+                         (set! (.culprit c) owner)
+                         (set! (.cycle c) (Some (str text)))
+                         (break :try (Ok true)))))
+                   (push! (mut (.keys c)) type)
+                   (let [a (.alc (.fields table))
+                         (mut roots) (ArrayList::new [u32] a)]
+                     (for i (range 0 (cast i64 (.count definition)))
+                       (for field (fields table
+                                          (get (.variants table)
+                                               (+ (cast i64 (.start definition))
+                                                  i)))
+                         (when (!= (.type field) 0)
+                           (push! (mut roots) (.type field)))))
+                     (let [members
+                             (if (= (.kind node) k/NOMINAL)
+                                 roots
+                                 (let [(mut replacements)
+                                         (HashMap::new-scalar [u32 u32] a)
+                                       args (types/arguments model type)
+                                       (mut copied) (ArrayList::new [u32] a)]
+                                   (for arg args (push! (mut copied) arg))
+                                   (for i (range 0 (len copied))
+                                     (set! (mut replacements)
+                                           (try! (match (types/intern! (mut model)
+                                                                       k/PARAMETER
+                                                                       (declarations/key owner
+                                                                                         (cast u32
+                                                                                               i))
+                                                                       [])
+                                                   (Ok [id]
+                                                       (Ok [u32 signatures/Error]
+                                                           id))
+                                                   (Err [error]
+                                                        (Err (signatures/Storage error)))))
+                                           (get copied i)))
+                                   (try! (match (types/substitute-many! (mut model)
+                                                                        (slice roots)
+                                                                        replacements)
+                                           (Ok [values]
+                                               (Ok [(ArrayList u32)
+                                                    signatures/Error]
+                                                   values))
+                                           (Err [error]
+                                                (Err (signatures/Storage error)))))))]
+                       (for member members
+                         (when (try! (containment-visit! (mut c)
+                                                         table
+                                                         (mut model)
+                                                         env
+                                                         member))
+                           (break :try (Ok true))))))
+                   (pop! (mut (.keys c)))
+                   (set! (mut (.done c)) type true)
+                   (Ok false))
+               :else (Ok false)))))
+
+(defn containment! [(table Table)
+                    (model (mut types/Table))
+                    (env resolver/Environment)]
+  (-> (Result bool signatures/Error))
+  (try (let [a (.alc (.fields table))
+             (mut c)
+               (Containment
+                 :keys (ArrayList::new [u32] a)
+                 :done (HashMap::new-scalar [u32 bool] a)
+                 :culprit 0
+                 :cycle (None [(slice u8)]))]
+         (for kind [(: 4 u32) (: 5 u32)]
+           (for owner (range 1 (len (.declarations (.index env))))
+             (let [decl (get (.declarations (.index env)) owner)]
+               (when (and (= (.kind decl) kind)
+                          (contains? (.definitions table) (cast u32 owner)))
+                 (let [definition
+                         (match (get (.definitions table) (cast u32 owner))
+                           (Some [d] d)
+                           (_ (continue)))
+                       (mut args) (ArrayList::new [u32] a)]
+                   (for i (range 0 (cast i64 (.arity (.header definition))))
+                     (push! (mut args)
+                            (try! (match (types/intern! (mut model)
+                                                        k/PARAMETER
+                                                        (declarations/key (cast u32
+                                                                                owner)
+                                                                          (cast u32
+                                                                                i))
+                                                        [])
+                                    (Ok [id] (Ok [u32 signatures/Error] id))
+                                    (Err [error]
+                                         (Err (signatures/Storage error)))))))
+                   (let [start
+                           (try! (match (types/intern! (mut model)
+                                                       (if (= (len args) 0)
+                                                           k/NOMINAL
+                                                           k/APPLICATION)
+                                                       (cast u64 owner)
+                                                       (slice args))
+                                   (Ok [id] (Ok [u32 signatures/Error] id))
+                                   (Err [error]
+                                        (Err (signatures/Storage error)))))]
+                     (when (try! (containment-visit! (mut c)
+                                                     table
+                                                     (mut model)
+                                                     env
+                                                     start))
+                       (let [culprit
+                               (get (.declarations (.index env))
+                                    (cast i64 (.culprit c)))
+                             file
+                               (get (.files (.store env))
+                                    (cast i64 (.file culprit)))
+                             tree
+                               (match (.tree file)
+                                 (Some [tree] tree)
+                                 (_ (break
+                                      :try
+                                        (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                                     (.file culprit))
+                                                                               0
+                                                                               0
+                                                                               "nominal source is unavailable"))))))
+                             (mut text) (StrBuf::new a)]
+                         (push-str! (mut text)
+                                    (if (= (.kind culprit) 4)
+                                        "struct '"
+                                        "sum '"))
+                         (match (artifact-names/qualified! (mut text)
+                                                           env
+                                                           (.culprit c))
+                           (_ 0))
+                         (format! (mut text)
+                                  "' contains itself by value ({}), so it would have no finite size; hold the inner one through a pointer, e.g. (ptr ...)"
+                                  (match (.cycle c) (Some [cycle] cycle) (_ "")))
+                         (break
+                           :try
+                             (Err (signatures/Source (s/diagnostic tree
+                                                                   (.file culprit)
+                                                                   (.node culprit)
+                                                                   (str text)))))))))))))
+         (Ok true))))
+
+(defn build-mode! [(model (mut types/Table))
+                   (symbols (mut names/Names))
+                   (env resolver/Environment)
+                   (word-bits u32)
+                   (staging bool)] (-> (Result Table signatures/Error))
+  (let [a (.alc (.nodes model))
+        (mut table) (new a)
+        (mut variables) (scopes/new a)
+        (mut seen-fields) (HashMap::new-scalar [u32 bool] a)
+        (mut seen-variants) (HashMap::new-scalar [u32 bool] a)
+        (mut failure) (None [signatures/Error])]
+    (for owner (range 1 (len (.declarations (.index env))))
+      (let [decl (get (.declarations (.index env)) owner)]
+        (when (or (= (.kind decl) 4) (= (.kind decl) 5))
+          (let [field-start (len (.fields table))
+                variant-start (len (.variants table))]
+            (match (append! (mut table)
+                            (mut model)
+                            (mut symbols)
+                            env
+                            (mut variables)
+                            (cast u32 owner)
+                            word-bits
+                            (mut seen-fields)
+                            (mut seen-variants))
+              (Err [error]
+                   (loop (when (<= (len (.fields table)) field-start) (break))
+                     (pop! (mut (.fields table))))
+                   (loop (when (<= (len (.variants table)) variant-start)
+                           (break))
+                     (pop! (mut (.variants table))))
+                   (if (and staging (signatures/waiting? error))
+                       (set! (mut (.waiting table)) (cast u32 owner) error)
+                       (set! failure (Some error))))
+              (Ok [definition]
+                  (set! (mut (.definitions table)) (cast u32 owner) definition))))))
+      (when (match failure (Some [_] true) (None [] false)) (break)))
+    (when (and (not staging) (match failure (None [] true) (_ false)))
+      (let [(mut current) env]
+        (set! (.symbols current) symbols)
+        (match (containment! table (mut model) current)
+          (Err [error] (set! failure (Some error)))
+          (_ 0))))
+    (when (match failure (None [] true) (_ false))
+      (let [(mut current) env]
+        (set! (.symbols current) symbols)
+        (for owner (.definitions table)
+          (let [definition
+                  (match (get (.definitions table) owner)
+                    (Some [definition] definition)
+                    (_ (continue)))
+                decl (get (.declarations (.index env)) (cast i64 owner))]
+            (when (and (= (.kind decl) 4) (not (contains? (.bits table) owner)))
+              (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+                    tree (match (.tree file) (Some [tree] tree) (_ (continue)))]
+                (match (explicit-policy! (mut table)
+                                         current
+                                         decl
+                                         tree
+                                         (slice (.bytes file))
+                                         definition)
+                  (Err [error] (set! failure (Some error)) (break))
+                  (Ok [(Some [policy])]
+                      (set! (mut (.policies table)) owner policy))
+                  (Ok [_]
+                      (when (!= (.options definition) 0)
+                        (match (simple-policy table
+                                              (load model)
+                                              current
+                                              decl
+                                              tree
+                                              (slice (.bytes file))
+                                              (.options definition))
+                          (Some [policy]
+                                (set! (mut (.policies table)) owner policy))
+                          (_ 0)))))))))))
+    (scopes/free-scope! (mut variables))
+    (free! (mut seen-fields))
+    (free! (mut seen-variants))
+    (match failure
+      (Some [error] (free-table! (mut table)) (Err error))
+      (None [] (Ok table)))))
+
+(defn build! [(model (mut types/Table))
+              (symbols (mut names/Names))
+              (env resolver/Environment)
+              (word-bits u32)] (-> (Result Table signatures/Error))
+  (build-mode! (mut model) (mut symbols) env word-bits false))
+
+; Field instance IDs are canonical nominal type IDs. Values are flattened in
+; source variant/field order; source metadata and names are never duplicated.
+; Ready proves parameter binding only, not concrete layout, ownership or ABI.
+; The source, kind table and model are immutable/append-only parts of the same
+; compilation; instances must never be reused with another session or model.
+(defstruct Span [(start u32) (count u32)])
+
+(defstruct Instances [(entries (HashMap u32 Span)) (types (ArrayList u32))])
+
+(defsum Error
+  (Invalid [(type u32)])
+  (Missing [(owner u32)])
+  (Annotation [(error signatures/Error)])
+  (Arity [(owner u32) (expected u32) (actual u32)])
+  (Kind [(error kinds/Error)])
+  (Storage [(error types/Error)])
+  (Limit))
+
+(defsum Request (Ready [(span Span)]) (Pending))
+
+(defn new-instances [(a (dyn Allocator))] (-> Instances)
+  (Instances
+    :entries (HashMap::new-scalar [u32 Span] a)
+    :types (ArrayList::new [u32] a)))
+
+(defn free-instances! [(instances (mut Instances))] (-> void)
+  (free! (mut (.entries instances)))
+  (free! (mut (.types instances))))
+
+; Bound field tuples and source fields share variant/field order.
+(defn variant-span [(source Table)
+                    (definition Definition)
+                    (bound Span)
+                    (ordinal u32)] (-> Span)
+  (let [first (get (.variants source) (cast i64 (.start definition)))
+        selected
+          (get (.variants source)
+               (+ (cast i64 (.start definition)) (cast i64 ordinal)))]
+    (Span
+      :start (+ (.start bound) (- (.start selected) (.start first)))
+      :count (.count selected))))
+
+(defn bound-types [(instances Instances) (span Span)] (-> (slice u32))
+  (subslice (slice (.types instances))
+            (cast i64 (.start span))
+            (+ (cast i64 (.start span)) (cast i64 (.count span)))))
+
+(defn bind! [(instances (mut Instances))
+             (source Table)
+             (model (mut types/Table))
+             (parameters kinds/Table)
+             (root u32)] (-> (Result Request Error))
+  (try
+    (when (or (= root 0) (>= (cast i64 root) (len (.nodes model))))
+      (break :try (Err (Invalid root))))
+    (match (get (.entries instances) root)
+      (Some [span] (break :try (Ok (Ready span))))
+      (None [] 0))
+    (let [node (get (.nodes model) (cast i64 root))
+          owner (cast u32 (.identity node))]
+      (when (or (not (or (= (.kind node) k/NOMINAL)
+                         (= (.kind node) k/APPLICATION)))
+                (= owner 0)
+                (> (.identity node) 4294967295))
+        (break :try (Err (Invalid root))))
+      (let [definition
+              (match (get (.definitions source) owner)
+                (Some [definition] definition)
+                (None []
+                      (break
+                        :try
+                          (Err (match (get (.waiting source) owner)
+                                 (Some [error] (Annotation error))
+                                 (_ (Missing owner)))))))
+            args (types/arguments model root)]
+        (for arg args
+          (when (= (.kind (get (.nodes model) (cast i64 arg))) k/PACK)
+            (break :try (Ok (Pending)))))
+        (when (!= (.count node) (.arity (.header definition)))
+          (break
+            :try (Err (Arity owner (.arity (.header definition)) (.count node)))))
+        (when (.pending definition) (break :try (Ok (Pending))))
+        (let [a (.alc (.types instances))
+              (mut supplied) (ArrayList::new [u32] a)
+              (mut roots) (ArrayList::new [u32] a)
+              (mut replacements) (HashMap::new-scalar [u32 u32] a)
+              (mut failure) (None [Error])
+              (mut ready) true
+              (mut result) (Pending)]
+          ; Copy borrowed arguments before canonical parameter interning grows model.
+          (for arg args (push! (mut supplied) arg))
+          (for i (range 0 (len supplied))
+            (match (kinds/check parameters
+                                model
+                                owner
+                                (cast u32 i)
+                                (get supplied i))
+              (Err [error] (set! failure (Some (Kind error))))
+              (Ok [complete] (when (not complete) (set! ready false))))
+            (match (types/intern! (mut model)
+                                  k/PARAMETER
+                                  (declarations/key owner (cast u32 i))
+                                  [])
+              (Err [error] (set! failure (Some (Storage error))))
+              (Ok [parameter]
+                  (set! (mut replacements) parameter (get supplied i)))))
+          (for i (range 0 (cast i64 (.count definition)))
+            (for field (fields source
+                               (get (.variants source)
+                                    (+ (cast i64 (.start definition)) i)))
+              (push! (mut roots) (.type field))))
+          (when (and ready (match failure (Some [_] false) (None [] true)))
+            (if (> (+ (len (.types instances)) (len roots)) 4294967295)
+                (set! failure (Some (Limit)))
+                (match (types/substitute-many! (mut model)
+                                               (slice roots)
+                                               replacements)
+                  (Err [error] (set! failure (Some (Storage error))))
+                  (Ok [values]
+                      (let [(mut owned) values
+                            span
+                              (Span
+                                :start (cast u32 (len (.types instances)))
+                                :count (cast u32 (len values)))]
+                        (for value owned (push! (mut (.types instances)) value))
+                        (set! (mut (.entries instances)) root span)
+                        (set! result (Ready span))
+                        (free! (mut owned)))))))
+          (free! (mut supplied))
+          (free! (mut roots))
+          (free! (mut replacements))
+          (match failure (Some [error] (Err error)) (None [] (Ok result))))))))
+
+; A field selection names one source ordinal and its substituted canonical type.
+; This is shared by checking and native validation; it never evaluates layout.
+(defstruct Selection [(type u32) (index u32)])
+
+(defn select! [(instances (mut Instances))
+               (source Table)
+               (model (mut types/Table))
+               (parameters kinds/Table)
+               (root u32)
+               (name u32)] (-> (Result (Option Selection) Error))
+  (match (bind! (mut instances) source (mut model) parameters root)
+    (Err [error] (Err error))
+    (Ok [(Pending)] (Ok (None [Selection])))
+    (Ok [(Ready [span])]
+        (let [node (get (.nodes model) (cast i64 root))
+              definition
+                (match (get (.definitions source) (cast u32 (.identity node)))
+                  (Some [definition] definition)
+                  (_ (zeroed Definition)))
+              (mut found) (None [Selection])]
+          (when (= (.count definition) 1)
+            (let [variant
+                    (get (.variants source) (cast i64 (.start definition)))]
+              (when (= (.name variant) 0)
+                (for i (range 0 (cast i64 (.count variant)))
+                  (when (= (.name (get (fields source variant) i)) name)
+                    (set! found
+                          (Some (Selection
+                                  :type (get (bound-types instances span) i)
+                                  :index (cast u32 i))))
+                    (break))))))
+          (Ok found)))))
+
+; Reflection selects source metadata with the instantiated field type. The
+; ordinal is signed because metaprogram indices are i64; never narrow before
+; checking bounds. None means binding is still pending, not a missing field.
+(defn at! [(instances (mut Instances))
+           (source Table)
+           (model (mut types/Table))
+           (parameters kinds/Table)
+           (root u32)
+           (ordinal i64)] (-> (Result (Option Field) Error))
+  (match (bind! (mut instances) source (mut model) parameters root)
+    (Err [error] (Err error))
+    (Ok [(Pending)] (Ok (None [Field])))
+    (Ok [(Ready [span])]
+        (let [node (get (.nodes model) (cast i64 root))
+              definition
+                (match (get (.definitions source) (cast u32 (.identity node)))
+                  (Some [definition] definition)
+                  (_ (zeroed Definition)))]
+          (if (!= (.count definition) 1)
+              (Err (Invalid root))
+              (let [variant
+                      (get (.variants source) (cast i64 (.start definition)))]
+                (if (or (!= (.name variant) 0)
+                        (< ordinal 0)
+                        (>= ordinal (cast i64 (.count variant))))
+                    (Err (Invalid root))
+                    (let [(mut field) (get (fields source variant) ordinal)]
+                      (set! (.type field)
+                            (get (bound-types instances span) ordinal))
+                      (Ok (Some field))))))))))

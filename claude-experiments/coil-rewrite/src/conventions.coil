@@ -1,0 +1,442 @@
+(module rewrite.conventions)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "coil.reader" :as r)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; A `defcc` describes a convention LLVM does not implement: the registers a
+; :shim pins its arguments, result and changes to, or a freestanding reset
+; entry. Registers are the convention's own syntax, read in its file.
+(const SHIM (: 1 u32))
+
+(const RESET (: 2 u32))
+
+(defstruct Convention
+  [(owner u32)
+   (file u32)
+   (name (slice u8))
+   (params (ArrayList u32))
+   (ret u32)
+   (clobber (ArrayList u32))
+   (preserve (ArrayList u32))
+   (lowering u32)])
+
+(defn free! [(convention (mut Convention))] (-> void)
+  (free! (mut (.params convention)))
+  (free! (mut (.clobber convention)))
+  (free! (mut (.preserve convention))))
+
+; A resolved convention type's identity: native LLVM ids stay below 2^32.
+(defn identity [(owner u32)] (-> u64)
+  (+ (: 4294967296 u64) (cast u64 owner)))
+
+(defn owner [(identity u64)] (-> u32)
+  (if (< identity (: 4294967296 u64))
+      0
+      (cast u32 (- identity (: 4294967296 u64)))))
+
+(defn display [(tree syntax/Tree) (src (slice u8)) (id u32)] (-> (slice u8))
+  (let [node (s/at tree id)]
+    (if (= (.tag node) 10)
+        (let [(mut out) (StrBuf::new (.alc (.nodes tree)))]
+          (format! (mut out) ":{}" (syntax/text tree src node))
+          (str out))
+        (syntax/text tree src node))))
+
+(defn message [(tree syntax/Tree)
+               (file u32)
+               (site u32)
+               (parts (slice (slice u8)))] (-> r/Diag)
+  (let [(mut out) (StrBuf::new (.alc (.nodes tree)))]
+    (for part parts (push-str! (mut out) part))
+    (s/diagnostic tree file site (str out))))
+
+(defn symbols! [(tree syntax/Tree)
+                (src (slice u8))
+                (file u32)
+                (value u32)
+                (what (slice u8))
+                (out (mut (ArrayList u32)))]
+  (-> (Result bool r/Diag))
+  (try
+    (when (!= (.tag (s/at tree value)) 6)
+      (break
+        :try
+          (Err (message tree
+                        file
+                        value
+                        [what
+                         ": expected vector, got "
+                         (display tree src value)]))))
+    (let [(mut at) (.first (s/at tree value))]
+      (loop (when (= at 0) (break))
+        (when (not (syntax/symbol? (s/at tree at)))
+          (break
+            :try
+              (Err (message tree
+                            file
+                            at
+                            [what
+                             ": expected symbol, got "
+                             (display tree src at)]))))
+        (push! (mut out) at)
+        (set! at (s/next tree at))))
+    (Ok true)))
+
+; The `:lower` value is a coil.cc.Lowering constructor applied to nothing.
+(defn lowering [(env resolver/Environment)
+                (module u32)
+                (tree syntax/Tree)
+                (src (slice u8))
+                (value u32)] (-> u32)
+  (block
+    :lowering
+      (let [node (s/at tree value)]
+        (when (or (!= (.tag node) 5)
+                  (= (.first node) 0)
+                  (!= (s/next tree (.first node)) 0)
+                  (not (syntax/symbol? (s/at tree (.first node)))))
+          (break :lowering 0))
+        (let [found
+                (resolver/lookup-site env
+                                      module
+                                      tree
+                                      src
+                                      (.first node)
+                                      (: 16384 u32))
+              index (.index env)]
+          (when (or (= (.first found) 0) (!= (.second found) 0))
+            (break :lowering 0))
+          (let [variant (get (.declarations index) (cast i64 (.first found)))
+                owner
+                  (match (get (.members index) (.first found))
+                    (Some [key] (cast u32 (p/udiv key 4294967296)))
+                    (_ (break :lowering 0)))
+                sum (get (.declarations index) (cast i64 owner))]
+            (when (or (!= (.kind sum) 5)
+                      (!= (names/spelling (.symbols env) (.name sum))
+                          "Lowering")
+                      (!= (modules/definition-name (.graph env)
+                                                   (.symbols env)
+                                                   (.store env)
+                                                   (.module sum)
+                                                   (.file sum))
+                          "coil.cc"))
+              (break :lowering 0))
+            (let [text (names/spelling (.symbols env) (.name variant))]
+              (cond (= text "Shim") SHIM (= text "Reset") RESET :else 0)))))))
+
+; Read a defcc from its syntax, with the reference parser's messages.
+(defn read [(env resolver/Environment) (id u32)] (-> (Result Convention r/Diag))
+  (read-mode env id true))
+
+;; A defcc whose :lower value names no coil.cc.Lowering constructor reads with
+;; lowering 0: the reference checks that value as a coil.cc.Lowering first, so
+;; its type error, if any, is the defcc's (see lower-value).
+(defn read-unchecked [(env resolver/Environment) (id u32)]
+  (-> (Result Convention r/Diag))
+  (read-mode env id false))
+
+;; The :lower value a defcc writes, or 0.
+(defn lower-value [(env resolver/Environment) (id u32)] (-> u32)
+  (let [decl (get (.declarations (.index env)) (cast i64 id))
+        file (get (.files (.store env)) (cast i64 (.file decl)))]
+    (match (.tree file)
+      (Some [tree]
+            (let [src (slice (.bytes file))
+                  name (s/next tree (.first (s/at tree (.node decl))))
+                  (mut at) (if (= name 0) 0 (s/next tree name))]
+              (block :found
+                (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+                  (let [value (s/next tree at)]
+                    (when (= value 0) (break))
+                    (when (= (syntax/text tree src (s/at tree at)) "lower")
+                      (break :found value))
+                    (set! at (s/next tree value))))
+                (: 0 u32))))
+      (_ 0))))
+
+(defn read-mode [(env resolver/Environment) (id u32) (strict bool)]
+  (-> (Result Convention r/Diag))
+  (let [decl (get (.declarations (.index env)) (cast i64 id))
+        file (get (.files (.store env)) (cast i64 (.file decl)))
+        a (.alc (.declarations (.index env)))
+        (mut params) (ArrayList::new [u32] a)
+        (mut clobber) (ArrayList::new [u32] a)
+        (mut preserve) (ArrayList::new [u32] a)
+        result
+          (try (let [tree
+                       (match (.tree file)
+                         (Some [tree] tree)
+                         (_ (break
+                              :try
+                                (Err [Convention r/Diag]
+                                     (r/mk-diag-src (cast i64 (.file decl))
+                                                    0
+                                                    0
+                                                    "defcc source is unavailable")))))
+                     src (slice (.bytes file))
+                     head (.first (s/at tree (.node decl)))
+                     name (s/next tree head)
+                     (mut ret) (: 0 u32)
+                     (mut lower) (: 0 u32)]
+                 (when (= name 0)
+                   (break
+                     :try
+                       (Err (s/diagnostic tree
+                                          (.file decl)
+                                          (.node decl)
+                                          "defcc: missing name"))))
+                 (when (not (syntax/symbol? (s/at tree name)))
+                   (break
+                     :try
+                       (Err (message tree
+                                     (.file decl)
+                                     name
+                                     ["defcc name: expected symbol, got "
+                                      (display tree src name)]))))
+                 (let [(mut at) (s/next tree name)]
+                   (loop (when (= at 0) (break))
+                     (when (!= (.tag (s/at tree at)) 10)
+                       (break
+                         :try
+                           (Err (message tree
+                                         (.file decl)
+                                         at
+                                         ["defcc option: expected keyword, got "
+                                          (display tree src at)]))))
+                     (let [key (syntax/text tree src (s/at tree at))
+                           value (s/next tree at)]
+                       (when (= value 0)
+                         (break
+                           :try
+                             (Err (message tree
+                                           (.file decl)
+                                           at
+                                           ["defcc: option ':"
+                                            key
+                                            "' missing value"]))))
+                       (cond (= key "params")
+                               (try! (symbols! tree
+                                               src
+                                               (.file decl)
+                                               value
+                                               "params"
+                                               (mut params)))
+                             (= key "clobber")
+                               (try! (symbols! tree
+                                               src
+                                               (.file decl)
+                                               value
+                                               "clobber"
+                                               (mut clobber)))
+                             (= key "preserve")
+                               (try! (symbols! tree
+                                               src
+                                               (.file decl)
+                                               value
+                                               "preserve"
+                                               (mut preserve)))
+                             (= key "ret")
+                               (if (syntax/symbol? (s/at tree value))
+                                   (set! ret value)
+                                   (break
+                                     :try
+                                       (Err (message tree
+                                                     (.file decl)
+                                                     value
+                                                     ["ret: expected symbol, got "
+                                                      (display tree src value)]))))
+                             (= key "lower") (set! lower value)
+                             :else
+                               (break
+                                 :try
+                                   (Err (message tree
+                                                 (.file decl)
+                                                 at
+                                                 ["defcc: unknown option ':"
+                                                  key
+                                                  "'; the options are :params, :ret, :clobber, :preserve and :lower, whose value is a coil.cc.Lowering"]))))
+                       (set! at (s/next tree value)))))
+                 (let [spelling (syntax/text tree src (s/at tree name))]
+                   (when (= lower 0)
+                     (break
+                       :try
+                         (Err (message tree
+                                       (.file decl)
+                                       (.node decl)
+                                       ["defcc '"
+                                        spelling
+                                        "': needs a :lower value, (cc/Shim) or (cc/Reset) under (import \"coil.cc\" :as cc); a convention LLVM implements needs no defcc: write :cc (cc/Fast)"]))))
+                   (let [kind (lowering env (.module decl) tree src lower)]
+                     (when (and (= kind 0) strict)
+                       (break
+                         :try
+                           (Err (message tree
+                                         (.file decl)
+                                         lower
+                                         ["defcc '"
+                                          spelling
+                                          "': :lower takes a coil.cc.Lowering, (cc/Shim) or (cc/Reset), with coil.cc imported :as cc; a convention LLVM implements is written directly, :cc (cc/Fast)"]))))
+                     (Ok [Convention r/Diag]
+                         (Convention
+                           :owner id
+                           :file (.file decl)
+                           :name spelling
+                           :params params
+                           :ret ret
+                           :clobber clobber
+                           :preserve preserve
+                           :lowering kind))))))]
+    (match result
+      (Ok [convention] (Ok convention))
+      (Err [diag]
+           (free! (mut params))
+           (free! (mut clobber))
+           (free! (mut preserve))
+           (Err diag)))))
+
+; A register as the convention names it.
+(defn register [(env resolver/Environment) (convention Convention) (site u32)]
+  (-> (slice u8))
+  (let [file (get (.files (.store env)) (cast i64 (.file convention)))]
+    (match (.tree file)
+      (Some [tree] (syntax/text tree (slice (.bytes file)) (s/at tree site)))
+      (_ ""))))
+
+;; The register model of an architecture as a triple spells it: aarch64,
+;; x86_64 or riscv32. Wasm has no registers, so no name is one there.
+(defn riscv-abi-number [(r (slice u8))] (-> i64)
+  (cond (= r "ra") 1
+        (= r "sp") 2
+        (= r "gp") 3
+        (= r "tp") 4
+        (= r "t0") 5
+        (= r "t1") 6
+        (= r "t2") 7
+        (or (= r "s0") (= r "fp")) 8
+        (= r "s1") 9
+        (= r "a0") 10
+        (= r "a1") 11
+        (= r "a2") 12
+        (= r "a3") 13
+        (= r "a4") 14
+        (= r "a5") 15
+        (= r "a6") 16
+        (= r "a7") 17
+        (= r "s2") 18
+        (= r "s3") 19
+        (= r "s4") 20
+        (= r "s5") 21
+        (= r "s6") 22
+        (= r "s7") 23
+        (= r "s8") 24
+        (= r "s9") 25
+        (= r "s10") 26
+        (= r "s11") 27
+        (= r "t3") 28
+        (= r "t4") 29
+        (= r "t5") 30
+        (= r "t6") 31
+        :else -1))
+
+; `x` and a decimal register number no greater than LIMIT.
+(defn numbered? [(reg (slice u8)) (limit i64)] (-> bool)
+  (block :numbered
+    (when (or (< (len reg) 2) (!= (get reg 0) (: 120 u8)))
+      (break :numbered false))
+    (let [(mut value) (: 0 i64)]
+      (for i (range 1 (len reg))
+        (let [c (cast i64 (get reg i))]
+          (when (or (< c 48) (> c 57)) (break :numbered false))
+          (set! value (+ (* value 10) (- c 48)))))
+      (<= value limit))))
+
+(defn general? [(arch (slice u8)) (reg (slice u8))] (-> bool)
+  (cond (= arch "x86_64")
+          (or (= reg "rax")
+              (= reg "rbx")
+              (= reg "rcx")
+              (= reg "rdx")
+              (= reg "rsi")
+              (= reg "rdi")
+              (= reg "rbp")
+              (= reg "rsp")
+              (= reg "r8")
+              (= reg "r9")
+              (= reg "r10")
+              (= reg "r11")
+              (= reg "r12")
+              (= reg "r13")
+              (= reg "r14")
+              (= reg "r15"))
+        (= arch "aarch64")
+          (or (numbered? reg 30)
+              (= reg "sp")
+              (= reg "lr")
+              (= reg "fp")
+              (= reg "xzr"))
+        (= arch "riscv32")
+          (or (and (numbered? reg 31) (!= reg "x0"))
+              (> (riscv-abi-number reg) 0))
+        :else false))
+
+;; A register under the one name a constraint uses for it: AArch64's lr and fp
+;; are x30 and x29, and a RISC-V ABI name is its xN.
+(defn canonical [(a (dyn Allocator)) (arch (slice u8)) (reg (slice u8))]
+  (-> (slice u8))
+  (cond (= arch "aarch64")
+          (cond (= reg "lr") "x30" (= reg "fp") "x29" :else reg)
+        (= arch "riscv32")
+          (let [k (riscv-abi-number reg)]
+            (if (< k 0)
+                reg
+                (let [(mut out) (StrBuf::new a)]
+                  (format! (mut out) "x{}" k)
+                  (str out))))
+        :else reg))
+
+;; The general-purpose registers a C function may change on ARCH and OS, but
+;; for the return address. AArch64's x16 and x17 are among them because a
+;; linker veneer may change them on the way to any call, and x18 because
+;; outside Darwin it is a temporary.
+(defn caller-saved [(a (dyn Allocator)) (arch (slice u8)) (os (slice u8))]
+  (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)]
+    (cond (= arch "x86_64")
+            (for reg ["rax" "rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10" "r11"]
+              (push! (mut out) reg))
+          (= arch "aarch64")
+            (for k (range 0 (if (= os "darwin") 18 19))
+              (let [(mut name) (StrBuf::new a)]
+                (format! (mut name) "x{}" k)
+                (push! (mut out) (str name))))
+          (= arch "riscv32")
+            (do
+              (for reg ["t0"
+                        "t1"
+                        "t2"
+                        "a0"
+                        "a1"
+                        "a2"
+                        "a3"
+                        "a4"
+                        "a5"
+                        "a6"
+                        "a7"
+                        "t3"
+                        "t4"
+                        "t5"
+                        "t6"]
+                (push! (mut out) reg))
+              0)
+          :else 0)
+    out))

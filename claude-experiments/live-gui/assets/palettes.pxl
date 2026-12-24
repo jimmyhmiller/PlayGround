@@ -1,0 +1,381 @@
+# Every palette in the game. Parsed before any sprite file, so sprite files
+# only `use` these. Changing a color here recolors every sprite that uses it.
+# See docs/art.md for what each ramp is for.
+
+# The Glowroot Hollows: cold violet stone, bioluminescent teal growth,
+# old roots, and the few warm fires the delvers left behind.
+palette hollows
+# stone ramp, darkest (outline / void) to highlight
+0 0b0a12
+1 16131f
+2 211c2d
+3 2c263b
+4 3a334c
+5 4a4360
+6 5d5776
+7 75718f
+8 9591ad
+# moss and glowing growth
+m 11302e
+n 1a4a44
+o 256a5f
+p 3a9582
+q 5fcca9
+r aef5dc
+# roots and old wood
+w 24160f
+x 3b2418
+y 573620
+z 77502e
+# fire
+f 4a1a0e
+g 9c3a17
+h e06a25
+i ffa94d
+j ffe6a6
+# gold
+k 6b4410
+l b9831a
+u f2c64a
+v fff3c4
+# bone
+b 8f8577
+c c8bfae
+d efe8da
+# still water
+s 10233a
+t 1d3f5e
+# translucent shadow
+S 0b0a1299
+end
+
+# The delver: a hooded explorer in a worn red cloak with a teal scarf, a
+# satchel, and a brass lantern.
+palette hero
+0 0b0a12
+a 3d1420
+b 6b2230
+c 9c3340
+d cc5a4f
+e 7a4434
+f b8735a
+g e8b08a
+h 2a1a1c
+i 4a2c28
+j 2b1f1a
+k 4d3526
+l 6e4d33
+m 8a6a45
+n b8935f
+o 3a3f52
+p 6d7690
+q aab4cc
+r ffb347
+s fff0b8
+t 1b1420
+u 256a5f
+v 3a9582
+w 5fcca9
+end
+
+# Things that live in the dark: violet chitin, bone, magenta eyes; and the
+# Warden, grey stone with teal fissures.
+palette gloom
+0 0b0a12
+a 1f1433
+b 33204f
+c 4b2f70
+d 6a4494
+e 8c64b8
+f 8f8577
+g c8bfae
+h efe8da
+i a0206e
+j ff4fb0
+k ffc2e6
+l 1c2226
+m 2c353b
+n 3e4a52
+o 56646d
+p 75858f
+q 256a5f
+r 5fcca9
+s c6fff0
+end
+
+# Interface: ink, parchment for cards, and one hue per meter
+# (gold = embers, red = health, orange = clank, violet = hazard, teal = cards).
+palette ui
+0 0b0a12
+1 1c1726
+2 2d2640
+3 463d5e
+4 6a5f86
+5 9d93b8
+6 d9d2ea
+7 ffffff
+a 6b4410
+b b9831a
+c f2c64a
+d fff3c4
+e 5c1426
+f a82838
+g e8505a
+h ff9a9a
+i 1a4a44
+j 3a9582
+k 5fcca9
+l aef5dc
+m 9c3a17
+n e06a25
+o ffa94d
+p 4b2f70
+q 8c64b8
+r c9a6ff
+s 3b2c24
+t 6e5540
+u b89a72
+v e6d3ad
+end
+
+# The Lantern Market: a delvers' bazaar carved into warm sandstone, lit by
+# brass lanterns, hung with red and teal cloth. Card statues are cool grey
+# stone so the cards they hold stand out.
+palette market
+0 0d0a0a
+1 1e1512
+2 30211a
+3 443026
+4 5b4332
+5 755a41
+6 927453
+7 b09269
+8 d1b58a
+w 2b1a10
+x 45291a
+y 633c24
+z 855432
+a 3d1016
+b 66192a
+c 922a3a
+d b8474c
+m 12302f
+n 1d4b47
+o 2b6b62
+k 5a3d12
+l 8f6420
+u c9962e
+v f2cf6a
+e 8d7b62
+f bda78a
+g e8d9bb
+i ffb347
+j fff0b8
+p 4a4a52
+q 6d6d78
+r 9a9aa6
+s c8c8d2
+S 0d0a0a99
+# terracotta roof tile
+A 4f2216
+B 7d3a22
+C a5522e
+D c8703f
+E e3945e
+end
+
+# The Drowned Archive: sepia paper, dark oak, deep teal water, bone-white
+# pages, a cold cyan phosphor glow.
+palette archive
+0 0a0c0e
+1 141a1e
+2 1f272b
+3 2c3639
+4 3d4845
+5 525c55
+6 6d7566
+7 8f927c
+8 b6b49a
+w 24170f
+x 3a2617
+y 553820
+z 734f2e
+a 8a6a44
+b b09368
+c d6c3a0
+d efe4cc
+s 071a22
+t 0d2d38
+u 164454
+v 225f70
+r 3a8594
+q 6fc4cf
+p b7f1f2
+k 4a3f2a
+l 7a6a44
+S 0a0c0e99
+# verdigris copper roof
+G 1d332d
+H 2c5246
+I 437a64
+J 64a387
+K 97ccb0
+# warm lamplight in windows
+L 9a4a1c
+M f0a040
+N ffe3a0
+end
+
+# The Ember Foundry: black iron, rust, brass, soot, molten orange-white.
+palette foundry
+0 0b0807
+1 171110
+2 231a17
+3 30241f
+4 3f302a
+5 52403a
+6 6a5750
+7 8a7870
+8 ad9d93
+r 3a1510
+s 5e2012
+t 8c3112
+u 3f2a1a
+k 5c3d18
+l 8a6124
+m b98a33
+n e3b654
+f 6b1c08
+g b33a0c
+h ec6a12
+i ff9d2e
+j ffd36b
+v fff3c8
+S 0b080799
+end
+
+# The Glass Sanctum: pale cyan, white, lavender shadow, one deep blue.
+palette sanctum
+0 0b0d1a
+1 161a2e
+2 222842
+3 323a58
+4 46506f
+5 5e6a8a
+6 7c89a8
+7 a0acc6
+8 c8d2e6
+w e8eef8
+x ffffff
+a 2a2f6e
+b 3d4aa8
+c 5a7ad6
+d 86b2f0
+e b4dcfb
+l 4a3b6e
+m 6e5a96
+n 9a86bf
+o c6b6e3
+k 5a4a2a
+u d9c47a
+S 0b0d1a99
+end
+
+# The Spore Garden: magenta, acid lime, deep purple, wet black.
+palette garden
+0 08060a
+1 140c16
+2 211424
+3 301d33
+4 422845
+5 58365a
+6 704672
+7 8c5b8a
+8 aa78a4
+a 2a0e22
+b 4e1440
+c 7e1c62
+d b52a86
+e e24aa8
+f ff8ad0
+g 1c2a0c
+h 2f4814
+i 4a7018
+j 74a61e
+k a8d830
+l dcff6a
+w 2b1a14
+x 4a2e20
+y 6e4630
+S 08060a99
+# old thatch highlight
+z 937046
+end
+
+# The Clockwork Vault: brass, verdigris, black lacquer, red warning lamps.
+palette vault
+0 080808
+1 121212
+2 1d1c1a
+3 2a2824
+4 3a3730
+5 4e4a40
+6 666052
+7 847c69
+8 a89e86
+k 4a3310
+l 7a5a1c
+m a8812e
+n d2ac4a
+o f2d680
+g 123028
+h 1e4a3c
+i 2e6a56
+j 4f9a7e
+q 8fd6b6
+r 5a0e0e
+s 9a1818
+t e03a2a
+u ff8a6a
+S 08080899
+end
+
+# The castle above the dungeon: the hub. Pale grey-gold limestone (cooler and
+# paler than the market's sandstone), dark oak, deep red and gold cloth, iron,
+# warm torchlight, and the pale daylight of the arrow slits.
+palette castle
+0 0c0a0b
+1 1c1918
+2 2d2925
+3 433e36
+4 5d574b
+5 7b7464
+6 9c947f
+7 bcb49c
+8 dcd5bd
+w 22170f
+x 38271a
+y 533b26
+z 705336
+a 360b16
+b 5c1326
+c 881d33
+d b03647
+k 5a3e12
+l 94681f
+u cf9f34
+v f5d77a
+p 25272d
+q 3f434c
+r 62676f
+s 989da5
+e 6b3d2c
+f ad7353
+g dea783
+h d4691f
+i ffad4a
+j fff0bf
+n 8aa0b4
+o d2e2ec
+S 0c0a0b99
+end

@@ -1,0 +1,634 @@
+(module rewrite.constant_capture)
+(import "rewrite.constant_values" :as values)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.storage_graph" :as storage)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+(import "coil.str" :use [StrBuf format!])
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.names" :as names)
+
+; Evaluator modules describe every address a captured value may legitimately
+; name: literal bytes, alloc-static cells and already published static objects.
+; The tag's low byte is the region kind; the remaining bits carry its type
+; (cells) or object ID (objects).
+(const REGION-BYTES (: 0 u64))
+
+(const REGION-STATIC (: 1 u64))
+
+(const REGION-OBJECT (: 2 u64))
+
+(defstruct Region [(start u64) (size u64) (tag u64)])
+
+; Address of one evaluator function, by source identity. A nonzero type names
+; the C function-pointer type whose adapter this address is.
+(defstruct FunctionAddress [(address u64) (function u32) (type u32)])
+
+; The first value that has no link-time form: its type and, when it is a field,
+; the nominal type and field index that hold it.
+(defstruct Failure [(type u32) (owner u32) (field u32)])
+
+(defsum Error
+  (Unmaterializable [(failure Failure)])
+  (Layout [(error layout/Error)])
+  (Unreadable [(type u32)])
+  (Unreported))
+
+; The layout table is the evaluator's: captured values are read with the
+; layout their native code wrote, and lowered later for the output target.
+(defstruct Capture
+  [(values (ptr values/Table))
+   (model (ptr types/Table))
+   (layouts (ptr layout/Table))
+   (source (ptr fields/Table))
+   (index (ptr declarations/Index))
+   (parameters (ptr kinds/Table))
+   (regions (slice Region))
+   (functions (slice FunctionAddress))
+   (statics (HashMap u64 u32))
+   (absolute bool)])
+
+; Scalars keep their bits in a Value. Text constants keep their bytes; a
+; definition's text is still static storage with one identity. Every other
+; storage type is captured as an object.
+(defn scalar-type? [(model types/Table) (type u32)] (-> bool)
+  (let [node (get (.nodes model) (cast i64 type))
+        kind (.kind node)
+        bits (.identity node)]
+    (and (= (.count node) 0)
+         (or (= kind k/BOOL)
+             (and (= kind k/FLOAT) (or (= bits 32) (= bits 64)))
+             (and (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+                  (> bits 0)
+                  (<= bits 128))))))
+
+(defn text-type? [(model types/Table) (type u32)] (-> bool)
+  (let [node (get (.nodes model) (cast i64 type))]
+    (and (or (= (.kind node) k/SLICE) (= (.kind node) k/POINTER))
+         (= (.count node) 1)
+         (let [byte
+                 (get (.nodes model)
+                      (cast i64 (get (types/arguments model type) 0)))]
+           (and (= (.kind byte)
+                   (if (= (.kind node) k/POINTER) k/SIGNED k/UNSIGNED))
+                (= (.count byte) 0)
+                (= (.identity byte) 8))))))
+
+(defn object-type? [(model types/Table) (type u32) (definition bool)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 type)))]
+    (and (not (scalar-type? model type))
+         (or definition (not (text-type? model type)))
+         (or (= kind k/POINTER)
+             (= kind k/FUNCTION)
+             (= kind k/SLICE)
+             (= kind k/ARRAY)
+             (storage/nominal? kind)))))
+
+(defn table [(capture Capture)] (-> (ptr values/Table))
+  (.values capture))
+
+(defn layouts [(capture Capture)] (-> (ptr layout/Table))
+  (.layouts capture))
+
+(defn read-word [(address u64) (size u64)] (-> u64)
+  (let [(mut word) (: 0 u64)]
+    (for i (range 0 (cast i64 size))
+      (set! word
+            (p/ior word
+                   (p/ishl (cast u64
+                                 (load (p/index (p/cast (ptr u8) address) i)))
+                           (* (cast u64 i) 8)))))
+    word))
+
+(defn region [(capture Capture) (address u64)] (-> (Option Region))
+  (block :region
+    (for r (.regions capture)
+      (when (and (>= address (.start r)) (< (- address (.start r)) (.size r)))
+        (break :region (Some r))))
+    (None)))
+
+(defn layout-of! [(capture (mut Capture)) (type u32)]
+  (-> (Result layout/Layout Error))
+  (match (layout/get! (mut (layouts capture))
+                      (load (.source capture))
+                      (load (.index capture))
+                      (load (.parameters capture))
+                      type)
+    (Ok [record] (Ok record))
+    (Err [error] (Err (Layout error)))))
+
+(defn byte-element? [(model types/Table) (type u32)] (-> bool)
+  (let [node (get (.nodes model) (cast i64 type))]
+    (and (or (= (.kind node) k/SIGNED) (= (.kind node) k/UNSIGNED))
+         (= (.identity node) 8))))
+
+(defn unmaterializable [(type u32) (owner u32) (field u32)] (-> Error)
+  (Unmaterializable (Failure
+                      :type type
+                      :owner owner
+                      :field field)))
+
+; Elements are read at the evaluator's stride. Byte runs share one pool range.
+(defn capture-elements! [(capture (mut Capture))
+                         (address u64)
+                         (element u32)
+                         (count u64)] (-> (Result u32 Error))
+  (try (if (byte-element? (load (.model capture)) element)
+           (let [offset
+                   (values/store-run! (mut (table capture))
+                                      (slice::new [u8]
+                                                  (p/cast (ptr u8) address)
+                                                  (cast i64 count)))]
+             (Ok (values/add-item! (mut (table capture))
+                                   (values/Item
+                                     :kind values/BYTES-ITEM
+                                     :type element
+                                     :low offset
+                                     :high count
+                                     :start 0
+                                     :count 0))))
+           (let [stride (.size (try! (layout-of! (mut capture) element)))
+                 start
+                   (values/reserve-children! (mut (table capture))
+                                             (cast u32 count))]
+             (for i (range 0 (cast i64 count))
+               (values/set-child! (mut (table capture))
+                                  start
+                                  (cast u32 i)
+                                  (try! (capture-value! (mut capture)
+                                                        (+ address
+                                                           (* (cast u64 i)
+                                                              stride))
+                                                        element
+                                                        0
+                                                        0))))
+             (Ok (values/add-item! (mut (table capture))
+                                   (values/Item
+                                     :kind values/ARRAY
+                                     :type element
+                                     :low 0
+                                     :high 0
+                                     :start start
+                                     :count (cast u32 count))))))))
+
+; A pointer is link-time data only when it names something static: a cell,
+; literal bytes or a published object. Each cell becomes one writable object,
+; so every alias of it keeps one identity. In a def whose initializer is a
+; link-time constant, any other pointer is an absolute address it wrote.
+(defn capture-pointer! [(capture (mut Capture))
+                        (address u64)
+                        (type u32)
+                        (owner u32)
+                        (field u32)] (-> (Result u32 Error))
+  (try (let [model (load (.model capture))
+             target
+               (match (region (load capture) address)
+                 (Some [r] r)
+                 (_ (break
+                      :try
+                        (if (.absolute capture)
+                            (Ok (values/add-item! (mut (table capture))
+                                                  (values/Item
+                                                    :kind values/ADDRESS
+                                                    :type type
+                                                    :low address
+                                                    :high 0
+                                                    :start 0
+                                                    :count 0)))
+                            (Err (unmaterializable type owner field))))))
+             kind (p/iand (.tag target) 255)
+             payload (cast u32 (p/ishr (.tag target) 8))]
+         (when (!= address (.start target))
+           (break :try (Err (unmaterializable type owner field))))
+         (let [object
+                 (cond (= kind REGION-OBJECT) payload
+                       (= kind REGION-STATIC)
+                         (match (get (.statics capture) (.start target))
+                           (Some [object] object)
+                           (_ (let [object
+                                      (values/add-object! (mut (table capture))
+                                                          0
+                                                          true)]
+                                (set! (mut (.statics capture))
+                                      (.start target)
+                                      object)
+                                (values/set-object-root! (mut (table capture))
+                                                         object
+                                                         (try! (capture-value! (mut capture)
+                                                                               address
+                                                                               payload
+                                                                               0
+                                                                               0)))
+                                object)))
+                       :else
+                         (let [pointee (get (types/arguments model type) 0)]
+                           (when (not (byte-element? model pointee))
+                             (break
+                               :try (Err (unmaterializable type owner field))))
+                           ; C strings keep their terminator; the region bounds the scan.
+                           (let [(mut size) (: 0 u64)]
+                             (loop (when (>= size (.size target))
+                                     (break :try (Err (Unreadable type))))
+                               (when (= (load (p/index (p/cast (ptr u8) address)
+                                                       (cast i64 size)))
+                                        0)
+                                 (break))
+                               (set! size (+ size 1)))
+                             (values/add-object! (mut (table capture))
+                                                 (try! (capture-elements! (mut capture)
+                                                                          address
+                                                                          pointee
+                                                                          (+ size
+                                                                             1)))
+                                                 false))))]
+           (Ok (values/add-item! (mut (table capture))
+                                 (values/Item
+                                   :kind values/POINTER
+                                   :type type
+                                   :low (cast u64 object)
+                                   :high 0
+                                   :start 0
+                                   :count 0)))))))
+
+(defn capture-function! [(capture (mut Capture))
+                         (address u64)
+                         (type u32)
+                         (owner u32)
+                         (field u32)] (-> (Result u32 Error))
+  (block :function
+    (for entry (.functions capture)
+      (when (= (.address entry) address)
+        (break
+          :function
+            (Ok (values/add-item! (mut (table capture))
+                                  (values/Item
+                                    :kind values/FUNCTION
+                                    :type type
+                                    :low (cast u64 (.function entry))
+                                    :high 0
+                                    :start 0
+                                    :count 0))))))
+    ; As for a pointer: a def's link-time initializer may cast an integer to a
+    ; function pointer (C's SIG_IGN), which is that absolute address.
+    (if (.absolute capture)
+        (Ok (values/add-item! (mut (table capture))
+                              (values/Item
+                                :kind values/ADDRESS
+                                :type type
+                                :low address
+                                :high 0
+                                :start 0
+                                :count 0)))
+        (Err (unmaterializable type owner field)))))
+
+(defn capture-fields! [(capture (mut Capture))
+                       (address u64)
+                       (type u32)
+                       (record layout/Layout)
+                       (first u32)
+                       (count u32)] (-> (Result u32 Error))
+  (try (let [bound
+               (match (get (.entries (.bound (.layouts capture))) type)
+                 (Some [span] span)
+                 (_ (break :try (Err (Unreadable type)))))
+             start (values/reserve-children! (mut (table capture)) count)]
+         (for i (range 0 (cast i64 count))
+           (let [at (+ (cast i64 first) i)
+                 child
+                   (get (.types (.bound (.layouts capture)))
+                        (+ (cast i64 (.start bound)) at))
+                 offset
+                   (get (.offsets (.layouts capture))
+                        (+ (cast i64 (.start record)) at))]
+             (try! (layout-of! (mut capture) child))
+             (values/set-child! (mut (table capture))
+                                start
+                                (cast u32 i)
+                                (try! (capture-value! (mut capture)
+                                                      (+ address offset)
+                                                      child
+                                                      type
+                                                      (cast u32 at))))))
+         (Ok start))))
+
+(defn scalar! [(capture (mut Capture)) (address u64) (type u32) (size u64)]
+  (-> u32)
+  (let [table (.values capture)]
+    (values/add-item! (mut table)
+                      (values/Item
+                        :kind values/SCALAR
+                        :type type
+                        :low (read-word address (if (> size 8) 8 size))
+                        :high
+                          (if (> size 8) (read-word (+ address 8) (- size 8)) 0)
+                        :start 0
+                        :count 0))))
+
+; Read one value of `type` at `address`. owner/field locate it for diagnostics.
+(defn capture-value! [(capture (mut Capture))
+                      (address u64)
+                      (type u32)
+                      (owner u32)
+                      (field u32)] (-> (Result u32 Error))
+  (try (let [model (load (.model capture))
+             node (get (.nodes model) (cast i64 type))
+             kind (.kind node)
+             record (try! (layout-of! (mut capture) type))]
+         (cond (= kind k/BOOL) (Ok (scalar! (mut capture) address type 1))
+               (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT))
+                 (Ok (scalar! (mut capture)
+                              address
+                              type
+                              (p/udiv (+ (.identity node) 7) 8)))
+               (= kind k/POINTER)
+                 (if (= (read-word address 8) 0)
+                     (Ok (values/add-item! (mut (table capture))
+                                           (values/Item
+                                             :kind values/NULL
+                                             :type type
+                                             :low 0
+                                             :high 0
+                                             :start 0
+                                             :count 0)))
+                     (capture-pointer! (mut capture)
+                                       (read-word address 8)
+                                       type
+                                       owner
+                                       field))
+               (= kind k/FUNCTION)
+                 (if (= (read-word address 8) 0)
+                     (Ok (values/add-item! (mut (table capture))
+                                           (values/Item
+                                             :kind values/NULL
+                                             :type type
+                                             :low 0
+                                             :high 0
+                                             :start 0
+                                             :count 0)))
+                     (capture-function! (mut capture)
+                                        (read-word address 8)
+                                        type
+                                        owner
+                                        field))
+               (= kind k/SLICE)
+                 (let [data (read-word address 8)
+                       extent (read-word (+ address 8) 8)
+                       element (get (types/arguments model type) 0)
+                       object
+                         (if (= extent 0)
+                             (: 0 u64)
+                             (cast u64
+                                   (match (region (load capture) data)
+                                     (Some [r]
+                                           (if (and (= (p/iand (.tag r) 255)
+                                                       REGION-OBJECT)
+                                                    (= data (.start r)))
+                                               (cast u32 (p/ishr (.tag r) 8))
+                                               (values/add-object! (mut (table capture))
+                                                                   (try! (capture-elements! (mut capture)
+                                                                                            data
+                                                                                            element
+                                                                                            extent))
+                                                                   false)))
+                                     (_ (values/add-object! (mut (table capture))
+                                                            (try! (capture-elements! (mut capture)
+                                                                                     data
+                                                                                     element
+                                                                                     extent))
+                                                            false)))))]
+                   (Ok (values/add-item! (mut (table capture))
+                                         (values/Item
+                                           :kind values/SLICE
+                                           :type type
+                                           :low object
+                                           :high extent
+                                           :start 0
+                                           :count (if (= extent 0) 0 1)))))
+               (= kind k/ARRAY)
+                 (let [args (types/arguments model type)
+                       extent
+                         (.identity (get (.nodes model) (cast i64 (get args 1))))]
+                   (capture-elements! (mut capture) address (get args 0) extent))
+               (storage/nominal? kind)
+                 (let [nominal (cast u32 (.identity node))
+                       decl
+                         (get (.declarations (.index capture))
+                              (cast i64 nominal))
+                       definition
+                         (match (get (.definitions (.source capture)) nominal)
+                           (Some [d] d)
+                           (_ (break :try (Err (Unreadable type)))))]
+                   (match (get (.bits (.source capture)) nominal)
+                     (Some [bits]
+                           (break
+                             :try
+                               (Ok (scalar! (mut capture)
+                                            address
+                                            type
+                                            (p/udiv (+ (cast u64
+                                                             (.backing bits))
+                                                       7)
+                                                    8)))))
+                     (_ 0))
+                   (if (= (.kind decl) 5)
+                       (let [tag (cast u32 (read-word address 4))
+                             (mut first) (: 0 u32)]
+                         (when (>= tag (.count definition))
+                           (break :try (Err (Unreadable type))))
+                         (for v (range 0 (cast i64 tag))
+                           (set! first
+                                 (+ first
+                                    (.count (get (.variants (.source capture))
+                                                 (+ (cast i64
+                                                          (.start definition))
+                                                    v))))))
+                         (let [variant
+                                 (get (.variants (.source capture))
+                                      (+ (cast i64 (.start definition))
+                                         (cast i64 tag)))
+                               start
+                                 (try! (capture-fields! (mut capture)
+                                                        address
+                                                        type
+                                                        record
+                                                        first
+                                                        (.count variant)))]
+                           (Ok (values/add-item! (mut (table capture))
+                                                 (values/Item
+                                                   :kind values/VARIANT
+                                                   :type type
+                                                   :low (cast u64 tag)
+                                                   :high 0
+                                                   :start start
+                                                   :count (.count variant))))))
+                       (let [variant
+                               (get (.variants (.source capture))
+                                    (cast i64 (.start definition)))
+                             start
+                               (try! (capture-fields! (mut capture)
+                                                      address
+                                                      type
+                                                      record
+                                                      0
+                                                      (.count variant)))]
+                         (Ok (values/add-item! (mut (table capture))
+                                               (values/Item
+                                                 :kind values/STRUCT
+                                                 :type type
+                                                 :low 0
+                                                 :high 0
+                                                 :start start
+                                                 :count (.count variant)))))))
+               :else (Err (unmaterializable type owner field))))))
+
+; Compile-time readback, by type, before any evaluation: integers, bool,
+; f32/f64, arrays and slices of readable elements, and structs or sums whose
+; every field is readable. A bit-layout struct is not walked. The reasons
+; repeat the reference compiler's wording field by field.
+(defstruct Readback
+  [(model (ptr types/Table))
+   (source (ptr fields/Table))
+   (instances (ptr fields/Instances))
+   (parameters (ptr kinds/Table))
+   (env resolver/Environment)])
+
+(defn bound-fields! [(r (mut Readback)) (type u32)] (-> (Option fields/Span))
+  (let [instances (.instances r)
+        model (.model r)]
+    (match (fields/bind! (mut instances)
+                         (load (.source r))
+                         (mut model)
+                         (load (.parameters r))
+                         type)
+      (Ok [(fields/Ready [span])] (Some span))
+      (_ (None)))))
+
+(defn readable? [(r (mut Readback)) (type u32)] (-> bool)
+  (block
+    :readable
+      (let [model (load (.model r))
+            node (get (.nodes model) (cast i64 type))
+            kind (.kind node)]
+        (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/BOOL)) true
+              (= kind k/FLOAT)
+                (or (= (.identity node) 32) (= (.identity node) 64))
+              (or (= kind k/ARRAY) (= kind k/SLICE))
+                (readable? (mut r) (get (types/arguments model type) 0))
+              (storage/nominal? kind)
+                (let [owner (cast u32 (.identity node))]
+                  (when (contains? (.bits (.source r)) owner)
+                    (break :readable false))
+                  (match (bound-fields! (mut r) type)
+                    (Some [span]
+                          (for i (range 0 (cast i64 (.count span)))
+                            (when (not (readable? (mut r)
+                                                  (get (.types (.instances r))
+                                                       (+ (cast i64
+                                                                (.start span))
+                                                          i))))
+                              (break :readable false)))
+                          true)
+                    (_ false)))
+              :else false))))
+
+(defn reason! [(r (mut Readback)) (out (mut StrBuf)) (type u32)] (-> bool)
+  (block :reason
+    (when (readable? (mut r) type) (break :reason false))
+    (let [model (load (.model r))
+          node (get (.nodes model) (cast i64 type))
+          kind (.kind node)]
+      (cond (or (= kind k/ARRAY) (= kind k/SLICE))
+              (do
+                (push-str! (mut out)
+                           (if (= kind k/ARRAY)
+                               "an element: "
+                               "a slice element: "))
+                (reason! (mut r) (mut out) (get (types/arguments model type) 0)))
+            (= kind k/NOMINAL)
+              (let [owner (cast u32 (.identity node))
+                    decl
+                      (get (.declarations (.index (.env r))) (cast i64 owner))
+                    definition
+                      (match (get (.definitions (.source r)) owner)
+                        (Some [d] d)
+                        (_ (break :reason false)))
+                    span
+                      (match (bound-fields! (mut r) type)
+                        (Some [span] span)
+                        (_ (zeroed fields/Span)))
+                    (mut name) (StrBuf::new (.alc (.nodes model)))]
+                (artifact-names/qualified! (mut name) (.env r) owner)
+                (if (= (.kind decl) 5)
+                    (let [prefix
+                            (block
+                              :module
+                                (let [text (str name)
+                                      (mut at) (len text)]
+                                  (loop (when (= at 0) (break :module ""))
+                                    (set! at (- at 1))
+                                    (when (= (get text at) #\.)
+                                      (break :module (subslice text 0 (+ at 1)))))))]
+                      (for v (range 0 (cast i64 (.count definition)))
+                        (let [variant
+                                (get (.variants (.source r))
+                                     (+ (cast i64 (.start definition)) v))
+                              (mut owner-text)
+                                (StrBuf::new (.alc (.nodes model)))]
+                          (format! (mut owner-text)
+                                   "{}::{}{}"
+                                   (str name)
+                                   prefix
+                                   (names/spelling (.symbols (.env r))
+                                                   (.name variant)))
+                          (when (fields-reason! (mut r)
+                                                (mut out)
+                                                (str owner-text)
+                                                variant
+                                                (fields/variant-span (load (.source r))
+                                                                     definition
+                                                                     span
+                                                                     (cast u32
+                                                                           v))
+                                                false)
+                            (break :reason true))))
+                      false)
+                    (fields-reason! (mut r)
+                                    (mut out)
+                                    (str name)
+                                    (get (.variants (.source r))
+                                         (cast i64 (.start definition)))
+                                    span
+                                    true)))
+            :else
+              (do
+                (push-str! (mut out) "a value of type ")
+                (type-text/write! (mut out) model (.env r) type)
+                true)))))
+
+(defn fields-reason! [(r (mut Readback))
+                      (out (mut StrBuf))
+                      (owner (slice u8))
+                      (variant fields/Variant)
+                      (span fields/Span)
+                      (structure bool)] (-> bool)
+  (block :fields
+    (for i (range 0 (cast i64 (.count variant)))
+      (let [field (get (.fields (.source r)) (+ (cast i64 (.start variant)) i))
+            child (get (.types (.instances r)) (+ (cast i64 (.start span)) i))]
+        (when (not (readable? (mut r) child))
+          (format! (mut out)
+                   "field '{}' of {} is "
+                   (names/spelling (.symbols (.env r)) (.name field))
+                   owner)
+          (break :fields (reason! (mut r) (mut out) child)))))
+    (when structure (format! (mut out) "struct {} has a bit layout" owner))
+    structure))

@@ -1,0 +1,653 @@
+(module rewrite.x64_call)
+(import "rewrite.x64_core" :use *)
+(import "rewrite.x64_object" :as object)
+(import "rewrite.native_x64" :as x64)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.machine_code" :as machine)
+(import "rewrite.llvm_shim" :as shim)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; Calls on the native x86-64 backend. Every convention here is SysV AMD64's
+; register and stack discipline; what differs between the internal and the C
+; convention is how a value is classified (see the module comment of
+; rewrite.x64_core): internally aggregates travel by address, at a C boundary
+; by value, eightbyte by eightbyte.
+
+; ---------------------------------------------------------------- places
+(const AX (: 1 u32))  ; one general register (scalars, pointers, references)
+
+(const AF (: 2 u32))  ; one SSE register (f32/f64)
+
+(const APAIR (: 3 u32))  ; 16 memory bytes in two general registers (slices)
+
+(const ASMALL (: 5 u32))  ; a C aggregate of at most 16 bytes, one register per eightbyte
+
+(const AREF (: 6 u32))  ; the address of a copy of memory bytes; a memory result's hidden pointer
+
+(const AEMPTY (: 7 u32))  ; a C aggregate of no bytes: passes nothing
+
+(const ASTACK (: 8 u32))  ; a C aggregate of the MEMORY class: its bytes on the stack
+
+; The eightbyte classes of SysV: INTEGER dominates SSE dominates NONE.
+(const NO-CLASS (: 0 u32))
+
+(const INTEGER (: 1 u32))
+
+(const SSE (: 2 u32))
+
+; r0 and r1 are the registers of the place's first and second eightbyte: a
+; general register number, SSE-BIT plus an xmm number, or 255 when the place
+; is on the stack, at `stack` bytes into the argument area.
+(const SSE-BIT (: 256 u32))
+
+(const NO-REG (: 255 u32))
+
+(defstruct Place
+  [(kind u32)
+   (type u32)
+   (r0 u32)
+   (r1 u32)
+   (stack i64)
+   (count u32)
+   (size u64)
+   (eb0 u32)
+   (eb1 u32)])
+
+(defn place [(kind u32) (type u32)] (-> Place)
+  (Place
+    :kind kind
+    :type type
+    :r0 NO-REG
+    :r1 NO-REG
+    :stack 0
+    :count 0
+    :size 0
+    :eb0 INTEGER
+    :eb1 INTEGER))
+
+(defn in-registers? [(p Place)] (-> bool)
+  (!= (.r0 p) NO-REG))
+
+; The SysV integer argument registers, in order.
+(defn argument-register [(i u32)] (-> u32)
+  (cond (= i 0) RDI (= i 1) RSI (= i 2) RDX (= i 3) RCX (= i 4) R8 :else R9))
+
+(defn merge [(x u32) (y u32)] (-> u32)
+  (cond (or (= x INTEGER) (= y INTEGER)) INTEGER
+        (or (= x SSE) (= y SSE)) SSE
+        :else NO-CLASS))
+
+; Paint the bytes a type covers at base with their class: floats SSE, a
+; struct's fields where they lie, everything else (integers, pointers, slices,
+; sums, bit structs, vectors) INTEGER, as the original's classification does.
+(defn paint! [(f (mut Fn))
+              (type u32)
+              (base u64)
+              (classes (mut (ArrayList u32)))] (-> void)
+  (let [kind (kind-of f type)
+        model (.model (.view f))
+        size (size-of (mut f) type)]
+    (cond (= kind k/FLOAT) (paint-run! (mut classes) base size SSE)
+          (= kind k/ARRAY)
+            (let [element (get (targs f type) 0)
+                  extent (.identity (tnode f (get (targs f type) 1)))
+                  stride (size-of (mut f) element)]
+              (for i (range 0 (cast i64 extent))
+                (paint! (mut f)
+                        element
+                        (+ base (* (cast u64 i) stride))
+                        (mut classes))))
+          (ir/nominal? model type)
+            (let [source (.source (.view f))
+                  owner (cast u32 (.identity (tnode f type)))]
+              (match (get (.definitions source) owner)
+                (Some [definition]
+                      (if (or (!= (.count definition) 1)
+                              (!= (.name (get (.variants source)
+                                              (cast i64 (.start definition))))
+                                  0)
+                              (contains? (.bits source) owner))
+                          (paint-run! (mut classes) base size INTEGER)
+                          (let [members (variant-types f type 0)]
+                            (for i (range 0 (len members))
+                              (paint! (mut f)
+                                      (get members i)
+                                      (+ base
+                                         (cast u64
+                                               (field-offset (mut f)
+                                                             type
+                                                             0
+                                                             (cast u32 i))))
+                                      (mut classes))))))
+                (_ (internal-type! (mut f)
+                                   "a C argument's class of a type with no nominal definition:"
+                                   type))))
+          :else (paint-run! (mut classes) base size INTEGER))))
+
+(defn paint-run! [(classes (mut (ArrayList u32)))
+                  (base u64)
+                  (size u64)
+                  (class u32)] (-> void)
+  (for i (range 0 (cast i64 size))
+    (let [at (+ (cast i64 base) i)]
+      (when (< at (len (load classes)))
+        (set! (mut classes) at (merge (get (load classes) at) class))))))
+
+; An eightbyte with no painted byte still takes a register: INTEGER, so a
+; padding-only tail never vanishes from the argument list.
+(defn eightbyte [(classes (ArrayList u32)) (start i64)] (-> u32)
+  (let [(mut c) NO-CLASS]
+    (for i (range start (+ start 8))
+      (when (< i (len classes)) (set! c (merge c (get classes i)))))
+    (if (= c NO-CLASS) INTEGER c)))
+
+; The internal convention's place kind for a parameter of declared type.
+(defn internal-kind [(f (mut Fn)) (type u32) (copy bool)] (-> u32)
+  (let [model (.model (.view f))]
+    (if (ir/aggregate? model type)
+        (if copy AREF AX)
+        (let [class (class-of f type)]
+          (cond (= class X-CLASS) AX
+                (= class F-CLASS) AF
+                (= (kind-of f type) k/SLICE) APAIR
+                :else AREF)))))
+
+; The C convention's place for a fixed parameter of declared type: scalars in
+; one register; memory values of at most 16 bytes per eightbyte, larger ones
+; by value on the stack (a result: through the hidden pointer).
+(defn c-place [(f (mut Fn)) (type u32)] (-> Place)
+  (let [class (class-of f type)]
+    (cond (= class X-CLASS) (place AX type)
+          (= class F-CLASS) (place AF type)
+          :else
+            (let [size (size-of (mut f) type)]
+              (cond (= size 0) (place AEMPTY type)
+                    (> size 16)
+                      (Place
+                        :kind ASTACK
+                        :type type
+                        :r0 NO-REG
+                        :r1 NO-REG
+                        :stack 0
+                        :count 0
+                        :size size
+                        :eb0 INTEGER
+                        :eb1 INTEGER)
+                    :else
+                      (let [(mut classes)
+                              (ArrayList::new [u32] (.alc (.nodes (.body f))))]
+                        (for _ (range 0 (cast i64 size))
+                          (push! (mut classes) NO-CLASS))
+                        (paint! (mut f) type 0 (mut classes))
+                        (let [count (cast u32 (/ (+ size 7) 8))
+                              eb0 (eightbyte classes 0)
+                              eb1 (if (> count 1) (eightbyte classes 8) INTEGER)]
+                          (free! (mut classes))
+                          (Place
+                            :kind ASMALL
+                            :type type
+                            :r0 NO-REG
+                            :r1 NO-REG
+                            :stack 0
+                            :count count
+                            :size size
+                            :eb0 eb0
+                            :eb1 eb1))))))))
+
+; A variadic argument: a scalar by its own type, in the next free register.
+(defn variadic-place [(f (mut Fn)) (type u32)] (-> Place)
+  (let [class (class-of f type)]
+    (cond (= class X-CLASS) (place AX type)
+          (= class F-CLASS) (place AF type)
+          :else
+            (do
+              (internal-type! (mut f)
+                              "a C variadic argument must be a scalar, not"
+                              type)
+              (place AX type)))))
+
+(defn round-up [(value i64) (alignment i64)] (-> i64)
+  (* (/ (+ value (- alignment 1)) alignment) alignment))
+
+; Assign registers and stack offsets in order, per SysV: an argument that
+; does not fit in the registers still free goes to the stack whole, and the
+; registers stay available to later arguments. `gp` is the first general
+; register free (1 when a hidden result pointer takes rdi).
+(defstruct Assignment [(stack i64) (sse u32)])
+
+(defn assign! [(f (mut Fn)) (places (mut (ArrayList Place))) (first-gp u32)]
+  (-> Assignment)
+  (let [(mut gp) first-gp
+        (mut fp) (: 0 u32)
+        (mut stack) (: 0 i64)]
+    (for i (range 0 (len (load places)))
+      (let [p (get (load places) i)
+            kind (.kind p)
+            (mut q) p]
+        (cond (= kind AEMPTY) 0
+              (or (= kind AX) (= kind AREF))
+                (if (< gp 6)
+                    (do
+                      (set! (.r0 q) (argument-register gp))
+                      (set! gp (+ gp 1)))
+                    (do (set! (.stack q) stack) (set! stack (+ stack 8))))
+              (= kind AF)
+                (if (< fp 8)
+                    (do (set! (.r0 q) (+ SSE-BIT fp)) (set! fp (+ fp 1)))
+                    (do (set! (.stack q) stack) (set! stack (+ stack 8))))
+              (= kind APAIR)
+                (if (<= (+ gp 2) 6)
+                    (do
+                      (set! (.r0 q) (argument-register gp))
+                      (set! (.r1 q) (argument-register (+ gp 1)))
+                      (set! gp (+ gp 2)))
+                    (do (set! (.stack q) stack) (set! stack (+ stack 16))))
+              (= kind ASMALL)
+                (let [s0 (= (.eb0 p) SSE)
+                      s1 (and (> (.count p) 1) (= (.eb1 p) SSE))
+                      ng
+                        (+ (if s0 (: 0 u32) 1)
+                           (if (> (.count p) 1) (if s1 (: 0 u32) 1) 0))
+                      nf (+ (if s0 (: 1 u32) 0) (if s1 (: 1 u32) 0))]
+                  (if (and (<= (+ gp ng) 6) (<= (+ fp nf) 8))
+                      (do
+                        (if s0
+                            (do
+                              (set! (.r0 q) (+ SSE-BIT fp))
+                              (set! fp (+ fp 1)))
+                            (do
+                              (set! (.r0 q) (argument-register gp))
+                              (set! gp (+ gp 1))))
+                        (when (> (.count p) 1)
+                          (if s1
+                              (do
+                                (set! (.r1 q) (+ SSE-BIT fp))
+                                (set! fp (+ fp 1)))
+                              (do
+                                (set! (.r1 q) (argument-register gp))
+                                (set! gp (+ gp 1))))))
+                      (let [aligned (> (align-of (mut f) (.type p)) 8)]
+                        (set! stack (round-up stack (if aligned 16 8)))
+                        (set! (.stack q) stack)
+                        (set! stack (+ stack (* 8 (cast i64 (.count p))))))))
+              :else
+                ; ASTACK: the bytes, 8-aligned (16 for an over-aligned type)
+                (let [aligned (> (align-of (mut f) (.type p)) 8)]
+                  (set! stack (round-up stack (if aligned 16 8)))
+                  (set! (.stack q) stack)
+                  (set! stack (+ stack (round-up (cast i64 (.size p)) 8)))))
+        (set! (mut places) i q)))
+    (Assignment :stack stack :sse fp)))
+
+; The bytes of an argument: pointer arguments address them, memory values are them.
+(defstruct Arg [(value Loc) (pointer bool)])
+
+(defn arg-address! [(f (mut Fn)) (reg u32) (arg Arg)] (-> void)
+  (if (.pointer arg)
+      (to-x! (mut f) reg (.value arg))
+      (to-addr! (mut f) reg (.value arg))))
+
+; Load n (1..8) bytes at [base + off] into reg, zero-extended (r10 is scratch).
+(defn load-word! [(f (mut Fn)) (reg u32) (base u32) (off i64) (n u64)] (-> void)
+  (if (or (= n 1) (= n 2) (= n 4) (= n 8))
+      (load-int! (mut f) reg base off n false)
+      (let [(mut at) n]
+        (mov-imm! (mut f) reg 0)
+        (while (> at 0)
+          (let [chunk (cond (>= at 4) (: 4 u64) (>= at 2) 2 :else 1)
+                start (- at chunk)]
+            (load-int! (mut f) R10 base (+ off (cast i64 start)) chunk false)
+            (shl-imm! (mut f) reg (* chunk 8))
+            (or! (mut f) reg R10)
+            (set! at start))))))
+
+; Eightbyte j of a small aggregate at [base] into its register.
+(defn load-eightbyte! [(f (mut Fn)) (reg u32) (base u32) (j i64) (size u64)]
+  (-> void)
+  (let [left (- size (* (cast u64 j) 8))
+        n (if (> left 8) (: 8 u64) left)]
+    (if (>= reg SSE-BIT)
+        (load-fp! (mut f) (- reg SSE-BIT) base (* j 8) (if (<= n 4) 4 8))
+        (load-word! (mut f) reg base (* j 8) n))))
+
+; A register of a place's eightbyte into the 8 bytes at [base + off].
+(defn store-eightbyte! [(f (mut Fn)) (reg u32) (base u32) (off i64)] (-> void)
+  (if (>= reg SSE-BIT)
+      (store-fp! (mut f) (- reg SSE-BIT) base off 8)
+      (stx! (mut f) reg base off)))
+
+(defstruct Target [(symbol u32) (pointer Loc) (direct bool)])
+
+; Emit one call: places are assigned, args evaluated. Returns the result.
+(defn call! [(f (mut Fn))
+             (id u32)
+             (places (mut (ArrayList Place)))
+             (args (ArrayList Arg))
+             (result Place)
+             (target Target)
+             (variadic bool)] (-> void)
+  (let [hidden (= (.kind result) AREF)
+        assignment (assign! (mut f) (mut places) (if hidden (: 1 u32) 0))
+        stack (.stack assignment)
+        (mut sret) (: -1 i64)]
+    (when (> (round-up stack 16) (.out f)) (set! (.out f) (round-up stack 16)))
+    ; AREF arguments pass the address of a fresh copy
+    (let [(mut copies) (ArrayList::new [i64] (.alc (.nodes (.body f))))]
+      (for i (range 0 (len (load places)))
+        (let [p (get (load places) i)]
+          (if (= (.kind p) AREF)
+              (let [size (size-of (mut f) (.type p))
+                    off (slot! (mut f) size (align-of (mut f) (.type p)))]
+                (arg-address! (mut f) R10 (get args i))
+                (lea! (mut f) R11 RBX off)
+                (copy! (mut f) R11 R10 size)
+                (push! (mut copies) off))
+              (push! (mut copies) -1))))
+      ; stack arguments first, through scratch registers
+      (for i (range 0 (len (load places)))
+        (let [p (get (load places) i)
+              arg (get args i)
+              kind (.kind p)]
+          (when (and (not (in-registers? p)) (!= kind AEMPTY))
+            (cond (= kind AREF)
+                    (do
+                      (lea! (mut f) RAX RBX (get copies i))
+                      (stx! (mut f) RAX RSP (.stack p)))
+                  (= kind AX)
+                    (if (ir/aggregate? (.model (.view f)) (.type p))
+                        (do
+                          (to-x! (mut f) RAX (.value arg))
+                          (stx! (mut f) RAX RSP (.stack p)))
+                        (store-to! (mut f)
+                                   (.type p)
+                                   (.value arg)
+                                   RSP
+                                   (.stack p)))
+                  (= kind AF)
+                    (store-to! (mut f) (.type p) (.value arg) RSP (.stack p))
+                  :else
+                    (let [size (if (= kind APAIR) (: 16 u64) (.size p))]
+                      (arg-address! (mut f) RSI arg)
+                      (lea! (mut f) R11 RSP (.stack p))
+                      (copy! (mut f) R11 RSI size))))))
+      ; register arguments last, so nothing computing one clobbers another
+      (for i (range 0 (len (load places)))
+        (let [p (get (load places) i)
+              arg (get args i)
+              kind (.kind p)
+              r (.r0 p)]
+          (when (in-registers? p)
+            (cond (= kind AX) (to-x! (mut f) r (.value arg))
+                  (= kind AREF) (lea! (mut f) r RBX (get copies i))
+                  (= kind AF)
+                    (to-v! (mut f)
+                           (- r SSE-BIT)
+                           (.value arg)
+                           (float-type f (.type p)))
+                  (= kind APAIR)
+                    (do
+                      (arg-address! (mut f) R11 arg)
+                      (ldx! (mut f) r R11 0)
+                      (ldx! (mut f) (.r1 p) R11 8))
+                  (= kind ASMALL)
+                    (do
+                      (arg-address! (mut f) R11 arg)
+                      (load-eightbyte! (mut f) r R11 0 (.size p))
+                      (when (> (.count p) 1)
+                        (load-eightbyte! (mut f) (.r1 p) R11 1 (.size p))))
+                  :else 0))))
+      (free! (mut copies)))
+    ; an indirect result's storage, its address the hidden first argument
+    (when hidden
+      (set! sret
+            (slot! (mut f)
+                   (size-of (mut f) (.type result))
+                   (align-of (mut f) (.type result))))
+      (lea! (mut f) RDI RBX sret))
+    ; a variadic callee reads the number of SSE registers used from al
+    (when variadic (mov-imm! (mut f) RAX (cast u64 (.sse assignment))))
+    (if (.direct target)
+        (call-symbol! (mut f) (.symbol target))
+        ; r11 is free at a call boundary and holds no argument
+        (do (to-x! (mut f) R11 (.pointer target)) (call-reg! (mut f) R11)))
+    (let [kind (.kind result)
+          type (.type result)]
+      (cond (never? f type)
+              (do
+                (trap! (mut f))
+                (set! (.terminated f) true)
+                (set-val! (mut f) id (none)))
+            (or (= kind AEMPTY) (= (class-of f type) VOID-CLASS))
+              (if (= kind AEMPTY)
+                  (set-val! (mut f) id (loc SLOT (slot! (mut f) 8 8)))
+                  (set-val! (mut f) id (none)))
+            (= kind AX)
+              (do
+                (canon! (mut f) RAX (bits-of f type) (signed-type? f type))
+                (x-result! (mut f) id RAX))
+            (= kind AF) (v-result! (mut f) id 0 (float-type f type))
+            (= kind AREF) (set-val! (mut f) id (loc SLOT sret))
+            (= kind APAIR)
+              (let [slot (slot! (mut f) 16 16)]
+                (stx! (mut f) RAX RBX slot)
+                (stx! (mut f) RDX RBX (+ slot 8))
+                (set-val! (mut f) id (loc SLOT slot)))
+            :else
+              ; ASMALL: eightbytes in rax/rdx and xmm0/xmm1, each file numbered on its own
+              (let [slot
+                      (slot! (mut f)
+                             (size-of (mut f) type)
+                             (align-of (mut f) type))
+                    s0 (= (.eb0 result) SSE)
+                    s1 (= (.eb1 result) SSE)]
+                (store-eightbyte! (mut f) (if s0 SSE-BIT RAX) RBX slot)
+                (when (> (.count result) 1)
+                  (store-eightbyte! (mut f)
+                                    (if s1
+                                        (+ SSE-BIT (if s0 (: 1 u32) 0))
+                                        (if s0 RAX RDX))
+                                    RBX
+                                    (+ slot 8)))
+                (set-val! (mut f) id (loc SLOT slot)))))))
+
+(defn result-place [(f (mut Fn)) (type u32) (c bool)] (-> Place)
+  (let [class (class-of f type)]
+    (cond (= class VOID-CLASS) (place AX type)
+          c
+            (let [p (c-place (mut f) type)]
+              (if (= (.kind p) ASTACK) (place AREF type) p))
+          (= class X-CLASS) (place AX type)
+          (= class F-CLASS) (place AF type)
+          (= (internal-kind (mut f) type false) APAIR) (place APAIR type)
+          :else (place AREF type))))
+
+; Whether a foreign signature passes or returns an aggregate.
+(defn signature-boundary? [(f (ref Fn)) (sig signatures/Signature)] (-> bool)
+  (let [model (.model (.view f))
+        sigs (.sigs (.view f))]
+    (and (signatures/foreign? sig)
+         (block :boundary
+           (when (ir/aggregate? model (.result sig)) (break :boundary true))
+           (for i (range 0 (cast i64 (.count sig)))
+             (when (ir/aggregate? model
+                                  (.type (get (.parameters sigs)
+                                              (+ (cast i64 (.start sig)) i))))
+               (break :boundary true)))
+           false))))
+
+; ---------------------------------------------------------------- :shim conventions
+; "rdi" -> 7. Shim conventions name general registers by their x86-64 names;
+; rbx (the slot base) and rbp/rsp (the frame) are this backend's own, and an
+; arm64 xN name is no register here, as in the original x64 backend.
+(defn shim-register [(f (mut Fn)) (name (slice u8))] (-> u32)
+  (cond (= name "rax") RAX
+        (= name "rcx") RCX
+        (= name "rdx") RDX
+        (= name "rsi") RSI
+        (= name "rdi") RDI
+        (= name "r8") R8
+        (= name "r9") R9
+        (= name "r10") R10
+        (= name "r11") R11
+        (= name "r12") R12
+        (= name "r13") 13
+        (= name "r14") 14
+        (= name "r15") 15
+        (or (= name "rbx") (= name "rbp") (= name "rsp"))
+          (do
+            (fail! (mut f)
+                   (concat-text f
+                                "shim register collides with backend-reserved registers: "
+                                name))
+            0)
+        :else
+          (do
+            (fail! (mut f)
+                   (concat-text f
+                                "not a general-purpose register on the target architecture: "
+                                name))
+            0)))
+
+; Whether a convention lets its callee change rbx (the slot base) or rbp (the
+; frame pointer): its call sites then save both. rsp cannot be clobbered.
+(defn shim-saves-frame? [(f (mut Fn)) (entry shim/Shim)] (-> bool)
+  (let [(mut hit) false]
+    (for r (.clobber entry)
+      (when (= r "rsp")
+        (fail! (mut f)
+               (concat-text f
+                            "a shim convention cannot clobber the stack pointer: "
+                            r)))
+      (when (or (= r "rbx") (= r "rbp")) (set! hit true)))
+    hit))
+
+; A call by the callee's registers: the arguments in its :params registers, the
+; result from its :ret register (rax when it names none), its machine code in
+; place of the call when it is inlined.
+(defn shim-call! [(f (mut Fn)) (id u32) (n ir/Node) (entry shim/Shim)] (-> void)
+  (let [callee (.payload n)
+        count (len (.params entry))]
+    (for i (range 0 (cast i64 (.count n)))
+      (when (< i count)
+        (to-x! (mut f)
+               (shim-register (mut f) (get (.params entry) i))
+               (val f (child f n (cast u32 i))))))
+    (let [saves (shim-saves-frame? (mut f) entry)
+          unit (.unit f)]
+      ; two pushes keep the stack's alignment
+      (when saves (push-reg! (mut f) RBX) (push-reg! (mut f) RBP))
+      (match (if (> (len (.inline entry)) 0)
+                 (get (.machine (load unit)) callee)
+                 (None [ir/Body]))
+        (Some [body]
+              (let [m (get (.nodes body) (cast i64 (ir/machine-body body)))
+                    pool (.operands body)
+                    size (get pool (+ (cast i64 (.payload m)) 1))]
+                (for i (range 0 (cast i64 size))
+                  (byte! (mut f)
+                         (cast u32
+                               (machine/byte pool (.payload m) (cast u32 i)))))))
+        (_ (call-symbol! (mut f) (function-symbol! (mut f) callee))))
+      (when saves (pop-reg! (mut f) RBP) (pop-reg! (mut f) RBX))
+      (let [type (.type n)]
+        (cond (never? f type)
+                (do
+                  (trap! (mut f))
+                  (set! (.terminated f) true)
+                  (set-val! (mut f) id (none)))
+              (= (class-of f type) VOID-CLASS) (set-val! (mut f) id (none))
+              :else
+                (let [ret
+                        (if (> (len (.ret entry)) 0)
+                            (shim-register (mut f) (.ret entry))
+                            RAX)]
+                  (canon! (mut f) ret (bits-of f type) (signed-type? f type))
+                  (x-result! (mut f) id ret)))))))
+
+(defn direct-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (match (get (.shims (.view f)) (.payload n))
+    (Some [entry] (shim-call! (mut f) id n entry))
+    (_ (plain-call! (mut f) id n))))
+
+(defn plain-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [callee (.payload n)
+        sig
+          (match (get (.functions (.sigs (.view f))) callee)
+            (Some [sig] sig)
+            (_ (zeroed signatures/Signature)))
+        sigs (.sigs (.view f))
+        c (signature-boundary? f sig)
+        a (.alc (.nodes (.body f)))
+        (mut places) (ArrayList::new [Place] a)
+        (mut args) (ArrayList::new [Arg] a)]
+    (for i (range 0 (cast i64 (.count n)))
+      (let [value (val f (child f n (cast u32 i)))]
+        (if (< i (cast i64 (.count sig)))
+            (let [parameter
+                    (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+                  type (.type parameter)
+                  p
+                    (if c
+                        (c-place (mut f) type)
+                        (place (internal-kind (mut f)
+                                              type
+                                              (signatures/copy-value? parameter))
+                               type))]
+              (push! (mut places) p)
+              ; aggregates arrive as references (by address) unless copied by value
+              (push! (mut args)
+                     (Arg
+                       :value value
+                       :pointer
+                         (and (ir/aggregate? (.model (.view f)) type)
+                              (not (signatures/copy-value? parameter))))))
+            (do
+              (push! (mut places)
+                     (variadic-place (mut f)
+                                     (type-of f (child f n (cast u32 i)))))
+              (push! (mut args) (Arg :value value :pointer false))))))
+    (call! (mut f)
+           id
+           (mut places)
+           args
+           (result-place (mut f) (.result sig) c)
+           (Target
+             :symbol (function-symbol! (mut f) callee)
+             :pointer (none)
+             :direct true)
+           (signatures/c-variadic? sig))
+    (free! (mut places))
+    (free! (mut args))))
+
+(defn indirect-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [pointer (child f n 0)
+        type (type-of f pointer)
+        c (callable-boundary? f type)
+        parts (targs f type)
+        a (.alc (.nodes (.body f)))
+        (mut places) (ArrayList::new [Place] a)
+        (mut args) (ArrayList::new [Arg] a)]
+    (for i (range 1 (cast i64 (.count n)))
+      (let [ptype (get parts i)
+            value (val f (child f n (cast u32 i)))]
+        (push! (mut places)
+               (if c
+                   (c-place (mut f) ptype)
+                   (place (internal-kind (mut f) ptype false) ptype)))
+        (push! (mut args) (Arg :value value :pointer false))))
+    (call! (mut f)
+           id
+           (mut places)
+           args
+           (result-place (mut f) (get parts (- (len parts) 1)) c)
+           (Target
+             :symbol 0
+             :pointer (val f pointer)
+             :direct false)
+           false)
+    (free! (mut places))
+    (free! (mut args))))

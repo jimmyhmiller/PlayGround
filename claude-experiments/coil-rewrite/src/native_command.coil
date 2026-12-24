@@ -1,0 +1,286 @@
+(module rewrite.native_command)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_link" :as project-link)
+(import "rewrite.toolchain_layout" :as layout)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr starts-with parse-int])
+(import "coil.io" :use [stderr])
+(import "coil.slice" :use [subslice])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.process" :as process)
+(import "coil.primitive" :as p)
+
+(defstruct Plan
+  [(output (slice u8))
+   (temporary bool)
+   (run bool)
+   (semantic bool)
+   (quiet bool)
+   ; 0 an executable, 1 a --lib archive, 2 a --shared library, 3 a wasm side module.
+   (library u32)
+   (directory (slice u8))
+   (arguments (ArrayList (slice u8)))
+   (flags (ArrayList (slice u8)))
+   ; the shadow stack a WebAssembly module reserves, in bytes
+   (wasm-stack u64)
+   ; the linker driver
+   (linker (slice u8))])
+
+(defn stem [(path (slice u8))] (-> (slice u8))
+  (let [(mut start) 0]
+    (for i (range 0 (len path)) (when (= (get path i) 47) (set! start (+ i 1))))
+    (let [base (subslice path start (len path))]
+      (if (project/d-ends-with? base ".coil")
+          (subslice base 0 (- (len base) 5))
+          base))))
+
+(defn parents! [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Result bool target/Error))
+  (block :make
+    (for i (range 1 (+ (len path) 1))
+      (when (or (= i (len path)) (= (get path i) 47))
+        (let [dir (subslice path 0 i)]
+          (when (not (project/dir? (to-cstr a dir)))
+            (match (fs/create-dir a dir 493)
+              (Err [error]
+                   (when (not (project/dir? (to-cstr a dir)))
+                     (break
+                       :make
+                         (Err (target/error a
+                                            "output"
+                                            (project/sconcat3 a
+                                                              "cannot create directory '"
+                                                              dir
+                                                              "'"))))))
+              (_ 0))))))
+    (Ok true)))
+
+(defn prepare! [(a (dyn Allocator)) (config inputs/Inputs)]
+  (-> (Result Plan target/Error))
+  (block
+    :plan
+      (let [argc (cast i64 (- (len (.args config)) 1))
+            argv (.data (.args config))
+            manifest (.manifest config)
+            run (= (inputs/arg argv 1) "run")
+            (mut explicit) false
+            (mut output) ""
+            (mut plan)
+              (Plan
+                :output ""
+                :temporary false
+                :run run
+                :semantic false
+                :quiet run
+                :library 0
+                :directory (.invocation config)
+                :arguments (ArrayList::new [(slice u8)] a)
+                :flags (ArrayList::new [(slice u8)] a)
+                :wasm-stack 16777216
+                :linker "cc")
+            (mut i) 2
+            (mut program) false]
+        (project-link/append! a manifest (mut (.flags plan)))
+        (for flag (.native-flags config) (push! (mut (.flags plan)) flag))
+        (for object (.native-objects config) (push! (mut (.flags plan)) object))
+        (while (< i argc)
+          (let [arg (inputs/arg argv i)]
+            (cond program (push! (mut (.arguments plan)) arg)
+                  (= arg "--") (set! program true)
+                  (= arg "-o")
+                    (do
+                      (set! i (+ i 1))
+                      (set! explicit true)
+                      (set! output (inputs/arg argv i)))
+                  (= arg "--run-in")
+                    (do
+                      (set! i (+ i 1))
+                      (set! (.directory plan)
+                            (project/path-join a
+                                               (.invocation config)
+                                               (inputs/arg argv i))))
+                  (= arg "--quiet") (set! (.quiet plan) true)
+                  (starts-with arg "--wasm-stack-size=")
+                    (match (parse-int (subslice arg 18 (len arg)))
+                      (Some [mib]
+                            (if (<= mib 0)
+                                (break
+                                  :plan
+                                    (Err (target/error a
+                                                       "error"
+                                                       "--wasm-stack-size needs a positive MiB value")))
+                                (set! (.wasm-stack plan)
+                                      (cast u64 (* mib 1048576)))))
+                      (None []
+                            (break
+                              :plan
+                                (Err (target/error a
+                                                   "error"
+                                                   "--wasm-stack-size=<MiB> not a number")))))
+                  (and (or (= arg "--lib") (= arg "--shared"))
+                       (= (.backend config) 4))
+                    (break
+                      :plan
+                        (Err (target/error a
+                                           "error"
+                                           "--backend wasm builds whole modules: --lib and --shared build through LLVM (drop --backend wasm), or --wasm-side-module builds a module of the export-c entries")))
+                  (= arg "--lib") (set! (.library plan) 1)
+                  ; a side module has no entry: every export-c entry is kept
+                  (and (= arg "--wasm-side-module") (= (.backend config) 4))
+                    (set! (.library plan) 3)
+                  (= arg "--shared") (set! (.library plan) 2)
+                  (or (= arg "--link-flag") (= arg "--runtime-link-flag"))
+                    (do
+                      (set! i (+ i 1))
+                      (push! (mut (.flags plan)) (inputs/arg argv i)))
+                  (and (> (len arg) 2) (starts-with arg "-l"))
+                    (push! (mut (.flags plan)) arg)
+                  :else (when (options-value? arg) (set! i (+ i 1))))
+            (set! i (+ i 1))))
+        (when (and run (not program))
+          (for arg (load (.rargs manifest)) (push! (mut (.arguments plan)) arg)))
+        (set! (.semantic plan) (= output "/dev/null"))
+        (when (.semantic plan)
+          (set! (.output plan) output)
+          (break :plan (Ok plan)))
+        ; The native backend emits machine code directly: there is no
+        ; instrumentation pass, as in the original.
+        ; A sanitized program is instrument-linked with -fsanitize=MODE by the
+        ; clang whose runtime matches the instrumenting LLVM.
+        (when (!= (.sanitizer config) 0)
+          (when (!= (.backend config) 1)
+            (break
+              :plan
+                (Err (target/error a
+                                   "error"
+                                   "--sanitize requires the LLVM backend (not --backend arm64, -g, or the LLVM-free compiler)"))))
+          (when (and (= (.sanitizer config) 3) (not (artifacts/linux-host? a)))
+            (break
+              :plan
+                (Err (target/error a
+                                   "error"
+                                   "--sanitize=memory is supported only on Linux (this LLVM has no Darwin MSan runtime)"))))
+          (push! (mut (.flags plan))
+                 (cond (= (.sanitizer config) 1) "-fsanitize=address"
+                       (= (.sanitizer config) 2) "-fsanitize=thread"
+                       (= (.sanitizer config) 3) "-fsanitize=memory"
+                       :else "-fsanitize=undefined")))
+        (set! (.linker plan)
+              (artifacts/link-driver a (!= (.sanitizer config) 0)))
+        ; `run -o PATH` builds the program at PATH, which stays, and runs it
+        ; from there (the original builds PATH but then runs its temporary
+        ; path, which was never written: see the coil-bugs pad); otherwise it
+        ; builds a temporary executable.
+        (when (and run explicit (!= output "/dev/null"))
+          (set! output (project/path-join a (project/cwd-slice a) output)))
+        (when (and run (not explicit))
+          (match (temp/path (stem (.entry config)))
+            (Ok [path] (set! output path) (set! (.temporary plan) true))
+            (Err [_]
+                 (break
+                   :plan
+                     (Err (target/error a
+                                        "run"
+                                        "cannot allocate temporary executable path"))))))
+        (when (not run)
+          (when (not explicit)
+            (let [name
+                    (if (or (.explicit config) (not (.project config)))
+                        (stem (.entry config))
+                        (.name manifest))
+                  path
+                    (if (and (not (.explicit config))
+                             (> (len (.out manifest)) 0))
+                        (.out manifest)
+                        (project/sconcat3 a
+                                          "build/"
+                                          (.profile manifest)
+                                          (project/sconcat a "/" name)))]
+              (set! output
+                    (if (= (.invocation config) (project/cwd-slice a))
+                        path
+                        (project/path-join a (project/cwd-slice a) path))))
+            (match (parents! a (layout/dirname output))
+              (Err [error] (break :plan (Err error)))
+              (_ 0))))
+        (when (not (project/dir? (to-cstr a (layout/dirname output))))
+          (break
+            :plan
+              (Err (target/error a
+                                 "error"
+                                 (project/sconcat3 a
+                                                   "cannot write `"
+                                                   output
+                                                   (project/sconcat3 a
+                                                                     "`: the directory `"
+                                                                     (layout/dirname output)
+                                                                     "` does not exist"))))))
+        (set! (.output plan) output)
+        (Ok plan))))
+
+(defn options-value? [(arg (slice u8))] (-> bool)
+  (options/flag-takes-value? arg))
+
+(defn run! [(a (dyn Allocator)) (plan Plan)] (-> (Result i64 target/Error))
+  (let [(mut child) (zeroed process/Child)
+        options
+          (process/SpawnOptions
+            :cwd (to-cstr a (.directory plan))
+            :new-process-group false)]
+    (match (process/Child::spawn-with-options a
+                                              (mut child)
+                                              (.output plan)
+                                              (slice (.arguments plan))
+                                              (process/Inherit)
+                                              (process/Inherit)
+                                              (process/Inherit)
+                                              options)
+      (Err [_]
+           (Err (target/error a
+                              "run"
+                              "cannot start program in the requested directory")))
+      (Ok [_]
+          (temp/keep-for! (cast i64 (.pid child)))
+          (let [result
+                  (match (process/Child::wait (mut child))
+                    (Ok [(process/Exited [code])] (Ok [i64 target/Error] code))
+                    (Ok [(process/Signaled [signal])]
+                        (let [name (signal-name signal)]
+                          (fmt (stderr)
+                               "program terminated by signal {}{}{}{}\n"
+                               signal
+                               (if (= (len name) 0) "" " (")
+                               name
+                               (if (= (len name) 0) "" ")")))
+                        (Ok [i64 target/Error] (+ 128 signal)))
+                    (Err [_]
+                         (process/Child::kill-and-wait (mut child))
+                         (Err [i64 target/Error]
+                              (target/error a "run" "cannot wait for program"))))]
+            (process/Child::close (mut child))
+            result)))))
+
+(defn close! [(a (dyn Allocator)) (plan Plan)] (-> void)
+  (when (.temporary plan)
+    (artifacts/remove-file! a (.output plan))
+    (temp/free (.output plan))))
+
+(defn signal-name [(signal i64)] (-> (slice u8))
+  (cond (= signal 2) "SIGINT"
+        (= signal 3) "SIGQUIT"
+        (= signal 4) "SIGILL"
+        (= signal 5) "SIGTRAP"
+        (= signal 6) "SIGABRT"
+        (= signal 8) "SIGFPE"
+        (= signal 9) "SIGKILL"
+        (= signal 10) "SIGBUS"
+        (= signal 11) "SIGSEGV"
+        (= signal 13) "SIGPIPE"
+        (= signal 15) "SIGTERM"
+        :else ""))

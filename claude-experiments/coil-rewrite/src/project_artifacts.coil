@@ -1,0 +1,206 @@
+(module rewrite.project_artifacts)
+
+; A bare project `build` or `run` produces every declared [artifacts] entry
+; before the package executable, ported from pinned c228dd539b4d (driver.coil
+; m-check-artifact-outputs!, m-artifact-link-set, m-forward-artifact-flags! and
+; m-build-artifacts!). Each artifact is this compiler's own `build` (an
+; executable) or `emit-obj` (an object) of its entry, run under the package's
+; published environment, metaprograms, readers and dependency packages; an
+; executable links its own link keys and native dependencies, never the
+; package executable's [link] and [cc].
+(import "rewrite.cli_new" :use [make-dirs!])
+(import "rewrite.cli_project" :use [spawn-outcome])
+(import "rewrite.native_providers" :as providers)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.project_link" :as project-link)
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [sconcat sconcat3 path-join cwd-slice m-err m-artifact-executable?])
+(import "rewrite.toolchain_layout" :use [dirname])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [from-cstr starts-with])
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stderr])
+(import "coil.primitive" :as p)
+
+; A path as an absolute, lexically normalized string: relative paths anchored at
+; BASE, empty, `.` and `..` components folded.
+(defn lexical-path [(a (dyn Allocator)) (base (slice u8)) (path (slice u8))]
+  (-> (slice u8))
+  (let [full (path-join a base path)
+        (mut parts) (ArrayList::new [(slice u8)] a)
+        (mut start) 0]
+    (for i (range 0 (+ (len full) 1))
+      (when (or (= i (len full)) (= (get full i) 47))
+        (let [part (subslice full start i)]
+          (cond (or (= (len part) 0) (= part ".")) 0
+                (= part "..") (when (> (len parts) 0) (pop! (mut parts)))
+                :else (push! (mut parts) part)))
+        (set! start (+ i 1))))
+    (if (= (len parts) 0)
+        "/"
+        (let [(mut out) (ArrayList::new [u8] a)]
+          (for part parts
+            (push! (mut out) (: 47 u8))
+            (extend! (mut out) (data part) (len part)))
+          (slice out)))))
+
+; Every artifact writes its own file. Two artifacts, or an artifact and the
+; package executable (in any build profile), that name one path would overwrite
+; each other within one build.
+(defn check-outputs! [(a (dyn Allocator)) (m (ptr project/Manifest))] (-> void)
+  (let [items (load (.artifacts m))
+        base (cwd-slice a)
+        (mut package) (ArrayList::new [(slice u8)] a)]
+    (if (> (len (.out m)) 0)
+        (push! (mut package) (.out m))
+        (do
+          (push! (mut package) (sconcat a "build/release/" (.name m)))
+          (push! (mut package) (sconcat a "build/debug/" (.name m)))
+          (for profile (load (.profiles m))
+            (push! (mut package)
+                   (sconcat3 a
+                             "build/"
+                             (.name profile)
+                             (sconcat a "/" (.name m)))))))
+    (for i (range 0 (len items))
+      (let [item (get items i)
+            out (lexical-path a base (.out item))]
+        (for executable package
+          (when (= out (lexical-path a base executable))
+            (m-err a
+                   (.line item)
+                   (sconcat3 a
+                             "artifact '"
+                             (.name item)
+                             (sconcat3 a
+                                       "' out '"
+                                       (.out item)
+                                       (sconcat3 a
+                                                 "' is the package executable's output '"
+                                                 executable
+                                                 "'"))))))
+        (for j (range 0 i)
+          (let [other (get items j)]
+            (when (= (lexical-path a base (.out other)) out)
+              (m-err a
+                     (.line item)
+                     (sconcat3 a
+                               "artifact '"
+                               (.name item)
+                               (sconcat3 a
+                                         "' out '"
+                                         (.out item)
+                                         (sconcat3 a
+                                                   "' is also the output of artifact '"
+                                                   (.name other)
+                                                   "'")))))))))))
+
+; The command-line settings an artifact shares with the package executable:
+; target, backend, profile, optimization and instrumentation. The package's -o,
+; its link inputs and program arguments after `--` are not forwarded.
+(defn forward-flags! [(argc i32)
+                      (argv (ptr (ptr i8)))
+                      (args (mut (ArrayList (slice u8))))] (-> void)
+  (let [(mut i) 2]
+    (while (< i (cast i64 argc))
+      (let [arg (from-cstr (load (index argv i)))]
+        (cond (= arg "--") (set! i (cast i64 argc))
+              (= arg "-o") (set! i (+ i 2))
+              (and (or (= arg "--target") (= arg "--backend"))
+                   (< (+ i 1) (cast i64 argc)))
+                (do
+                  (push! (mut args) arg)
+                  (push! (mut args) (from-cstr (load (index argv (+ i 1)))))
+                  (set! i (+ i 2)))
+              (or (= arg "-g")
+                  (= arg "--debug")
+                  (= arg "--release")
+                  (= arg "--quiet")
+                  (= arg "--debug-checks")
+                  (= arg "--debug-runtime")
+                  (starts-with arg "-O")
+                  (starts-with arg "--sanitize="))
+                (do (push! (mut args) arg) (set! i (+ i 1)))
+              :else (set! i (+ i 1)))))))
+
+; Build every artifact of M, in manifest order, from the package directory with
+; the package's environment published. The first failing artifact's status,
+; or 0.
+(defn build! [(a (dyn Allocator))
+              (m (ptr project/Manifest))
+              (self (slice u8))
+              (argc i32)
+              (argv (ptr (ptr i8)))]
+  (-> i64)
+  (block
+    :artifacts
+      (let [items (load (.artifacts m))]
+        (when (= (len items) 0) (break :artifacts 0))
+        (check-outputs! a m)
+        (match (providers/validate! a (slice (load (.artifact-native-deps m))))
+          (Err [error] (fmt (stderr) "error: {}\n" error) (break :artifacts 1))
+          (_ 0))
+        (let [(mut registry) (native-links/new a)
+              (mut packages) (ArrayList::new [(slice u8)] a)]
+          (match (native-links/manifest! a
+                                         (p/cast (ptr native-links/Registry)
+                                                 (mut registry))
+                                         m)
+            (Err [error]
+                 (fmt (stderr) "error: {}\n" error)
+                 (break :artifacts 1))
+            (_ 0))
+          (native-links/forward! a
+                                 (p/cast (ptr native-links/Registry)
+                                         (mut registry))
+                                 (mut packages))
+          (for item items
+            (let [executable (m-artifact-executable? item)
+                  optimization
+                    (if (> (len (.optimization item)) 0)
+                        (.optimization item)
+                        (.optimization m))
+                  (mut args) (ArrayList::new [(slice u8)] a)]
+              (make-dirs! a (dirname (.out item)))
+              (for arg [self
+                        (if executable "build" "emit-obj")
+                        (.entry item)
+                        "-o"
+                        (.out item)]
+                (push! (mut args) arg))
+              (for namespace (load (.metaprograms m))
+                (push! (mut args) "--use")
+                (push! (mut args) namespace))
+              (for reader (load (.readers m))
+                (push! (mut args) "--use")
+                (push! (mut args) (.value reader)))
+              (when executable
+                (let [(mut flags) (ArrayList::new [(slice u8)] a)]
+                  (project-link/append-set! a (.link item) (mut flags))
+                  (match (providers/flags! a
+                                           (.name m)
+                                           (slice (load (.native-deps item)))
+                                           (mut flags))
+                    (Err [error]
+                         (fmt (stderr) "error: {}\n" error)
+                         (break :artifacts 1))
+                    (_ 0))
+                  (for flag flags
+                    (push! (mut args) "--runtime-link-flag")
+                    (push! (mut args) flag)))
+                (for arg packages (push! (mut args) arg)))
+              (when (.has-target m)
+                (push! (mut args) "--target")
+                (push! (mut args) (.target m)))
+              (when (> (len optimization) 0)
+                (push! (mut args) (sconcat a "-O" optimization)))
+              (when (.debug m) (push! (mut args) "-g"))
+              (when (.debug-checks m) (push! (mut args) "--debug-checks"))
+              (forward-flags! argc argv (mut args))
+              (let [outcome (spawn-outcome a (slice args))]
+                (when (!= (.code outcome) 0) (break :artifacts (.code outcome))))))
+          0))))

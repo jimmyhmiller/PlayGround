@@ -1,0 +1,38 @@
+(defprimitive convert :cast)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+
+(defprimitive fetch :load)
+
+(extern abs [i32] (-> i32))
+
+(extern absolute :as "abs" [i32] (-> i32))
+
+(defalias alias-absolute absolute)
+
+(extern llabs [i64] (-> i64))
+
+(extern fill :as "memset" [(ptr u8) i32 usize] (-> (ptr u8)))
+
+(extern fabs [f64] (-> f64))
+
+(extern fabsf [f32] (-> f32))
+
+(extern srand [u32] (-> void))
+
+(extern abort [] (-> never))
+
+(defn main [] (-> i32)
+  (srand 42)
+  (let [p (allocate u8)]
+    (if (and (same (abs -42) 42)
+             (same (absolute -42) 42)
+             (same (alias-absolute -42) 42)
+             (same (llabs -42) 42)
+             (same (fabs -42.0) 42.0)
+             (same (fabsf -42.0) (convert f32 42.0))
+             (same (convert i32 (fetch (fill p 42 1))) 42))
+        42
+        (abort))))

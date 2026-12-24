@@ -1,0 +1,14 @@
+(defprimitive convert :cast)
+
+(deftest scalar-cast-reference-semantics
+  (assert-eq (convert u8 256) (: 0 u8))
+  (assert-eq (convert i64 (: -1 i8)) -1)
+  (assert-eq (convert i64 (: 255 u8)) 255)
+  (assert-eq (convert u32 (: -1 i32)) (: 4294967295 u32))
+  (assert-eq (convert f64 (: -42 i64)) -42.0)
+  (assert-eq (convert f64 (: 42 u64)) 42.0)
+  (assert-eq (convert i64 -42.75) -42)
+  (assert-eq (convert u64 42.75) (: 42 u64))
+  (assert-eq (convert f64 (: 1.25 f32)) 1.25)
+  (assert-eq (convert f32 1.25) (: 1.25 f32))
+  (assert-eq (convert u64 (convert (ptr i8) (: 0 u64))) (: 0 u64)))

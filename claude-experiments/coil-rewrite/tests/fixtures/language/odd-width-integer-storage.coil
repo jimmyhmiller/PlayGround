@@ -1,0 +1,12 @@
+(defsum Samples (Many [(xs (array u24 100))]) (NoSamples))
+
+(defstruct T [(a u24) (b u8)])
+
+(defn main [] (-> i64)
+  (println "{} {} {} {} {}"
+           (sizeof u24)
+           (sizeof (array u24 100))
+           (sizeof Samples)
+           (sizeof T)
+           (alignof u24))
+  0)

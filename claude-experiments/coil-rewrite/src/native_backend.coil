@@ -1,0 +1,208 @@
+(module rewrite.native_backend)
+(import "rewrite.a64_core" :use [View Error] :reexport)
+(import "rewrite.a64_emit" :as a64)
+(import "rewrite.wasm_emit" :as wasm)
+(import "rewrite.x64_emit" :as x64)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.constant_values" :as constants)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.loader" :as loader)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+; The native backends behind one unit: program emission drives arm64 (backend
+; 2), wasm64 (backend 4) or x86-64 (backend 5) through the same calls.
+(const ARM64 (: 2 u32))
+
+(const WASM (: 4 u32))
+
+(const X64 (: 5 u32))
+
+(defstruct Unit [(backend u32) (a64 a64/Unit) (wasm wasm/Unit) (x64 x64/Unit)])
+
+(defn new-unit [(a (dyn Allocator)) (backend u32)] (-> Unit)
+  (Unit
+    :backend backend
+    :a64 (a64/new-unit a)
+    :wasm (wasm/new-unit a)
+    :x64 (x64/new-unit a)))
+
+(defn free-unit! [(unit (mut Unit))] (-> void)
+  (a64/free-unit! (mut (.a64 unit)))
+  (wasm/free-unit! (mut (.wasm unit)))
+  (x64/free-unit! (mut (.x64 unit))))
+
+(defn wasm? [(unit (ref Unit))] (-> bool)
+  (= (.backend unit) WASM))
+
+(defn x64? [(unit (ref Unit))] (-> bool)
+  (= (.backend unit) X64))
+
+(defn arm64-error [(error wasm/Error)] (-> Error)
+  (Error :message (.message error)))
+
+(defn result [(r (Result bool wasm/Error))] (-> (Result bool Error))
+  (match r (Ok [value] (Ok value)) (Err [error] (Err (arm64-error error)))))
+
+(defn x64-result [(r (Result bool x64/Error))] (-> (Result bool Error))
+  (match r
+    (Ok [value] (Ok value))
+    (Err [error] (Err (Error :message (.message error))))))
+
+(defn attach-session! [(unit (mut Unit)) (session (ptr loader/Session))]
+  (-> void)
+  (a64/attach-session! (mut (.a64 unit)) session)
+  (wasm/attach-session! (mut (.wasm unit)) session)
+  (x64/attach-session! (mut (.x64 unit)) session))
+
+;; --wasm-side-module
+(defn wasm-side! [(unit (mut Unit))] (-> void)
+  (when (wasm? unit) (wasm/side! (mut (.wasm unit)))))
+
+;; -g: DWARF for arm64 and x64; a wasm module carries no debug information.
+(defn enable-debug! [(unit (mut Unit))
+                     (store (ptr sources/Store))
+                     (symbols (ptr names/Names))
+                     (graph (ptr modules/Graph))
+                     (main u32)
+                     (comp-dir (slice u8))] (-> void)
+  (cond (x64? unit)
+          (x64/enable-debug! (mut (.x64 unit))
+                             store
+                             symbols
+                             graph
+                             main
+                             comp-dir)
+        (not (wasm? unit))
+          (a64/enable-debug! (mut (.a64 unit))
+                             store
+                             symbols
+                             graph
+                             main
+                             comp-dir)
+        :else 0))
+
+(defn declare-site! [(unit (mut Unit)) (instance u32) (file u32) (node u32)]
+  (-> void)
+  (cond (x64? unit) (x64/declare-site! (mut (.x64 unit)) instance file node)
+        (not (wasm? unit))
+          (a64/declare-site! (mut (.a64 unit)) instance file node)
+        :else 0))
+
+;; arm64 and x64 inline :inline (Always) bodies; wasm calls them as the
+;; original's wasm backend does.
+(defn declare-inline! [(unit (mut Unit)) (instance u32) (body ir/Body)]
+  (-> void)
+  (cond (x64? unit) (x64/declare-inline! (mut (.x64 unit)) instance body)
+        (not (wasm? unit)) (a64/declare-inline! (mut (.a64 unit)) instance body)
+        :else 0))
+
+(defn clear-inlines! [(unit (mut Unit))] (-> void)
+  (cond (x64? unit) (x64/clear-inlines! (mut (.x64 unit)))
+        (not (wasm? unit)) (a64/clear-inlines! (mut (.a64 unit)))
+        :else 0))
+
+(defn note-name! [(unit (mut Unit)) (instance u32) (name (slice u8))] (-> void)
+  (cond (wasm? unit) (wasm/note-name! (mut (.wasm unit)) instance name)
+        (x64? unit) (x64/note-name! (mut (.x64 unit)) instance name)
+        :else (a64/note-name! (mut (.a64 unit)) instance name)))
+
+(defn name-function! [(unit (mut Unit)) (instance u32) (name (slice u8))]
+  (-> void)
+  (cond (wasm? unit) (wasm/name-function! (mut (.wasm unit)) instance name)
+        (x64? unit) (x64/name-function! (mut (.x64 unit)) instance name)
+        :else (a64/name-function! (mut (.a64 unit)) instance name)))
+
+(defn declare-foreign! [(unit (mut Unit)) (instance u32) (name (slice u8))]
+  (-> void)
+  (cond (wasm? unit) (wasm/declare-foreign! (mut (.wasm unit)) instance name)
+        (x64? unit) (x64/declare-foreign! (mut (.x64 unit)) instance name)
+        :else (a64/declare-foreign! (mut (.a64 unit)) instance name)))
+
+(defn declared-foreign? [(unit (ref Unit)) (instance u32)] (-> bool)
+  (cond (wasm? unit) (wasm/foreign? (.wasm unit) instance)
+        (x64? unit) (contains? (.foreign (.x64 unit)) instance)
+        :else (contains? (.foreign (.a64 unit)) instance)))
+
+(defn declare-drop! [(unit (mut Unit)) (type u32) (instance u32)] (-> void)
+  (cond (wasm? unit) (wasm/declare-drop! (mut (.wasm unit)) type instance)
+        (x64? unit) (x64/declare-drop! (mut (.x64 unit)) type instance)
+        :else (a64/declare-drop! (mut (.a64 unit)) type instance)))
+
+(defn emit-function! [(unit (mut Unit))
+                      (view View)
+                      (body ir/Body)
+                      (instance u32)
+                      (plan (ptr flow/Plan))] (-> (Result bool Error))
+  (cond (wasm? unit)
+          (result (wasm/emit-function! (mut (.wasm unit))
+                                       view
+                                       body
+                                       instance
+                                       plan))
+        (x64? unit)
+          (x64-result (x64/emit-function! (mut (.x64 unit))
+                                          view
+                                          body
+                                          instance
+                                          plan))
+        :else (a64/emit-function! (mut (.a64 unit)) view body instance plan)))
+
+(defn emit-export! [(unit (mut Unit))
+                    (view View)
+                    (instance u32)
+                    (name (slice u8))] (-> (Result bool Error))
+  (cond (wasm? unit)
+          (result (wasm/emit-export! (mut (.wasm unit)) view instance name))
+        (x64? unit)
+          (x64-result (x64/emit-export! (mut (.x64 unit)) view instance name))
+        :else (a64/emit-export! (mut (.a64 unit)) view instance name)))
+
+(defn emit-entry! [(unit (mut Unit)) (view View) (instance u32)]
+  (-> (Result bool Error))
+  (cond (wasm? unit)
+          (result (wasm/emit-entry! (mut (.wasm unit)) view instance))
+        (x64? unit)
+          (x64-result (x64/emit-entry! (mut (.x64 unit)) view instance))
+        :else (a64/emit-entry! (mut (.a64 unit)) view instance)))
+
+(defn finish-code! [(unit (mut Unit)) (view View)] (-> (Result bool Error))
+  (cond (wasm? unit) (result (wasm/finish-code! (mut (.wasm unit)) view))
+        (x64? unit) (x64-result (x64/finish-code! (mut (.x64 unit)) view))
+        :else (a64/finish-code! (mut (.a64 unit)) view)))
+
+;; A prebuilt unit's export under its Coil symbol, and an exported def's one
+;; storage (`coil build-unit`). Only the arm64 backend builds prebuilt units.
+(defn export-function! [(unit (mut Unit)) (instance u32) (name (slice u8))]
+  (-> void)
+  (if (or (wasm? unit) (x64? unit))
+      (panic "prebuilt units are built by the LLVM and arm64 backends; --backend {} cannot build one"
+             (if (wasm? unit) "wasm" "x64"))
+      (a64/export-function! (mut (.a64 unit)) instance name)))
+
+(defn export-def! [(unit (mut Unit))
+                   (view View)
+                   (value constants/Value)
+                   (name (slice u8))] (-> (Result bool Error))
+  (if (or (wasm? unit) (x64? unit))
+      (Err (Error
+             :message
+               (if (wasm? unit)
+                   "prebuilt units are built by the LLVM and arm64 backends; --backend wasm cannot build one"
+                   "prebuilt units are built by the LLVM and arm64 backends; --backend x64 cannot build one")))
+      (a64/export-def! (mut (.a64 unit)) view value name)))
+
+;; arm64: a Mach-O object to link; x64: an ELF object to link; wasm: the final module.
+(defn object-bytes [(unit (mut Unit))] (-> (Result (ArrayList u8) Error))
+  (cond (wasm? unit)
+          (match (wasm/module-bytes (mut (.wasm unit)))
+            (Ok [bytes] (Ok bytes))
+            (Err [error] (Err (arm64-error error))))
+        (x64? unit)
+          (match (x64/object-bytes (mut (.x64 unit)))
+            (Ok [bytes] (Ok bytes))
+            (Err [error] (Err (Error :message (.message error)))))
+        :else (a64/object-bytes (mut (.a64 unit)))))

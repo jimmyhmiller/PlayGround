@@ -1,0 +1,1306 @@
+(module rewrite.code_runtime)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.code_semantic_types" :as semantic-types)
+(import "rewrite.code" :as code)
+(import "rewrite.target_platform" :as platform)
+(import "coil.str" :use [from-cstr])
+(import "rewrite.code_derivers" :as derivers)
+(import "rewrite.code_bytes" :as bytes)
+(import "rewrite.code_locations" :as locations)
+(import "rewrite.code_fields" :as fields)
+(import "rewrite.code_variants" :as variants)
+(import "rewrite.code_trait_methods" :as trait-methods)
+(import "rewrite.code_refs" :as refs)
+(import "rewrite.code_program" :as program)
+(import "rewrite.code_program_ops" :as program-ops)
+(import "rewrite.code_results" :as results)
+(import "rewrite.code_traits" :as traits)
+(import "rewrite.code_session" :as session)
+(import "rewrite.code_field_syntax" :as fieldsyntax)
+(import "rewrite.code_field_types" :as fieldtypes)
+(import "rewrite.code_names" :as names)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.code_read" :as read)
+(import "rewrite.code_environment" :as environment)
+(import "rewrite.loader" :as loader)
+(import "rewrite.code_promote" :as promote)
+(import "rewrite.code_quasi" :as quasi)
+(import "rewrite.code_unquote" :as unquote)
+(import "rewrite.code_quote" :as quote)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.suggestions" :as suggestions)
+(import "rewrite.source_view" :as view)
+(import "rewrite.code_authored" :as authored)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.sources" :as sources)
+(import "rewrite.code_doc" :as doc)
+(import "coil.slice" :use [subslice])
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "rewrite.generated_units" :as generated)
+(import "coil.scratch" :use [ScratchArena])
+(import "rewrite.sources" :as sources)
+(import "coil.cc" :as cc)
+(import "coil.try" :use [try try!])
+
+(const QUOTE ops/QUOTE)
+
+(defstruct Fault [(owner u32) (operation u32) (site u32) (cause code/Error)])
+
+; The first five u64 words are the native ABI header: failed, then the
+; auxiliary results (text length, or a declared sum answer's payload fields).
+; One invocation is active per attached engine; context, source and the optional
+; batch export map stay borrowed for that execution.
+; VIEW and AUTHORED are a checker's: the authored-source view, built on its
+; first query from the program as the loader read it (AUTHORED).
+(defstruct Environment
+  [(source (ptr loader/Session))
+   (exports (ptr (HashMap u64 bool)))
+   (reflection (ptr fieldtypes/View))
+   (checked (ptr traits/View))
+   (derivers (ptr derivers/View))
+   (semantic (ptr semantic/Table))
+   (view (ptr view/View))
+   (authored (ptr loader/Session))])
+
+(defstruct Invocation
+  [(failed u64)
+   (length u64)
+   (second u64)
+   (third u64)
+   (fourth u64)
+   (context (ptr code/Context))
+   (fault (Option Fault))
+   (source (ptr loader/Session))
+   (exports (ptr (HashMap u64 bool)))
+   (reflection (ptr fieldtypes/View))
+   (checked (ptr traits/View))
+   (retained (ptr session/State))
+   (derivers (ptr derivers/View))
+   (target-triple (ptr i8))
+   (checks bool)
+   (call-site (ptr i8))
+   (semantic (ptr semantic/Table))
+   (answers (ptr results/View))
+   (reports (ptr diagnostics/Sink))
+   (owns-reports bool)
+   (transactions u64)
+   ; set when code asks (target-arch) or (target-os)
+   (target-asked bool)
+   ; The fixes `suggest` and `delete` recorded, until their invocation returns
+   ; (suggestions/freeze!), and the replacement SUGGEST-REPLACEMENT holds for the
+   ; `suggest` query that follows it.
+   (recorder (ptr suggestions/Recorder))
+   (replacement (ptr i8))
+   (view (ptr view/View))
+   (authored (ptr loader/Session))
+   (edit-text (ptr u8))
+   (edit-length i64)])
+
+(defn new [(context (ptr code/Context))] (-> Invocation)
+  (Invocation
+    :failed 0
+    :length 0
+    :second 0
+    :third 0
+    :fourth 0
+    :context context
+    :fault (None [Fault])
+    :source (p/cast (ptr loader/Session) 0)
+    :exports (p/cast (ptr (HashMap u64 bool)) 0)
+    :reflection (p/cast (ptr fieldtypes/View) 0)
+    :checked (p/cast (ptr traits/View) 0)
+    :retained (p/cast (ptr session/State) 0)
+    :derivers (p/cast (ptr derivers/View) 0)
+    :target-triple (p/cast (ptr i8) 0)
+    :checks false
+    :call-site (p/cast (ptr i8) 0)
+    :semantic (p/cast (ptr semantic/Table) 0)
+    :answers (p/cast (ptr results/View) 0)
+    :reports (p/cast (ptr diagnostics/Sink) 0)
+    :owns-reports false
+    :transactions 0
+    :target-asked false
+    :recorder (p/cast (ptr suggestions/Recorder) 0)
+    :replacement (p/cast (ptr i8) 0)
+    :view (p/cast (ptr view/View) 0)
+    :authored (p/cast (ptr loader/Session) 0)
+    :edit-text (p/cast (ptr u8) 0)
+    :edit-length 0))
+
+(defn reset-fault! [(state (mut Invocation))] (-> void)
+  (match (.fault state) (Some [fault] (code/free-error! (.cause fault))) (_ 0))
+  (set! (.fault state) (None [Fault]))
+  (set! (.failed state) 0)
+  (set! (.length state) 0))
+
+(defn close! [(state (mut Invocation))] (-> void)
+  (reset-fault! (mut state))
+  (when (!= (p/cast u64 (.recorder state)) 0)
+    (let [recorder (.recorder state)
+          a (.alc (.pending (load recorder)))]
+      (suggestions/free-recorder! (mut recorder))
+      (alloc/destroy [suggestions/Recorder] a recorder))
+    (set! (.recorder state) (p/cast (ptr suggestions/Recorder) 0)))
+  (when (.owns-reports state) (diagnostics/release! (.reports state)))
+  (set! (.reports state) (p/cast (ptr diagnostics/Sink) 0))
+  (set! (.owns-reports state) false))
+
+; Reports accumulate through repeated invocations; only transient faults reset.
+(defn reports! [(state (mut Invocation))]
+  (-> (Result (ptr diagnostics/Sink) code/Error))
+  (try
+    (when (!= (p/cast u64 (.reports state)) 0)
+      (break :try (Ok (.reports state))))
+    (when (!= (p/cast u64 (.source state)) 0)
+      (let [source (.source state)]
+        (match (loader/diagnostics! (mut source))
+          (Some [sink] (set! (.reports state) sink) (break :try (Ok sink)))
+          (_ (break :try (Err (code/Capacity)))))))
+    (let [context (.context state)]
+      (when (= (p/cast u64 context) 0) (break :try (Err (code/Closed))))
+      (let [a (.alc (.regions context))
+            sink
+              (match (alloc/create [diagnostics/Sink] a)
+                (Some [sink] sink)
+                (_ (break :try (Err (code/Capacity)))))]
+        (store! sink (diagnostics/new a))
+        (set! (.reports state) sink)
+        (set! (.owns-reports state) true)
+        (Ok sink)))))
+
+;; The engine's fix recorder, made with the context's allocator when first needed.
+(defn recorder! [(state (mut Invocation))]
+  (-> (Result (ptr suggestions/Recorder) code/Error))
+  (try
+    (when (!= (p/cast u64 (.recorder state)) 0)
+      (break :try (Ok (.recorder state))))
+    (let [context (.context state)]
+      (when (= (p/cast u64 context) 0) (break :try (Err (code/Closed))))
+      (let [a (.alc (.regions context))
+            recorder
+              (match (alloc/create [suggestions/Recorder] a)
+                (Some [r] r)
+                (_ (break :try (Err (code/Capacity)))))]
+        (store! recorder (suggestions/new a))
+        (set! (.recorder state) recorder)
+        (Ok recorder)))))
+
+;; How many fixes await freezing: an invocation freezes those it adds.
+(defn pending [(state (ref Invocation))] (-> i64)
+  (if (= (p/cast u64 (.recorder state)) 0)
+      0
+      (suggestions/count (load (.recorder state)))))
+
+;; Mark FILE (in the context's store) as supplying a registered checker.
+(defn protect! [(state (mut Invocation)) (file sources/File)]
+  (-> (Result bool code/Error))
+  (try (let [recorder (try! (recorder! (mut state)))]
+         (suggestions/protect! (mut recorder) file)
+         (Ok true))))
+
+;; Open a new suggestion transaction for the checker about to run.
+(defn begin-group! [(state (mut Invocation))] (-> (Result u64 code/Error))
+  (try (let [sink (try! (reports! (mut state)))]
+         (Ok (diagnostics/begin-group! (mut sink))))))
+
+;; Render the fixes recorded since START into the sink, before the invocation's
+;; Code can go away. A failure is the invocation's fault.
+(defn freeze! [(state (mut Invocation)) (start i64)] (-> void)
+  (set! (.replacement state) (p/cast (ptr i8) 0))
+  (when (> (pending state) start)
+    (let [recorder (.recorder state)
+          context (.context state)]
+      (match (reports! (mut state))
+        (Ok [sink]
+            (match (suggestions/freeze! (mut recorder)
+                                        (mut context)
+                                        (mut sink)
+                                        start)
+              (Err [error]
+                   (when (match (.fault state) (None [] true) (_ false))
+                     (set! (.fault state)
+                           (Some (Fault
+                                   :owner 0
+                                   :operation ops/SUGGEST
+                                   :site 0
+                                   :cause error)))
+                     (set! (.failed state) 1)))
+              (_ 0)))
+        (Err [error]
+             (when (match (.fault state) (None [] true) (_ false))
+               (set! (.fault state)
+                     (Some (Fault
+                             :owner 0
+                             :operation ops/SUGGEST
+                             :site 0
+                             :cause error)))
+               (set! (.failed state) 1)))))))
+
+(defn snapshot [(fault Fault)] (-> Fault)
+  (let [(mut copy) fault]
+    (when (not (code/retain-error! (.cause fault)))
+      (set! (.cause copy) (code/Capacity)))
+    copy))
+
+(defn begin! [(state (mut Invocation))] (-> void)
+  (reset-fault! (mut state)))
+
+(defn finish [T] [(state Invocation) (value T)] (-> (Result T Fault))
+  (match (.fault state) (Some [fault] (Err (snapshot fault))) (_ (Ok value))))
+
+; Macro completion preserves native failure before examining the returned handle.
+(defsum CompletionError (Runtime [(fault Fault)]) (Syntax [(error code/Error)]))
+
+(defn finish-code! [(state (mut Invocation)) (value (ptr i8))]
+  (-> (Result (ptr i8) CompletionError))
+  (match (.fault state)
+    (Some [fault] (Err (Runtime (snapshot fault))))
+    (None []
+          (if (= (p/cast u64 (.context state)) 0)
+              (Err (Syntax (code/Closed)))
+              (let [context (.context state)]
+                (match (promote/snapshot! (mut context) value)
+                  (Ok [value] (Ok value))
+                  (Err [error] (Err (Syntax error)))))))))
+
+; These tables and their text bytes belong to the active LLVM image. The
+; callback borrows them for one invocation and never returns host-owned text.
+(defstruct FieldTable [(count u64) (values (ptr u8))])
+
+(defstruct FieldText [(bytes (ptr u8)) (length u64)])
+
+(defn field-access! [(state (mut Invocation))
+                     (op u32)
+                     (node (ptr i8))
+                     (argument i64)
+                     (upper i64)]
+  (-> (Result u64 code/Error))
+  (try
+    (when (= (p/cast u64 node) 0) (break :try (Err (code/InvalidOperation))))
+    (let [table (p/cast (ptr FieldTable) node)
+          count (.count table)]
+      (when (or (> count 4294967295)
+                (and (> count 0) (= (p/cast u64 (.values table)) 0)))
+        (break :try (Err (code/InvalidOperation))))
+      (when (= op ops/FIELD-INDEX)
+        (when (or (< upper 0)
+                  (> upper 4294967295)
+                  (and (> upper 0) (= argument 0)))
+          (break :try (Err (code/InvalidOperation))))
+        (let [wanted (slice::new [u8] (p/cast (ptr u8) argument) upper)
+              entries (p/cast (ptr FieldText) (.values table))]
+          (for i (range 0 (cast i64 count))
+            (let [entry (load (p/index entries i))]
+              (when (= wanted
+                       (slice::new [u8]
+                                   (.bytes entry)
+                                   (cast i64 (.length entry))))
+                (break :try (Ok (cast u64 i))))))
+          (break :try (Err (code/ReflectionName)))))
+      (when (!= upper 0) (break :try (Err (code/ReflectionIndexWide))))
+      (when (or (< argument 0) (>= (cast u64 argument) count))
+        (break :try (Err (code/ReflectionIndex argument (cast u32 count)))))
+      (if (= op ops/FIELD-KIND)
+          (Ok (load (p/index (p/cast (ptr u64) (.values table)) argument)))
+          (let [entry
+                  (load (p/index (p/cast (ptr FieldText) (.values table))
+                                 argument))]
+            (set! (.length state) (.length entry))
+            (Ok (p/cast u64 (.bytes entry))))))))
+
+; The second argument word carries a signed index or Code pointer bits, as
+; selected by the opcode; semantic operand types are checked before emission.
+(defn access-in! [(state (mut Invocation))
+                  (op u32)
+                  (node (ptr i8))
+                  (argument i64)
+                  (upper i64)
+                  (owner u32)] (-> (Result u64 code/Error))
+  (try
+    (when (= op ops/SUGGEST-MESSAGE)
+      (when (or (< upper 0) (and (> upper 0) (= argument 0)))
+        (break :try (Err (code/InvalidOperation))))
+      (set! (.edit-text state) (p/cast (ptr u8) argument))
+      (set! (.edit-length state) upper)
+      (break :try (Ok 0)))
+    (when (= op ops/SUGGEST-REPLACEMENT)
+      (let [context (.context state)]
+        (when (= (p/cast u64 context) 0) (break :try (Err (code/Closed))))
+        (try! (code/tag (load context) node))
+        (set! (.replacement state) node)
+        (break :try (Ok 0))))
+    (when (and (!= op QUOTE)
+               (not (ops/unquote? op))
+               (not (ops/quasi? op))
+               (not (ops/field? op))
+               (= (ops/result op) ops/UNKNOWN))
+      (break :try (Err (code/InvalidOperation))))
+    (when (= op 39) (break :try (Ok (if (.checks state) 1 0))))
+    ; expansion notes the authored spans a metaprogram inspects (source facts)
+    (when (and (!= (p/cast u64 (.source state)) 0)
+               (!= (p/cast u64 (.context state)) 0)
+               (spelling-operation? op))
+      (let [table (.facts (load (.source state)))
+            context (.context state)]
+        (when (and (!= (p/cast u64 table) 0) (.observing (load table)))
+          (when (match (code/tag (load context) node) (Ok [_] true) (_ false))
+            (facts/observe-node! table (load context) node))
+          (when (and (= (ops/argument op 1) k/CODE)
+                     (!= argument 0)
+                     (match (code/tag (load context) (p/cast (ptr i8) argument))
+                       (Ok [_] true)
+                       (_ false)))
+            (facts/observe-node! table
+                                 (load context)
+                                 (p/cast (ptr i8) argument))))))
+    (when (ops/field? op)
+      (break :try (field-access! (mut state) op node argument upper)))
+    (let [context (.context state)
+          _open
+            (when (= (p/cast u64 context) 0) (break :try (Err (code/Closed))))]
+      (cond (or (= op 30) (= op 46))
+              (do
+                (when (= (p/cast u64 (.target-triple state)) 0)
+                  (break :try (Err (code/MissingEnvironment))))
+                (set! (.target-asked state) true)
+                (let [triple (from-cstr (.target-triple state))
+                      text
+                        (if (= op 30)
+                            (platform/arch triple)
+                            (platform/os triple))]
+                  (when (= (len text) 0)
+                    (break :try (Err (code/InvalidOperation))))
+                  (Ok (p/cast u64 (try! (names/symbol! (mut context) text))))))
+            (= op 51)
+              (Ok (p/cast u64
+                          (try! (derivers/query! (mut context)
+                                                 (.source state)
+                                                 (.derivers state)
+                                                 node
+                                                 (p/cast (ptr i8) argument)
+                                                 owner))))
+            (trait-methods/op? op)
+              (trait-methods/query! (mut context)
+                                    (.source state)
+                                    node
+                                    owner
+                                    op
+                                    argument
+                                    upper)
+            (or (= op 19) (= op 20) (= op 21) (= op 47) (= op 48) (= op 49))
+              (variants/query! (mut context)
+                               (.source state)
+                               node
+                               (.reflection state)
+                               owner
+                               op
+                               argument
+                               upper)
+            (= op 113)
+              (if (= (p/cast u64 (.call-site state)) 0)
+                  (Err (code/NoCallSite))
+                  (do
+                    (try! (code/tag context (.call-site state)))
+                    (Ok (p/cast u64 (.call-site state)))))
+            (or (= op 40) (= op 42))
+              (locations/coordinate! (load context) node op)
+            (= op 34)
+              (Ok (if (try! (locations/from-user! (load context) node)) 1 0))
+            (or (= op 33) (= op 41))
+              (let [raw (try! (locations/text! (load context) node op))
+                    text
+                      (if (and (= op 33) (!= (p/cast u64 (.source state)) 0))
+                          (loader/display-path (load (.source state))
+                                               (.alc (.regions context))
+                                               raw)
+                          raw)]
+                (set! (.length state) (cast u64 (len text)))
+                (Ok (p/cast u64 (data text))))
+            (= op ops/INT->STR)
+              (let [value
+                      (if (= (p/cast u64 node) 0)
+                          argument
+                          (if (= (try! (code/tag (load context) node)) 8)
+                              (try! (code/integer (load context) node))
+                              (let [message
+                                      (match (code/message! (.alc (.regions context))
+                                                            "comptime: int->str expects an integer")
+                                        (Some [message] message)
+                                        (_ (break :try (Err (code/Capacity)))))]
+                                (break :try (Err (code/Reported message))))))
+                    text (try! (bytes/decimal! (mut context) value))]
+                (set! (.length state) (cast u64 (len text)))
+                (Ok (p/cast u64 (data text))))
+            (= op 28)
+              (Ok (p/cast u64
+                          (try! (bytes/from-string! (mut context)
+                                                    argument
+                                                    upper))))
+            (= op 29)
+              (Ok (p/cast u64 (try! (bytes/to-string! (mut context) node))))
+            (ops/diagnostic? op)
+              (do
+                (try! (code/tag context node))
+                (when (= upper -1)
+                  (let [message
+                          (match (code/message! (.alc (.regions context))
+                                                (cond (= op ops/WARN)
+                                                        "warn: message must be a string"
+                                                      (= op ops/SUGGEST)
+                                                        "suggest: message must be a string"
+                                                      :else
+                                                        "report: message must be a string"))
+                            (Some [message] message)
+                            (_ (break :try (Err (code/Capacity)))))]
+                    (break :try (Err (code/Reported message)))))
+                (when (or (< upper 0)
+                          (> upper 4294967295)
+                          (and (> upper 0) (= argument 0)))
+                  (break :try (Err (code/InvalidOperation))))
+                (let [replacement (.replacement state)
+                      _taken (set! (.replacement state) (p/cast (ptr i8) 0))
+                      _usage
+                        (when (and (= op ops/SUGGEST)
+                                   (= (p/cast u64 replacement) 0))
+                          (break
+                            :try
+                              (Err (program/usage (load context)
+                                                  "suggest: expects (primitive/suggest NODE MSG REPLACEMENT), REPLACEMENT a Code value"))))
+                      sink (try! (reports! (mut state)))
+                      origin (try! (code/origin-of context node))
+                      message (slice::new [u8] (p/cast (ptr u8) argument) upper)]
+                  (match (diagnostics/emit! (mut sink)
+                                            (.store context)
+                                            origin
+                                            (= op ops/REPORT)
+                                            message)
+                    (Ok [_]
+                        (when (or (= op ops/SUGGEST) (= op ops/DELETE))
+                          (let [recorder (try! (recorder! (mut state)))]
+                            (try! (suggestions/record! (mut recorder)
+                                                       (mut context)
+                                                       (program/View
+                                                         :source (.source state)
+                                                         :facts
+                                                           (.semantic state)
+                                                         :authored
+                                                           (.authored state))
+                                                       node
+                                                       (if (= op ops/DELETE)
+                                                           node
+                                                           replacement)
+                                                       (cast u32
+                                                             (- (len (.records sink))
+                                                                1))
+                                                       (= op ops/DELETE)
+                                                       (.group sink)))))
+                        ; A diagnostic is Code, the integer 0, as the original's is.
+                        (Ok (p/cast u64
+                                    (try! (code/publish! (mut context)
+                                                         (None [sources/Site])
+                                                         8
+                                                         0
+                                                         0)))))
+                    (Err [error]
+                         (Err (match error
+                                (diagnostics/Source [] (code/MissingSource))
+                                (_ (code/Capacity))))))))
+            (= op 9)
+              (do
+                (when (or (< upper 0)
+                          (> upper 4294967295)
+                          (and (> upper 0) (= argument 0)))
+                  (break :try (Err (code/InvalidOperation))))
+                (let [text (slice::new [u8] (p/cast (ptr u8) argument) upper)
+                      message
+                        (match (code/message! (.alc (.regions context)) text)
+                          (Some [message] message)
+                          (_ (break :try (Err (code/Capacity)))))]
+                  (Err (code/Reported message))))
+            (= op ops/SUGGEST-TRANSACTION) (begin-group! (mut state))
+            (or (= op ops/MACRO?) (= op ops/MACRO-CALL?))
+              (do
+                (try! (code/tag (load context) node))
+                (Ok (if (if (= op ops/MACRO?)
+                            (authored/synthesized? (load context) node)
+                            (program/macro-call? (load context)
+                                                 (program/View
+                                                   :source (.source state)
+                                                   :facts (.semantic state)
+                                                   :authored (.authored state))
+                                                 node))
+                        1
+                        0)))
+            (= op ops/DOC)
+              (let [text (try! (doc/doc! (mut context) node))]
+                (set! (.length state) (cast u64 (len text)))
+                (Ok (p/cast u64 (data text))))
+            (= op 85) (Ok (if (= (p/cast u64 (.retained state)) 0) 0 1))
+            (= op 93)
+              (Ok (if (= (p/cast u64 (.retained state)) 0)
+                      0
+                      (cast u64 (.submission (.retained state)))))
+            (or (= op 76) (= op 77) (= op 78) (= op 79) (= op 80) (= op 82))
+              (let [retained (.retained state)]
+                (when (= (p/cast u64 retained) 0)
+                  (break :try (Err (code/SessionRequired))))
+                (session/query! (mut retained) (mut context) op node argument))
+            (= op program-ops/SOURCE)
+              (let [text (try! (program/source! (mut context) node))]
+                (set! (.length state) (cast u64 (len text)))
+                (Ok (p/cast u64 (data text))))
+            (= op program-ops/TOOLCHAIN)
+              (Err (program/refusal (load context) op))
+            (= op program-ops/BINDING-OF)
+              (program/binding-of (load context)
+                                  (program/View
+                                    :source (.source state)
+                                    :facts (.semantic state)
+                                    :authored (.authored state))
+                                  node)
+            (and (program-ops/member? op) (= (ops/result op) results/TAGGED))
+              (do
+                (when (or (< upper 0) (> upper 4294967295))
+                  (break :try (Err (code/InvalidOperation))))
+                (let [answers (.answers state)
+                      view (.reflection state)]
+                  (when (and (= (p/cast u64 answers) 0)
+                             (or (= (p/cast u64 view) 0)
+                                 (= (p/cast u64 (.source state)) 0)))
+                    (break :try (Err (code/MissingEnvironment))))
+                  (let [model
+                          (if (!= (p/cast u64 answers) 0)
+                              (.model answers)
+                              (.model view))
+                        schema
+                          (if (!= (p/cast u64 answers) 0)
+                              (.fields answers)
+                              (.fields view))
+                        symbols
+                          (if (!= (p/cast u64 answers) 0)
+                              (load (.symbols answers))
+                              (.symbols (.source state)))
+                        answer
+                          (try! (program-query! (mut state)
+                                                op
+                                                node
+                                                (p/cast (ptr i8) argument)))]
+                    (results/encode (load model)
+                                    (load schema)
+                                    symbols
+                                    (cast u32 upper)
+                                    answer
+                                    (p/cast (ptr u64) (mut (.length state)))))))
+            (= (ops/result op) results/TAGGED)
+              (do
+                (when (or (< upper 0) (> upper 4294967295))
+                  (break :try (Err (code/InvalidOperation))))
+                (let [view (.reflection state)
+                      checked (.checked state)
+                      answers (.answers state)]
+                  ; Direct host callers can supply reflection as their schema.
+                  ; Native helper images always install a separate answers view.
+                  (when (and (= (p/cast u64 answers) 0)
+                             (or (= (p/cast u64 view) 0)
+                                 (= (p/cast u64 (.source state)) 0)))
+                    (break :try (Err (code/MissingEnvironment))))
+                  (let [model
+                          (if (!= (p/cast u64 answers) 0)
+                              (.model answers)
+                              (.model view))
+                        schema
+                          (if (!= (p/cast u64 answers) 0)
+                              (.fields answers)
+                              (.fields view))
+                        symbols
+                          (if (!= (p/cast u64 answers) 0)
+                              (load (.symbols answers))
+                              (.symbols (.source state)))
+                        value
+                          (cond (= op ops/TYPE-OF)
+                                  (match (try! (semantic-types/query! (mut context)
+                                                                      (.semantic state)
+                                                                      node))
+                                    (Some [type]
+                                          (set! (.length state)
+                                                (p/cast u64 type))
+                                          (: 0 u64))
+                                    (_ (set! (.length state) 0) (: 1 u64)))
+                                (= op 75)
+                                  (try! (fields/shape! (mut context)
+                                                       (.source state)
+                                                       node
+                                                       owner))
+                                (= op ops/MODEL-STATUS)
+                                  (model-status (.semantic state))
+                                (= op ops/CHECK-ERROR)
+                                  (try! (check-error! (mut context)
+                                                      (.semantic state)
+                                                      node
+                                                      (mut state)))
+                                (or (= op refs/VARIANT) (= op refs/TYPE))
+                                  (let [answer
+                                          (try! (refs/query! (mut context)
+                                                             (.source state)
+                                                             node
+                                                             owner
+                                                             op))]
+                                    (set! (.length state) answer)
+                                    (if (= answer 0) (: 1 u64) 0))
+                                :else
+                                  (if (= (p/cast u64 checked) 0) (: 1 u64) 0))
+                        ordinal
+                          (try! (results/ordinal (load model)
+                                                 (load schema)
+                                                 symbols
+                                                 op
+                                                 (cast u32 upper)
+                                                 value))]
+                    (when (and (= op 86) (= value 0))
+                      (set! (.length state)
+                            (p/cast u64
+                                    (try! (traits/names! (mut context)
+                                                         (.source state)
+                                                         (load checked)
+                                                         node)))))
+                    (Ok ordinal))))
+            (or (= op 14) (= op 15) (= op 16) (= op 17) (= op 50))
+              (let [request
+                      (try! (fields/request! (mut context)
+                                             (.source state)
+                                             node
+                                             owner))]
+                (if (= op 14)
+                    (Ok (cast u64 (.count request)))
+                    (if (or (= op 17) (= op 50))
+                        (Ok (p/cast u64
+                                    (try! (fieldsyntax/query! (mut context)
+                                                              (.source state)
+                                                              (.reflection state)
+                                                              request
+                                                              node
+                                                              argument
+                                                              (= op 50)))))
+                        (if (= op 16)
+                            (fieldtypes/kind! (mut context)
+                                              (.source state)
+                                              (.reflection state)
+                                              request
+                                              node
+                                              argument
+                                              owner)
+                            (Ok (p/cast u64
+                                        (try! (fields/name! (mut context)
+                                                            (.source state)
+                                                            request
+                                                            argument))))))))
+            (= op ops/LINT-PARAM)
+              (do
+                (when (or (< argument 0)
+                          (> argument 4294967295)
+                          (and (> argument 0) (= (p/cast u64 node) 0)))
+                  (break :try (Err (code/InvalidOperation))))
+                (let [parts
+                        (slice::new [names/Part]
+                                    (p/cast (ptr names/Part) node)
+                                    argument)]
+                  (when (!= (len parts) 2)
+                    (break
+                      :try
+                        (Err (program/usage (load context)
+                                            "lint-param: expects (primitive/lint-param KEY DEFAULT)"))))
+                  (when (or (!= (.kind (get parts 0)) 2)
+                            (!= (.kind (get parts 1)) 2))
+                    (break
+                      :try
+                        (Err (program/usage (load context)
+                                            "lint-param: KEY and DEFAULT must be strings"))))
+                  (let [key
+                          (slice::new [u8]
+                                      (p/cast (ptr u8) (.value (get parts 0)))
+                                      (.length (get parts 0)))
+                        fallback
+                          (slice::new [u8]
+                                      (p/cast (ptr u8) (.value (get parts 1)))
+                                      (.length (get parts 1)))
+                        value
+                          (if (= (p/cast u64 (.source state)) 0)
+                              fallback
+                              (lint-param (.lint-params (.source state))
+                                          key
+                                          fallback))]
+                    (set! (.length state) (cast u64 (len value)))
+                    (Ok (p/cast u64 (data value))))))
+            (ops/names? op)
+              (do
+                (when (or (< argument 0)
+                          (> argument 4294967295)
+                          (and (> argument 0) (= (p/cast u64 node) 0)))
+                  (break :try (Err (code/InvalidOperation))))
+                (let [text
+                        (try! (names/text! (mut context)
+                                           (slice::new [names/Part]
+                                                       (p/cast (ptr names/Part)
+                                                               node)
+                                                       argument)))]
+                  (if (= op 12)
+                      (Ok (p/cast u64 (try! (names/symbol! (mut context) text))))
+                      (do
+                        (set! (.length state) (cast u64 (len text)))
+                        (Ok (p/cast u64 (data text)))))))
+            (= op 71) (Ok (cast u64 (try! (code/opaque! (mut context) node))))
+            (= op 72)
+              (Ok (p/cast u64 (try! (code/from-opaque (load context) argument))))
+            (= op 64) (Ok (p/cast u64 (try! (copy/copy! (mut context) node))))
+            (= op 65)
+              (Ok (p/cast u64
+                          (try! (copy/concat! (mut context)
+                                              node
+                                              (p/cast (ptr i8) argument)))))
+            (= op 59)
+              (Ok (p/cast u64
+                          (try! (read/read! (mut context) node argument upper))))
+            (= op 57)
+              (Ok (if (try! (environment/exported? (load context)
+                                                   (.source state)
+                                                   (.exports state)
+                                                   node
+                                                   (p/cast (ptr i8) argument)))
+                      1
+                      0))
+            (= op ops/QQ-SCOPE) (code/fresh-scope! (mut context))
+            (= op ops/QQ-LITERAL)
+              (Ok (p/cast u64
+                          (try! (quote/scoped-literal! (mut context)
+                                                       argument
+                                                       (p/cast u64 upper)))))
+            (= op ops/QQ-SPLICE-FAIL) (Err (code/Splice))
+            (= op ops/QQ-TOP-FAIL) (Err (code/SpliceContext))
+            (= op ops/QQ-NEW)
+              (Ok (p/cast u64 (try! (quasi/new! (mut context)))))
+            (= op ops/QQ-PUSH)
+              (Ok (p/cast u64
+                          (try! (quasi/push! (mut context)
+                                             node
+                                             (p/cast (ptr i8) argument)))))
+            (= op ops/QQ-SPLICE)
+              (Ok (p/cast u64
+                          (try! (quasi/splice! (mut context)
+                                               node
+                                               (p/cast (ptr i8) argument)))))
+            (or (= op ops/QQ-LIST) (= op ops/QQ-VECTOR))
+              (Ok (p/cast u64
+                          (try! (quasi/finish! (mut context)
+                                               node
+                                               (= op ops/QQ-VECTOR)))))
+            (ops/unquote? op)
+              (Ok (p/cast u64
+                          (try! (unquote/convert! (mut context)
+                                                  op
+                                                  node
+                                                  argument
+                                                  upper))))
+            (= op QUOTE)
+              (Ok (p/cast u64
+                          (try! (quote/evaluate-template! (mut context)
+                                                          argument))))
+            (or (= op 66) (= op 67))
+              (let [name
+                      (if (= upper -1)
+                          (try! (code/identifier-name (load context)
+                                                      (p/cast (ptr i8) argument)))
+                          (if (or (< upper 0)
+                                  (> upper 4294967295)
+                                  (and (> upper 0) (= argument 0)))
+                              (break :try (Err (code/InvalidOperation)))
+                              (slice::new [u8] (p/cast (ptr u8) argument) upper)))]
+                (Ok (p/cast u64
+                            (try! (if (= op 66)
+                                      (code/fresh-identifier! (mut context)
+                                                              name)
+                                      (code/datum-to-syntax! (mut context)
+                                                             node
+                                                             name))))))
+            (= op ops/GENSYM)
+              (Ok (p/cast u64 (try! (code/gensym! (mut context)))))
+            (= op 68)
+              (Ok (p/cast u64 (try! (code/syntax-to-datum! (mut context) node))))
+            (= op 74)
+              (Ok (p/cast u64
+                          (try! (code/list-like! (mut context)
+                                                 node
+                                                 (p/cast (ptr i8) argument)))))
+            (or (= op 69) (= op 70))
+              (Ok (if (try! (code/identifier-equal? (load context)
+                                                    node
+                                                    (p/cast (ptr i8) argument)
+                                                    (= op 69)))
+                      1
+                      0))
+            (= op 7) (Ok (p/cast u64 (try! (code/rest! (mut context) node))))
+            (= op 63)
+              (Ok (p/cast u64
+                          (try! (code/slice! (mut context) node argument upper))))
+            (= op 60) (Ok (p/cast u64 (try! (code/builder! (mut context)))))
+            (= op 61)
+              (Ok (p/cast u64
+                          (try! (code/push! (mut context)
+                                            node
+                                            (p/cast (ptr i8) argument)))))
+            (= op 62) (Ok (p/cast u64 (try! (code/freeze! (mut context) node))))
+            (= op 10)
+              (Ok (if (try! (code/equal? (mut context)
+                                         node
+                                         (p/cast (ptr i8) argument)))
+                      1
+                      0))
+            (= op 3) (Ok (p/cast u64 (try! (code/count! (mut context) node))))
+            (= op 4)
+              (Ok (p/cast u64 (try! (code/nth! (mut context) node argument))))
+            (= op 6) (Ok (p/cast u64 (try! (code/integer (load context) node))))
+            (= op 56)
+              (Ok (p/cast u64 (try! (code/float-bits (load context) node))))
+            (or (= op 5) (= op 81))
+              (let [tag (try! (code/tag (load context) node))]
+                (when (not (if (= op 5) (code/symbol? tag) (= tag 10)))
+                  (break
+                    :try
+                      (Err (code/Expected (try! (code/origin-of (load context)
+                                                                node))))))
+                (let [text (try! (code/text (load context) node))]
+                  (set! (.length state) (cast u64 (len text)))
+                  (Ok (p/cast u64 (data text)))))
+            :else
+              (let [tag (try! (code/tag (load context) node))]
+                (Ok (if (cond (= op 0) (code/list? tag)
+                              (= op 1) (code/symbol? tag)
+                              (= op 2) (= tag 8)
+                              (= op 11) (= tag 10)
+                              (= op 54) (= tag 6)
+                              (= op 55) (= tag 9)
+                              (= op 73) (= tag 2)
+                              :else false)
+                        1
+                        0)))))))
+
+;; `model-status`: 0 the whole program checks, 1 some of it does not and
+;; queries answer for what did, 2 no model could be built.
+(defn model-status [(facts (ptr semantic/Table))] (-> u64)
+  (cond (or (= (p/cast u64 facts) 0) (not (.available (load facts)))) 2
+        (= (.partial-bodies (load facts)) 0) 0
+        :else 1))
+
+;; `check-error`: 0 with the message as string Code in LENGTH when the checker
+;; reported an error located exactly at NODE's span, else 1.
+(defn check-error! [(context (mut code/Context))
+                    (facts (ptr semantic/Table))
+                    (node (ptr i8))
+                    (state (mut Invocation))] (-> (Result u64 code/Error))
+  (try
+    (try! (code/tag context node))
+    (when (or (= (p/cast u64 facts) 0) (not (.available (load facts))))
+      (break :try (Ok 1)))
+    (match (try! (code/origin-of context node))
+      (Some [site]
+            (match (semantic/failure-at (load facts)
+                                        (load (.store context))
+                                        site)
+              (Some [message]
+                    (let [arena
+                            (p/cast (ptr ScratchArena)
+                                    (mut (.arena (.generated context))))
+                          text
+                            (match (alloc/alloc [u8]
+                                                (allocator arena)
+                                                (len message))
+                              (Some [text] text)
+                              (_ (break :try (Err (code/Capacity)))))]
+                      (for i (range 0 (len message))
+                        (store! (p/index (data text) i) (get message i)))
+                      (set! (.length state)
+                            (p/cast u64
+                                    (try! (code/publish! (mut context)
+                                                         (None [sources/Site])
+                                                         2
+                                                         (p/cast u64
+                                                                 (data text))
+                                                         (cast u32 (len text))))))
+                      (Ok 0)))
+              (_ (Ok 1))))
+      (_ (Ok 1)))))
+
+;; The value the LAST `KEY=VALUE` spec gave KEY, as the original's
+;; lint-param-get reads its list backwards; FALLBACK when none did. A spec is
+;; split at its first `=`; one with an empty key or value names nothing.
+(defn lint-param [(specs (slice (slice u8)))
+                  (key (slice u8))
+                  (fallback (slice u8))] (-> (slice u8))
+  (let [(mut i) (- (len specs) 1)
+        (mut out) fallback]
+    (loop (when (< i 0) (break))
+      (let [spec (get specs i)
+            split
+              (block :split
+                (for j (range 0 (len spec))
+                  (when (= (get spec j) 61) (break :split j)))
+                -1)]
+        (when (and (> split 0)
+                   (< split (- (len spec) 1))
+                   (= (subslice spec 0 split) key))
+          (set! out (subslice spec (+ split 1) (len spec)))
+          (break)))
+      (set! i (- i 1)))
+    out))
+
+;; Does OP read its Code beyond structure? Structural transport, predicates and
+;; location queries do not; reflection, spelling and hygiene operations may.
+(defn spelling-operation? [(op u32)] (-> bool)
+  (and (< op 2147483648)
+       (not (or (= op 0)
+                (= op 1)
+                (= op 2)
+                (= op 3)
+                (= op 33)
+                (= op 40)
+                (= op 41)
+                (= op 42)
+                (= op 4)
+                (= op 6)
+                (= op 7)
+                (= op 11)
+                (= op 54)
+                (= op 55)
+                (= op 56)
+                (= op 73)
+                (= op 60)
+                (= op 61)
+                (= op 62)
+                (= op 63)
+                (= op 64)
+                (= op 65)
+                (= op 74)))))
+
+;; A program-model query: the source view's, or the checked program's.
+(defn program-query! [(state (mut Invocation))
+                      (op u32)
+                      (node (ptr i8))
+                      (argument (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (let [context (.context state)]
+    (if (= op program-ops/SUGGEST-EDITS)
+        (suggest-edits! (mut state) node)
+        (if (not (view-query? op))
+            (program/query! (mut context)
+                            (program/View
+                              :source (.source state)
+                              :facts (.semantic state)
+                              :authored (.authored state))
+                            op
+                            node
+                            argument)
+            (if (= (p/cast u64 (.view state)) 0)
+                (if (= op program-ops/QUALIFY-IMPORT)
+                    (view/refused! (mut context)
+                                   "authored source model is unavailable")
+                    (Ok (view-unavailable op)))
+                (let [built (.view state)
+                      inputs
+                        (view/Inputs
+                          :authored (.authored state)
+                          :source (.source state)
+                          :semantic (.semantic state)
+                          :facts
+                            (if (= (p/cast u64 (.source state)) 0)
+                                (p/cast (ptr facts/Table) 0)
+                                (.facts (load (.source state)))))]
+                  (if (= op program-ops/QUALIFY-IMPORT)
+                      (let [mode (.replacement state)]
+                        (set! (.replacement state) (p/cast (ptr i8) 0))
+                        (view/qualify-query! (mut built)
+                                             (mut context)
+                                             inputs
+                                             node
+                                             argument
+                                             mode))
+                      (view/query! (mut built)
+                                   (mut context)
+                                   inputs
+                                   op
+                                   node
+                                   argument))))))))
+
+;; The message SUGGEST-MESSAGE carried for `code-suggest-edits`.
+(defn edit-message [(state (ref Invocation))] (-> (slice u8))
+  (slice::new [u8] (.edit-text state) (.edit-length state)))
+
+;; `code-suggest-edits EDITS MESSAGE`: publish a plan's `(edit NODE REPLACEMENT)`
+;; items as one suggestion transaction, each a `suggest` at its node; refused
+;; whole when an edit has no editable authored source (the original's
+;; cop-suggest-edits). Every member is validated before any is published.
+(defn suggest-edits! [(state (mut Invocation)) (plan (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (try (let [context (.context state)
+             message (edit-message state)
+             usage "suggest-edits: expects a list of (edit NODE REPLACEMENT)"]
+         (set! (.edit-length state) 0)
+         (when (= (p/cast u64 plan) 0)
+           (break :try (Err (program/usage (load context) usage))))
+         (let [tag (try! (code/tag (load context) plan))]
+           (when (not (and (code/list? tag) (!= tag 6)))
+             (break :try (Err (program/usage (load context) usage)))))
+         (let [n (try! (code/count! (mut context) plan))
+               recorder (try! (recorder! (mut state)))]
+           (for i (range 0 n)
+             (let [edit (try! (code/nth! (mut context) plan i))]
+               (when (not (and (code/list? (try! (code/tag (load context) edit)))
+                               (= (try! (code/count! (mut context) edit)) 3)
+                               (match (code/text (load context)
+                                                 (try! (code/nth! (mut context)
+                                                                  edit
+                                                                  0)))
+                                 (Ok [t] (= t "edit"))
+                                 (_ false))))
+                 (break
+                   :try
+                     (Err (program/usage (load context)
+                                         "suggest-edits: malformed edit plan"))))
+               (let [node (try! (code/nth! (mut context) edit 1))]
+                 (when (or (authored/synthesized? (load context) node)
+                           (match (authored/user-site (load context) node)
+                             (Some [site]
+                                   (suggestions/protected? (load recorder)
+                                                           (load (.store context))
+                                                           (.file site)))
+                             (_ true)))
+                   (break :try (Ok (results/answer0 "SuggestionRefused")))))))
+           (let [sink (try! (reports! (mut state)))]
+             (diagnostics/begin-group! (mut sink))
+             (for i (range 0 n)
+               (let [edit (try! (code/nth! (mut context) plan i))
+                     node (try! (code/nth! (mut context) edit 1))
+                     replacement (try! (code/nth! (mut context) edit 2))
+                     origin (try! (code/origin-of (load context) node))]
+                 (match (diagnostics/emit! (mut sink)
+                                           (.store context)
+                                           origin
+                                           false
+                                           message)
+                   (Ok [_]
+                       (try! (suggestions/record! (mut recorder)
+                                                  (mut context)
+                                                  (program/View
+                                                    :source (.source state)
+                                                    :facts (.semantic state)
+                                                    :authored (.authored state))
+                                                  node
+                                                  replacement
+                                                  (cast u32
+                                                        (- (len (.records sink))
+                                                           1))
+                                                  false
+                                                  (.group sink))))
+                   (Err [error]
+                        (break
+                          :try
+                            (Err (match error
+                                   (diagnostics/Source [] (code/MissingSource))
+                                   (_ (code/Capacity)))))))))
+             (diagnostics/begin-group! (mut sink))
+             (Ok (results/answer0 "Suggested")))))))
+
+;; The queries the authored-source view answers, a checker's alone.
+(defn view-query? [(op u32)] (-> bool)
+  (or (= op program-ops/QUALIFY-IMPORT)
+      (and (>= op program-ops/SOURCE-MODULES)
+           (<= op program-ops/SOURCE-BINDING))
+      (= op program-ops/REFERENCE-FORM)
+      (= op program-ops/CODE-PATH)
+      (= op program-ops/DEFINITION-FORM)))
+
+;; Outside a checker there is no view: what each query answers then.
+(defn view-unavailable [(op u32)] (-> results/Answer)
+  (cond (= op program-ops/SOURCE-BINDING) (results/answer0 "BindingUnknown")
+        (or (= op program-ops/REFERENCE-FORM) (= op program-ops/CODE-PATH))
+          (results/answer0 "NoProgram")
+        (= op program-ops/QUALIFY-IMPORT)
+          (results/answer1 "PlanRefused" (results/none-value))
+        (= op program-ops/DEFINITION-FORM) (results/answer0 "NotInProgram")
+        :else (results/answer0 "SourceUnavailable")))
+
+(defn access! [(state (mut Invocation))
+               (op u32)
+               (node (ptr i8))
+               (argument i64)
+               (upper i64)] (-> (Result u64 code/Error))
+  (access-in! (mut state) op node argument upper 0))
+
+(defn query :cc (cc/C) [(state (ptr Invocation))
+                        (op u32)
+                        (node (ptr i8))
+                        (argument i64)
+                        (upper i64)
+                        (site u32)
+                        (owner u32)] (-> u64)
+  (if (!= (.failed state) 0)
+      0
+      (do
+        (set! (.length state) 0)
+        (set! (.second state) 0)
+        (set! (.third state) 0)
+        (set! (.fourth state) 0)
+        (match (access-in! (mut state) op node argument upper owner)
+          (Ok [value] value)
+          (Err [error]
+               (set! (.fault state)
+                     (Some (Fault
+                             :owner owner
+                             :operation op
+                             :site site
+                             :cause error)))
+               (set! (.failed state) 1)
+               0)))))
+
+;; coil.meta-runtime's allocator callbacks, behind `meta/expansion-allocator`.
+;; An image that reads their cells has them stored there by its
+;; `rewrite.meta.install` entry (llvm_meta/install!) before it runs. Requests
+;; are byte-oriented, as the original's; memory comes from the process heap, as
+;; the original's unit allocator outlives the invocation. Generated units are
+;; installed with the rest: generated-unit! reaches the compilation's collector.
+(extern posix_memalign :cc (cc/C) [(ptr (ptr i8)) usize usize] (-> i32))
+
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) usize] (-> (ptr i8)))
+
+(defn meta-allocate :cc (cc/C) [(bytes i64) (align i64)] (-> (ptr i8))
+  (let [(mut out) (p/cast (ptr i8) 0)
+        alignment (if (< align 16) (: 16 i64) align)]
+    (if (or (< bytes 0)
+            (!= (posix_memalign (mut out)
+                                (cast usize alignment)
+                                (cast usize (if (= bytes 0) 1 bytes)))
+                0))
+        (p/cast (ptr i8) 0)
+        out)))
+
+(defn meta-resize :cc (cc/C) [(memory (ptr i8))
+                              (old-bytes i64)
+                              (old-align i64)
+                              (new-bytes i64)
+                              (new-align i64)] (-> i64)
+  (if (and (<= new-bytes old-bytes)
+           (<= new-align (if (< old-align 16) 16 old-align)))
+      1
+      0))
+
+(defn meta-remap :cc (cc/C) [(memory (ptr i8))
+                             (old-bytes i64)
+                             (old-align i64)
+                             (new-bytes i64)
+                             (new-align i64)] (-> (ptr i8))
+  (let [moved (meta-allocate new-bytes new-align)]
+    (when (!= (p/cast u64 moved) 0)
+      (memcpy moved
+              memory
+              (cast usize (if (< old-bytes new-bytes) old-bytes new-bytes)))
+      (free memory))
+    moved))
+
+(defn meta-deallocate :cc (cc/C) [(memory (ptr i8)) (bytes i64) (align i64)]
+  (-> i64)
+  (free memory)
+  0)
+
+;; Each coil.meta-runtime cell the compiler fills, the `rewrite.meta.*` symbol an
+;; image reaches its callback by, and the callback's address. A FLAG cell is a
+;; bool the compiler sets instead: generated-unit-ready-cell says its callback
+;; is installed. The interpreted engine stores into the program's cell directly.
+(defstruct MetaCallback
+  [(cell (slice u8)) (symbol (slice u8)) (address u64) (flag bool)])
+
+(defn meta-callbacks [] (-> (array MetaCallback 6))
+  [(MetaCallback
+     :cell "meta-allocate-cell"
+     :symbol "rewrite.meta.allocate"
+     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-allocate)))
+     :flag false)
+   (MetaCallback
+     :cell "meta-resize-cell"
+     :symbol "rewrite.meta.resize"
+     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-resize)))
+     :flag false)
+   (MetaCallback
+     :cell "meta-remap-cell"
+     :symbol "rewrite.meta.remap"
+     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-remap)))
+     :flag false)
+   (MetaCallback
+     :cell "meta-deallocate-cell"
+     :symbol "rewrite.meta.deallocate"
+     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-deallocate)))
+     :flag false)
+   (MetaCallback
+     :cell "generated-unit-cell"
+     :symbol "rewrite.meta.generated-unit"
+     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of generated/callback)))
+     :flag false)
+   (MetaCallback
+     :cell "generated-unit-ready-cell"
+     :symbol ""
+     :address 1
+     :flag true)])
+
+; Both symbols install atomically; failed attachment leaves the engine intact.
+(defn attach! [(session (mut jit/Session))
+               (a (dyn Allocator))
+               (state (ptr Invocation))] (-> (Result bool target/Error))
+  (if (or (.meta session) (= (p/cast u64 state) 0))
+      (Err (target/error a
+                         "meta"
+                         "invocation is null or engine is already attached"))
+      (let [definitions
+              [(jit/Definition
+                 :name c"rewrite.meta.state"
+                 :address (p/cast u64 state)
+                 :callable false)
+               (jit/Definition
+                 :name c"rewrite.meta.query"
+                 :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of query)))
+                 :callable true)
+               (jit/Definition
+                 :name c"rewrite.meta.allocate"
+                 :address
+                   (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-allocate)))
+                 :callable true)
+               (jit/Definition
+                 :name c"rewrite.meta.resize"
+                 :address
+                   (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-resize)))
+                 :callable true)
+               (jit/Definition
+                 :name c"rewrite.meta.remap"
+                 :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-remap)))
+                 :callable true)
+               (jit/Definition
+                 :name c"rewrite.meta.deallocate"
+                 :address
+                   (p/cast u64 (p/cast (ptr i8) (p/fnptr-of meta-deallocate)))
+                 :callable true)
+               (jit/Definition
+                 :name c"rewrite.meta.generated-unit"
+                 :address
+                   (p/cast u64
+                           (p/cast (ptr i8) (p/fnptr-of generated/callback)))
+                 :callable true)]]
+        (match (jit/bind-all! (load session) a definitions)
+          (Err [error] (Err error))
+          (Ok [_]
+              (set! (.meta session) true)
+              (set! (.invocation session) (p/cast (ptr i8) state))
+              (Ok true))))))

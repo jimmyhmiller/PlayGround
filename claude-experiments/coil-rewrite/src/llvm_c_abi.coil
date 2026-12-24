@@ -1,0 +1,1174 @@
+(module rewrite.llvm_c_abi)
+(import "rewrite.llvm_scalar_abi" :as scalar-abi)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.bodies" :as bodies)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [from-cstr starts-with])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMGetTypeKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMCountStructElementTypes :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMStructGetTypeAtIndex :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMGetElementType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetArrayLength2 :cc (cc/C) [(ptr i8)] (-> u64))
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTypeAttributeValue :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCreateTypeAttribute
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildAlloca :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildStore :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildLoad2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMConstNull :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetAlignment :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMBuildExtractValue
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildInsertValue
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGetUndef :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+; A physical boundary plan borrows types from one LLVM context. Source IDs and
+; internal aggregate-by-address calls remain separate from the C signature.
+; kind: 0 scalar, 1 coerced aggregate, 2 indirect aggregate, 3 empty aggregate,
+; 4 an aggregate in two eightbytes (SysV), its physical type the pair.
+(defstruct Value
+  [(source u32)
+   (storage (ptr i8))
+   (physical (ptr i8))
+   (size u64)
+   (alignment u32)
+   (kind u32)])
+
+; native is the actual LLVM calling convention, not a model convention key.
+(defstruct Plan
+  [(parameters (ArrayList Value))
+   (result Value)
+   (prototype (ptr i8))
+   (native u32)])
+
+(defstruct Homogeneous [(base (ptr i8)) (count u32)])
+
+(defsum Error (Layout [(error layout/Error)]) (Unsupported [(type u32)]))
+
+; One scalar piece of an aggregate at its real byte offset, found through the
+; source types rather than the storage types: an explicit layout is bytes in
+; storage, its members at their written offsets, where union alternatives
+; overlap. class is SysV's: 1 INTEGER, 2 SSE (a float, or a vector).
+(defstruct Leaf
+  [(offset u64)
+   (size u64)
+   (class u32)
+   (single bool)
+   (vector bool)
+   (type (ptr i8))])
+
+(defn leaf! [(out (mut (ArrayList Leaf)))
+             (offset u64)
+             (size u64)
+             (class u32)
+             (single bool)
+             (vector bool)
+             (type (ptr i8))] (-> (Result bool Error))
+  (push! (mut out)
+         (Leaf
+           :offset offset
+           :size size
+           :class class
+           :single single
+           :vector vector
+           :type type))
+  (Ok true))
+
+;; The scalar leaves of source type TYPE placed at OFFSET. A struct's members
+;; sit at its storage element offsets (one element per field), an explicit
+;; struct's at their :at offsets; a sum is integer words, its tag then its
+;; payload, and a bit-struct one integer.
+(defn leaves! [(state llvm/Lowerer)
+               (target (ptr i8))
+               (source u32)
+               (type u32)
+               (offset u64)
+               (out (mut (ArrayList Leaf)))] (-> (Result bool Error))
+  (block :leaves
+    (when (or (= type 0)
+              (>= (cast i64 type) (len (.nodes (.model state))))
+              (>= (cast i64 type) (len (.cache state))))
+      (break :leaves (Err (Unsupported source))))
+    (let [model (load (.model state))
+          node (get (.nodes model) (cast i64 type))
+          kind (.kind node)
+          storage (get (.cache state) (cast i64 type))]
+      (when (= (p/cast u64 storage) 0)
+        (break :leaves (Err (Unsupported source))))
+      (let [size (layout/LLVMABISizeOfType target storage)
+            shape (LLVMGetTypeKind storage)]
+        (cond (= size 0) (Ok true)
+              (= kind k/FLOAT)
+                (leaf! (mut out)
+                       offset
+                       size
+                       2
+                       (= (.identity node) 32)
+                       false
+                       storage)
+              (= kind k/VECTOR)
+                (leaf! (mut out) offset size 2 false true storage)
+              (= kind k/ARRAY)
+                (let [args (types/arguments model type)
+                      element (get args 0)
+                      extent
+                        (.identity (get (.nodes model) (cast i64 (get args 1))))]
+                  (when (or (>= (cast i64 element) (len (.cache state)))
+                            (= (p/cast u64
+                                       (get (.cache state) (cast i64 element)))
+                               0))
+                    (break :leaves (Err (Unsupported source))))
+                  (block :elements
+                    (for i (range 0 (cast i64 extent))
+                      (match (leaves! state
+                                      target
+                                      source
+                                      element
+                                      (+ offset
+                                         (* (layout/LLVMABISizeOfType target
+                                                                      (get (.cache state)
+                                                                           (cast i64
+                                                                                 element)))
+                                            (cast u64 i)))
+                                      (mut out))
+                        (Err [error] (break :elements (Err [bool Error] error)))
+                        (_ 0)))
+                    (Ok true)))
+              (bodies/nominal? model type)
+                (cond (or (contains? (.sums state) type) (= shape 8))
+                        (leaf! (mut out) offset size 1 false false storage)
+                      (= (p/cast u64 (.field-types state)) 0)
+                        (Err (Unsupported source))
+                      :else
+                        (let [span
+                                (match (get (.entries (load (.field-types state)))
+                                            type)
+                                  (Some [span] span)
+                                  (_ (break :leaves (Err (Unsupported source)))))
+                              members
+                                (fields/bound-types (load (.field-types state))
+                                                    span)
+                              owner (cast u32 (.identity node))
+                              explicit
+                                (fields/explicit? (.nominals state) owner)]
+                          (when (and (not explicit)
+                                     (or (!= shape 10)
+                                         (< (LLVMCountStructElementTypes storage)
+                                            (cast u32 (len members)))))
+                            (break :leaves (Err (Unsupported source))))
+                          (block :members
+                            (for i (range 0 (len members))
+                              (let [at
+                                      (if explicit
+                                          (fields/explicit-offset (.nominals state)
+                                                                  owner
+                                                                  (cast u32 i))
+                                          (layout/LLVMOffsetOfElement target
+                                                                      storage
+                                                                      (cast u32
+                                                                            i)))]
+                                (match (leaves! state
+                                                target
+                                                source
+                                                (get members i)
+                                                (+ offset at)
+                                                (mut out))
+                                  (Err [error]
+                                       (break :members (Err [bool Error] error)))
+                                  (_ 0))))
+                            (Ok true))))
+              ; A slice or a trait object is two words.
+              (or (= kind k/SLICE) (= kind k/DYNAMIC-TRAIT))
+                (block :words
+                  (for i (range 0 2)
+                    (let [word (LLVMStructGetTypeAtIndex storage (cast u32 i))]
+                      (match (leaf! (mut out)
+                                    (+ offset
+                                       (layout/LLVMOffsetOfElement target
+                                                                   storage
+                                                                   (cast u32 i)))
+                                    (layout/LLVMABISizeOfType target word)
+                                    1
+                                    false
+                                    false
+                                    word)
+                        (Err [error] (break :words (Err [bool Error] error)))
+                        (_ 0))))
+                  (Ok true))
+              (or (= shape 8) (= shape 12))
+                (leaf! (mut out) offset size 1 false false storage)
+              :else (Err (Unsupported source)))))))
+
+; AAPCS64 sections 5.10.5 and 6.8.2: one to four members of one floating type
+; or one 8- or 16-byte short vector type, filling the whole aggregate. Union
+; alternatives over the same members count once.
+; https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+(defn homogeneous [(target (ptr i8)) (leaves (slice Leaf)) (size u64)]
+  (-> Homogeneous)
+  (block :homogeneous
+    (when (= (len leaves) 0) (break :homogeneous (zeroed Homogeneous)))
+    (let [first (get leaves 0)
+          base (.type first)
+          width (.size first)
+          kind (LLVMGetTypeKind base)]
+      (when (or (= width 0) (!= (% size width) 0) (> (/ size width) 4))
+        (break :homogeneous (zeroed Homogeneous)))
+      (let [count (/ size width)
+            (mut covered) (: 0 u32)]
+        (for leaf leaves
+          (when (or (!= (.class leaf) 2)
+                    (!= (.size leaf) width)
+                    (!= (LLVMGetTypeKind (.type leaf)) kind)
+                    (and (.vector leaf) (not (or (= width 8) (= width 16))))
+                    (!= (% (.offset leaf) width) 0)
+                    (>= (/ (.offset leaf) width) count))
+            (break :homogeneous (zeroed Homogeneous)))
+          (set! covered
+                (p/ior covered
+                       (p/ishl (: 1 u32) (cast u32 (/ (.offset leaf) width))))))
+        (if (= covered (- (p/ishl (: 1 u32) (cast u32 count)) 1))
+            (Homogeneous :base base :count (cast u32 count))
+            (zeroed Homogeneous))))))
+
+;; A memory-class aggregate: passed through a pointer to a copy, returned
+;; through a hidden result pointer.
+(defn indirect [(state llvm/Lowerer) (value Value)] (-> Value)
+  (let [(mut out) value]
+    (set! (.kind out) 2)
+    (set! (.physical out) (llvm/LLVMPointerTypeInContext (.context state) 0))
+    out))
+
+(defn coerced [(value Value) (physical (ptr i8))] (-> Value)
+  (let [(mut out) value]
+    (set! (.kind out) 1)
+    (set! (.physical out) physical)
+    out))
+
+;; RISC-V ILP32: an aggregate of at most two XLEN words travels in integer
+;; registers, a larger one by reference.
+(defn riscv32 [(state llvm/Lowerer) (value Value)] (-> Value)
+  (let [word (llvm/LLVMIntTypeInContext (.context state) 32)]
+    (cond (> (.size value) 8) (indirect state value)
+          (<= (.size value) 4) (coerced value word)
+          :else (coerced value (llvm/LLVMArrayType2 word 2)))))
+
+;; clang's "single-element struct": the one scalar an aggregate's data amounts
+;; to, ignoring empty members and seeing through nested structs and one-element
+;; arrays; null when it has more, or none, or is a sum or a bit-struct. Members
+;; are the source fields, so an explicit layout's count, not its storage bytes.
+(defn single-element [(state llvm/Lowerer) (target (ptr i8)) (type u32)]
+  (-> (ptr i8))
+  (block
+    :single
+      (let [none (p/cast (ptr i8) 0)
+            model (load (.model state))]
+        (when (or (= type 0)
+                  (>= (cast i64 type) (len (.nodes model)))
+                  (>= (cast i64 type) (len (.cache state))))
+          (break :single none))
+        (let [node (get (.nodes model) (cast i64 type))
+              kind (.kind node)
+              storage (get (.cache state) (cast i64 type))]
+          (when (= (p/cast u64 storage) 0) (break :single none))
+          (let [shape (LLVMGetTypeKind storage)]
+            (cond (= kind k/ARRAY)
+                    (let [args (types/arguments model type)]
+                      (if (= (.identity (get (.nodes model)
+                                             (cast i64 (get args 1))))
+                             1)
+                          (single-element state target (get args 0))
+                          none))
+                  (bodies/nominal? model type)
+                    (if (or (contains? (.sums state) type)
+                            (!= shape 10)
+                            (= (p/cast u64 (.field-types state)) 0))
+                        none
+                        (let [span
+                                (match (get (.entries (load (.field-types state)))
+                                            type)
+                                  (Some [span] span)
+                                  (_ (break :single none)))
+                              (mut found) none
+                              (mut count) 0]
+                          (for member (fields/bound-types (load (.field-types state))
+                                                          span)
+                            (when (or (>= (cast i64 member)
+                                          (len (.cache state)))
+                                      (= (p/cast u64
+                                                 (get (.cache state)
+                                                      (cast i64 member)))
+                                         0))
+                              (break :single none))
+                            (when (!= (layout/LLVMABISizeOfType target
+                                                                (get (.cache state)
+                                                                     (cast i64
+                                                                           member)))
+                                      0)
+                              (set! count (+ count 1))
+                              (set! found (single-element state target member))))
+                          (if (= count 1) found none)))
+                  (bodies/aggregate? model type) none
+                  (or (= shape 2) (= shape 3) (= shape 8) (= shape 12)) storage
+                  :else none))))))
+
+;; clang's WebAssembly C ABI keeps aggregate parameters and results in linear
+;; memory: by pointer, and through a leading result pointer. A struct whose only
+;; data is one scalar travels as that scalar. Wasm validates the exact
+;; call_indirect type at run time, so no register ABI's coercion applies here.
+(defn wasm [(state llvm/Lowerer) (target (ptr i8)) (type u32) (value Value)]
+  (-> (Result Value Error))
+  (let [single (single-element state target type)]
+    (Ok (if (and (!= (p/cast u64 single) 0)
+                 (= (layout/LLVMABISizeOfType target single) (.size value)))
+            (coerced value single)
+            (indirect state value)))))
+
+; ---- SysV AMD64: classify each byte, then coerce each eightbyte ----
+; 0 NONE, 1 INTEGER, 2 SSE. INTEGER dominates SSE, SSE dominates NONE.
+(defn merge [(x u32) (y u32)] (-> u32)
+  (cond (or (= x 1) (= y 1)) 1 (or (= x 2) (= y 2)) 2 :else 0))
+
+(defn single-at? [(leaves (slice Leaf)) (offset u64)] (-> bool)
+  (block :found
+    (for leaf leaves
+      (when (and (.single leaf) (= (.offset leaf) offset)) (break :found true)))
+    false))
+
+(defn int-bits [(bytes u64)] (-> u32)
+  (cond (<= bytes 1) 8 (= bytes 2) 16 (<= bytes 4) 32 :else 64))
+
+(defn sysv [(state llvm/Lowerer) (target (ptr i8)) (type u32) (value Value)]
+  (-> (Result Value Error))
+  (if (> (.size value) 16)
+      (Ok (indirect state value))
+      (let [a (.alc (.nodes (.model state)))
+            context (.context state)
+            size (.size value)
+            (mut leaves) (ArrayList::new [Leaf] a)
+            (mut bytes) (ArrayList::new [u32] a)
+            ; a sum is integer words: its tag, then its payload
+            flattened (leaves! state target type type 0 (mut leaves))]
+        (for _ (range 0 (cast i64 size)) (push! (mut bytes) 0))
+        (let [result
+                (match flattened
+                  (Err [error] (Err [Value Error] error))
+                  (Ok [_]
+                      (block :classes
+                        (for leaf leaves
+                          ; A vector of one eightbyte is an SSE member; a wider one
+                          ; would need SSEUP classification.
+                          (when (or (> (+ (.offset leaf) (.size leaf)) size)
+                                    (and (.vector leaf) (> (.size leaf) 8)))
+                            (break
+                              :classes (Err [Value Error] (Unsupported type))))
+                          (for b (range (cast i64 (.offset leaf))
+                                        (cast i64
+                                              (+ (.offset leaf) (.size leaf))))
+                            (set! (mut bytes)
+                                  b
+                                  (merge (get bytes b) (.class leaf)))))
+                        (let [eightbytes (/ (+ size 7) 8)
+                              (mut slots) (zeroed (array (ptr i8) 2))]
+                          (for e (range 0 (cast i64 eightbytes))
+                            (let [lo (* (cast u64 e) 8)
+                                  hi (if (< (+ lo 8) size) (+ lo 8) size)
+                                  used (- hi lo)
+                                  (mut class) (: 0 u32)]
+                              (for b (range (cast i64 lo) (cast i64 hi))
+                                (set! class (merge class (get bytes b))))
+                              (set! (index slots e)
+                                    (if (= class 2)
+                                        (cond (and (= used 8)
+                                                   (single-at? (slice leaves)
+                                                               lo)
+                                                   (single-at? (slice leaves)
+                                                               (+ lo 4)))
+                                                (llvm/LLVMVectorType (llvm/LLVMFloatTypeInContext context)
+                                                                     2)
+                                              (> used 4)
+                                                (llvm/LLVMDoubleTypeInContext context)
+                                              :else
+                                                (llvm/LLVMFloatTypeInContext context))
+                                        (llvm/LLVMIntTypeInContext context
+                                                                   (int-bits used))))))
+                          (if (= eightbytes 1)
+                              (Ok (coerced value (get slots 0)))
+                              (let [(mut out) value]
+                                (set! (.kind out) 4)
+                                (set! (.physical out)
+                                      (llvm/LLVMStructTypeInContext context
+                                                                    (p/cast (ptr (ptr i8))
+                                                                            (mut slots))
+                                                                    2
+                                                                    0))
+                                (Ok out)))))))]
+          (free! (mut leaves))
+          (free! (mut bytes))
+          result))))
+
+;; SysV: an aggregate that classifies into registers goes there only when
+;; enough are free at its position; otherwise the whole of it goes in memory,
+;; byval. A hidden result pointer takes the first integer register.
+(defn sse-slot? [(type (ptr i8))] (-> bool)
+  (let [kind (LLVMGetTypeKind type)] (or (= kind 2) (= kind 3) (= kind 13))))
+
+(defn account-registers! [(state llvm/Lowerer)
+                          (module (ptr i8))
+                          (items (mut (ArrayList Value)))
+                          (result Value)] (-> void)
+  (let [triple (from-cstr (LLVMGetTarget module))]
+    (when (or (starts-with triple "x86_64") (starts-with triple "amd64"))
+      (let [(mut general) (if (= (.kind result) 2) (: 1 u32) (: 0 u32))
+            (mut vector) (: 0 u32)]
+        (for i (range 0 (len items))
+          (let [value (get items i)]
+            (cond (or (= (.kind value) 1) (= (.kind value) 4))
+                    (let [(mut need-general) (: 0 u32)
+                          (mut need-vector) (: 0 u32)]
+                      (if (= (.kind value) 1)
+                          (if (sse-slot? (.physical value))
+                              (set! need-vector 1)
+                              (set! need-general 1))
+                          (for k (range 0 2)
+                            (if (sse-slot? (LLVMStructGetTypeAtIndex (.physical value)
+                                                                     (cast u32
+                                                                           k)))
+                                (set! need-vector (+ need-vector 1))
+                                (set! need-general (+ need-general 1)))))
+                      (if (or (> (+ general need-general) 6)
+                              (> (+ vector need-vector) 8))
+                          (set! (mut items) i (indirect state value))
+                          (do
+                            (set! general (+ general need-general))
+                            (set! vector (+ vector need-vector)))))
+                  (= (.kind value) 2)
+                    (when (< general 6) (set! general (+ general 1)))
+                  (= (.kind value) 0)
+                    (if (sse-slot? (.storage value))
+                        (when (< vector 8) (set! vector (+ vector 1)))
+                        (when (< general 6) (set! general (+ general 1))))
+                  :else 0)))))))
+
+(defn classify-cached! [(state llvm/Lowerer)
+                        (target (ptr i8))
+                        (module (ptr i8))
+                        (type u32)
+                        (result bool)]
+  (-> (Result Value Error))
+  (block :classify
+    (when (or (= (p/cast u64 target) 0)
+              (= type 0)
+              (>= (cast i64 type) (len (.nodes (.model state)))))
+      (break :classify (Err (Unsupported type))))
+    (let [model (load (.model state))
+          kind (.kind (get (.nodes model) (cast i64 type)))
+          context (.context state)]
+      (when (or (= kind k/VOID) (= kind k/NEVER))
+        (if (not result)
+            (break :classify (Err (Unsupported type)))
+            (break
+              :classify
+                (Ok (Value
+                      :source type
+                      :storage (llvm/LLVMVoidTypeInContext context)
+                      :physical (llvm/LLVMVoidTypeInContext context)
+                      :size 0
+                      :alignment 1
+                      :kind 0)))))
+      (when (>= (cast i64 type) (len (.cache state)))
+        (break :classify (Err (Unsupported type))))
+      (let [storage (get (.cache state) (cast i64 type))]
+        (when (= (p/cast u64 storage) 0)
+          (break :classify (Err (Unsupported type))))
+        (let [size (layout/LLVMABISizeOfType target storage)
+              alignment (layout/LLVMABIAlignmentOfType target storage)
+              (mut value)
+                (Value
+                  :source type
+                  :storage storage
+                  :physical storage
+                  :size size
+                  :alignment alignment
+                  :kind 0)]
+          (when (not (bodies/aggregate? model type))
+            (break :classify (Ok value)))
+          (when (= size 0) (set! (.kind value) 3) (break :classify (Ok value)))
+          (let [triple (from-cstr (LLVMGetTarget module))]
+            (cond (or (starts-with triple "x86_64")
+                      (starts-with triple "amd64"))
+                    (break :classify (sysv state target type value))
+                  (or (starts-with triple "wasm32")
+                      (starts-with triple "wasm64"))
+                    (break :classify (wasm state target type value))
+                  (starts-with triple "riscv32")
+                    (break :classify (Ok (riscv32 state value)))
+                  (not (or (starts-with triple "aarch64")
+                           (starts-with triple "arm64")))
+                    (break :classify (Err (Unsupported type)))
+                  :else 0))
+          (let [(mut leaves) (ArrayList::new [Leaf] (.alc (.nodes model)))
+                walked (leaves! state target type type 0 (mut leaves))
+                h (homogeneous target (slice leaves) size)
+                word (llvm/LLVMIntTypeInContext context 64)]
+            (free! (mut leaves))
+            (match walked (Err [error] (break :classify (Err error))) (_ 0))
+            ; An HFA travels in floating registers in both directions, as the
+            ; array of its members: a union's storage is bytes, not its members.
+            (cond (> (.count h) 0)
+                    (set! (.physical value)
+                          (llvm/LLVMArrayType2 (.base h) (cast u64 (.count h))))
+                  (> size 16)
+                    (do
+                      (set! (.kind value) 2)
+                      (set! (.physical value)
+                            (llvm/LLVMPointerTypeInContext context 0)))
+                  ; A result of one word is the integer its bytes fill.
+                  result
+                    (set! (.physical value)
+                          (if (<= size 8)
+                              (llvm/LLVMIntTypeInContext context
+                                                         (int-bits size))
+                              (llvm/LLVMArrayType2 word 2)))
+                  :else
+                    (set! (.physical value)
+                          (cond (>= alignment 16)
+                                  (llvm/LLVMIntTypeInContext context 128)
+                                (<= size 8) word
+                                :else (llvm/LLVMArrayType2 word 2))))
+            (when (!= (.kind value) 2) (set! (.kind value) 1))
+            (Ok value)))))))
+
+(defn close! [(plan (mut Plan))] (-> void)
+  (free! (mut (.parameters plan))))
+
+(defn physical-prototype! [(state llvm/Lowerer)
+                           (parameters (slice Value))
+                           (result Value)
+                           (variadic bool)] (-> (ptr i8))
+  (let [(mut physical)
+          (ArrayList::new [(ptr i8)] (.alc (.nodes (.model state))))]
+    (when (= (.kind result) 2) (push! (mut physical) (.physical result)))
+    (for value parameters
+      (cond (= (.kind value) 3) 0
+            (= (.kind value) 4)
+              (for k (range 0 2)
+                (push! (mut physical)
+                       (LLVMStructGetTypeAtIndex (.physical value) (cast u32 k))))
+            :else (push! (mut physical) (.physical value))))
+    (let [type
+            (llvm/LLVMFunctionType (if (or (= (.kind result) 2)
+                                           (= (.kind result) 3))
+                                       (llvm/LLVMVoidTypeInContext (.context state))
+                                       (.physical result))
+                                   (.data physical)
+                                   (cast u32 (len physical))
+                                   (if variadic 1 0))]
+      (free! (mut physical))
+      type)))
+
+; INTERNAL plans a Coil function's own signature: an aggregate it borrows
+; arrives as the address it already is, and only one it takes by value (a
+; specialized bare T) or returns takes the C ABI's way. Otherwise every
+; parameter is by value, as C declares it.
+(defn signature-plan! [(state llvm/Lowerer)
+                       (target (ptr i8))
+                       (module (ptr i8))
+                       (sigs signatures/Table)
+                       (sig signatures/Signature)
+                       (internal bool)] (-> (Result Plan Error))
+  (let [(mut items) (ArrayList::new [Value] (.alc (.nodes (.model state))))
+        model (load (.model state))
+        pointer (llvm/LLVMPointerTypeInContext (.context state) 0)
+        answer
+          (block
+            :plan
+              (let [result
+                      (match (classify-cached! state
+                                               target
+                                               module
+                                               (.result sig)
+                                               true)
+                        (Ok [value] value)
+                        (Err [error] (break :plan (Err [Plan Error] error))))]
+                (for i (range 0 (cast i64 (.count sig)))
+                  (let [param
+                          (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+                        value
+                          (if (and internal
+                                   (bodies/aggregate? model (.type param))
+                                   (not (signatures/copy-value? param)))
+                              (Value
+                                :source (.type param)
+                                :storage pointer
+                                :physical pointer
+                                :size (layout/LLVMABISizeOfType target pointer)
+                                :alignment
+                                  (layout/LLVMABIAlignmentOfType target pointer)
+                                :kind 0)
+                              (match (classify-cached! state
+                                                       target
+                                                       module
+                                                       (.type param)
+                                                       false)
+                                (Ok [value] value)
+                                (Err [error]
+                                     (break :plan (Err [Plan Error] error)))))]
+                    (push! (mut items) value)))
+                (account-registers! state module (mut items) result)
+                (Ok (Plan
+                      :parameters items
+                      :result result
+                      :native (scalar-abi/convention state sig)
+                      :prototype
+                        (physical-prototype! state
+                                             (slice items)
+                                             result
+                                             (signatures/c-variadic? sig))))))]
+    (match answer (Err [error] (free! (mut items)) (Err error)) (_ answer))))
+
+(defn cached-plan! [(state llvm/Lowerer)
+                    (target (ptr i8))
+                    (module (ptr i8))
+                    (sigs signatures/Table)
+                    (sig signatures/Signature)] (-> (Result Plan Error))
+  (signature-plan! state target module sigs sig false))
+
+(defn internal-plan! [(state llvm/Lowerer)
+                      (target (ptr i8))
+                      (module (ptr i8))
+                      (sigs signatures/Table)
+                      (sig signatures/Signature)] (-> (Result Plan Error))
+  (signature-plan! state target module sigs sig true))
+
+;; Whether a call under LEFT reaches a function defined under RIGHT unchanged:
+;; every value travels the same way, in the same registers.
+(defn same-transport? [(left Plan) (right Plan)] (-> bool)
+  (block :same
+    (when (or (!= (.prototype left) (.prototype right))
+              (!= (.native left) (.native right))
+              (!= (len (.parameters left)) (len (.parameters right)))
+              (!= (.kind (.result left)) (.kind (.result right)))
+              (and (= (.kind (.result left)) 2)
+                   (!= (.storage (.result left)) (.storage (.result right)))))
+      (break :same false))
+    (for i (range 0 (len (.parameters left)))
+      (let [one (get (.parameters left) i)
+            other (get (.parameters right) i)]
+        (when (or (!= (.kind one) (.kind other))
+                  (!= (.physical one) (.physical other))
+                  (and (= (.kind one) 2) (!= (.storage one) (.storage other))))
+          (break :same false))))
+    true))
+
+; Canonical function-pointer types already name their actual source arguments.
+; Plans are context/target-local, independently of function instance IDs.
+(defn callable-plan! [(state llvm/Lowerer)
+                      (target (ptr i8))
+                      (module (ptr i8))
+                      (type u32)] (-> (Result Plan Error))
+  (let [(mut items) (ArrayList::new [Value] (.alc (.nodes (.model state))))
+        answer
+          (block :plan
+            (when (or (= type 0)
+                      (>= (cast i64 type) (len (.nodes (.model state)))))
+              (break :plan (Err [Plan Error] (Unsupported type))))
+            (let [node (get (.nodes (.model state)) (cast i64 type))
+                  args (types/arguments (load (.model state)) type)]
+              (when (or (!= (.kind node) k/FUNCTION)
+                        (!= (.identity node) 0)
+                        (< (len args) 2))
+                (break :plan (Err [Plan Error] (Unsupported type))))
+              (let [cc (get (.nodes (.model state)) (cast i64 (get args 0)))]
+                (when (or (!= (.kind cc) k/RESOLVED-CONVENTION)
+                          (not (signatures/native-id? (.identity cc))))
+                  (break :plan (Err [Plan Error] (Unsupported type)))))
+              (let [result
+                      (match (classify-cached! state
+                                               target
+                                               module
+                                               (get args (- (len args) 1))
+                                               true)
+                        (Ok [value] value)
+                        (Err [error] (break :plan (Err [Plan Error] error))))]
+                (for i (range 1 (- (len args) 1))
+                  (match (classify-cached! state
+                                           target
+                                           module
+                                           (get args i)
+                                           false)
+                    (Ok [value] (push! (mut items) value))
+                    (Err [error] (break :plan (Err [Plan Error] error)))))
+                (account-registers! state module (mut items) result)
+                (Ok (Plan
+                      :parameters items
+                      :result result
+                      :native
+                        (cast u32
+                              (.identity (get (.nodes (.model state))
+                                              (cast i64 (get args 0)))))
+                      :prototype
+                        (physical-prototype! state (slice items) result false))))))]
+    (match answer (Err [error] (free! (mut items)) (Err error)) (_ answer))))
+
+; The layout owner resolves source types before handing its target/context
+; borrow to the cache-only boundary planner. No LLVM target data is cloned here.
+(defn plan! [(table (mut layout/Table))
+             (source fields/Table)
+             (index declarations/Index)
+             (parameters kinds/Table)
+             (module (ptr i8))
+             (sigs signatures/Table)
+             (sig signatures/Signature)] (-> (Result Plan Error))
+  (block :plan
+    (for i (range 0 (+ (cast i64 (.count sig)) 1))
+      (let [type
+              (if (= i (cast i64 (.count sig)))
+                  (.result sig)
+                  (.type (get (.parameters sigs) (+ (cast i64 (.start sig)) i))))
+            kind (.kind (get (.nodes (.model (.llvm table))) (cast i64 type)))]
+        (when (or (= kind k/VOID) (= kind k/NEVER)) (continue))
+        (match (layout/get! (mut table) source index parameters type)
+          (Err [error] (break :plan (Err (Layout error))))
+          (_ 0))))
+    (cached-plan! (.llvm table) (.target table) module sigs sig)))
+
+; The backing slot covers both representations. Zeroing padding avoids reading
+; beyond a short aggregate or returning undefined high bits in integer registers.
+(defn slot! [(target (ptr i8)) (builder (ptr i8)) (value Value)] (-> (ptr i8))
+  (let [type
+          (if (or (= (.kind value) 0) (= (.kind value) 2) (= (.kind value) 3))
+              (.storage value)
+              (if (>= (layout/LLVMABISizeOfType target (.physical value))
+                      (.size value))
+                  (.physical value)
+                  (.storage value)))
+        slot (LLVMBuildAlloca builder type c"c.value")
+        align (layout/LLVMABIAlignmentOfType target type)]
+    (LLVMSetAlignment slot
+                      (if (> align (.alignment value)) align (.alignment value)))
+    (LLVMBuildStore builder (LLVMConstNull type) slot)
+    slot))
+
+(defn add-attribute! [(target (ptr i8))
+                      (position u32)
+                      (attribute (ptr i8))
+                      (call bool)] (-> void)
+  (if call
+      (scalar-abi/LLVMAddCallSiteAttribute target position attribute)
+      (scalar-abi/LLVMAddAttributeAtIndex target position attribute)))
+
+(defn attach-attributes! [(state llvm/Lowerer)
+                          (module (ptr i8))
+                          (function (ptr i8))
+                          (plan Plan)
+                          (call bool)] (-> void)
+  (let [(mut position) (: 1 u32)
+        result (.result plan)]
+    (when (= (.kind result) 2)
+      (add-attribute! function
+                      1
+                      (LLVMCreateTypeAttribute (.context state)
+                                               (scalar-abi/LLVMGetEnumAttributeKindForName c"sret"
+                                                                                           4)
+                                               (.storage result))
+                      call)
+      (add-attribute! function
+                      1
+                      (scalar-abi/LLVMCreateEnumAttribute (.context state)
+                                                          (scalar-abi/LLVMGetEnumAttributeKindForName c"align"
+                                                                                                      5)
+                                                          (cast u64
+                                                                (.alignment result)))
+                      call)
+      (set! position 2))
+    (when (= (.kind result) 0)
+      (scalar-abi/scalar-attribute! state
+                                    module
+                                    function
+                                    0
+                                    (.source result)
+                                    (.native plan)
+                                    call))
+    (let [triple (from-cstr (LLVMGetTarget module))
+          x86 (or (starts-with triple "x86_64") (starts-with triple "amd64"))]
+      (for value (.parameters plan)
+        (when (= (.kind value) 3) (continue))
+        (when (= (.kind value) 0)
+          (scalar-abi/scalar-attribute! state
+                                        module
+                                        function
+                                        position
+                                        (.source value)
+                                        (.native plan)
+                                        call))
+        ; SysV passes a memory-class aggregate on the stack: a byval copy.
+        (when (and x86 (= (.kind value) 2))
+          (add-attribute! function
+                          position
+                          (LLVMCreateTypeAttribute (.context state)
+                                                   (scalar-abi/LLVMGetEnumAttributeKindForName c"byval"
+                                                                                               5)
+                                                   (.storage value))
+                          call)
+          (add-attribute! function
+                          position
+                          (scalar-abi/LLVMCreateEnumAttribute (.context state)
+                                                              (scalar-abi/LLVMGetEnumAttributeKindForName c"align"
+                                                                                                          5)
+                                                              (cast u64
+                                                                    (.alignment value)))
+                          call))
+        (set! position (+ position (if (= (.kind value) 4) 2 1)))))))
+
+(defn attributes! [(state llvm/Lowerer)
+                   (module (ptr i8))
+                   (function (ptr i8))
+                   (plan Plan)] (-> void)
+  (attach-attributes! state module function plan false))
+
+(defn extension-valid? [(state llvm/Lowerer)
+                        (module (ptr i8))
+                        (function (ptr i8))
+                        (position u32)
+                        (value Value)
+                        (native u32)] (-> bool)
+  (block :valid
+    (when (!= (.kind value) 0) (break :valid true))
+    (let [wanted
+            (scalar-abi/scalar-extension state module (.source value) native)]
+      (for kind [(: 1 u32) 2]
+        (when (!= (= wanted kind)
+                  (!= (p/cast u64
+                              (scalar-abi/LLVMGetEnumAttributeAtIndex function
+                                                                      position
+                                                                      (scalar-abi/extension-kind kind)))
+                      0))
+          (break :valid false)))
+      true)))
+
+(defn attributes-valid? [(state llvm/Lowerer)
+                         (module (ptr i8))
+                         (function (ptr i8))
+                         (plan Plan)] (-> bool)
+  (block :valid
+    (let [attribute
+            (scalar-abi/LLVMGetEnumAttributeAtIndex function
+                                                    1
+                                                    (scalar-abi/LLVMGetEnumAttributeKindForName c"sret"
+                                                                                                4))
+          wanted (= (.kind (.result plan)) 2)]
+      (when (!= wanted (!= (p/cast u64 attribute) 0)) (break :valid false))
+      (when (and wanted
+                 (!= (LLVMGetTypeAttributeValue attribute)
+                     (.storage (.result plan))))
+        (break :valid false)))
+    (when (not (extension-valid? state
+                                 module
+                                 function
+                                 0
+                                 (.result plan)
+                                 (.native plan)))
+      (break :valid false))
+    (let [(mut position) (if (= (.kind (.result plan)) 2) (: 2 u32) (: 1 u32))]
+      (for value (.parameters plan)
+        (when (= (.kind value) 3) (continue))
+        (when (not (extension-valid? state
+                                     module
+                                     function
+                                     position
+                                     value
+                                     (.native plan)))
+          (break :valid false))
+        (set! position (+ position (if (= (.kind value) 4) 2 1))))
+      true)))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetEntryBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPositionBuilderBefore :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMSetInstructionCallConv :cc (cc/C) [(ptr i8) u32] (-> void))
+
+; Transport slots belong to the caller frame, not a loop iteration. Keeping the
+; allocas in the entry also lets LLVM eliminate ordinary register coercions.
+(defn entry-slot! [(state llvm/Lowerer)
+                   (target (ptr i8))
+                   (function (ptr i8))
+                   (value Value)] (-> (ptr i8))
+  (let [builder (LLVMCreateBuilderInContext (.context state))
+        entry (LLVMGetEntryBasicBlock function)
+        first (LLVMGetFirstInstruction entry)]
+    (if (= (p/cast u64 first) 0)
+        (LLVMPositionBuilderAtEnd builder entry)
+        (LLVMPositionBuilderBefore builder first))
+    (let [slot (slot! target builder value)] (LLVMDisposeBuilder builder) slot)))
+
+; Aggregate inputs are logical LLVM values for indirect calls, borrowed addresses
+; for direct calls. The explicit flag preserves that IR distinction.
+; The physical call receives a real value/copy. Its result is converted back to
+; a logical LLVM value before ordinary ownership and expression lowering resume.
+(defn invoke! [(state llvm/Lowerer)
+               (target (ptr i8))
+               (module (ptr i8))
+               (function (ptr i8))
+               (builder (ptr i8))
+               (callee (ptr i8))
+               (plan Plan)
+               (by-value bool)
+               (inputs (slice (ptr i8)))
+               (arguments (mut (ArrayList (ptr i8))))]
+  (-> (ptr i8))
+  (let [result (.result plan)
+        output
+          (if (= (.kind result) 2)
+              (entry-slot! state target function result)
+              (p/cast (ptr i8) 0))]
+    (clear! (mut arguments))
+    (when (= (.kind result) 2) (push! (mut arguments) output))
+    (for i (range 0 (len (.parameters plan)))
+      (let [value (get (.parameters plan) i)
+            input (get inputs i)]
+        (cond (= (.kind value) 3) 0
+              (or (= (.kind value) 1) (= (.kind value) 2) (= (.kind value) 4))
+                (let [slot (entry-slot! state target function value)
+                      loaded
+                        (if by-value
+                            input
+                            (LLVMBuildLoad2 builder
+                                            (.storage value)
+                                            input
+                                            c"c.input"))]
+                  ; Internal borrowed aggregate addresses need not carry C alignment.
+                  (when (not by-value) (LLVMSetAlignment loaded 1))
+                  (LLVMBuildStore builder loaded slot)
+                  (cond (= (.kind value) 2) (push! (mut arguments) slot)
+                        (= (.kind value) 4)
+                          (let [pair
+                                  (LLVMBuildLoad2 builder
+                                                  (.physical value)
+                                                  slot
+                                                  c"c.argument")]
+                            (for k (range 0 2)
+                              (push! (mut arguments)
+                                     (LLVMBuildExtractValue builder
+                                                            pair
+                                                            (cast u32 k)
+                                                            c"c.eightbyte"))))
+                        :else
+                          (push! (mut arguments)
+                                 (LLVMBuildLoad2 builder
+                                                 (.physical value)
+                                                 slot
+                                                 c"c.argument"))))
+              :else (push! (mut arguments) input))))
+    (for i (range (len (.parameters plan)) (len inputs))
+      (push! (mut arguments) (get inputs i)))
+    (let [call
+            (LLVMBuildCall2 builder
+                            (.prototype plan)
+                            callee
+                            (.data arguments)
+                            (cast u32 (len (load arguments)))
+                            c"")]
+      (LLVMSetInstructionCallConv call (.native plan))
+      (attach-attributes! state module call plan true)
+      (cond (= (.kind result) 3) (LLVMConstNull (.storage result))
+            (= (.kind result) 2)
+              (LLVMBuildLoad2 builder (.storage result) output c"c.result")
+            (or (= (.kind result) 1) (= (.kind result) 4))
+              (let [slot (entry-slot! state target function result)]
+                (LLVMBuildStore builder call slot)
+                (LLVMBuildLoad2 builder (.storage result) slot c"c.result"))
+            :else call))))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGetParam :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMGlobalGetValueType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildUnreachable :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildRetVoid :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildRet :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;; The source parameters of a function defined under PLAN, as its body reads
+;; them: a scalar or an address is the incoming value; an aggregate that came
+;; in registers, or that is empty, is reassembled in a slot named by its address.
+(defn receive! [(state llvm/Lowerer)
+                (target (ptr i8))
+                (function (ptr i8))
+                (builder (ptr i8))
+                (plan Plan)
+                (out (mut (ArrayList (ptr i8))))] (-> void)
+  (let [(mut position) (if (= (.kind (.result plan)) 2) (: 1 u32) (: 0 u32))]
+    (for value (.parameters plan)
+      (cond (= (.kind value) 3) (push! (mut out) (slot! target builder value))
+            (= (.kind value) 1)
+              (let [input (LLVMGetParam function position)
+                    slot (slot! target builder value)]
+                (LLVMBuildStore builder input slot)
+                (push! (mut out) slot))
+            (= (.kind value) 4)
+              (let [slot (slot! target builder value)
+                    first
+                      (LLVMBuildInsertValue builder
+                                            (LLVMGetUndef (.physical value))
+                                            (LLVMGetParam function position)
+                                            0
+                                            c"")
+                    pair
+                      (LLVMBuildInsertValue builder
+                                            first
+                                            (LLVMGetParam function
+                                                          (+ position 1))
+                                            1
+                                            c"")]
+                (LLVMBuildStore builder pair slot)
+                (push! (mut out) slot))
+            :else (push! (mut out) (LLVMGetParam function position)))
+      (set! position
+            (+ position
+               (cond (= (.kind value) 3) 0 (= (.kind value) 4) 2 :else 1))))))
+
+;; Return VALUE, a function's logical result, the way PLAN returns it: through
+;; the hidden result pointer, or read back from a slot as the coerced registers.
+(defn return! [(state llvm/Lowerer)
+               (target (ptr i8))
+               (function (ptr i8))
+               (builder (ptr i8))
+               (plan Plan)
+               (value (ptr i8))] (-> void)
+  (let [result (.result plan)]
+    (cond (= (.kind result) 2)
+            (do
+              (LLVMBuildStore builder value (LLVMGetParam function 0))
+              (LLVMBuildRetVoid builder))
+          (= (.kind result) 3) (LLVMBuildRetVoid builder)
+          (or (= (.kind result) 1) (= (.kind result) 4))
+            (let [slot (entry-slot! state target function result)]
+              (LLVMBuildStore builder value slot)
+              (LLVMBuildRet builder
+                            (LLVMBuildLoad2 builder
+                                            (.physical result)
+                                            slot
+                                            c"abi.ret.coerce")))
+          (= (LLVMGetTypeKind (.storage result)) 0) (LLVMBuildRetVoid builder)
+          :else (LLVMBuildRet builder value))))
+
+; One real C entry calls the native implementation. Its source-typed plan may
+; name borrowed scalar pointers or by-value aggregates, so exports and
+; contextual function-pointer adapters share exactly the same transport. The
+; implementation's own plan, when it has one, is how the call reaches it.
+(defn forward! [(state llvm/Lowerer)
+                (target (ptr i8))
+                (module (ptr i8))
+                (function (ptr i8))
+                (callee (ptr i8))
+                (sigs signatures/Table)
+                (sig signatures/Signature)
+                (plan Plan)
+                (own (Option Plan))] (-> void)
+  (let [builder (LLVMCreateBuilderInContext (.context state))
+        block (LLVMAppendBasicBlockInContext (.context state) function c"entry")
+        (mut arguments)
+          (ArrayList::new [(ptr i8)] (.alc (.nodes (.model state))))
+        (mut physical)
+          (ArrayList::new [(ptr i8)] (.alc (.nodes (.model state))))]
+    (LLVMPositionBuilderAtEnd builder block)
+    (receive! state target function builder plan (mut arguments))
+    (let [call
+            (match own
+              (Some [inner]
+                    (invoke! state
+                             target
+                             module
+                             function
+                             builder
+                             callee
+                             inner
+                             false
+                             (slice arguments)
+                             (mut physical)))
+              (_ (let [call
+                         (LLVMBuildCall2 builder
+                                         (LLVMGlobalGetValueType callee)
+                                         callee
+                                         (.data arguments)
+                                         (cast u32 (len arguments))
+                                         c"")]
+                   (LLVMSetInstructionCallConv call
+                                               (scalar-abi/convention state sig))
+                   (scalar-abi/scalar-attributes! state
+                                                  module
+                                                  call
+                                                  sigs
+                                                  sig
+                                                  true)
+                   call)))
+          kind (.kind (get (.nodes (.model state)) (cast i64 (.result sig))))]
+      (cond (= kind k/NEVER) (LLVMBuildUnreachable builder)
+            (= kind k/VOID) (LLVMBuildRetVoid builder)
+            :else (return! state target function builder plan call)))
+    (free! (mut arguments))
+    (free! (mut physical))
+    (LLVMDisposeBuilder builder)))

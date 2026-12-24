@@ -1,0 +1,20 @@
+(module renamed.main)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [hm-new-scalar hm-put! hm-get hm-len hm-for hm-free!])
+(import "renamed.tally" :as tally)
+(import "renamed.size" :use [size])
+(import "renamed.show" :use [show census])
+(import "coil.args" :use [args-count])
+
+(defn main [] (-> i64)
+  (let [(mut m) (hm-new-scalar [i64 i64] (malloc-allocator))]
+    (for i (range 0 5) (hm-put! [i64 i64] (mut m) i (* i i)))
+    (hm-put! (mut m)
+             9
+             (+ (match (hm-get m 2) (Some [v] v) (None [] 0))
+                (hm-len m)))
+    (let [len (hm-len m)]
+      (hm-for [k v m] (when (= k 9) (println "{} {} {} {} {} {}" (- (hm-len m) len) v (tally/total (mut m)) (size m) (+ (args-count) (count (range 0 3))) (census m 4)))))
+    (hm-free! (mut m))
+    (show 4 2)
+    0))

@@ -1,0 +1,236 @@
+(module rewrite.tests.code_storage)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+(deftest generated-node-storage-keeps-handles-text-and-children-stable
+  (let [a (malloc-allocator)
+        (mut pool) (storage/new a)
+        (mut handles) (ArrayList::new [(ptr i8)] a)
+        text
+          (match (storage/text! (mut pool) "borrowed text")
+            (Some [p] p)
+            (_ (do (assert false) (p/cast (ptr u8) 0))))]
+    (assert-eq (sizeof storage/Node) 24)
+    (for i (range 0 1000)
+      (let [value
+              (storage/Node
+                :origin (sources/Site :file 3 :node (cast u32 i))
+                :tag 8
+                :payload (cast u64 i)
+                :count 0)
+            handle
+              (match (storage/append! (mut pool) value)
+                (Some [p] p)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))]
+        (push! (mut handles) handle)))
+    (let [children
+            (match (storage/children! (mut pool) (slice handles))
+              (Some [p] p)
+              (_ (do (assert false) (p/cast (ptr (ptr i8)) 0))))]
+      (for i (range 0 1000)
+        (let [node
+                (match (storage/lookup pool (get handles i))
+                  (Some [p] p)
+                  (_ (do (assert false) (p/cast (ptr storage/Node) 0))))]
+          (assert-eq (.payload node) (cast u64 i))
+          (assert-eq (.node (.origin node)) (cast u32 i))
+          (assert-eq (load (p/index children i)) (get handles i))))
+      (let [large
+              (match (storage/text! (mut pool) "more arena storage")
+                (Some [p] p)
+                (_ (do (assert false) (p/cast (ptr u8) 0))))]
+        (assert-eq (load large) (: 109 u8)))
+      (assert-eq (slice::new [u8] text 13) "borrowed text")
+      (match (storage/lookup pool (p/cast (ptr i8) text))
+        (None [] 0)
+        (_ (assert false)))
+      (match (storage/lookup pool (p/cast (ptr i8) children))
+        (None [] 0)
+        (_ (assert false)))
+      (match (storage/lookup pool
+                             (p/cast (ptr i8)
+                                     (+ (p/cast u64 (get handles 0)) 1)))
+        (None [] 0)
+        (_ (assert false)))
+      (let [block (get (.blocks pool) (- (len (.blocks pool)) 1))
+            unused
+              (p/cast (ptr i8) (p/index (.base block) (cast i64 (.used block))))]
+        (match (storage/lookup pool unused) (None [] 0) (_ (assert false))))
+      (storage/close! (mut pool))
+      (match (storage/lookup pool (get handles 0))
+        (None [] 0)
+        (_ (assert false)))
+      (storage/close! (mut pool)))
+    (free! (mut handles))))
+
+(import "coil.alloc" :as alloc)
+(import "coil.scratch" :use [ScratchArena])
+
+(defstruct ControlledAllocator
+  [(parent (dyn alloc/Allocator)) (deny-nodes bool) (live i64)])
+
+(impl alloc/Allocator ControlledAllocator
+  (allocate [(self (ptr ControlledAllocator))
+             (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (if (and (.deny-nodes self)
+             (= (.bytes request) (* 128 (sizeof storage/Node))))
+        (None [(ptr i8)])
+        (match (alloc/raw-alloc (.parent self) (load request))
+          (Some [p] (set! (.live self) (+ (.live self) 1)) (Some p))
+          (_ (None [(ptr i8)])))))
+  (resize [(self (ptr ControlledAllocator))
+           (memory (ptr i8))
+           (old (ref alloc/AllocRequest))
+           (new (ref alloc/AllocRequest))] (-> bool)
+    (alloc/raw-resize (.parent self) memory (load old) (load new)))
+  (remap [(self (ptr ControlledAllocator))
+          (memory (ptr i8))
+          (old (ref alloc/AllocRequest))
+          (new (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (alloc/raw-remap (.parent self) memory (load old) (load new)))
+  (deallocate [(self (ptr ControlledAllocator))
+               (memory (ptr i8))
+               (request (ref alloc/AllocRequest))] (-> i64)
+    (set! (.live self) (- (.live self) 1))
+    (alloc/raw-free (.parent self) memory (load request))))
+
+(deftest failed-generated-publication-rewinds-payloads-and-releases-owned-memory
+  (let [(mut controlled)
+          (ControlledAllocator
+            :parent (malloc-allocator)
+            :deny-nodes true
+            :live 0)
+        a
+          (p/make-dyn alloc/Allocator
+                      (p/cast (ptr ControlledAllocator) (mut controlled)))
+        (mut pool) (storage/new a)
+        origin (Some (sources/Site :file 0 :node 0))]
+    (match (storage/atom! (mut pool) origin 1 "unpublished")
+      (None [] 0)
+      (_ (assert false)))
+    (assert-eq (live (p/cast (ptr ScratchArena) (mut (.arena pool)))) 0)
+    (assert-eq (.live controlled) 0)
+    (let [items [(p/cast (ptr i8) 1)]]
+      (match (storage/list! (mut pool) origin 5 items)
+        (None [] 0)
+        (_ (assert false))))
+    (assert-eq (.live controlled) 0)
+    (assert-eq (len (.blocks pool)) 0)
+    (match (storage/builder! (mut pool)) (None [] 0) (_ (assert false)))
+    (assert-eq (.live controlled) 0)
+    (set! (.deny-nodes controlled) false)
+    (match (storage/atom! (mut pool) origin 1 "published")
+      (Some [_] 0)
+      (_ (assert false)))
+    (assert (> (.live controlled) 0))
+    (for _ (range 1 128)
+      (match (storage/append! (mut pool)
+                              (storage/record (None [sources/Site]) 8 0 42))
+        (Some [_] 0)
+        (_ (assert false))))
+    (let [root (.root pool)]
+      (set! (.deny-nodes controlled) true)
+      (match (storage/append! (mut pool)
+                              (storage/record (None [sources/Site]) 8 0 43))
+        (None [] 0)
+        (_ (assert false)))
+      (assert-eq (.root pool) root)
+      (assert-eq (len (.blocks pool)) 1)
+      (let [block (get (.blocks pool) 0)]
+        (assert-eq (.used block) (: 128 u32))
+        (match (storage/lookup pool (p/cast (ptr i8) (.base block)))
+          (Some [_] 0)
+          (_ (assert false)))))
+    (storage/close! (mut pool))
+    (assert-eq (.live controlled) 0)))
+
+(import "rewrite.tests.code_storage_allocator" :as fixture)
+
+(defstruct Visit [(id u32) (low u64) (high u64)])
+
+(defn valid-index [(pool (ref storage/Pool))] (-> void)
+  (let [a (malloc-allocator)
+        (mut seen) (ArrayList::new [bool] a)
+        (mut work) (ArrayList::new [Visit] a)
+        (mut visited) 0]
+    (for _ (range 0 (+ (len (.blocks pool)) 1)) (push! (mut seen) false))
+    (when (!= (.root pool) 0)
+      (push! (mut work)
+             (Visit
+               :id (.root pool)
+               :low 0
+               :high (: 18446744073709551615 u64))))
+    (loop (when (= (len work) 0) (break))
+      (let [current (get work (- (len work) 1))
+            id (.id current)]
+        (pop! (mut work))
+        (assert (and (> id 0) (<= (cast i64 id) (len (.blocks pool)))))
+        (assert (not (get seen (cast i64 id))))
+        (set! (mut seen) (cast i64 id) true)
+        (set! visited (+ visited 1))
+        (let [node (get (.blocks pool) (- (cast i64 id) 1))
+              base (p/cast u64 (.base node))
+              left (storage/height pool (.left node))
+              right (storage/height pool (.right node))
+              balance (- (cast i64 left) (cast i64 right))]
+          (assert (and (> base (.low current)) (< base (.high current))))
+          (assert (and (> (.used node) 0)
+                       (<= (cast i64 (.used node)) storage/BLOCK-CAPACITY)))
+          (assert (and (>= balance -1) (<= balance 1)))
+          (assert-eq (.height node) (+ (if (> left right) left right) 1))
+          (when (!= (.left node) 0)
+            (push! (mut work)
+                   (Visit
+                     :id (.left node)
+                     :low (.low current)
+                     :high base)))
+          (when (!= (.right node) 0)
+            (push! (mut work)
+                   (Visit
+                     :id (.right node)
+                     :low base
+                     :high (.high current)))))))
+    (assert-eq visited (len (.blocks pool)))
+    (free! (mut work))
+    (free! (mut seen))))
+
+(deftest slab-index-balances-all-address-orders-and-keeps-exact-membership
+  (assert-eq (sizeof storage/Block) 24)
+  (for mode [(: 0 u32) 1 2 3]
+    (let [a (malloc-allocator)
+          (mut placed) (fixture/new a 512 mode)
+          allocator
+            (p/make-dyn alloc/Allocator
+                        (p/cast (ptr fixture/Allocator) (mut placed)))
+          (mut pool) (storage/new allocator)
+          n (- (* 512 128) 17)]
+      (valid-index pool)
+      (for i (range 0 n)
+        (match (storage/append! (mut pool)
+                                (storage/record (None [sources/Site])
+                                                8
+                                                0
+                                                (cast u64 i)))
+          (Some [_] 0)
+          (_ (assert false)))
+        (when (= (% i 128) 0) (valid-index pool)))
+      (valid-index pool)
+      (for j (range 0 n)
+        (let [i (% (* j 257) n)
+              slot (fixture/slot mode (/ i 128) 512)
+              handle
+                (p/cast (ptr i8)
+                        (p/index (data (.memory placed))
+                                 (+ (* slot 128) (% i 128))))]
+          (match (storage/lookup pool handle)
+            (Some [p] (assert-eq (.payload p) (cast u64 i)))
+            (_ (assert false)))))
+      (let [last (get (.blocks pool) (- (len (.blocks pool)) 1))
+            unused
+              (p/cast (ptr i8) (p/index (.base last) (cast i64 (.used last))))]
+        (match (storage/lookup pool unused) (None [] 0) (_ (assert false))))
+      (storage/close! (mut pool))
+      (fixture/close! (mut placed)))))

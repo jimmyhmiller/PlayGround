@@ -1,0 +1,351 @@
+(module rewrite.llvm_helpers)
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.llvm_template" :as template)
+(import "rewrite.names" :as names)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format! from-cstr to-cstr free-cstr])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern LLVMGetModuleContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCreateMemoryBufferWithMemoryRangeCopy
+        :cc
+        (cc/C)
+        [(ptr i8) usize (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMParseIRInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr (ptr i8)) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetNamedFunction :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNamedGlobal :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNamedGlobalAlias
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) usize]
+        (-> (ptr i8)))
+
+(extern LLVMGetNamedGlobalIFunc
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) usize]
+        (-> (ptr i8)))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) i32] (-> void))
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetTarget :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMGetDataLayoutStr :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetDataLayout :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMLinkModules2 :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(extern LLVMContextGetDiagnosticHandler
+        :cc
+        (cc/C)
+        [(ptr i8)]
+        (-> (fnptr (cc/C) [(ptr i8) (ptr i8)] void)))
+
+(extern LLVMContextGetDiagnosticContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMContextSetDiagnosticHandler
+        :cc
+        (cc/C)
+        [(ptr i8) (fnptr (cc/C) [(ptr i8) (ptr i8)] void) (ptr i8)]
+        (-> void))
+
+(extern LLVMGetDiagInfoDescription :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+; Module and LLVM function handles are borrowed. Keys own canonical substituted
+; text (with helper name elided), once per distinct helper in this compilation.
+; No on-disk cache. Caller frees registry before disposing its module/context.
+; `order` numbers the program's distinct llvm-ir helper texts as the reference
+; does (its __coil_llvm_ir_<N>, N from 0): by the order its codegen first meets
+; each, reserved ahead of lowering or else taken at creation. A vector
+; operation's helper is the rewrite's own lowering and takes no such number.
+(defstruct Registry
+  [(module (ptr i8))
+   (keys names/Names)
+   (handles (ArrayList (ptr i8)))
+   (failed bool)
+   (order names/Names)
+   (vectors u32)])
+
+(defn new [(a (dyn Allocator)) (module (ptr i8))] (-> Registry)
+  (let [(mut handles) (ArrayList::new [(ptr i8)] a)]
+    (push! (mut handles) (target/null))
+    (Registry
+      :module module
+      :keys (names/new a)
+      :handles handles
+      :failed false
+      :order (names/new a)
+      :vectors 0)))
+
+(defn free-registry! [(registry (mut Registry))] (-> void)
+  (names/free-names! (mut (.keys registry)))
+  (names/free-names! (mut (.order registry)))
+  (free! (mut (.handles registry)))
+  (set! (.module registry) (target/null))
+  (set! (.failed registry) true))
+
+(defstruct Capture [(text StrBuf)])
+
+(defn diagnostic :cc (cc/C) [(info (ptr i8)) (opaque (ptr i8))] (-> void)
+  (let [capture (p/cast (ptr Capture) opaque)
+        message (LLVMGetDiagInfoDescription info)]
+    (when (target/present? message)
+      (when (> (len (str (.text capture))) 0)
+        (push! (mut (.text capture)) (: 10 u8)))
+      (push-str! (mut (.text capture)) (from-cstr message))
+      (LLVMDisposeMessage message))))
+
+; LLVM may mutate destination on failure. Preserve the prior context handler;
+; capture diagnostics rather than letting LLVM's default error handler exit.
+; A failed registry is poisoned and cannot return cached handles afterward.
+(defn link! [(registry (mut Registry)) (source (ptr i8))]
+  (-> (Result bool target/Error))
+  (let [a (.alc (.handles registry))
+        context (LLVMGetModuleContext (.module registry))
+        old-handler (LLVMContextGetDiagnosticHandler context)
+        old-context (LLVMContextGetDiagnosticContext context)
+        (mut capture) (Capture :text (StrBuf::new a))]
+    (LLVMContextSetDiagnosticHandler context
+                                     (p/fnptr-of diagnostic)
+                                     (p/cast (ptr i8) (mut capture)))
+    (let [status (LLVMLinkModules2 (.module registry) source)]
+      (LLVMContextSetDiagnosticHandler context old-handler old-context)
+      (if (= status 0)
+          (do (free! (mut (.text capture))) (Ok true))
+          (let [error
+                  (target/error a
+                                "llvm-ir link"
+                                (if (= (len (str (.text capture))) 0)
+                                    "LLVM linking failed without a diagnostic"
+                                    (str (.text capture))))]
+            (set! (.failed registry) true)
+            (free! (mut (.text capture)))
+            (Err error))))))
+
+(defn occupied? [(module (ptr i8)) (name (ptr i8)) (size usize)] (-> bool)
+  (or (target/present? (LLVMGetNamedFunction module name))
+      (target/present? (LLVMGetNamedGlobal module name))
+      (target/present? (LLVMGetNamedGlobalAlias module name size))
+      (target/present? (LLVMGetNamedGlobalIFunc module name size))))
+
+;; The reference's report of IR LLVM cannot parse: its message quoted, then the
+;; generated helper module.
+(defn parse-error [(a (dyn Allocator)) (message (ptr i8)) (text (slice u8))]
+  (-> target/Error)
+  (let [(mut out) (StrBuf::new a)
+        diagnostic
+          (if (target/present? message)
+              (from-cstr message)
+              "LLVM returned no diagnostic")]
+    (push-str! (mut out) "could not parse IR: \"")
+    (for byte diagnostic
+      (cond (= byte 10) (push-str! (mut out) "\\n")
+            (= byte 34) (push-str! (mut out) "\\\"")
+            (= byte 92) (push-str! (mut out) "\\\\")
+            (= byte 9) (push-str! (mut out) "\\t")
+            :else (push! (mut (.bytes out)) byte)))
+    (push-str! (mut out) "\"\n--- generated module ---\n")
+    (push-str! (mut out) text)
+    (when (target/present? message) (LLVMDisposeMessage message))
+    (let [error (target/error a "llvm-ir parse" (str out))]
+      (free! (mut out))
+      error)))
+
+(defn install! [(registry (mut Registry))
+                (key (slice u8))
+                (text (slice u8))
+                (name (ptr i8))] (-> (Result (ptr i8) target/Error))
+  (let [a (.alc (.handles registry))
+        context (LLVMGetModuleContext (.module registry))
+        buffer
+          (LLVMCreateMemoryBufferWithMemoryRangeCopy (p/cast (ptr i8)
+                                                             (data text))
+                                                     (p/cast usize (len text))
+                                                     c"coil_llvm_ir")
+        (mut source) (target/null)
+        (mut message) (target/null)]
+    ; Parsing consumes buffer, including on failure.
+    (if (!= (LLVMParseIRInContext context buffer (mut source) (mut message)) 0)
+        (Err (parse-error a message text))
+        (do
+          (when (target/present? message) (LLVMDisposeMessage message))
+          (let [function (LLVMGetNamedFunction source name)]
+            (if (or (not (target/present? function))
+                    (and (target/present? (LLVMGetNamedGlobal (.module registry)
+                                                              c"rewrite.meta.state"))
+                         (or (occupied? source c"rewrite.meta.state" 18)
+                             (occupied? source c"rewrite.meta.query" 18))))
+                (do
+                  (LLVMDisposeModule source)
+                  (Err (target/error a
+                                     "llvm-ir"
+                                     "helper is missing or declares a reserved metaprogram symbol")))
+                ; As in the reference, the program's module is verified once
+                ; after lowering, helpers included; a helper is not verified alone.
+                (do
+                  (LLVMSetTarget source (LLVMGetTarget (.module registry)))
+                  (LLVMSetDataLayout source
+                                     (LLVMGetDataLayoutStr (.module registry)))
+                  (when (target/present? (LLVMGetNamedGlobal (.module registry)
+                                                             c"rewrite.meta.state"))
+                    (meta/instrument! context source a))
+                  ; The linker preserves external definitions even when not yet
+                  ; referenced. Internal helpers could be dropped or renamed.
+                  (LLVMSetLinkage function 0)
+                  (match (link! (mut registry) source)
+                    (Err [error] (Err error))
+                    (Ok [_]
+                        (let [linked
+                                (LLVMGetNamedFunction (.module registry) name)]
+                          (if (not (target/present? linked))
+                              (do
+                                (set! (.failed registry) true)
+                                (Err (target/error a
+                                                   "llvm-ir link"
+                                                   "linked helper is missing")))
+                              (do
+                                (LLVMSetLinkage linked 8)
+                                (match (names/intern! (mut (.keys registry))
+                                                      key)
+                                  (None []
+                                        (set! (.failed registry) true)
+                                        (Err (target/error a
+                                                           "llvm-ir"
+                                                           "helper key storage limit")))
+                                  (Some [id]
+                                        (assert-eq (p/cast i64 id)
+                                                   (len (.handles registry)))
+                                        (push! (mut (.handles registry)) linked)
+                                        (Ok linked)))))))))))))))
+
+; Text type spellings follow llvm_template's structural-type contract. Parsing
+; and verification happen before destination mutation and before key publication.
+; Distinct original templates that substitute to identical text share a helper.
+; No source/body semantics are decided here.
+; The reference's number for an llvm-ir helper text: reserved, or the next.
+(defn number! [(registry (mut Registry)) (key (slice u8))] (-> (Option u32))
+  (let [id (names/find (.order registry) key)]
+    (if (!= id 0)
+        (Some (- id 1))
+        (match (names/intern! (mut (.order registry)) key)
+          (Some [id] (Some (- id 1)))
+          (None [] (None [u32]))))))
+
+(defn reserve! [(registry (mut Registry))
+                (body (slice u8))
+                (result (slice u8))
+                (types (slice (slice u8)))] (-> bool)
+  (let [a (.alc (.handles registry))
+        (mut key) (StrBuf::new a)]
+    (template/module! a (mut key) "" body result types)
+    (let [reserved
+            (match (number! (mut registry) (str key))
+              (Some [_] true)
+              (None [] false))]
+      (free! (mut key))
+      reserved)))
+
+(defn get! [(registry (mut Registry))
+            (body (slice u8))
+            (result (slice u8))
+            (types (slice (slice u8)))] (-> (Result (ptr i8) target/Error))
+  (get-helper! (mut registry) body result types false))
+
+(defn get-vector! [(registry (mut Registry))
+                   (body (slice u8))
+                   (result (slice u8))
+                   (types (slice (slice u8)))]
+  (-> (Result (ptr i8) target/Error))
+  (get-helper! (mut registry) body result types true))
+
+(defn get-helper! [(registry (mut Registry))
+                   (body (slice u8))
+                   (result (slice u8))
+                   (types (slice (slice u8)))
+                   (vector bool)] (-> (Result (ptr i8) target/Error))
+  (let [a (.alc (.handles registry))]
+    (if (or (.failed registry) (not (target/present? (.module registry))))
+        (Err (target/error a "llvm-ir" "helper registry is closed or failed"))
+        (let [(mut key) (StrBuf::new a)]
+          (template/module! a (mut key) "" body result types)
+          (let [id (names/find (.keys registry) (str key))
+                number
+                  (if (or (!= id 0) vector)
+                      (Some (: 0 u32))
+                      (number! (mut registry) (str key)))
+                answer
+                  (if (!= id 0)
+                      (Ok [(ptr i8) target/Error]
+                          (get (.handles registry) (p/cast i64 id)))
+                      (if (match number (None [] true) (_ false))
+                          (do
+                            (set! (.failed registry) true)
+                            (Err [(ptr i8) target/Error]
+                                 (target/error a
+                                               "llvm-ir"
+                                               "helper key storage limit")))
+                          (let [(mut name) (StrBuf::new a)
+                                (mut sequence)
+                                  (if vector
+                                      (.vectors registry)
+                                      (match number
+                                        (Some [n] n)
+                                        (None [] (: 0 u32))))]
+                            (when vector
+                              (set! (.vectors registry)
+                                    (+ (.vectors registry) 1)))
+                            (loop (clear! (mut (.bytes name)))
+                              (if vector
+                                  (format! (mut name)
+                                           "rewrite.vector.{}"
+                                           sequence)
+                                  (format! (mut name)
+                                           "__coil_llvm_ir_{}"
+                                           sequence))
+                              (let [cstring (to-cstr a (str name))
+                                    occupied
+                                      (occupied? (.module registry)
+                                                 cstring
+                                                 (p/cast usize (len (str name))))]
+                                (free-cstr a cstring)
+                                (when (not occupied) (break)))
+                              (set! sequence (+ sequence 1)))
+                            (let [(mut text) (StrBuf::new a)
+                                  cstring (to-cstr a (str name))]
+                              (template/module! a
+                                                (mut text)
+                                                (str name)
+                                                body
+                                                result
+                                                types)
+                              (let [answer
+                                      (install! (mut registry)
+                                                (str key)
+                                                (str text)
+                                                cstring)]
+                                (free-cstr a cstring)
+                                (free! (mut text))
+                                (free! (mut name))
+                                answer)))))]
+            (free! (mut key))
+            answer)))))

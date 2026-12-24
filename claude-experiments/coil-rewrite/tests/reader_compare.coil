@@ -1,0 +1,67 @@
+(module rewrite.tests.reader_compare)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as r)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+
+(defstruct Pair [(node u32) (expected (ptr r/Sexp))])
+
+; Append corresponding children; sibling count must match exactly.
+(defn enqueue! [(pending (mut (ArrayList Pair)))
+                (tree syntax/Tree)
+                (first u32)
+                (expected (ptr (ArrayList r/Sexp)))] (-> bool)
+  (let [(mut id) first
+        (mut same) true]
+    (for i (range 0 (len (load expected)))
+      (when (= id 0) (set! same false) (break))
+      (push! (mut pending) (Pair :node id :expected (elem expected i)))
+      (set! id (.next (get (.nodes tree) (cast i64 id)))))
+    (and same (= id 0))))
+
+;;; Compare canonical reader topology, spans and every scalar payload. Uses an
+;;; explicit worklist, so the comparator does not limit the reader's nesting.
+(defn equivalent? [(a (dyn Allocator))
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (forms (ptr (ArrayList r/Sexp)))] (-> bool)
+  (let [(mut pending) (ArrayList::new [Pair] a)
+        (mut same)
+          (enqueue! (mut pending) tree (.first (get (.nodes tree) 0)) forms)]
+    (loop (when (or (not same) (= (len pending) 0)) (break))
+      (let [pair (get pending (- (len pending) 1))
+            node (get (.nodes tree) (cast i64 (.node pair)))
+            expected (.expected pair)
+            tag (.tag node)]
+        (pop! (mut pending))
+        (set! same
+              (and (= (cast i64 (.lo node)) (.lo expected))
+                   (= (cast i64 (.hi node)) (.hi expected))))
+        (when same
+          (set! same
+                (match (.kind expected)
+                  (r/KInt [value]
+                          (and (= tag 8) (= (syntax/number tree node) value)))
+                  (r/KFloat [value]
+                            (and (= tag 9) (= (syntax/number tree node) value)))
+                  (r/KSym [value]
+                          (and (syntax/symbol? node)
+                               (= (syntax/text tree src node) value)))
+                  (r/KKw [value]
+                         (and (= tag 10) (= (syntax/text tree src node) value)))
+                  (r/KStr [value]
+                          (and (= tag 2) (= (syntax/text tree src node) value)))
+                  (r/KCStr [value]
+                           (and (= tag 3) (= (syntax/text tree src node) value)))
+                  (r/KList [items]
+                           (and (= tag 5)
+                                (enqueue! (mut pending)
+                                          tree
+                                          (.first node)
+                                          items)))
+                  (r/KVec [items]
+                          (and (= tag 6)
+                               (enqueue! (mut pending) tree (.first node) items)))
+                  (_ false))))))
+    (free! (mut pending))
+    same))

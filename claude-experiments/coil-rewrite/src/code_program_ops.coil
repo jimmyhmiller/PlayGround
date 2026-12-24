@@ -1,0 +1,227 @@
+(module rewrite.code_program_ops)
+(import "rewrite.type_kinds" :as k)
+
+; The compiler-SDK queries about the checked program (coil.primitive's
+; program-model and authored-source primitives). Op numbers are internal.
+(const RESOLVE-AT (: 117 u32))
+
+(const ALIAS-OF (: 118 u32))
+
+(const MACRO-OF (: 119 u32))
+
+(const DECL (: 120 u32))
+
+(const PROGRAM-MODULES (: 121 u32))
+
+(const MODULE-DEFINITIONS (: 122 u32))
+
+(const DEFINITION-KIND (: 123 u32))
+
+(const DEFINITIONS-OF-KIND (: 124 u32))
+
+(const DEFINITION-DECLARATION (: 125 u32))
+
+(const DEFINITION-ANNOTATIONS (: 126 u32))
+
+(const DEFINITION-SOURCE (: 127 u32))
+
+(const MODULE-HEADER (: 128 u32))
+
+(const MODULE-IMPLS (: 129 u32))
+
+(const DEPENDENCIES (: 130 u32))
+
+(const DEPENDENTS (: 131 u32))
+
+(const DEPENDENCY-CLOSURE (: 132 u32))
+
+(const DEPENDENT-CLOSURE (: 133 u32))
+
+(const MODULE-USES (: 134 u32))
+
+(const REFERENCE-FORM (: 135 u32))
+
+(const DEFINITION-FORM (: 136 u32))
+
+(const RESOLVED-USES (: 137 u32))
+
+(const FIELD-USES (: 138 u32))
+
+(const CAST-STRUCTS (: 139 u32))
+
+(const CODE-PATH (: 140 u32))
+
+(const SOURCE (: 141 u32))
+
+(const TOOLCHAIN (: 142 u32))
+
+(const SOURCE-MODULES (: 143 u32))
+
+(const SOURCE-REFERENCES (: 144 u32))
+
+(const SOURCE-IMPORTS (: 145 u32))
+
+(const MODULE-REFERENCES (: 146 u32))
+
+(const IMPORT-REFERENCES (: 147 u32))
+
+(const REFERENCES-TO (: 148 u32))
+
+(const MODULE-BINDERS (: 149 u32))
+
+(const MODULE-IMPORTS (: 150 u32))
+
+(const MODULE-FORMS (: 151 u32))
+
+(const SOURCE-BINDING (: 152 u32))
+
+(const QUALIFY-IMPORT (: 153 u32))
+
+(const SUGGEST-EDITS (: 154 u32))
+
+(const BINDING-OF (: 155 u32))
+
+(const UNKNOWN (: 4294967295 u32))
+
+(defn read [(name (slice u8))] (-> u32)
+  (cond (= name "resolve-at") RESOLVE-AT
+        (= name "code-alias-of") ALIAS-OF
+        (= name "code-macro-of") MACRO-OF
+        (= name "code-decl") DECL
+        (= name "program-modules") PROGRAM-MODULES
+        (= name "module-definitions") MODULE-DEFINITIONS
+        (= name "definition-kind") DEFINITION-KIND
+        (= name "definitions-of-kind") DEFINITIONS-OF-KIND
+        (= name "definition-declaration") DEFINITION-DECLARATION
+        (= name "definition-annotations") DEFINITION-ANNOTATIONS
+        (= name "definition-source") DEFINITION-SOURCE
+        (= name "module-header") MODULE-HEADER
+        (= name "module-impls") MODULE-IMPLS
+        (= name "code-dependencies") DEPENDENCIES
+        (= name "code-dependents") DEPENDENTS
+        (= name "code-dependency-closure") DEPENDENCY-CLOSURE
+        (= name "code-dependent-closure") DEPENDENT-CLOSURE
+        (= name "code-module-uses") MODULE-USES
+        (= name "code-reference-form") REFERENCE-FORM
+        (= name "code-definition-form") DEFINITION-FORM
+        (= name "code-resolved-uses") RESOLVED-USES
+        (= name "code-field-uses") FIELD-USES
+        (= name "code-cast-structs") CAST-STRUCTS
+        (= name "code-path") CODE-PATH
+        (= name "code-source") SOURCE
+        (= name "program-toolchain") TOOLCHAIN
+        (= name "code-source-modules") SOURCE-MODULES
+        (= name "code-source-references") SOURCE-REFERENCES
+        (= name "code-source-imports") SOURCE-IMPORTS
+        (= name "code-module-references") MODULE-REFERENCES
+        (= name "code-import-references") IMPORT-REFERENCES
+        (= name "code-references-to") REFERENCES-TO
+        (= name "code-module-binders") MODULE-BINDERS
+        (= name "code-module-imports") MODULE-IMPORTS
+        (= name "code-module-forms") MODULE-FORMS
+        (= name "code-source-binding") SOURCE-BINDING
+        (= name "code-qualify-import") QUALIFY-IMPORT
+        (= name "code-suggest-edits") SUGGEST-EDITS
+        (= name "binding-of") BINDING-OF
+        :else UNKNOWN))
+
+(defn member? [(op u32)] (-> bool)
+  (and (>= op RESOLVE-AT) (<= op BINDING-OF)))
+
+; The primitive's name, for its usage and refusal messages.
+(defn name [(op u32)] (-> (slice u8))
+  (cond (= op RESOLVE-AT) "resolve-at"
+        (= op ALIAS-OF) "code-alias-of"
+        (= op MACRO-OF) "code-macro-of"
+        (= op DECL) "code-decl"
+        (= op PROGRAM-MODULES) "program-modules"
+        (= op MODULE-DEFINITIONS) "module-definitions"
+        (= op DEFINITION-KIND) "definition-kind"
+        (= op DEFINITIONS-OF-KIND) "definitions-of-kind"
+        (= op DEFINITION-DECLARATION) "definition-declaration"
+        (= op DEFINITION-ANNOTATIONS) "definition-annotations"
+        (= op DEFINITION-SOURCE) "definition-source"
+        (= op MODULE-HEADER) "module-header"
+        (= op MODULE-IMPLS) "module-impls"
+        (= op DEPENDENCIES) "code-dependencies"
+        (= op DEPENDENTS) "code-dependents"
+        (= op DEPENDENCY-CLOSURE) "code-dependency-closure"
+        (= op DEPENDENT-CLOSURE) "code-dependent-closure"
+        (= op MODULE-USES) "code-module-uses"
+        (= op REFERENCE-FORM) "code-reference-form"
+        (= op DEFINITION-FORM) "code-definition-form"
+        (= op RESOLVED-USES) "code-resolved-uses"
+        (= op FIELD-USES) "code-field-uses"
+        (= op CAST-STRUCTS) "code-cast-structs"
+        (= op CODE-PATH) "code-path"
+        (= op SOURCE) "code-source"
+        (= op TOOLCHAIN) "program-toolchain"
+        (= op SOURCE-MODULES) "code-source-modules"
+        (= op SOURCE-REFERENCES) "code-source-references"
+        (= op SOURCE-IMPORTS) "code-source-imports"
+        (= op MODULE-REFERENCES) "code-module-references"
+        (= op IMPORT-REFERENCES) "code-import-references"
+        (= op REFERENCES-TO) "code-references-to"
+        (= op MODULE-BINDERS) "code-module-binders"
+        (= op MODULE-IMPORTS) "code-module-imports"
+        (= op MODULE-FORMS) "code-module-forms"
+        (= op SOURCE-BINDING) "code-source-binding"
+        (= op QUALIFY-IMPORT) "code-qualify-import"
+        (= op SUGGEST-EDITS) "code-suggest-edits"
+        (= op BINDING-OF) "binding-of"
+        :else ""))
+
+; Result classes as code_ops numbers them: 2 Code, 3 borrowed bytes, 5 a sum.
+(defn result [(op u32)] (-> u32)
+  (cond (= op SOURCE) 3 (= op TOOLCHAIN) 2 (= op BINDING-OF) 1 :else 5))
+
+(defn arity [(op u32)] (-> u32)
+  (cond (or (= op PROGRAM-MODULES)
+            (= op CAST-STRUCTS)
+            (= op TOOLCHAIN)
+            (= op SOURCE-MODULES)
+            (= op SOURCE-REFERENCES)
+            (= op SOURCE-IMPORTS))
+          0
+        (or (= op RESOLVE-AT) (= op MODULE-FORMS) (= op SUGGEST-EDITS)) 2
+        (= op QUALIFY-IMPORT) 3
+        :else 1))
+
+; Every operand is Code, except code-suggest-edits' message text.
+(defn argument [(op u32) (position u32)] (-> u32)
+  (if (and (= op SUGGEST-EDITS) (= position 1)) (: 4294967294 u32) k/CODE))
+
+; The answer sum a declaration with no written result answers with.
+(defn default-name [(op u32)] (-> (slice u8))
+  (cond (= op RESOLVE-AT) "coil.primitive.Resolution"
+        (= op ALIAS-OF) "coil.primitive.AliasUse"
+        (= op MACRO-OF) "coil.primitive.Provenance"
+        (= op DECL) "coil.primitive.DeclAnswer"
+        (= op DEFINITION-KIND) "coil.primitive.KindAnswer"
+        (and (>= op SOURCE-MODULES) (<= op MODULE-FORMS))
+          "coil.primitive.SourceView"
+        (= op SOURCE-BINDING) "coil.primitive.SourceBinding"
+        (= op QUALIFY-IMPORT) "coil.primitive.ImportPlan"
+        (= op SUGGEST-EDITS) "coil.primitive.Suggestion"
+        (or (= op SOURCE) (= op TOOLCHAIN) (= op BINDING-OF)) ""
+        :else "coil.primitive.ProgramAnswer"))
+
+; The queries this compiler answers. Every other member is declared, checked
+; and lowered, and refuses with a hard error naming it when it runs.
+(defn implemented? [(op u32)] (-> bool)
+  (or (and (>= op RESOLVE-AT) (<= op DEFINITIONS-OF-KIND))
+      (= op DEFINITION-SOURCE)
+      (and (>= op DEPENDENCIES) (<= op DEPENDENT-CLOSURE))
+      (= op SOURCE)
+      (= op BINDING-OF)
+      (and (>= op SOURCE-MODULES) (<= op SOURCE-BINDING))
+      (= op REFERENCE-FORM)
+      (= op CODE-PATH)
+      (= op DEFINITION-FORM)
+      (= op QUALIFY-IMPORT)
+      (= op SUGGEST-EDITS)
+      (= op MODULE-USES)
+      (= op RESOLVED-USES)
+      (= op FIELD-USES)
+      (= op CAST-STRUCTS)
+      (= op MODULE-HEADER)))

@@ -1,0 +1,538 @@
+(module rewrite.llvm_shim)
+(import "rewrite.conventions" :as conventions)
+(import "coil.str" :use [StrBuf format! from-cstr starts-with])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+(import "coil.cc" :as cc)
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMVoidTypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMFunctionType
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMStructTypeInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMGetInlineAsm
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) usize (ptr i8) usize i32 i32 i32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildExtractValue
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildUnreachable :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMTypeOf :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTypeKind :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMGetIntTypeWidth :cc (cc/C) [(ptr i8)] (-> u32))
+
+; A :shim function's realization: its convention's registers as written, and
+; at a call site the assembly in place of the call (an inlined machine-code
+; function's bytes as directives) or "" for a call of NAME.
+(defstruct Shim
+  [(name (slice u8))
+   (params (ArrayList (slice u8)))
+   (ret (slice u8))
+   (clobber (ArrayList (slice u8)))
+   (inline (slice u8))])
+
+(defn free-shim! [(shim (mut Shim))] (-> void)
+  (free! (mut (.params shim)))
+  (free! (mut (.clobber shim))))
+
+(defn triple [(module (ptr i8))] (-> (slice u8))
+  (from-cstr (LLVMGetTarget module)))
+
+;; The architecture of a module's triple, as a shim convention spells it.
+(defn architecture [(module (ptr i8))] (-> (slice u8))
+  (let [triple (from-cstr (LLVMGetTarget module))]
+    (cond (starts-with triple "x86_64") "x86_64"
+          (or (starts-with triple "aarch64") (starts-with triple "arm64"))
+            "aarch64"
+          (starts-with triple "riscv32") "riscv32"
+          :else "")))
+
+(defn contains-text? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (block :found
+    (for i (range 0 (+ (- (len text) (len part)) 1))
+      (let [(mut same) true]
+        (for j (range 0 (len part))
+          (when (!= (get text (+ i j)) (get part j)) (set! same false) (break)))
+        (when same (break :found true))))
+    false))
+
+(defn mach-o? [(module (ptr i8))] (-> bool)
+  (let [triple (from-cstr (LLVMGetTarget module))]
+    (or (contains-text? triple "apple")
+        (contains-text? triple "darwin")
+        (contains-text? triple "macosx"))))
+
+;; A Coil function's symbol as inline assembly names it: quoted, as a Coil name
+;; may hold `-` or `.`, with each `$` doubled, which alone introduces an operand.
+(defn symbol [(a (dyn Allocator)) (module (ptr i8)) (name (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "\"")
+    (when (mach-o? module) (push-str! (mut out) "_"))
+    (for byte name
+      (when (= byte (: 36 u8)) (push-str! (mut out) "$"))
+      (push! (mut (.bytes out)) byte))
+    (push-str! (mut out) "\"")
+    (str out)))
+
+(defn c-argument [(arch (slice u8)) (i i64)] (-> (slice u8))
+  (cond (= arch "x86_64")
+          (cond (= i 0) "rdi"
+                (= i 1) "rsi"
+                (= i 2) "rdx"
+                (= i 3) "rcx"
+                (= i 4) "r8"
+                (= i 5) "r9"
+                :else "")
+        (= arch "riscv32")
+          (if (< i 8) (get ["a0" "a1" "a2" "a3" "a4" "a5" "a6" "a7"] i) "")
+        :else (if (< i 8) (get ["x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"] i) "")))
+
+(defn c-result [(arch (slice u8))] (-> (slice u8))
+  (cond (= arch "x86_64") "rax" (= arch "riscv32") "a0" :else "x0"))
+
+(defn frame-pointer [(arch (slice u8))] (-> (slice u8))
+  (cond (= arch "x86_64") "rbp" (= arch "aarch64") "x29" :else "x8"))
+
+(defn stack-pointer [(arch (slice u8))] (-> (slice u8))
+  (cond (= arch "x86_64") "rsp" (= arch "aarch64") "sp" :else "x2"))
+
+(defn member? [(regs (ArrayList (slice u8))) (reg (slice u8))] (-> bool)
+  (block :found (for r regs (when (= r reg) (break :found true))) false))
+
+; Every register a convention names must be a general-purpose one of the target.
+(defn check-registers [(a (dyn Allocator))
+                       (arch (slice u8))
+                       (shim Shim)
+                       (n i64)] (-> (Result bool (slice u8)))
+  (try (let [(mut out) (StrBuf::new a)]
+         (for i (range 0 n)
+           (let [reg (get (.params shim) i)]
+             (when (not (conventions/general? arch reg))
+               (format! (mut out)
+                        "codegen: shim convention names parameter register '{}', which is not a general-purpose register on the target architecture ({}). Declare the convention per-arch (see src/examples/shim.coil)."
+                        reg
+                        arch)
+               (break :try (Err (str out))))))
+         (when (and (> (len (.ret shim)) 0)
+                    (not (conventions/general? arch (.ret shim))))
+           (format! (mut out)
+                    "codegen: shim convention names return register '{}', which is not a general-purpose register on the target architecture ({}). Declare the convention per-arch (see src/examples/shim.coil)."
+                    (.ret shim)
+                    arch)
+           (break :try (Err (str out))))
+         (for reg (.clobber shim)
+           (when (not (conventions/general? arch reg))
+             (format! (mut out)
+                      "codegen: shim convention names clobber register '{}', which is not a general-purpose register on the target architecture ({}). Declare the convention per-arch (see src/examples/shim.coil)."
+                      reg
+                      arch)
+             (break :try (Err (str out)))))
+         (Ok true))))
+
+; Whether a trampoline moves the C result into the convention's :ret register:
+; not when it is the C one, and not when there is none.
+(defn moves-result? [(a (dyn Allocator)) (arch (slice u8)) (shim Shim)]
+  (-> bool)
+  (and (> (len (.ret shim)) 0)
+       (!= (conventions/canonical a arch (.ret shim))
+           (conventions/canonical a arch (c-result arch)))))
+
+;; A trampoline moves the convention's argument registers into the C ones. It
+;; stores them all, then loads each C register: moved one at a time, a
+;; convention taking (rsi rdi) would overwrite rdi before reading it.
+(defn trampoline-text [(a (dyn Allocator))
+                       (arch (slice u8))
+                       (shim Shim)
+                       (n i64)
+                       (impl (slice u8))] (-> (Result (slice u8) (slice u8)))
+  (try (let [(mut out) (StrBuf::new a)]
+         (for i (range 0 n)
+           (when (= (len (c-argument arch i)) 0)
+             (format! (mut out)
+                      "codegen: too many shim args for the {} C ABI"
+                      arch)
+             (break :try (Err (str out)))))
+         (cond (= arch "x86_64")
+                 ; the return address leaves rsp 8 off a 16-byte boundary
+                 (let [frame (if (= (% n 2) 0) (+ (* n 8) 8) (* n 8))]
+                   (format! (mut out) "subq $${}, %rsp\n" frame)
+                   (for i (range 0 n)
+                     (format! (mut out)
+                              "movq %{}, {}(%rsp)\n"
+                              (get (.params shim) i)
+                              (* i 8)))
+                   (for i (range 0 n)
+                     (format! (mut out)
+                              "movq {}(%rsp), %{}\n"
+                              (* i 8)
+                              (c-argument arch i)))
+                   (format! (mut out) "call {}\n" impl)
+                   (format! (mut out) "addq $${}, %rsp\n" frame)
+                   (when (moves-result? a arch shim)
+                     (format! (mut out) "movq %rax, %{}\n" (.ret shim)))
+                   (push-str! (mut out) "ret\n"))
+               (= arch "aarch64")
+                 ; the arguments, rounded to 16 bytes, then x30
+                 (let [arguments (* (/ (+ n 1) 2) 16)
+                       frame (+ arguments 16)]
+                   (format! (mut out) "sub sp, sp, #{}\n" frame)
+                   (format! (mut out) "str x30, [sp, #{}]\n" arguments)
+                   (for i (range 0 n)
+                     (format! (mut out)
+                              "str {}, [sp, #{}]\n"
+                              (get (.params shim) i)
+                              (* i 8)))
+                   (for i (range 0 n)
+                     (format! (mut out)
+                              "ldr {}, [sp, #{}]\n"
+                              (c-argument arch i)
+                              (* i 8)))
+                   (format! (mut out) "bl {}\n" impl)
+                   (when (moves-result? a arch shim)
+                     (format! (mut out) "mov {}, x0\n" (.ret shim)))
+                   (format! (mut out) "ldr x30, [sp, #{}]\n" arguments)
+                   (format! (mut out) "add sp, sp, #{}\n" frame)
+                   (push-str! (mut out) "ret\n"))
+               :else
+                 ; RV32: registers are 4 bytes and the stack is 16-byte aligned
+                 (let [at (* n 4)
+                       frame (* (/ (+ at 19) 16) 16)]
+                   (format! (mut out) "addi sp, sp, -{}\n" frame)
+                   (format! (mut out) "sw ra, {}(sp)\n" at)
+                   (for i (range 0 n)
+                     (format! (mut out)
+                              "sw {}, {}(sp)\n"
+                              (get (.params shim) i)
+                              (* i 4)))
+                   (for i (range 0 n)
+                     (format! (mut out)
+                              "lw {}, {}(sp)\n"
+                              (c-argument arch i)
+                              (* i 4)))
+                   (format! (mut out)
+                            "1: auipc ra, %pcrel_hi({})\njalr ra, %pcrel_lo(1b)(ra)\n"
+                            impl)
+                   (when (moves-result? a arch shim)
+                     (format! (mut out) "mv {}, a0\n" (.ret shim)))
+                   (format! (mut out) "lw ra, {}(sp)\n" at)
+                   (format! (mut out) "addi sp, sp, {}\n" frame)
+                   (push-str! (mut out) "ret\n")))
+         (Ok (str out)))))
+
+;; The trampoline is the naked function under the Coil name; its body is the
+;; assembly that calls the C-convention NAME__impl.
+(defn emit-trampoline! [(a (dyn Allocator))
+                        (context (ptr i8))
+                        (module (ptr i8))
+                        (function (ptr i8))
+                        (shim Shim)
+                        (n i64)
+                        (impl (slice u8))] (-> (Result bool (slice u8)))
+  (try (let [arch (architecture module)]
+         (try! (check-registers a arch shim n))
+         (let [text
+                 (try! (trampoline-text a arch shim n (symbol a module impl)))
+               builder (LLVMCreateBuilderInContext context)
+               entry (LLVMAppendBasicBlockInContext context function c"entry")
+               type
+                 (LLVMFunctionType (LLVMVoidTypeInContext context)
+                                   (p/cast (ptr (ptr i8)) 0)
+                                   0
+                                   0)
+               assembly
+                 (LLVMGetInlineAsm type
+                                   (p/cast (ptr i8) (data text))
+                                   (cast usize (len text))
+                                   c"~{memory}"
+                                   9
+                                   1
+                                   0
+                                   0
+                                   0)]
+           (LLVMPositionBuilderAtEnd builder entry)
+           (LLVMBuildCall2 builder
+                           type
+                           assembly
+                           (p/cast (ptr (ptr i8)) 0)
+                           0
+                           c"")
+           (LLVMBuildUnreachable builder)
+           (LLVMDisposeBuilder builder)
+           (Ok true)))))
+
+;; A shim call is inline assembly whose operands are the convention's
+;; registers: the arguments in theirs, the result read from its, and every
+;; register the callee may change is either an output or a clobber. A
+;; clobbered argument register is an output nobody reads, so the caller does
+;; not expect its argument to survive there. The return register is always
+;; changed: a function with no result still runs code that may write it.
+;;
+;; The assembly is a call, or, for machine code with an :inline policy, the
+;; bytes themselves: no return address is written then. The stack is aligned
+;; for them as for a call. LLVM reserves the frame pointer, so a convention
+;; that clobbers it has the assembly save and restore it; the stack pointer
+;; cannot be clobbered: nothing could find the frame afterwards.
+(defn braced [(a (dyn Allocator)) (open (slice u8)) (reg (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) open)
+    (push-str! (mut out) reg)
+    (push-str! (mut out) "}")
+    (str out)))
+
+(defn numbered-clobber [(a (dyn Allocator)) (prefix (slice u8)) (k i64)]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "~{")
+    (push-str! (mut out) prefix)
+    (format! (mut out) "{}" k)
+    (push-str! (mut out) "}")
+    (str out)))
+
+(defstruct Constraints
+  [(text (slice u8)) (outputs (ArrayList (ptr i8))) (saves-frame bool)])
+
+(defn constraints [(a (dyn Allocator))
+                   (arch (slice u8))
+                   (shim Shim)
+                   (arguments (slice (ptr i8)))
+                   (result (ptr i8))]
+  (-> (Result Constraints (slice u8)))
+  (try (let [n (len arguments)
+             (mut params) (ArrayList::new [(slice u8)] a)
+             (mut changed) (ArrayList::new [(slice u8)] a)
+             (mut out-regs) (ArrayList::new [(slice u8)] a)
+             (mut outputs) (ArrayList::new [(ptr i8)] a)
+             (mut parts) (ArrayList::new [(slice u8)] a)
+             (mut message) (StrBuf::new a)
+             ret (conventions/canonical a arch (.ret shim))
+             inline (> (len (.inline shim)) 0)]
+         (for i (range 0 n)
+           (push! (mut params)
+                  (conventions/canonical a arch (get (.params shim) i))))
+         (when (> (len ret) 0) (push! (mut changed) ret))
+         (for reg (.clobber shim)
+           (let [c (conventions/canonical a arch reg)]
+             (when (= c (stack-pointer arch))
+               (format! (mut message)
+                        "codegen: a shim convention cannot clobber the stack pointer: {}"
+                        reg)
+               (break :try (Err (str message))))
+             (when (not (member? changed c)) (push! (mut changed) c))))
+         (when (or (= ret (frame-pointer arch))
+                   (member? params (frame-pointer arch)))
+           (format! (mut message)
+                    "codegen: a shim convention cannot pass a value in the frame pointer, which LLVM reserves: {}"
+                    (frame-pointer arch))
+           (break :try (Err (str message))))
+         ; a call writes the return address register (x86-64's is on the stack),
+         ; and on AArch64 a linker veneer on the way may change x16 and x17
+         (when (not inline)
+           (let [(mut by-call) (ArrayList::new [(slice u8)] a)]
+             (cond (= arch "aarch64")
+                     (do
+                       (push! (mut by-call) "x30")
+                       (push! (mut by-call) "x16")
+                       (push! (mut by-call) "x17")
+                       0)
+                   (= arch "riscv32") (do (push! (mut by-call) "x1") 0)
+                   :else 0)
+             (for reg by-call
+               (when (not (member? changed reg)) (push! (mut changed) reg)))
+             (free! (mut by-call))))
+         (when (!= (LLVMGetTypeKind result) 0)
+           (push! (mut out-regs) ret)
+           (push! (mut outputs) result))
+         (for i (range 0 n)
+           (let [reg (get params i)]
+             (when (and (member? changed reg) (not (member? out-regs reg)))
+               (push! (mut out-regs) reg)
+               (push! (mut outputs) (LLVMTypeOf (get arguments i))))))
+         (for reg out-regs (push! (mut parts) (braced a "={" reg)))
+         (for reg params (push! (mut parts) (braced a "{" reg)))
+         (for reg changed
+           (when (not (or (member? out-regs reg) (= reg (frame-pointer arch))))
+             (push! (mut parts) (braced a "~{" reg))))
+         ; Condition flags are changed by most instructions and by any call. A Coil
+         ; body may change every vector register C does not preserve, which a
+         ; :clobber, naming general-purpose registers, cannot list; for AArch64 that
+         ; is all 32 counting the upper halves of v8-v15. RV32IMC has no others.
+         (cond (= arch "x86_64")
+                 (do
+                   (for part ["~{flags}" "~{dirflag}" "~{fpsr}"]
+                     (push! (mut parts) part))
+                   (when (not inline)
+                     (for k (range 0 32)
+                       (push! (mut parts) (numbered-clobber a "xmm" k))))
+                   0)
+               (= arch "aarch64")
+                 (do
+                   (push! (mut parts) "~{cc}")
+                   (when (not inline)
+                     (for k (range 0 32)
+                       (push! (mut parts) (numbered-clobber a "q" k))))
+                   0)
+               :else 0)
+         (push! (mut parts) "~{memory}")
+         (let [(mut text) (StrBuf::new a)]
+           (for i (range 0 (len parts))
+             (when (> i 0) (push-str! (mut text) ","))
+             (push-str! (mut text) (get parts i)))
+           (free! (mut params))
+           (free! (mut out-regs))
+           (free! (mut parts))
+           (let [saves (member? changed (frame-pointer arch))]
+             (free! (mut changed))
+             (Ok (Constraints
+                   :text (str text)
+                   :outputs outputs
+                   :saves-frame saves)))))))
+
+;; A :shim register holds one value of at most the target's word: an integer
+;; no wider, or a pointer. A 64-bit integer on RV32 needs two registers.
+(defn check-value [(a (dyn Allocator))
+                   (arch (slice u8))
+                   (callee (slice u8))
+                   (reg (slice u8))
+                   (type (ptr i8))] (-> (Result bool (slice u8)))
+  (let [kind (LLVMGetTypeKind type)
+        word (if (= arch "riscv32") (: 32 u32) 64)]
+    (if (or (= kind 12) (and (= kind 8) (<= (LLVMGetIntTypeWidth type) word)))
+        (Ok true)
+        (let [(mut out) (StrBuf::new a)]
+          (format! (mut out)
+                   "codegen: a call to '{}' puts a value in register '{}' that it cannot hold: a :shim register holds an integer of at most {} bits, or a pointer"
+                   callee
+                   reg
+                   word)
+          (Err (str out))))))
+
+(defn save-frame-around [(a (dyn Allocator))
+                         (arch (slice u8))
+                         (body (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (cond (= arch "x86_64")
+            (format! (mut out)
+                     "subq $$16, %rsp\nmovq %rbp, (%rsp)\n{}\nmovq (%rsp), %rbp\naddq $$16, %rsp"
+                     body)
+          (= arch "aarch64")
+            (format! (mut out)
+                     "stp x29, xzr, [sp, #-16]!\n{}\nldp x29, xzr, [sp], #16"
+                     body)
+          :else
+            (format! (mut out)
+                     "addi sp, sp, -16\nsw s0, 0(sp)\n{}\nlw s0, 0(sp)\naddi sp, sp, 16"
+                     body))
+    (str out)))
+
+;; RESULT is the LLVM type the caller reads back, void for none (and for a
+;; callee that never returns, whose value no one can observe).
+(defn emit-call! [(a (dyn Allocator))
+                  (context (ptr i8))
+                  (module (ptr i8))
+                  (builder (ptr i8))
+                  (shim Shim)
+                  (arguments (slice (ptr i8)))
+                  (result (ptr i8))] (-> (Result (ptr i8) (slice u8)))
+  (try (let [arch (architecture module)
+             n (len arguments)]
+         (try! (check-registers a arch shim n))
+         (for i (range 0 n)
+           (try! (check-value a
+                              arch
+                              (.name shim)
+                              (get (.params shim) i)
+                              (LLVMTypeOf (get arguments i)))))
+         (when (!= (LLVMGetTypeKind result) 0)
+           (try! (check-value a arch (.name shim) (.ret shim) result)))
+         (let [shape (try! (constraints a arch shim arguments result))
+               outputs (len (.outputs shape))
+               call
+                 (if (> (len (.inline shim)) 0)
+                     (.inline shim)
+                     (let [(mut out) (StrBuf::new a)
+                           target (symbol a module (.name shim))]
+                       (cond (= arch "x86_64")
+                               (format! (mut out) "call {}" target)
+                             (= arch "aarch64")
+                               (format! (mut out) "bl {}" target)
+                             :else
+                               (format! (mut out)
+                                        "1: auipc ra, %pcrel_hi({})\njalr ra, %pcrel_lo(1b)(ra)"
+                                        target))
+                       (str out)))
+               text
+                 (if (.saves-frame shape) (save-frame-around a arch call) call)
+               (mut types) (ArrayList::new [(ptr i8)] a)]
+           (for value arguments (push! (mut types) (LLVMTypeOf value)))
+           (let [returns
+                   (cond (= outputs 0) (LLVMVoidTypeInContext context)
+                         (= outputs 1) (get (.outputs shape) 0)
+                         :else
+                           (LLVMStructTypeInContext context
+                                                    (.data (.outputs shape))
+                                                    (cast u32 outputs)
+                                                    0))
+                 type (LLVMFunctionType returns (.data types) (cast u32 n) 0)
+                 assembly
+                   (LLVMGetInlineAsm type
+                                     (p/cast (ptr i8) (data text))
+                                     (cast usize (len text))
+                                     (p/cast (ptr i8) (data (.text shape)))
+                                     (cast usize (len (.text shape)))
+                                     1
+                                     1
+                                     0
+                                     0)
+                 value
+                   (LLVMBuildCall2 builder
+                                   type
+                                   assembly
+                                   (p/cast (ptr (ptr i8)) (data arguments))
+                                   (cast u32 n)
+                                   c"")]
+             (free! (mut types))
+             (Ok (if (or (= (LLVMGetTypeKind result) 0) (= outputs 1))
+                     value
+                     (LLVMBuildExtractValue builder value 0 c""))))))))

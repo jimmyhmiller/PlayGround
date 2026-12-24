@@ -1,0 +1,48 @@
+(module gui.platform.script)
+(import "coil.primitive" :as primitive)
+(import "gui.api" :use [AppInput ButtonState])
+(import "gui.math" :use [V2])
+
+; A pointer the REPL drives (`click-at!`), so the app can be clicked without
+; taking the real cursor. The platform puts it into each frame's input
+; (`script-mouse`) after reading the real mouse.
+
+;;; While `steps` is above zero the mouse is at `at` (drawable pixels) and
+;;; inside the window: the left button goes down with step 3, comes up with
+;;; step 2, and step 1 is one more frame over the spot.
+(defstruct ScriptedMouse [(at V2) (steps i64)])
+
+(defn the-scripted-mouse [] (-> (ptr ScriptedMouse))
+  (primitive/alloc-static ScriptedMouse))
+
+;;; Click at `p` (drawable pixels) over the next three frames.
+(defn click-at! [(p V2)] (-> i64)
+  (let [scripted (the-scripted-mouse)]
+    (set! (.at scripted) p)
+    (set! (.steps scripted) 3)
+    0))
+
+(defn set-button [(button (ptr ButtonState)) (down bool)] (-> i64)
+  (if (!= (.ended-down button) down)
+      (do
+        (set! (.ended-down button) down)
+        (set! (.half-transitions button)
+              (+ (.half-transitions button) (: 1 i32)))
+        0)
+      0))
+
+;;; Put the scripted pointer into this frame's input, if one is clicking.
+(defn script-mouse [(input (ptr AppInput))] (-> i64)
+  (let [scripted (the-scripted-mouse)
+        steps (.steps scripted)
+        mouse (field input mouse)]
+    (if (> steps 0)
+        (do
+          (set! (.p mouse) (.at scripted))
+          (set! (.inside mouse) true)
+          (cond (= steps 3) (set-button (field mouse left) true)
+                (= steps 2) (set-button (field mouse left) false)
+                :else 0)
+          (set! (.steps scripted) (- steps 1))
+          0)
+        0)))

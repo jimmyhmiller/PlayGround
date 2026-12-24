@@ -1,0 +1,2 @@
+(defn main [] (-> i64)
+  (fold (fn [acc n] (+ acc n)) 0 (map (fn [n] (* n 2)) (range 0 4))))

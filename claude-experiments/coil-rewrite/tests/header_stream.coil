@@ -1,0 +1,119 @@
+(module rewrite.tests.header_stream)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.files" :as files)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.str" :use [StrBuf])
+
+(defn temporary [] (-> (slice u8))
+  (match (temp/path "header.coil")
+    (Ok [path] path)
+    (Err [_] (do (assert false) ""))))
+
+(defn compare [(src (slice u8))] (-> void)
+  (let [a (malloc-allocator)
+        (mut symbols) (names/new a)
+        path (temporary)]
+    (match (fs/write-file a path src) (Err [_] (assert false)) (Ok [_] 0))
+    (let [id
+            (match (files/canonical! (mut symbols) path)
+              (Ok [id] id)
+              (Err [_] (do (assert false) 0)))]
+      (for chunk [1 2 3 7 31 4096]
+        (let [expected (catalog/header (mut symbols) src)
+              actual (catalog/file-header (mut symbols) id chunk)]
+          (match expected
+            (Err [error]
+                 (match error
+                   (catalog/Header [diag]
+                                   (match actual
+                                     (Err [got]
+                                          (match got
+                                            (catalog/Header [got]
+                                                            (assert-eq (.msg got)
+                                                                       (.msg diag))
+                                                            (assert-eq (.lo got)
+                                                                       (.lo diag))
+                                                            (assert-eq (.hi got)
+                                                                       (.hi diag))
+                                                            (alloc/free [u8]
+                                                                        a
+                                                                        (.msg got)))
+                                            (_ (assert false))))
+                                     (Ok [_] (assert false)))
+                                   (alloc/free [u8] a (.msg diag)))
+                   (_ (assert false))))
+            (Ok [expected]
+                (match actual
+                  (Err [_] (assert false))
+                  (Ok [read]
+                      (match expected
+                        (None []
+                              (match (.namespace read)
+                                (None [] (assert true))
+                                (Some [_] (assert false))))
+                        (Some [id]
+                              (match (.namespace read)
+                                (None [] (assert false))
+                                (Some [got] (assert-eq got id))))))))))))
+    (names/free-names! (mut symbols))
+    (temp/free path)))
+
+(deftest header-chunk-boundaries-match-buffer-reader
+  (for src [""
+            "(module actual)"
+            ";ignore )\n(module actual)"
+            "'(module fake) (module actual)"
+            "'' (module fake) (module actual)"
+            "[(module fake)] (module actual)"
+            "(quote (module fake)) (module actual)"
+            "\"(module fake)\" (module actual)"
+            "(f \"escaped\\\" )\") (module actual)"
+            "#\\( (module actual)"
+            "#\\) (module actual)"
+            "\\λ (module actual)"
+            "~@#\\( (module actual)"
+            "(module;comment\n actual)"
+            "(module actual) \"unclosed body"
+            "(module 42) (module wrong)"
+            ") (module wrong)"
+            "(module) (module wrong)"
+            "\"bad"
+            "() \"bad"]
+    (compare src)))
+
+(deftest header-long-tokens-and-comments
+  (let [(mut src) (StrBuf::new (malloc-allocator))]
+    (push-str! (mut src) ";")
+    (for i (range 0 5000) (push-str! (mut src) ")"))
+    (push-str! (mut src) "\n(module ")
+    (for i (range 0 5000) (push-str! (mut src) "x"))
+    (push-str! (mut src) ")")
+    (compare (str src))
+    (free! (mut src))))
+
+(deftest discovery-does-not-read-large-body
+  (let [a (malloc-allocator)
+        (mut src) (StrBuf::new a)
+        (mut symbols) (names/new a)
+        path (temporary)]
+    (push-str! (mut src) "(module actual)\n")
+    (for i (range 0 262144) (push-str! (mut src) "abcdefgh"))
+    (match (fs/write-file a path (str src)) (Err [_] (assert false)) (Ok [_] 0))
+    (let [id
+            (match (files/canonical! (mut symbols) path)
+              (Ok [id] id)
+              (Err [_] (do (assert false) 0)))]
+      (match (catalog/file-header (mut symbols) id 4096)
+        (Err [_] (assert false))
+        (Ok [read]
+            (assert (<= (.read-bytes read) 4096))
+            (assert (<= (.prefix-peak read) 32))
+            (match (.namespace read)
+              (None [] (assert false))
+              (Some [id] (assert-eq (names/spelling symbols id) "actual"))))))
+    (free! (mut src))
+    (names/free-names! (mut symbols))
+    (temp/free path)))

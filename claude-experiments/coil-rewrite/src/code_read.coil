@@ -1,0 +1,90 @@
+(module rewrite.code_read)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.reader" :as reader)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defn character [(context (ref code/Context)) (value (ptr i8))]
+  (-> (Result i64 code/Error))
+  (try (let [tag (try! (code/tag context value))]
+         (when (= tag 8) (break :try (code/integer context value)))
+         (when (code/symbol? tag)
+           (let [text (try! (code/text context value))]
+             (when (and (>= (len text) 3)
+                        (= (get text 0) 35)
+                        (= (get text 1) 92))
+               (let [body (subslice text 2 (len text))]
+                 (break
+                   :try
+                     (Ok (if (= (len body) 1)
+                             (cast i64 (get body 0))
+                             (reader/char-name-code body))))))))
+         (Ok -1))))
+
+(defn configuration! [(context (mut code/Context)) (value (ptr i8))]
+  (-> (Result reader/ReaderConfig code/Error))
+  (try
+    (when (!= (try! (code/tag (load context) value)) 5)
+      (break
+        :try (Err (code/Expected (try! (code/origin-of (load context) value))))))
+    (let [(mut config) (reader/default-reader-config)]
+      (when (= (try! (code/count! (mut context) value)) 5)
+        (let [unquote
+                (try! (character (load context)
+                                 (try! (code/nth! (mut context) value 2))))
+              splice
+                (try! (character (load context)
+                                 (try! (code/nth! (mut context) value 4))))]
+          (when (and (>= unquote 0) (>= splice 0))
+            (set! (.unquote config) unquote)
+            (set! (.alternate-unquote config) -1)
+            (set! (.unquote-splicing config) splice))))
+      (Ok config))))
+
+; The source store takes one copy before parsing. Parsed handles retain their
+; admitted file identity and never borrow the caller's possibly temporary bytes.
+(defn read! [(context (mut code/Context))
+             (config (ptr i8))
+             (argument i64)
+             (length i64)]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (let [bytes
+            (if (= length -1)
+                (let [source (p/cast (ptr i8) argument)]
+                  (when (!= (try! (code/tag (load context) source)) 2)
+                    (break
+                      :try
+                        (Err (code/Expected (try! (code/origin-of (load context)
+                                                                  source))))))
+                  (try! (code/text (load context) source)))
+                (do
+                  (when (or (< length 0)
+                            (> length 4294967295)
+                            (and (> length 0) (= argument 0)))
+                    (break :try (Err (code/InvalidOperation))))
+                  (slice::new [u8] (p/cast (ptr u8) argument) length)))
+          settings (try! (configuration! (mut context) config))
+          store (.store context)
+          a (.alc (.files store))
+          file
+            (match (sources/add! (mut store) a "<code-read>" bytes settings)
+              (Ok [file] file)
+              (Err [diag] (break :try (Err (code/Read diag)))))
+          root (try! (code/admit! (mut context) file))
+          head (try! (code/atom! (mut context) root 1 "do"))
+          (mut forms) (ArrayList::new [(ptr i8)] a)
+          result
+            (try
+              (push! (mut forms) head)
+              (let [(mut cursor) (try! (code/cursor (mut context) root))]
+                (loop (match (code/next! (load context) (mut cursor))
+                        (Some [form] (push! (mut forms) form))
+                        (_ (break)))))
+              (code/list! (mut context) root (slice forms) false))]
+      (free! (mut forms))
+      result)))

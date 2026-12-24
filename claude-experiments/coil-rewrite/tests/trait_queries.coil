@@ -1,0 +1,307 @@
+(module rewrite.tests.trait_queries)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defstruct Fixture
+  [(source loader/Session)
+   (model types/Table)
+   (impls impl/Table)
+   (bounds bounds/Table)])
+
+(defn fixture [(text (slice u8))] (-> Fixture)
+  (let [(mut source) (from-source text)
+        (mut model) (types/new (malloc-allocator))
+        impls
+          (match (impl/build! (mut model)
+                              (mut (.symbols source))
+                              (environment source)
+                              64)
+            (Ok [table] table)
+            (_ (do (assert false) (impl/new (malloc-allocator)))))
+        bounds
+          (match (bounds/build! (malloc-allocator)
+                                (mut (.symbols source))
+                                (environment source))
+            (Ok [table] table)
+            (_ (do (assert false) (bounds/new (malloc-allocator)))))]
+    (Fixture
+      :source source
+      :model model
+      :impls impls
+      :bounds bounds)))
+
+(defn free-fixture! [(f (mut Fixture))] (-> void)
+  (bounds/free-table! (mut (.bounds f)))
+  (impl/free-table! (mut (.impls f)))
+  (types/free-table! (mut (.model f)))
+  (loader/free-session! (mut (.source f))))
+
+(defn owner [(f Fixture) (name (slice u8))] (-> u32)
+  (declarations/lookup (.index (.source f))
+                       (modules/lookup (.graph (.source f))
+                                       (names/find (.symbols (.source f)) "app"))
+                       (names/find (.symbols (.source f)) name)))
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (_ (do (assert false) 0))))
+
+(defn ask [(f Fixture) (trait u32) (actual u32) (holds bool)] (-> query/Answer)
+  (match (query/query! (.model f) (.impls f) (.bounds f) trait actual holds)
+    (Ok [answer] answer)
+    (_ (do (assert false) (query/No)))))
+
+(defn selected [(answer query/Answer)] (-> u32)
+  (match answer (query/Selected [id] id) (_ (do (assert false) 0))))
+
+(deftest selection-precedes-nonblanket-bound-proof-without-falling-back
+  (let [(mut f)
+          (fixture "(module app) (defstruct Pair [A B] []) (deftrait Trait [Self]) (deftrait Bound [Self])
+           (impl [A B] Trait (Pair A B)) (impl [(T Bound)] Trait (Pair i64 T)) (impl Bound i64)")
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        boolean (key (mut (.model f)) k/BOOL 0 [])
+        yes
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Pair"))
+               [integer integer])
+        no
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Pair"))
+               [integer boolean])]
+    (assert-eq (selected (ask f (owner f "Trait") yes false)) (: 2 u32))
+    (assert-eq (selected (ask f (owner f "Trait") yes true)) (: 2 u32))
+    (assert-eq (selected (ask f (owner f "Trait") no false)) (: 2 u32))
+    (match (ask f (owner f "Trait") no true) (query/No [] 0) (_ (assert false)))
+    (free-fixture! (mut f))))
+
+(deftest cyclic-blanket-bounds-do-not-establish-proof-and-concrete-evidence-breaks-cycles
+  (for text ["(module app) (deftrait A [Self]) (deftrait B [Self]) (impl [(T B)] A T) (impl [(T A)] B T)"
+             "(module app) (deftrait A [Self]) (deftrait B [Self]) (impl [(T B)] A T) (impl [(T A)] B T) (impl B i64)"]
+    (let [(mut f) (fixture text)
+          integer (key (mut (.model f)) k/SIGNED 64 [])
+          evidence (= (len (.definitions (.impls f))) 4)]
+      (for holds [false true]
+        (let [answer (ask f (owner f "A") integer holds)]
+          (if evidence
+              (assert-eq (selected answer) (: 1 u32))
+              (match answer (query/No [] 0) (_ (assert false))))))
+      (free-fixture! (mut f)))))
+
+(deftest bound-queries-stay-pending-for-open-types-and-handle-deep-concrete-chains
+  (let [(mut f)
+          (fixture "(module app) (defstruct Box [T] []) (deftrait Bound [Self])
+           (impl Bound i64) (impl [(T Bound)] Bound (Box T))")
+        box (owner f "Box")
+        trait (owner f "Bound")
+        variable (key (mut (.model f)) k/PARAMETER (declarations/key 999 0) [])
+        open (key (mut (.model f)) k/APPLICATION (cast u64 box) [variable])
+        (mut actual) (key (mut (.model f)) k/SIGNED 64 [])]
+    (match (ask f trait open true) (query/Pending [] 0) (_ (assert false)))
+    (for _ (range 0 10000)
+      (set! actual (key (mut (.model f)) k/APPLICATION (cast u64 box) [actual])))
+    (assert-eq (selected (ask f trait actual true)) (: 2 u32))
+    (match (query/query! (.model f) (.impls f) (.bounds f) trait 0 true)
+      (Err [_] 0)
+      (_ (assert false)))
+    (free-fixture! (mut f))))
+
+(deftest multiple-obligations-and-associated-only-parameters-preserve-query-scope
+  (let [(mut f)
+          (fixture "(module app) (defstruct Box [T] []) (deftrait A [Self]) (deftrait B [Self]) (deftrait C [Self])
+           (impl [(T B C)] A T) (impl B i64) (impl C i64)
+           (impl [T U] A (Box T) (extra [(x (Box T)) (y U)] (-> U) y))")
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        boolean (key (mut (.model f)) k/BOOL 0 [])
+        boxed
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [integer])]
+    (assert-eq (selected (ask f (owner f "A") integer true)) (: 1 u32))
+    (match (ask f (owner f "A") boolean false)
+      (query/No [] 0)
+      (_ (assert false)))
+    (assert-eq (selected (ask f (owner f "A") boxed false)) (: 4 u32))
+    (assert-eq (selected (ask f (owner f "A") boxed true)) (: 4 u32))
+    (free-fixture! (mut f))))
+
+(deftest ambiguous-self-queries-are-distinct-from-absence
+  (let [(mut f)
+          (fixture "(module app) (defstruct Pair [A B] []) (deftrait Trait [Self])
+           (impl [B] Trait (Pair i64 B)) (impl [A] Trait (Pair A bool))")
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        boolean (key (mut (.model f)) k/BOOL 0 [])
+        actual
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Pair"))
+               [integer boolean])]
+    (for holds [false true]
+      (match (ask f (owner f "Trait") actual holds)
+        (query/Ambiguous [first second] (assert (!= first second)))
+        (_ (assert false))))
+    (match (query/query! (.model f) (.impls f) (.bounds f) 0 actual true)
+      (Err [error] (match error (query/InvalidTrait [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (free-fixture! (mut f))))
+
+(deftest nonvalues-and-references-cannot-acquire-blanket-implementations
+  (let [(mut f) (fixture "(module app) (deftrait Any [Self]) (impl [T] Any T)")
+        trait (owner f "Any")
+        integer (key (mut (.model f)) k/SIGNED 64 [])]
+    (for actual [(key (mut (.model f)) k/REFERENCE 0 [integer])
+                 (key (mut (.model f)) k/MUTABLE-REFERENCE 0 [integer])
+                 (key (mut (.model f)) k/VOID 0 [])
+                 (key (mut (.model f)) k/NEVER 0 [])
+                 (key (mut (.model f)) k/EXTERNREF 0 [])]
+      (for holds [false true]
+        (match (ask f trait actual holds) (query/No [] 0) (_ (assert false)))))
+    (assert-eq (selected (ask f trait integer true)) (: 1 u32))
+    (free-fixture! (mut f))))
+
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest reflected-implementations-preserve-source-order-deduplicate-and-prove-bounds
+  (let [(mut f)
+          (fixture "(module app) (defstruct Box [T] []) (deftrait Second [Self]) (deftrait First [Self])
+           (deftrait Bound [Self]) (deftrait Never [Self])
+           (impl [(T Bound)] Second (Box T)) (impl [T] First (Box T))
+           (impl Bound i64) (impl First i64) (impl [(T Never)] Never (Box T))
+           (impl (Box i64) (value [] (-> i64) 42))")
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        boolean (key (mut (.model f)) k/BOOL 0 [])
+        (mut out) (ArrayList::new [u32] (malloc-allocator))]
+    (for argument [integer boolean]
+      (clear! (mut out))
+      (let [actual
+              (key (mut (.model f))
+                   k/APPLICATION
+                   (cast u64 (owner f "Box"))
+                   [argument])]
+        (match (query/implemented! (mut out)
+                                   (.model f)
+                                   (.impls f)
+                                   (.bounds f)
+                                   actual)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (assert-eq (len out) (if (= argument integer) 2 1))
+        (when (= argument integer) (assert-eq (get out 0) (owner f "Second")))
+        (assert-eq (get out (- (len out) 1)) (owner f "First"))))
+    (clear! (mut out))
+    (match (query/implemented! (mut out)
+                               (.model f)
+                               (.impls f)
+                               (.bounds f)
+                               integer)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (len out) 2)
+    (assert-eq (get out 0) (owner f "First"))
+    (assert-eq (get out 1) (owner f "Bound"))
+    (free! (mut out))
+    (free-fixture! (mut f))))
+
+(deftest symbolic-proof-assumptions-are-scoped-and-never-select-an-implementation
+  (let [(mut f)
+          (fixture "(module app) (deftrait Bound [Self]) (deftrait Need [Self]) (defstruct Box [T] [])
+          (impl [(T Bound)] Need (Box T)) (defn caller [(T Bound)] [] (-> i64) 0) (defn other [T] [] (-> i64) 0)")
+        caller (owner f "caller")
+        other (owner f "other")
+        parameter
+          (key (mut (.model f)) k/PARAMETER (declarations/key caller 0) [])
+        foreign (key (mut (.model f)) k/PARAMETER (declarations/key other 0) [])
+        boxed
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [parameter])
+        rejected
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [foreign])
+        (mut work) (query/new (malloc-allocator))]
+    (set! (.symbolic work) true)
+    (set! (.assumptions work) caller)
+    (match (query/run! (mut work)
+                       (.model f)
+                       (.impls f)
+                       (.bounds f)
+                       (owner f "Need")
+                       boxed
+                       true)
+      (Ok [(query/Selected [id])] (assert-eq id (: 1 u32)))
+      (_ (assert false)))
+    (match (query/run! (mut work)
+                       (.model f)
+                       (.impls f)
+                       (.bounds f)
+                       (owner f "Need")
+                       rejected
+                       true)
+      (Ok [(query/No)] 0)
+      (_ (assert false)))
+    (match (query/run! (mut work)
+                       (.model f)
+                       (.impls f)
+                       (.bounds f)
+                       (owner f "Bound")
+                       parameter
+                       true)
+      (Ok [(query/Assumed)] 0)
+      (_ (assert false)))
+    (match (query/run! (mut work)
+                       (.model f)
+                       (.impls f)
+                       (.bounds f)
+                       (owner f "Bound")
+                       parameter
+                       false)
+      (Ok [(query/No)] 0)
+      (_ (assert false)))
+    (match (ask f (owner f "Need") boxed true)
+      (query/Pending [] 0)
+      (_ (assert false)))
+    (query/free-work! (mut work))
+    (free-fixture! (mut f))))
+
+(deftest inference-variables-are-not-rigid-symbolic-trait-receivers
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut work) (query/new a)
+        hole
+          (match (types/intern! (mut model)
+                                k/INFERENCE
+                                (cast u64 (len (.nodes model)))
+                                [])
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))
+        nested
+          (match (types/intern! (mut model) k/APPLICATION 1 [hole])
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))]
+    (for symbolic [false true]
+      (clear! (mut (.closed work)))
+      (set! (.symbolic work) symbolic)
+      (for type [hole nested]
+        (match (query/closed! (mut work) model type)
+          (Ok [ready] (assert (not ready)))
+          (_ (assert false)))))
+    (query/free-work! (mut work))
+    (types/free-table! (mut model))))

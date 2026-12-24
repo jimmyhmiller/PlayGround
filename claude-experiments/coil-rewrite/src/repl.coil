@@ -1,0 +1,182 @@
+(module rewrite.repl)
+(import "rewrite.cli_info" :as cli-info)
+(import "rewrite.cli_io" :as cli-io)
+(import "rewrite.balance" :as balance)
+(import "rewrite.repl_session" :as session)
+(import "coil.alloc" :use [malloc-allocator Allocator])
+(import "coil.io" :as io :use [stdout stdin stderr])
+(import "coil.str" :use [StrBuf from-cstr starts-with])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+(defn help-text [] (-> (slice u8))
+  "commands:\n  :help, :h       this message\n  :type EXPR      check the expression without running it\n  :load MODULE    import a namespace\n  :compile FORMS  compile arbitrary top-level forms\n  :defs           list current definitions\n  :reset          release the retained environment\n  :cancel         abandon multiline input\n  :quit, :q       exit\nRuntime functions use Var: compatible redefinitions update existing callers. Types, macros, generic functions, and defn* definitions remain static.\n(module NAME) selects a namespace; it does not move existing definitions.\n")
+
+(defn space? [(c u8)] (-> bool)
+  (or (= c 32) (= c 9) (= c 10) (= c 13)))
+
+(defn trim [(s (slice u8))] (-> (slice u8))
+  (let [(mut lo) 0
+        (mut hi) (len s)]
+    (while (and (< lo hi) (space? (get s lo))) (set! lo (+ lo 1)))
+    (while (and (< lo hi) (space? (get s (- hi 1)))) (set! hi (- hi 1)))
+    (subslice s lo hi)))
+
+;;; The head symbol of a submitted form: the text after its `(` up to the first
+;;; delimiter, or "" when the form is not a list.
+(defn form-head [(s (slice u8))] (-> (slice u8))
+  (if (or (= (len s) 0) (!= (get s 0) (: 40 u8)))
+      ""
+      (let [(mut i) 1]
+        (while (and (< i (len s))
+                    (let [c (get s i)]
+                      (not (or (= c 32)
+                               (= c 9)
+                               (= c 10)
+                               (= c 13)
+                               (= c 40)
+                               (= c 41)
+                               (= c 91)
+                               (= c 93)
+                               (= c 34)))))
+          (set! i (+ i 1)))
+        (subslice s 1 i))))
+
+; Heads that are only ever valid at the top level.
+(defn toplevel-only-head? [(h (slice u8))] (-> bool)
+  (or (= h "defn*")
+      (= h "defalias")
+      (= h "retire-alias")
+      (= h "retire-trait")
+      (= h "retire-impl")
+      (= h "retire-inherent")
+      (= h "retire-defn")
+      (= h "retire-struct")
+      (= h "retire-sum")
+      (= h "retire-def")
+      (= h "retire-const")
+      (= h "declare")
+      (= h "defstruct")
+      (= h "defsum")
+      (= h "defcc")
+      (= h "extern")
+      (= h "export-c")
+      (= h "const")
+      (= h "deftrait")
+      (= h "impl")
+      (= h "static-assert")
+      (= h "meta")
+      (= h "module")
+      (= h "import")
+      (= h "export")
+      (= h "cimport")
+      (= h "reader-provider")))
+
+;;; A submission that defines something (or opens a module) rather than an
+;;; expression to evaluate. It is compiled into the session, and the terminal
+;;; answers it with `; ok`.
+(defn def? [(s (slice u8))] (-> bool)
+  (let [h (form-head s)]
+    (or (= h "defn")
+        (= h "def")
+        (= h "defmacro")
+        (= h "derive")
+        (toplevel-only-head? h))))
+
+; One line from fd 0, read a byte at a time; None at end of input with no data.
+(defn read-line [(a (dyn Allocator)) (buf (ptr i8))] (-> (Option (slice u8)))
+  (let [(mut out) (StrBuf::new a)
+        (mut got) false]
+    (loop (let [n (match (io/read-some (stdin) buf 1) (Ok [k] k) (Err [_] -1))]
+            (if (<= n 0)
+                (break)
+                (do
+                  (set! got true)
+                  (if (= (load buf) (: 10 i8))
+                      (break)
+                      (push! (mut out) (p/cast u8 (load buf))))))))
+    (if got (Some (str out)) (None [(slice u8)]))))
+
+; One complete form: lines are read until the balance scanner, which follows
+; strings, comments and reader syntax, finds the text balanced.
+(defn read-form [(a (dyn Allocator)) (buf (ptr i8))] (-> (Option (slice u8)))
+  (match (read-line a buf)
+    (None [] (None [(slice u8)]))
+    (Some [first]
+          (let [(mut text) (StrBuf::new a)]
+            (push-str! (mut text) first)
+            (loop (if (balance/fully-balanced? a (str text))
+                      (break)
+                      (do
+                        (io/print-str (stdout) "....> ")
+                        (match (read-line a buf)
+                          (None [] (break))
+                          (Some [line]
+                                (if (= (trim line) ":cancel")
+                                    (do (set! text (StrBuf::new a)) (break))
+                                    (do
+                                      (push! (mut text) (: 10 u8))
+                                      (push-str! (mut text) line)
+                                      0)))))))
+            (Some (str text))))))
+
+(defn terminal-form! [(repl (mut session/Session)) (input (slice u8))] (-> i64)
+  (let [form (trim input)]
+    (cond (= form "") 0
+          (= form ":defs") (session/print-definitions! (mut repl))
+          (= form ":reset") (session/reset! (mut repl))
+          (starts-with form ":type ")
+            (session/evaluate! (mut repl)
+                               (trim (subslice form 6 (len form)))
+                               true)
+          (starts-with form ":compile ")
+            (session/compile! (mut repl)
+                              (trim (subslice form 9 (len form)))
+                              "(coil.repl/publish)")
+          (starts-with form ":load ")
+            (session/load! (mut repl) (trim (subslice form 6 (len form))))
+          (starts-with form ":") (session/unknown-command! (mut repl))
+          (def? form) (session/compile! (mut repl) form "(coil.repl/publish)")
+          :else (session/evaluate! (mut repl) form false))))
+
+(defn terminal-main [(argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        (mut repl) (session/new)
+        opened (session/open! (mut repl) (load argv))
+        initialized (if (!= opened 0) opened (session/start! (mut repl)))]
+    (if (!= initialized 0)
+        initialized
+        (let [buf (p/alloc-stack (array i8 4))
+              out (stdout)]
+          (io/print-str out
+                        "coil repl — evaluate an expr (printed by type), or (defn …)/(def …) to define. :help, Ctrl-D to exit.\n")
+          (loop (io/print-str out "coil> ")
+            (match (read-form a (p/cast (ptr i8) buf))
+              (None [] (break))
+              (Some [line]
+                    (let [form (trim line)]
+                      (cond (or (= form ":quit") (= form ":q")) (break)
+                            (or (= form ":help") (= form ":h"))
+                              (do (io/print-str out (help-text)) 0)
+                            :else
+                              (let [rc (terminal-form! (mut repl) form)]
+                                (when (and (= rc 0) (def? form))
+                                  (io/print-str out "; ok\n")
+                                  0)
+                                rc))))))
+          (io/write-byte out (: 10 u8))
+          (session/close! (mut repl))
+          0))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (cli-io/wants-help? argc argv)
+      (cli-info/command argc argv)
+      (let [mode (if (> argc 2) (from-cstr (load (p/index argv 2))) "")]
+        (if (= mode "--app")
+            (if (<= argc 3)
+                (do (io/print-str (stdout) "usage: coil repl --app MODULE\n") 1)
+                (do
+                  (fmt (stderr)
+                       "error: coil repl --app is not implemented in this compiler: it needs the macOS app run loop host\n")
+                  1))
+            (terminal-main argv)))))

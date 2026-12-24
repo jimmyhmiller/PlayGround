@@ -1,0 +1,13 @@
+(define (sieve n)
+  (let ((flags (make-vector (+ n 1) #f)))
+    (let outer ((i 2) (count 0))
+      (if (<= i n)
+          (if (not (vector-ref flags i))
+              (begin
+                (let inner ((j (* i i)))
+                  (when (<= j n) (vector-set! flags j #t) (inner (+ j i))))
+                (outer (+ i 1) (+ count 1)))
+              (outer (+ i 1) count))
+          count))))
+(define (main) (let loop ((k 0) (c 0)) (if (< k 50) (loop (+ k 1) (sieve 1000000)) c)))
+(display (main)) (newline)

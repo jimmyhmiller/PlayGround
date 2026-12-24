@@ -1,0 +1,105 @@
+(module rewrite.cli_dump)
+
+; `coil dump-read <file.coil>`: the reader's s-expressions in the canonical dump
+; format, ported from pinned c228dd539b4d (driver.coil dump-read-program and
+; ast.coil sx-node). The reader is the shared coil.reader library, so the forms
+; and spans are the original's own.
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_info" :as info)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.cli_options"
+        :as
+        options
+        :use
+        [dump-span dump-dec esc-write dump-error read-src-rc hexd])
+(import "rewrite.project_manifest" :use [ps wb exit])
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.scratch" :as scratch)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader" :use [Sexp read-all])
+(import "coil.str" :use [from-cstr to-cstr])
+(import "coil.io" :use [Writer stdout stderr BufferedOutput])
+(import "coil.primitive" :as primitive)
+
+(defn u-hex16 [(w (ptr Writer)) (bits u64)] (-> void)
+  (for k (range 0 16)
+    (let [shift (cast u64 (* (- 15 k) 4))]
+      (wb w
+          (hexd (cast i64
+                      (primitive/iand (primitive/ishr bits shift) (: 15 u64))))))))
+
+(defn atom! [(w (ptr Writer)) (tag (slice u8)) (text (slice u8)) (x (ptr Sexp))]
+  (-> void)
+  (wb w 40)
+  (ps w tag)
+  (dump-span w (.source x) (.lo x) (.hi x) (.ctxt x))
+  (ps w " \"")
+  (esc-write w text)
+  (ps w "\")"))
+
+(defn node! [(w (ptr Writer)) (x (ptr Sexp))] (-> void)
+  (match (.kind x)
+    (KInt [v]
+          (ps w "(int")
+          (dump-span w (.source x) (.lo x) (.hi x) (.ctxt x))
+          (wb w 32)
+          (dump-dec w v)
+          (wb w 41))
+    (KFloat [bits]
+            (ps w "(float")
+            (dump-span w (.source x) (.lo x) (.hi x) (.ctxt x))
+            (ps w " 0x")
+            (u-hex16 w (cast u64 bits))
+            (wb w 41))
+    (KSym [text] (atom! w "sym" text x))
+    (KKw [text] (atom! w "kw" text x))
+    (KStr [text] (atom! w "str" text x))
+    (KCStr [text] (atom! w "cstr" text x))
+    (KList [items] (seq! w "list" items x))
+    (KVec [items] (seq! w "vec" items x))
+    ; A view is metaprogram-plane only (promotion flattens it): loud, not silent.
+    (KView [_ _ _] (ps w "(VIEW-LEAKED-TO-DUMP)"))
+    (KSeg [_ _ _] (ps w "(JOINED-LIST-LEAKED-TO-DUMP)"))))
+
+(defn seq! [(w (ptr Writer))
+            (tag (slice u8))
+            (items (ptr (ArrayList Sexp)))
+            (x (ptr Sexp))] (-> void)
+  (wb w 40)
+  (ps w tag)
+  (dump-span w (.source x) (.lo x) (.hi x) (.ctxt x))
+  (for i (range 0 (len (load items)))
+    (wb w 32)
+    (node! w (elem items i)))
+  (wb w 41))
+
+(defn dump-read! [(a (dyn Allocator)) (path (ptr i8))] (-> i64)
+  (let [src (read-src-rc a path 1)
+        (mut buffer) (zeroed BufferedOutput)
+        w (BufferedOutput::init (mut buffer) (stdout))]
+    (match (read-all a src 0)
+      (Err [diag] (let [(mut d) diag] (dump-error w (mut d))))
+      (Ok [forms]
+          (for i (range 0 (len (load forms)))
+            (when (> i 0) (wb w 10))
+            (node! w (elem forms i)))))
+    (flush (mut buffer))
+    0))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (io/wants-help? argc argv)
+      (info/command argc argv)
+      (let [(mut storage) (zeroed scratch/ScratchArena)
+            arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+            a (allocator arena)
+            file (inputs/positional argc argv)
+            status
+              (if (= file 0)
+                  (do
+                    (fmt (stderr)
+                         "usage: coil {} <file.coil>\n"
+                         (from-cstr (load (index argv 1))))
+                    1)
+                  (dump-read! a (load (index argv file))))]
+        (scratch/ScratchArena::close! arena)
+        status)))

@@ -1,0 +1,124 @@
+(module rewrite.code_inputs)
+(import "rewrite.code_entry" :as entry)
+(import "rewrite.code" :as code)
+(import "coil.try" :use [try try!])
+(import "rewrite.sources" :as sources)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.reader" :as reader)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [from-cstr])
+
+; Paths borrow argv unless --run-in requires a joined spelling. Storage belongs
+; to the command arena. Missing implicit stdin is read only at invocation time:
+; it must not enter the source registry during the metaprogram's own expansion.
+(defstruct Plan
+  [(paths (ArrayList (slice u8)))
+   (loaded bool)
+   (implicit-stdin bool)
+   (registrations (ArrayList entry/Registration))
+   (reader (Option entry/Reader))])
+
+(defn parse-entry [(a (dyn Allocator))
+                   (argc i32)
+                   (argv (ptr (ptr i8)))
+                   (parameters u32)
+                   (entry i64)] (-> Plan)
+  (let [directory (options/argv-option-value argc argv "--run-in")
+        (mut paths) (ArrayList::new [(slice u8)] a)
+        (mut stdin) false
+        (mut i) 2]
+    (while (< i (cast i64 argc))
+      (let [arg (from-cstr (load (index argv i)))]
+        (cond (= i entry) (set! i (+ i 1))
+              (= arg "--") (set! i (+ i 1))
+              (and (> (len arg) 1) (= (get arg 0) 45))
+                (set! i (+ i (if (options/flag-takes-value? arg) 2 1)))
+              :else
+                (let [path
+                        (cond (= arg "-") "/dev/stdin"
+                              (or (= (len directory) 0)
+                                  (and (> (len arg) 0) (= (get arg 0) 47)))
+                                arg
+                              :else (project/path-join a directory arg))]
+                  (when (= path "/dev/stdin") (set! stdin true))
+                  (push! (mut paths) path)
+                  (set! i (+ i 1))))))
+    (Plan
+      :paths paths
+      :loaded (and (= parameters 1) (> (len paths) 0) (not stdin))
+      :reader (None [entry/Reader])
+      :registrations (ArrayList::new [entry/Registration] a)
+      :implicit-stdin (and (= parameters 1) (= (len paths) 0)))))
+
+(defn count [(plan Plan)] (-> i64)
+  (if (.implicit-stdin plan) 1 (len (.paths plan))))
+
+(defn path [(plan Plan) (at i64)] (-> (slice u8))
+  (if (.implicit-stdin plan)
+      (do (assert (= at 0)) "/dev/stdin")
+      (get (.paths plan) at)))
+
+(defn parse [(a (dyn Allocator))
+             (argc i32)
+             (argv (ptr (ptr i8)))
+             (parameters u32)] (-> Plan)
+  (parse-entry a argc argv parameters 2))
+
+(defsum Failure
+  (Io [(path (slice u8)) (error io/IoError)])
+  (Read [(diag reader/Diag)]))
+
+; Transfer each input allocation into the source store exactly once. The store
+; retains failed parses too, so diagnostics always name the real input source.
+(defn read-mode! [(store (mut sources/Store)) (path (slice u8)) (raw bool)]
+  (-> (Result u32 Failure))
+  (block
+    :read
+      (let [a (.alc (.files store))
+            bytes
+              (if (= path "/dev/stdin")
+                  (match (io/read-to-end a (io/stdin))
+                    (Err [error] (break :read (Err (Io path error))))
+                    (Ok [owned]
+                        (let [text (io/OwnedBytes::slice owned)]
+                          (ArrayList
+                            :data (data text)
+                            :len (len text)
+                            :cap (.capacity owned)
+                            :alc a))))
+                  (match (fs/read-file a path)
+                    (Err [error] (break :read (Err (Io path error))))
+                    (Ok [text]
+                        (ArrayList
+                          :data (data text)
+                          :len (len text)
+                          :cap (len text)
+                          :alc a))))]
+        (if raw
+            (match (sources/adopt-raw! (mut store) path bytes)
+              (Some [file] (Ok [u32 Failure] file))
+              (_ (Err [u32 Failure] (Io path (io/OutOfMemory)))))
+            (match (sources/adopt! (mut store)
+                                   a
+                                   path
+                                   bytes
+                                   (reader/default-reader-config))
+              (Ok [file] (Ok file))
+              (Err [diag] (Err (Read diag))))))))
+
+; A fragment is an unlocated list whose children keep their registered origins.
+; A source window shares the retained child index rather than cloning its forms.
+(defn argument! [(context (mut code/Context)) (file u32)]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [root (try! (code/admit! (mut context) file))
+             prototype (try! (code/arguments! (mut context) []))
+             count (try! (code/count! (mut context) root))]
+         (code/window! (mut context) prototype root 0 count false))))
+
+(defn read! [(store (mut sources/Store)) (path (slice u8))]
+  (-> (Result u32 Failure))
+  (read-mode! (mut store) path false))

@@ -1,0 +1,210 @@
+(module rewrite.tests.function_pointers)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.layout_queries" :as prepare)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(deftest forged-function-pointers-and-indirect-arguments-reject-before-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+          (defn callee [(x i32)] (-> i32) x) (defn main [] (-> i32) (invoke (address callee) 42))")
+        (mut model) (types/new a)
+        (mut source)
+          (match (fields/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed fields/Table))))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed signatures/Table))))
+        (mut machine) (zeroed target/Machine)
+        (mut layouts) (zeroed layout/Table)
+        owner
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "main"))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (layout/init! (mut layouts)
+                         (p/cast (ptr types/Table) (mut model))
+                         (.layout machine)
+                         8
+                         a)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut body)
+            (match (bodies/check-context! (mut model)
+                                          (mut (.symbols s))
+                                          (environment s)
+                                          sigs
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table) 0)
+                                          parameters
+                                          source
+                                          (p/cast (ptr fields/Instances)
+                                                  (mut (.bound layouts))))
+              (Ok [body] body)
+              (_ (do (assert false) (zeroed bodies/Body))))
+          (mut pointer) (: 0 u32)
+          (mut call) (: 0 u32)]
+      (match (prepare/resolve! (mut layouts)
+                               source
+                               parameters
+                               s
+                               owner
+                               (mut body))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for i (range 1 (len (.nodes body)))
+        (let [kind (.kind (get (.nodes body) i))]
+          (when (= kind bodies/FUNCTION-ADDRESS) (set! pointer (cast u32 i)))
+          (when (= kind bodies/INDIRECT-CALL) (set! call (cast u32 i)))))
+      (assert (!= pointer 0))
+      (assert (!= call 0))
+      (let [original (get (.nodes body) (cast i64 pointer))
+            invocation (get (.nodes body) (cast i64 call))
+            argument (get (.operands body) (+ (cast i64 (.start invocation)) 1))
+            literal (get (.nodes body) (cast i64 argument))
+            sig
+              (match (get (.functions sigs) owner)
+                (Some [sig] sig)
+                (_ (zeroed signatures/Signature)))
+            unsigned
+              (match (types/intern! (mut model) k/UNSIGNED 32 [])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            args (types/arguments model (.type original))
+            parameter-type (get args 1)
+            result-type (get args 2)
+            pointer-cc (get args 0)
+            forged
+              (match (types/intern! (mut model)
+                                    k/FUNCTION
+                                    0
+                                    [pointer-cc unsigned result-type])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            fast-cc
+              (match (types/intern! (mut model) k/RESOLVED-CONVENTION 8 [])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            wrong-cc
+              (match (types/intern! (mut model)
+                                    k/FUNCTION
+                                    0
+                                    [fast-cc parameter-type result-type])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            called
+              (match (get (.functions sigs) (.payload original))
+                (Some [sig] sig)
+                (_ (do (assert false) (zeroed signatures/Signature))))
+            module
+              (LLVMModuleCreateWithNameInContext c"pointers"
+                                                 (.context (.llvm layouts)))
+            (mut functions) (emit/new-functions a module)]
+        (match (emit/declare! (mut (.llvm layouts))
+                              (mut functions)
+                              sigs
+                              (.payload original)
+                              c"callee.test")
+          (Ok [_] 0)
+          (_ (assert false)))
+        (for mode (range 0 7)
+          (set! (mut (.nodes body)) (cast i64 pointer) original)
+          (set! (mut (.nodes body)) (cast i64 call) invocation)
+          (set! (mut (.nodes body)) (cast i64 argument) literal)
+          (set! (mut (.functions sigs)) (.payload original) called)
+          (emit/LLVMSetFunctionCallConv (emit/LLVMGetNamedFunction module
+                                                                   c"callee.test")
+                                        0)
+          (cond (= mode 0)
+                  (set! (.payload (elem (mut (.nodes body)) (cast i64 pointer)))
+                        4294967295)
+                (= mode 1)
+                  (set! (.type (elem (mut (.nodes body)) (cast i64 pointer)))
+                        forged)
+                (= mode 2)
+                  (set! (.type (elem (mut (.nodes body)) (cast i64 argument)))
+                        unsigned)
+                (= mode 3)
+                  (set! (.count (elem (mut (.nodes body)) (cast i64 call))) 0)
+                (= mode 4)
+                  (set! (.type (elem (mut (.nodes body)) (cast i64 pointer)))
+                        wrong-cc)
+                (= mode 5)
+                  (emit/LLVMSetFunctionCallConv (emit/LLVMGetNamedFunction module
+                                                                           c"callee.test")
+                                                8)
+                :else
+                  (let [(mut invalid) called]
+                    (set! (.convention invalid) unsigned)
+                    (set! (mut (.functions sigs)) (.payload original) invalid)))
+          (match (emit/validate! (mut (.llvm layouts)) body sigs sig functions)
+            (Err [_] 0)
+            (_ (assert false)))
+          (assert-eq (p/cast u64
+                             (emit/LLVMGetNamedFunction module c"pointer.test"))
+                     0))
+        (set! (mut (.functions sigs)) (.payload original) called)
+        (emit/LLVMSetFunctionCallConv (emit/LLVMGetNamedFunction module
+                                                                 c"callee.test")
+                                      0)
+        (set! (mut (.nodes body)) (cast i64 pointer) original)
+        (set! (mut (.nodes body)) (cast i64 call) invocation)
+        (set! (mut (.nodes body)) (cast i64 argument) literal)
+        (match (emit/emit-with-functions! (mut (.llvm layouts))
+                                          module
+                                          sigs
+                                          body
+                                          c"pointer.test"
+                                          (mut functions))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (target/verify! a module) (Ok [_] 0) (_ (assert false)))
+        (emit/free-functions! (mut functions))
+        (LLVMDisposeModule module))
+      (bodies/free-body! (mut body)))
+    (layout/close! (mut layouts))
+    (target/close! (mut machine))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut source))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))

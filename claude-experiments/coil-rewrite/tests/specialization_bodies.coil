@@ -1,0 +1,349 @@
+(module rewrite.tests.specialization_bodies)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.specialization_bodies" :as binding)
+(import "rewrite.tests.specializations"
+        :use
+        [signature-table kind-table owner key ready])
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.declarations" :as declarations)
+(import "coil.primitive" :as p)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.loader" :as loader)
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest failed-instance-binding-leaves-the-source-body-unchanged
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "(defn plain [] (-> i64) 42)
+          (defn caller [T] [(p (ptr T))] (-> i64) (plain))")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        origin (owner session "caller")
+        integer (key (mut model) k/SIGNED 64 [])
+        id
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     (environment session)
+                                     origin
+                                     [integer]))
+        (mut body)
+          (match (bodies/check! (mut model)
+                                (mut (.symbols session))
+                                (environment session)
+                                source
+                                origin
+                                64)
+            (Ok [body] body)
+            (Err [_] (do (assert false) (zeroed bodies/Body))))]
+    (for node-id (range 1 (len (.nodes body)))
+      (when (= (.kind (get (.nodes body) node-id)) bodies/CALL)
+        (set! (.payload (elem (mut (.nodes body)) node-id)) 0)))
+    (let [root-type (.type (get (.nodes body) (cast i64 (.root body))))
+          parameter-type (.type (get (.nodes body) 1))]
+      (match (binding/bind! (mut table)
+                            (mut model)
+                            source
+                            parameters
+                            (environment session)
+                            id
+                            (mut body))
+        (Err [error] (match error (binding/Request [_] 0) (_ (assert false))))
+        (_ (assert false)))
+      (assert-eq (.owner body) origin)
+      (assert-eq (.type (get (.nodes body) (cast i64 (.root body)))) root-type)
+      (assert-eq (.type (get (.nodes body) 1)) parameter-type)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/CALL) (assert-eq (.payload node) 0)))
+      (match (binding/bind! (mut table)
+                            (mut model)
+                            source
+                            parameters
+                            (environment session)
+                            0
+                            (mut body))
+        (Err [error] (match error (binding/Instance [] 0) (_ (assert false))))
+        (_ (assert false))))
+    (bodies/free-body! (mut body))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest monomorphic-binding-validates-types-and-queries-without-partial-rewrites
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "(defn unused [] (-> i64) 42) (defn plain [] (-> i64) (sizeof i64))")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        origin (owner session "plain")
+        id
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     (environment session)
+                                     origin
+                                     []))]
+    (for mode [0 1 2]
+      (let [(mut body)
+              (match (bodies/check! (mut model)
+                                    (mut (.symbols session))
+                                    (environment session)
+                                    source
+                                    origin
+                                    64)
+                (Ok [body] body)
+                (_ (do (assert false) (zeroed bodies/Body))))]
+        (when (= mode 0)
+          (set! (.type (elem (mut (.nodes body)) (cast i64 (.root body)))) 0))
+        (when (= mode 1)
+          (for i (range 1 (len (.nodes body)))
+            (when (bodies/layout-query? (.kind (get (.nodes body) i)))
+              (set! (.payload (elem (mut (.nodes body)) i)) 0))))
+        (match (binding/bind! (mut table)
+                              (mut model)
+                              source
+                              parameters
+                              (environment session)
+                              id
+                              (mut body))
+          (Ok [_] (assert-eq mode 2) (assert-eq (.owner body) id))
+          (Err [error]
+               (assert (!= mode 2))
+               (assert-eq (.owner body) origin)
+               (match error
+                 (binding/Storage [(types/InvalidChild [child])]
+                                  (assert-eq child (: 0 u32)))
+                 (_ (assert false)))))
+        (bodies/free-body! (mut body))))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest abstract-method-binding-is-transactional-and-resolves-only-concrete-self
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "(deftrait Read [Self] (read [(x Self)] (-> i64)))
+           (impl Read i64 (read [(x i64)] (-> i64) x))
+           (defn apply [(T Read)] [(x T)] (-> i64) (loop (break (read x))))")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        (mut metadata)
+          (match (traits/build! (mut model)
+                                (mut (.symbols session))
+                                (environment session)
+                                source
+                                64)
+            (Ok [ctx] ctx)
+            (_ (assert false) (zeroed traits/Context)))
+        origin (owner session "apply")
+        symbolic (key (mut model) k/PARAMETER (declarations/key origin 0) [])
+        integer (key (mut model) k/SIGNED 64 [])]
+    (set! (.traits table) (p/cast (ptr traits/Context) (mut metadata)))
+    (let [(mut body)
+            (match (bodies/check-traits! (mut model)
+                                         (mut (.symbols session))
+                                         (environment session)
+                                         source
+                                         origin
+                                         64
+                                         (p/cast (ptr instances/Table)
+                                                 (mut table))
+                                         parameters
+                                         (zeroed fields/Table)
+                                         (p/cast (ptr fields/Instances) 0)
+                                         (p/cast (ptr traits/Context)
+                                                 (mut metadata)))
+              (Ok [body] body)
+              (_ (assert false) (zeroed bodies/Body)))
+          (mut saved) (bodies/copy-body body)
+          pending
+            (ready (instances/request! (mut table)
+                                       (mut model)
+                                       source
+                                       parameters
+                                       (environment session)
+                                       origin
+                                       [symbolic]))]
+      (match (binding/bind! (mut table)
+                            (mut model)
+                            source
+                            parameters
+                            (environment session)
+                            pending
+                            (mut body))
+        (Err [(binding/Dispatch [_])] 0)
+        (_ (assert false)))
+      (assert-eq (.owner body) (.owner saved))
+      (assert-eq (.root body) (.root saved))
+      (assert-eq (len (.nodes body)) (len (.nodes saved)))
+      (for i (range 0 (len (.nodes body)))
+        (let [left (get (.nodes body) i)
+              right (get (.nodes saved) i)]
+          (assert-eq (.kind left) (.kind right))
+          (assert-eq (.type left) (.type right))
+          (assert-eq (.site left) (.site right))
+          (assert-eq (.start left) (.start right))
+          (assert-eq (.count left) (.count right))
+          (assert-eq (.payload left) (.payload right))))
+      (assert-eq (len (.operands body)) (len (.operands saved)))
+      (for i (range 0 (len (.operands body)))
+        (assert-eq (get (.operands body) i) (get (.operands saved) i)))
+      (let [id
+              (ready (instances/request! (mut table)
+                                         (mut model)
+                                         source
+                                         parameters
+                                         (environment session)
+                                         origin
+                                         [integer]))]
+        (match (binding/bind! (mut table)
+                              (mut model)
+                              source
+                              parameters
+                              (environment session)
+                              id
+                              (mut body))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (assert-eq (.owner body) id)
+        (for i (range 1 (len (.nodes body)))
+          (let [node (get (.nodes body) i)]
+            (assert (!= (.kind node) bodies/GENERIC-CALL))
+            (for j (range 0 (cast i64 (.count node)))
+              (let [child (get (.operands body) (+ (cast i64 (.start node)) j))]
+                (assert (> child 0))
+                (assert (< (cast i64 child) i)))))))
+      (bodies/free-body! (mut body))
+      (bodies/free-body! (mut saved)))
+    (traits/free-context! (mut metadata))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest pack-expansion-remaps-local-edges-and-parameter-ordinals-transactionally
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+      (module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+      (module app) (import \"coil.cc\" :as cc) (defprimitive invoke :call-ptr)
+      (defn forward [Ts... R] [(f (fnptr (cc/C) [Ts...] R)) (xs Ts...) ... (tail i64)] (-> i64)
+        (invoke f xs...) (let [saved tail] saved))")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        origin (owner session "forward")
+        integer (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        (mut template)
+          (match (bodies/check! (mut model)
+                                (mut (.symbols session))
+                                (environment session)
+                                source
+                                origin
+                                64)
+            (Ok [body] body)
+            (_ (do (assert false) (zeroed bodies/Body))))]
+    (for count [0 1 2]
+      (let [id
+              (ready (if (= count 0)
+                         (instances/request! (mut table)
+                                             (mut model)
+                                             source
+                                             parameters
+                                             (environment session)
+                                             origin
+                                             [integer])
+                         (if (= count 1)
+                             (instances/request! (mut table)
+                                                 (mut model)
+                                                 source
+                                                 parameters
+                                                 (environment session)
+                                                 origin
+                                                 [integer integer])
+                             (instances/request! (mut table)
+                                                 (mut model)
+                                                 source
+                                                 parameters
+                                                 (environment session)
+                                                 origin
+                                                 [integer boolean integer]))))
+            (mut body) (bodies/copy-body template)]
+        (match (binding/bind! (mut table)
+                              (mut model)
+                              source
+                              parameters
+                              (environment session)
+                              id
+                              (mut body))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (assert-eq (.owner body) id)
+        (for i (range 1 (len (.nodes body)))
+          (let [node (get (.nodes body) i)]
+            (assert (!= (.kind node) bodies/PARAMETER-PACK))
+            (when (= (.kind node) bodies/INDIRECT-CALL)
+              (assert-eq (.count node) (cast u32 (+ count 1))))
+            (when (= (.kind node) bodies/LOCAL)
+              (assert (< (cast i64 (.payload node)) i))
+              (let [value (get (.nodes body) (cast i64 (.payload node)))]
+                (assert-eq (.kind value) bodies/PARAMETER)
+                (assert-eq (.payload value) (cast u32 (+ count 1)))))))
+        (bodies/free-body! (mut body))))
+    (let [id
+            (ready (instances/request! (mut table)
+                                       (mut model)
+                                       source
+                                       parameters
+                                       (environment session)
+                                       origin
+                                       [integer boolean integer]))
+          (mut body) (bodies/copy-body template)
+          root (.root template)
+          count (len (.nodes template))]
+      (for i (range 1 (len (.nodes body)))
+        (when (= (.kind (get (.nodes body) i)) bodies/PARAMETER-PACK)
+          (set! (.payload (elem (mut (.nodes body)) i)) 0)))
+      (match (binding/bind! (mut table)
+                            (mut model)
+                            source
+                            parameters
+                            (environment session)
+                            id
+                            (mut body))
+        (Err [_] 0)
+        (_ (assert false)))
+      (assert-eq (.owner body) origin)
+      (assert-eq (.root body) root)
+      (assert-eq (len (.nodes body)) count)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/PARAMETER-PACK)
+          (assert-eq (.payload node) (: 0 u32))))
+      (bodies/free-body! (mut body)))
+    (bodies/free-body! (mut template))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))

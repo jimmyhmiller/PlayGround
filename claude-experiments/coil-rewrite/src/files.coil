@@ -1,0 +1,101 @@
+(module rewrite.files)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.io" :use [IoError Reader read-some Errno OutOfMemory])
+(import "coil.str" :use [to-cstr from-cstr free-cstr])
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern realpath :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;;; POSIX realpath owns its malloc result; intern it before releasing it. Paths
+;;; with embedded NUL are rejected rather than accidentally opening a prefix.
+(defn canonical! [(symbols (mut names/Names)) (path (slice u8))]
+  (-> (Result u32 IoError))
+  (let [(mut invalid) false
+        a (.alc (.bytes symbols))]
+    (for byte path (when (= byte 0) (set! invalid true)))
+    (if invalid
+        (Err (Errno 22))
+        (let [input (to-cstr a path)]
+          (if (= (p/cast u64 input) 0)
+              (Err (OutOfMemory))
+              (let [resolved (realpath input (p/cast (ptr i8) 0))
+                    error (if (= (p/cast u64 resolved) 0) (os/errno) 0)]
+                (free-cstr a input)
+                (if (= (p/cast u64 resolved) 0)
+                    (Err (Errno error))
+                    (let [id (names/intern! (mut symbols) (from-cstr resolved))]
+                      (p/free resolved)
+                      (match id
+                        (Some [id] (Ok id))
+                        (None [] (Err (OutOfMemory))))))))))))
+
+;;; Read directly into the owned buffer that the source store can adopt. The
+;;; scratch block is one function-local array, never alloc-stack inside a loop.
+(defn read-owned [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Result (ArrayList u8) IoError))
+  (match (fs/open-file a path fs/O_RDONLY 0)
+    (Err [error] (Err error))
+    (Ok [value]
+        (let [(mut file) value
+              (mut reader) (zeroed Reader)
+              input (fs/File::reader (mut reader) (mut file))
+              (mut block) (zeroed (array u8 4096))
+              (mut bytes) (ArrayList::new [u8] a)
+              (mut error) (None [IoError])]
+          (loop (match (read-some input
+                                  (p/cast (ptr i8) (data (: block (slice u8))))
+                                  4096)
+                  (Err [e] (set! error (Some e)) (break))
+                  (Ok [count]
+                      (when (= count 0) (break))
+                      (when (> (+ (len bytes) count) 4294967294)
+                        (set! error (Some (Errno 27)))
+                        (break))
+                      (extend! (mut bytes) (data (: block (slice u8))) count))))
+          (match (close (mut file))
+            (Ok [_] 0)
+            (Err [e] (match error (Some [_] 0) (None [] (set! error (Some e))))))
+          (match error
+            (Some [e] (free! (mut bytes)) (Err e))
+            (None [] (Ok bytes)))))))
+
+;;; Texts a command holds in place of files on disk, by canonical path: `coil
+;;; lint`'s proposed rewrites, which every analysis of its transaction reads
+;;; instead of the file until the transaction writes or drops them. The owner
+;;; keeps the texts alive; the overlay only names them.
+(defstruct Overlay [(texts (HashMap (slice u8) (slice u8)))])
+
+(defn new-overlay [(a (dyn Allocator))] (-> Overlay)
+  (Overlay :texts (HashMap::new [(slice u8) (slice u8)] a (str/keyops))))
+
+(defn overlay-set! [(overlay (mut Overlay)) (path (slice u8)) (text (slice u8))]
+  (-> void)
+  (set! (mut (.texts overlay)) path text))
+
+(defn overlay-remove! [(overlay (mut Overlay)) (path (slice u8))] (-> void)
+  (remove! (mut (.texts overlay)) path))
+
+(defn overlay-text [(overlay (ptr Overlay)) (path (slice u8))]
+  (-> (Option (slice u8)))
+  (if (= (p/cast u64 overlay) 0)
+      (None [(slice u8)])
+      (get (.texts overlay) path)))
+
+;;; read-owned through OVERLAY (null for none): a file it holds reads as its text.
+(defn read-overlaid [(a (dyn Allocator))
+                     (overlay (ptr Overlay))
+                     (path (slice u8))]
+  (-> (Result (ArrayList u8) IoError))
+  (match (overlay-text overlay path)
+    (Some [text]
+          (let [(mut bytes) (ArrayList::new [u8] a)]
+            (extend! (mut bytes) (data text) (len text))
+            (Ok bytes)))
+    (None [] (read-owned a path))))

@@ -1,0 +1,631 @@
+; The text side of `coil lint`: the edits a round proposes, how they are settled
+; against each other and spliced into a file, the span a deletion owns, the
+; transaction's held texts, and the zero-context patches `--diff` prints. Ported
+; from the reference driver's `coil lint` section (driver.coil, LintEdit .. lint-count-lines).
+(module rewrite.lint_edits)
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [ps wb sconcat sconcat3 i64->str m-realpath])
+(import "rewrite.cli_io" :as io)
+(import "rewrite.formedit" :as fed)
+(import "rewrite.files" :as files)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap i64-keyops])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [to-cstr])
+(import "coil.io" :use [Writer stderr stdout])
+
+; One rewrite of one file's byte range. `text` is the already-rendered replacement.
+; `group` is the suggestion group a semantic round must apply or drop as a whole
+; (`sug-group`); preflight edits are never grouped and carry 0. `source` names
+; the file among the edits' files (the analysis's file index; 0 for a preflight).
+(defstruct LintEdit
+  [(source i64) (lo i64) (hi i64) (text (slice u8)) (group i64)])
+
+(defn edit [(source i64) (lo i64) (hi i64) (text (slice u8))] (-> LintEdit)
+  (LintEdit
+    :source source
+    :lo lo
+    :hi hi
+    :text text
+    :group 0))
+
+; ---- ordering and conflicts --------------------------------------------------
+; Sort key: file ascending, then offset DESCENDING, so edits splice back to front.
+(defn edit-before? [(x LintEdit) (y LintEdit)] (-> bool)
+  (if (!= (.source x) (.source y))
+      (< (.source x) (.source y))
+      (> (.lo x) (.lo y))))
+
+;;; Does `outer` strictly contain `inner`? Identical spans do not contain each other.
+(defn edit-contains? [(outer LintEdit) (inner LintEdit)] (-> bool)
+  (and (= (.source outer) (.source inner))
+       (<= (.lo outer) (.lo inner))
+       (>= (.hi outer) (.hi inner))
+       (or (< (.lo outer) (.lo inner)) (> (.hi outer) (.hi inner)))))
+
+;;; EDITS in lint-apply's order (edit-before?), equal edits latest first: a merge sort.
+(defn sort-edits [(a (dyn Allocator)) (edits (ArrayList LintEdit))]
+  (-> (ArrayList LintEdit))
+  (let [n (len edits)
+        (mut order) (ArrayList::new [LintEdit] a)
+        (mut tmp) (ArrayList::new [LintEdit] a)
+        (mut width) 1]
+    (for e edits (push! (mut order) e) (push! (mut tmp) e))
+    (while (< width n)
+      (let [(mut lo) 0]
+        (while (< lo n)
+          (let [mid (if (< (+ lo width) n) (+ lo width) n)
+                hi (if (< (+ lo (* 2 width)) n) (+ lo (* 2 width)) n)
+                (mut x) lo
+                (mut y) mid
+                (mut k) lo]
+            (while (< k hi)
+              ; ties take the later edit first: equal-start inserts land in the
+              ; order they always had
+              (if (and (< x mid)
+                       (or (>= y hi) (edit-before? (get order x) (get order y))))
+                  (do (set! (mut tmp) k (get order x)) (set! x (+ x 1)))
+                  (do (set! (mut tmp) k (get order y)) (set! y (+ y 1))))
+              (set! k (+ k 1)))
+            (set! lo hi)))
+        (for i (range 0 n) (set! (mut order) i (get tmp i)))
+        (set! width (* width 2))))
+    order))
+
+;;; Does edit X come before edit Y in source-span order: by source, then start,
+;;; then wider first (so an enclosing edit precedes what it encloses), then index?
+(defn span-before? [(edits (ptr (ArrayList LintEdit))) (x i64) (y i64)]
+  (-> bool)
+  (let [ex (get (load edits) x)
+        ey (get (load edits) y)]
+    (cond (!= (.source ex) (.source ey)) (< (.source ex) (.source ey))
+          (!= (.lo ex) (.lo ey)) (< (.lo ex) (.lo ey))
+          (!= (.hi ex) (.hi ey)) (> (.hi ex) (.hi ey))
+          :else (< x y))))
+
+;;; The indices of EDITS in source-span order: a stable merge sort.
+(defn span-order [(a (dyn Allocator)) (edits (ptr (ArrayList LintEdit)))]
+  (-> (ArrayList i64))
+  (let [n (len (load edits))
+        (mut order) (ArrayList::new [i64] a)
+        (mut tmp) (ArrayList::new [i64] a)
+        (mut width) 1]
+    (for i (range 0 n) (push! (mut order) i) (push! (mut tmp) i))
+    (while (< width n)
+      (let [(mut lo) 0]
+        (while (< lo n)
+          (let [mid (if (< (+ lo width) n) (+ lo width) n)
+                hi (if (< (+ lo (* 2 width)) n) (+ lo (* 2 width)) n)
+                (mut x) lo
+                (mut y) mid
+                (mut k) lo]
+            (while (< k hi)
+              (if (and (< x mid)
+                       (or (>= y hi)
+                           (not (span-before? edits (get order y) (get order x)))))
+                  (do (set! (mut tmp) k (get order x)) (set! x (+ x 1)))
+                  (do (set! (mut tmp) k (get order y)) (set! y (+ y 1))))
+              (set! k (+ k 1)))
+            (set! lo hi)))
+        (for i (range 0 n) (set! (mut order) i (get tmp i)))
+        (set! width (* width 2))))
+    order))
+
+;;; Every edit that no other edit strictly encloses, in their order. One sweep in
+;;; source-span order: an edit is enclosed when an earlier edit of its source either
+;;; starts before it and ends at or after it, or starts with it and ends after it.
+(defn drop-nested [(a (dyn Allocator)) (edits (ArrayList LintEdit))]
+  (-> (ArrayList LintEdit))
+  (let [n (len edits)
+        (mut all) edits
+        order (span-order a (mut all))
+        (mut nested) (ArrayList::new [bool] a)
+        (mut out) (ArrayList::new [LintEdit] a)
+        (mut source) -1
+        (mut reach) -1  ; the furthest end of an edit starting before `run-lo`
+        (mut run-lo) -1  ; the start shared by the current run of edits
+        (mut run-reach) -1  ; the furthest end within that run so far
+        (mut run-prior) -1]  ; `reach` as it stood when the run began
+    (for i (range 0 n) (push! (mut nested) false))
+    (for k (range 0 n)
+      (let [i (get order k)
+            e (get edits i)]
+        (when (!= (.source e) source)
+          (set! source (.source e))
+          (set! reach -1)
+          (set! run-lo -1)
+          (set! run-reach -1)
+          (set! run-prior -1))
+        (when (!= (.lo e) run-lo)
+          ; the run before this one now starts before every later edit
+          (when (> run-reach reach) (set! reach run-reach))
+          (set! run-lo (.lo e))
+          (set! run-reach -1)
+          (set! run-prior reach))
+        (when (or (>= run-prior (.hi e)) (> run-reach (.hi e)))
+          (set! (mut nested) i true))
+        (when (> (.hi e) run-reach) (set! run-reach (.hi e)))))
+    (for i (range 0 n)
+      (unless (get nested i) (push! (mut out) (get edits i))))
+    out))
+
+;;; Whether two edits of one source touch overlapping or nested text.
+(defn edits-conflict? [(x LintEdit) (y LintEdit)] (-> bool)
+  (and (= (.source x) (.source y))
+       (or (and (< (.lo x) (.hi y)) (< (.lo y) (.hi x)))
+           (edit-contains? x y)
+           (edit-contains? y x))))
+
+;;; XS sorted ascending: a merge sort.
+(defn sort-i64 [(a (dyn Allocator)) (xs (ArrayList i64))] (-> (ArrayList i64))
+  (let [n (len xs)
+        (mut order) (ArrayList::new [i64] a)
+        (mut tmp) (ArrayList::new [i64] a)
+        (mut width) 1]
+    (for x xs (push! (mut order) x) (push! (mut tmp) x))
+    (while (< width n)
+      (let [(mut lo) 0]
+        (while (< lo n)
+          (let [mid (if (< (+ lo width) n) (+ lo width) n)
+                hi (if (< (+ lo (* 2 width)) n) (+ lo (* 2 width)) n)
+                (mut x) lo
+                (mut y) mid
+                (mut k) lo]
+            (while (< k hi)
+              (if (and (< x mid)
+                       (or (>= y hi) (<= (get order x) (get order y))))
+                  (do (set! (mut tmp) k (get order x)) (set! x (+ x 1)))
+                  (do (set! (mut tmp) k (get order y)) (set! y (+ y 1))))
+              (set! k (+ k 1)))
+            (set! lo hi)))
+        (for i (range 0 n) (set! (mut order) i (get tmp i)))
+        (set! width (* width 2))))
+    order))
+
+;;; Keep only whole groups. A group loses when one of its edits was withheld
+;;; (BAD0) or loses a conflict: nested inside another edit (the outer one wins, as
+;;; in drop-nested), or overlapping one that starts later (as apply picks in
+;;; descending order). Losing groups are dropped until the rest is stable.
+;;;
+;;; Only edits whose spans meet can conflict, and after a sort by start those are
+;;; the edits starting within an edit's span: a sweep finds every conflicting pair
+;;; without comparing all of them. The pairs are then judged exactly as a pass over
+;;; every ordered pair (i, j) would meet them — in that order, both ways round,
+;;; until a pass changes nothing — so the groups that survive are the same.
+(defn group-filter [(a (dyn Allocator))
+                    (edits (ArrayList LintEdit))
+                    (groups (ArrayList i64))
+                    (bad0 (ArrayList i64))] (-> (ArrayList LintEdit))
+  (let [n (len edits)
+        (mut all) edits
+        order (span-order a (mut all))
+        (mut bad) (HashMap::new [i64 i64] a (i64-keyops))
+        (mut pairs) (ArrayList::new [i64] a)
+        (mut changed) true]
+    (for b bad0 (set! (mut bad) b 1))
+    ; every ordered conflicting pair, encoded i * n + j
+    (for k (range 0 n)
+      (let [i (get order k)
+            ei (get edits i)
+            (mut m) (+ k 1)]
+        (while (and (< m n)
+                    (let [ej (get edits (get order m))]
+                      (and (= (.source ej) (.source ei)) (<= (.lo ej) (.hi ei)))))
+          (let [j (get order m)]
+            (when (edits-conflict? ei (get edits j))
+              (push! (mut pairs) (+ (* i n) j))
+              (push! (mut pairs) (+ (* j n) i))))
+          (set! m (+ m 1)))))
+    (let [sorted (sort-i64 a pairs)]
+      (while changed
+        (set! changed false)
+        (for pair sorted
+          (let [i (/ pair n)
+                j (- pair (* (/ pair n) n))
+                gi (get groups i)
+                gj (get groups j)
+                ei (get edits i)
+                ej (get edits j)]
+            (when (and (not (contains? bad gi))
+                       (not (contains? bad gj))
+                       ; A checker may suggest both an outer rewrite and a
+                       ; rewrite inside it. The outer edit supersedes the inner
+                       ; this round; the next lint round sees the new source.
+                       (or (!= gi gj)
+                           (not (or (edit-contains? ei ej)
+                                    (edit-contains? ej ei)))))
+              (let [loser
+                      (cond (edit-contains? ei ej) gj
+                            (edit-contains? ej ei) gi
+                            (< (.lo ei) (.lo ej)) gi
+                            :else gj)]
+                (set! (mut bad) loser 1)
+                (set! changed true)))))))
+    (let [(mut out) (ArrayList::new [LintEdit] a)]
+      (for i (range 0 n)
+        (unless (contains? bad (get groups i))
+          (push! (mut out) (get edits i))))
+      out)))
+
+; Apply the edits for source SID to SRC, skipping any that overlap one already
+; taken. Edits arrive sorted by descending `lo`. First select the non-overlapping
+; edits in that order, then walk those edits backward to assemble the result once
+; in source order. Returns the rewritten text (SRC itself if nothing applied).
+(defn apply-edits [(a (dyn Allocator))
+                   (src (slice u8))
+                   (edits (ptr (ArrayList LintEdit)))
+                   (sid i64)] (-> (slice u8))
+  (let [src-n (len src)
+        (mut accepted) (ArrayList::new [LintEdit] a)
+        (mut floor) src-n]  ; lowest offset already rewritten
+    (for ep (load edits)
+      (when (and (= (.source ep) sid)
+                 (<= (.hi ep) floor)
+                 (>= (.lo ep) 0)
+                 (<= (.lo ep) (.hi ep))
+                 (<= (.hi ep) src-n))
+        (push! (mut accepted) ep)
+        (set! floor (.lo ep))))
+    (let [m (len accepted)]
+      (if (= m 0)
+          src
+          (let [(mut out) (ArrayList::new [u8] a)
+                (mut cursor) 0
+                (mut j) (- m 1)]
+            (while (>= j 0)
+              (let [ep (get accepted j)
+                    before (subslice src cursor (.lo ep))]
+                (extend! (mut out) (data before) (len before))
+                (extend! (mut out) (data (.text ep)) (len (.text ep)))
+                (set! cursor (.hi ep))
+                (set! j (- j 1))))
+            (let [rest (subslice src cursor src-n)]
+              (extend! (mut out) (data rest) (len rest)))
+            (slice out))))))
+
+; The distinct sources the pending edits touch, in first-seen order.
+(defn edit-sources [(a (dyn Allocator)) (edits (ptr (ArrayList LintEdit)))]
+  (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] a)]
+    (for e (load edits)
+      (unless (block :seen
+                (for s out (when (= s (.source e)) (break :seen true)))
+                false)
+        (push! (mut out) (.source e))))
+    out))
+
+; ---- lines --------------------------------------------------------------------
+; 1-based line number of byte OFF.
+(defn line-of [(src (slice u8)) (off i64)] (-> i64)
+  (let [cap (if (> off (len src)) (len src) off)
+        (mut line) 1]
+    (for i (range 0 cap) (when (= (get src i) 10) (set! line (+ line 1))))
+    line))
+
+; Start of the line containing OFF, and its end (exclusive of the newline): a hunk
+; replaces WHOLE lines, so a fix inside a line still produces a readable patch.
+(defn line-start [(src (slice u8)) (off i64)] (-> i64)
+  (let [(mut i) off]
+    (while (and (> i 0) (!= (get src (- i 1)) 10)) (set! i (- i 1)))
+    i))
+
+(defn line-end [(src (slice u8)) (off i64)] (-> i64)
+  (let [n (len src)
+        (mut i) (if (> off n) n off)]
+    (while (and (< i n) (!= (get src i) 10)) (set! i (+ i 1)))
+    i))
+
+; ── the span a DELETION covers ────────────────────────────────────────────────
+; Removing a form takes more source than the form's own node span, and this is the
+; only kind of edit for which that is true. BACKWARD over the comment block written
+; directly above it (a doc block documents THAT definition), stopping at the first
+; line that is not wholly a comment; FORWARD through the trailing newline, so the
+; deletion removes a line rather than leaving an empty one. Only when the form owns
+; its line: `(defn a …) (defn b …)` on one line widens to nothing.
+
+;;; Is [lo,hi) nothing but spaces and tabs?
+(defn blank-range? [(src (slice u8)) (lo i64) (hi i64)] (-> bool)
+  (block :blank
+    (for i (range lo hi)
+      (let [c (get src i)] (unless (or (= c 32) (= c 9)) (break :blank false))))
+    true))
+
+;;; Does the line [ls,le) consist of optional indentation and then a comment?
+(defn comment-line? [(src (slice u8)) (ls i64) (le i64)] (-> bool)
+  (let [(mut i) ls]
+    (while (and (< i le) (or (= (get src i) 32) (= (get src i) 9)))
+      (set! i (+ i 1)))
+    ; a wholly blank line ends the block; it separates prose from prose
+    (and (< i le) (= (get src i) 59))))
+
+;;; A SECTION BANNER — `; ====== core data types ======`, `; ── the analysis ──` —
+;;; rather than prose about the form below it: a run of six or more punctuation
+;;; bytes. A banner introduces everything that follows, so deleting the first
+;;; definition under one must not take it.
+(defn banner-comment? [(src (slice u8)) (ls i64) (le i64)] (-> bool)
+  (let [(mut run) 0
+        (mut best) 0]
+    (for i (range ls le)
+      (let [c (get src i)]
+        (if (or (= c 32)
+                (= c 9)
+                (and (>= c 48) (<= c 57))
+                (and (>= c 65) (<= c 90))
+                (and (>= c 97) (<= c 122)))
+            (set! run 0)
+            (do (set! run (+ run 1)) (when (> run best) (set! best run))))))
+    (>= best 6)))
+
+;;; Where a deletion of the node at LO starts: the top of its comment block.
+(defn delete-lo [(src (slice u8)) (lo i64)] (-> i64)
+  (let [ls (line-start src lo)]
+    (if (not (blank-range? src ls lo))
+        lo  ; something else shares this line — take only the node itself
+        (let [(mut start) ls]
+          (while (> start 0)
+            (let [ps (line-start src (- start 1))
+                  pe (- start 1)]
+              (if (and (comment-line? src ps pe)
+                       (not (banner-comment? src ps pe)))
+                  (set! start ps)
+                  (break))))
+          start))))
+
+;;; Where it ends. Whole-line handling applies only when the node OWNS its line —
+;;; `delete-lo` says so by having widened backward. A node that owns its line also
+;;; owns any trailing `; …` on it; from there formedit's delete-end takes over, the
+;;; same blank-line seam rule `coil edit --delete` applies.
+(defn delete-hi [(src (slice u8)) (start i64) (lo i64) (hi i64)] (-> i64)
+  (if (> start (line-start src lo))
+      hi
+      (let [le (line-end src hi)]
+        (fed/delete-end src start (if (comment-line? src hi le) le hi)))))
+
+; ---- the comment guard ---------------------------------------------------------
+; A replacement is assembled from the author's own nodes, so text between nodes —
+; comments — does not survive it. Count the comment marks in the span being
+; replaced and in its replacement; `;` inside a string literal is not a comment.
+(defn comment-marks [(s (slice u8))] (-> i64)
+  (let [n (len s)
+        (mut i) 0
+        (mut instr) false
+        (mut count) 0]
+    (while (< i n)
+      (let [c (get s i)]
+        (if instr
+            (if (= c 92)
+                (set! i (+ i 2))  ; escape: skip the escaped byte
+                (do (when (= c 34) (set! instr false)) (set! i (+ i 1))))
+            (do
+              (if (= c 34)
+                  (set! instr true)
+                  (when (= c 59) (set! count (+ count 1))))
+              (set! i (+ i 1))))))
+    count))
+
+;;; Would splicing REPL over [lo,hi) of SRC lose a comment?
+(defn drops-comment? [(src (slice u8)) (lo i64) (hi i64) (repl (slice u8))]
+  (-> bool)
+  (if (or (< lo 0) (> hi (len src)) (> lo hi))
+      false
+      (> (comment-marks (subslice src lo hi)) (comment-marks repl))))
+
+; ---- patches ---------------------------------------------------------------------
+(defn count-lines [(text (slice u8))] (-> i64)
+  (let [(mut c) 1]
+    (for b text (when (= b 10) (set! c (+ c 1))))
+    c))
+
+; Print TEXT as diff body lines, each prefixed with MARK.
+(defn diff-lines [(w (ptr Writer)) (mark i64) (text (slice u8))] (-> i64)
+  (let [n (len text)
+        (mut i) 0
+        (mut count) 0]
+    (while (< i n)
+      (let [e (line-end text i)]
+        (wb w mark)
+        (ps w (subslice text i e))
+        (wb w 10)
+        (set! count (+ count 1))
+        (set! i (+ e 1))))
+    count))
+
+; A unified diff of one edit. Deliberately ZERO context lines: the exact bytes that
+; change are known, so a hunk is stated rather than recovered by a diff algorithm.
+; The result still applies with `git apply --unidiff-zero`.
+(defn print-diff [(a (dyn Allocator))
+                  (w (ptr Writer))
+                  (path (slice u8))
+                  (src (slice u8))
+                  (e LintEdit)] (-> i64)
+  (let [lo (.lo e)
+        hi (.hi e)
+        ls (line-start src lo)
+        le (line-end src hi)
+        old (subslice src ls le)
+        new (sconcat3 a (subslice src ls lo) (.text e) (subslice src hi le))]
+    (ps w "--- a/")
+    (ps w path)
+    (wb w 10)
+    (ps w "+++ b/")
+    (ps w path)
+    (wb w 10)
+    (let [start (line-of src ls)]
+      (ps w "@@ -")
+      (ps w (i64->str a start))
+      (ps w ",")
+      (ps w (i64->str a (count-lines old)))
+      (ps w " +")
+      (ps w (i64->str a start))
+      (ps w ",")
+      (ps w (i64->str a (count-lines new)))
+      (ps w " @@")
+      (wb w 10))
+    (diff-lines w 45 old)
+    (diff-lines w 43 new)
+    0))
+
+; ---- the transaction ---------------------------------------------------------------
+; One file of a lint transaction: the bytes the run first read there (`text`), and
+; the text it now holds for the file (`preview`), which every analysis reads in
+; place of the file's through the source overlay. `--diff` prints the difference;
+; `--fix` writes `preview` when the run is over, and only while the file still
+; holds `text`, so an editor racing the run never has its work overwritten.
+(defstruct LintSaved
+  [(path (slice u8))
+   (key (slice u8))
+   (text (slice u8))
+   (preview (slice u8))])
+
+;;; Every file a transaction holds, and the overlay its analyses read them through.
+(defstruct Transaction [(saved (ArrayList LintSaved)) (overlay files/Overlay)])
+
+(defn new-transaction [(a (dyn Allocator))] (-> Transaction)
+  (Transaction
+    :saved (ArrayList::new [LintSaved] a)
+    :overlay (files/new-overlay a)))
+
+(defn path-key [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+  (match (m-realpath a path)
+    (Some [absolute] absolute)
+    (None [] (sconcat a path ""))))
+
+;;; The entry of the transaction for PATH, by its real path, or -1.
+(defn saved-index [(a (dyn Allocator)) (t (ptr Transaction)) (path (slice u8))]
+  (-> i64)
+  (let [key (path-key a path)]
+    (block :found
+      (for i (range 0 (len (.saved t)))
+        (when (= (.key (get (.saved t) i)) key) (break :found i)))
+      -1)))
+
+;;; Remember the bytes a file held when the transaction first read it, exactly once.
+;;; Later rounds may propose its text repeatedly, but --diff compares the final
+;;; result with the true input, and --fix writes only over those bytes.
+(defn save-once! [(a (dyn Allocator))
+                  (t (mut Transaction))
+                  (path (slice u8))
+                  (text (slice u8))] (-> void)
+  (when (< (saved-index a t path) 0)
+    (let [owned (sconcat a text "")]
+      (push! (mut (.saved t))
+             (LintSaved
+               :path (sconcat a path "")
+               :key (path-key a path)
+               :text owned
+               :preview owned)))))
+
+;;; Hold TEXT as the transaction's text for PATH: what every later analysis reads
+;;; there, through the overlay, and what --fix writes once the run is over. The
+;;; file itself is not touched.
+(defn note-write! [(a (dyn Allocator))
+                   (t (mut Transaction))
+                   (path (slice u8))
+                   (text (slice u8))] (-> void)
+  (let [i (saved-index a t path)]
+    (when (>= i 0)
+      (let [sp (get (.saved t) i)]
+        (set! (mut (.saved t))
+              i
+              (LintSaved
+                :path (.path sp)
+                :key (.key sp)
+                :text (.text sp)
+                :preview text))
+        (if (= text (.text sp))
+            (files/overlay-remove! (mut (.overlay t)) (.key sp))
+            (files/overlay-set! (mut (.overlay t)) (.key sp) text))))))
+
+;;; Propose TEXT for PATH, whose text the analysis that suggested it read as
+;;; EXPECTED. That is the text the transaction holds for the file; any other means
+;;; the overlay was bypassed, and every rewrite built on it would be wrong.
+(defn propose! [(a (dyn Allocator))
+                (t (mut Transaction))
+                (path (slice u8))
+                (expected (slice u8))
+                (text (slice u8))] (-> void)
+  (let [i (saved-index a t path)]
+    (when (and (>= i 0) (!= (.preview (get (.saved t) i)) expected))
+      (panic "lint: the analysis of {} read text other than the transaction's"
+             path)))
+  (save-once! a (mut t) path expected)
+  (note-write! a (mut t) path text))
+
+;;; Take back every rewrite the transaction proposed: later analyses read the
+;;; files as they were first read, and nothing is written.
+(defn discard! [(a (dyn Allocator)) (t (mut Transaction))] (-> void)
+  (for i (range 0 (len (.saved t)))
+    (let [sp (get (.saved t) i)]
+      (note-write! a (mut t) (.path sp) (.text sp)))))
+
+;;; Does the transaction hold any file's text other than the bytes it first read?
+(defn rewrote? [(t (ptr Transaction))] (-> bool)
+  (block :found
+    (for sp (.saved t) (when (!= (.preview sp) (.text sp)) (break :found true)))
+    false))
+
+;;; Does every file the transaction rewrites still hold the bytes it read there?
+;;; One that does not was edited by someone else meanwhile; that edit is theirs.
+(defn inputs-held? [(a (dyn Allocator)) (t (ptr Transaction))] (-> bool)
+  (let [(mut held) true]
+    (for sp (.saved t)
+      (when (and (!= (.preview sp) (.text sp))
+                 (!= (io/read-file-disk a (to-cstr a (.path sp))) (.text sp)))
+        (let [w (stderr)]
+          (ps w "error: lint input changed during analysis; left untouched: ")
+          (ps w (.path sp))
+          (wb w 10))
+        (set! held false)))
+    held))
+
+;;; End a --fix transaction: write each file whose accepted text differs from the
+;;; bytes the run read there. This is the only write the run makes. All or none:
+;;; when a file no longer holds those bytes nothing is written (2); 1 when a write
+;;; failed (d-write-file says why).
+(defn commit! [(a (dyn Allocator)) (t (ptr Transaction))] (-> i64)
+  (if (not (inputs-held? a t))
+      2
+      (let [(mut rc) 0]
+        (for sp (.saved t)
+          (when (and (!= (.preview sp) (.text sp))
+                     (!= (io/d-write-file a (.path sp) (.preview sp)) 0))
+            (set! rc 1)))
+        rc)))
+
+; Render the net transaction, not each intermediate rewrite. A common byte prefix
+; and suffix keep the zero-context unified diff focused even after several rounds.
+(defn print-saved-patches [(a (dyn Allocator)) (t (ptr Transaction))] (-> i64)
+  (for sp (.saved t)
+    (let [old (.text sp)
+          new (.preview sp)
+          oldn (len old)
+          newn (len new)
+          (mut lo) 0
+          (mut tail) 0]
+      (unless (= old new)
+        (while (and (< lo oldn) (< lo newn) (= (get old lo) (get new lo)))
+          (set! lo (+ lo 1)))
+        (while (and (< tail (- oldn lo))
+                    (< tail (- newn lo))
+                    (= (get old (- (- oldn 1) tail))
+                       (get new (- (- newn 1) tail))))
+          (set! tail (+ tail 1)))
+        (print-diff a
+                    (stdout)
+                    (.path sp)
+                    old
+                    (edit 0 lo (- oldn tail) (subslice new lo (- newn tail)))))))
+  0)
+
+;;; Has PATH held TEXT before in this --fix run?
+(defn state-seen? [(seen (ptr (ArrayList LintSaved)))
+                   (path (slice u8))
+                   (text (slice u8))] (-> bool)
+  (block :found
+    (for e (load seen)
+      (when (and (= (.path e) path) (= (.text e) text)) (break :found true)))
+    false))

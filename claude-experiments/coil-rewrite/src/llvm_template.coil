@@ -1,0 +1,116 @@
+(module rewrite.llvm_template)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator])
+
+; Templates use textual substitution, including inside comments and quoted IR.
+; Match the longest in-range canonical decimal prefix, as the original's
+; descending-index replacements do: with two operands, $10 becomes %10 and
+; $t10 becomes the type of operand 1 followed by 0. Unknown tokens survive for
+; LLVM's parser to diagnose. Leading zeroes match only the index zero prefix.
+; Return the end of the matched digits, or start if no index matched. The
+; bounded accumulator cannot overflow even on arbitrarily long digit strings.
+(defn index-end [(body (slice u8)) (start i64) (count i64)] (-> i64)
+  (let [(mut end) start
+        (mut value) 0]
+    (loop (when (or (= end (len body)) (= count 0)) (break))
+      (let [digit (- (p/cast i64 (get body end)) 48)]
+        (when (or (< digit 0) (> digit 9)) (break))
+        (let [limit (- count 1)]
+          (when (or (> value (/ limit 10))
+                    (and (= value (/ limit 10))
+                         (> digit (- limit (* (/ limit 10) 10)))))
+            (break)))
+        (set! value (+ (* value 10) digit))
+        (set! end (+ end 1))
+        (when (= value 0) (break))))
+    end))
+
+; Append to caller-owned storage; all inputs are borrowed and must not alias
+; that storage. Types are the structural LLVM type spellings supplied by the
+; lowerer (no template placeholders). No per-operand rewritten body copies or
+; temporary index strings are retained.
+(defn expand! [(out (mut StrBuf))
+               (body (slice u8))
+               (result (slice u8))
+               (types (slice (slice u8)))] (-> void)
+  (let [(mut pos) 0
+        (mut plain) 0]
+    (loop (when (= pos (len body)) (break))
+      (if (!= (get body pos) 36)
+          (set! pos (+ pos 1))
+          (do
+            (push-str! (mut out) (subslice body plain pos))
+            (let [next (+ pos 1)]
+              (if (and (<= (+ next 3) (len body))
+                       (= (subslice body next (+ next 3)) "ret"))
+                  (do (push-str! (mut out) result) (set! pos (+ next 3)))
+                  (let [typed (and (< next (len body)) (= (get body next) 116))
+                        start (if typed (+ next 1) next)
+                        end (index-end body start (len types))]
+                    (if (= start end)
+                        (do (push! (mut out) (: 36 u8)) (set! pos next))
+                        (let [(mut index) 0
+                              (mut at) start]
+                          (loop (when (= at end) (break))
+                            (set! index
+                                  (+ (* index 10)
+                                     (- (p/cast i64 (get body at)) 48)))
+                            (set! at (+ at 1)))
+                          (if typed
+                              (push-str! (mut out) (get types index))
+                              (format! (mut out) "%{}" index))
+                          (set! pos end))))))
+            (set! plain pos))))
+    (push-str! (mut out) (subslice body plain pos))))
+
+; Match the existing backend's line rule: only ASCII spaces are trimmed, and
+; any remaining line beginning "declare" is hoisted. This deliberately does
+; not interpret comments, strings, CRs or LLVM grammar; LLVM validates the IR.
+(defn declarations? [(line (slice u8))] (-> bool)
+  (let [(mut start) 0]
+    (loop (when (or (= start (len line)) (!= (get line start) 32)) (break))
+      (set! start (+ start 1)))
+    (and (<= (+ start 7) (len line))
+         (= (subslice line start (+ start 7)) "declare"))))
+
+(defn lines! [(out (mut StrBuf)) (body (slice u8)) (declarations bool)]
+  (-> void)
+  (let [(mut start) 0
+        (mut end) 0]
+    (loop (when (or (= end (len body)) (= (get body end) 10))
+            (let [line (subslice body start end)]
+              (when (= (declarations? line) declarations)
+                (push-str! (mut out) line)
+                (push! (mut out) (: 10 u8))))
+            (set! start (+ end 1)))
+      (when (= end (len body)) (break))
+      (set! end (+ end 1)))))
+
+; Append a standalone helper module. Name is a compiler-generated LLVM bare
+; identifier, not a source symbol. Type spellings come from the LLVM lowerer.
+; Exactly one expanded body is transiently owned; no line array or per-operand
+; body copies. Caller owns output; scratch is released before return.
+; Parsing, verification, interning and linking belong to the LLVM emission
+; stage and must succeed before publishing a callable helper.
+(defn module! [(a (dyn Allocator))
+               (out (mut StrBuf))
+               (name (slice u8))
+               (body (slice u8))
+               (result (slice u8))
+               (types (slice (slice u8)))] (-> void)
+  (let [(mut expanded) (StrBuf::new a)]
+    (expand! (mut expanded) body result types)
+    (lines! (mut out) (str expanded) true)
+    ; External, as the reference writes it; the linked helper is made internal.
+    (format! (mut out) "define {} @{}(" result name)
+    (let [(mut index) 0]
+      (for type types
+        (when (> index 0) (push-str! (mut out) ", "))
+        (format! (mut out) "{} %{}" type index)
+        (set! index (+ index 1))))
+    (push-str! (mut out) ") alwaysinline {\n")
+    (lines! (mut out) (str expanded) false)
+    (push-str! (mut out) "}\n")
+    (free! (mut expanded))))

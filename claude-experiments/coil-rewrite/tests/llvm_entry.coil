@@ -1,0 +1,218 @@
+(module rewrite.tests.llvm_entry)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_entry" :as entry)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMVerifyModule :cc (cc/C) [(ptr i8) i32 (ptr (ptr i8))] (-> i32))
+
+(extern LLVMPrintModuleToString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(defn verify! [(module (ptr i8))] (-> void)
+  (let [(mut message) (emit/null)]
+    (assert-eq (LLVMVerifyModule module 2 (mut message)) 0)
+    (when (!= (p/cast u64 message) 0) (LLVMDisposeMessage message))))
+
+(defn contains? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (None [] false)))
+
+(deftest public-c-entry-is-distinct-from-the-recursive-language-callable
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive same :icmp-eq)
+          (defn main [(argc i64) (argv (ptr (ptr u8)))] (-> i64)
+            (if (same argc 0) 42 (main 0 argv)))")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed signatures/Table))))
+        (mut state) (zeroed layout/Table)
+        (mut source) (fields/new a)
+        (mut machine) (zeroed target/Machine)
+        owner
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "main"))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (match (layout/init! (mut state)
+                         (p/cast (ptr types/Table) (mut model))
+                         (.layout machine)
+                         8
+                         a)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"entry-wrapper"
+                                               (.context (.llvm state)))]
+      (target/configure! machine module)
+      (match (compiler/emit-all! (mut s)
+                                 (mut model)
+                                 sigs
+                                 (mut state)
+                                 source
+                                 module
+                                 owner
+                                 64)
+        (Ok [_] 0)
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (verify! module)
+      (let [function (emit/LLVMGetNamedFunction module c"main")
+            text (LLVMPrintModuleToString module)]
+        (assert-eq (emit/LLVMCountParams function) (: 2 u32))
+        (assert-eq (emit/LLVMGetReturnType (emit/LLVMGlobalGetValueType function))
+                   (llvm/LLVMIntTypeInContext (.context (.llvm state)) 32))
+        (assert (contains? (from-cstr text) "define internal i64 @rewrite.fn."))
+        (assert (contains? (from-cstr text) "call i64 @rewrite.fn."))
+        (assert (contains? (from-cstr text) "zext i32 %0 to i64"))
+        (assert (contains? (from-cstr text) "trunc i64"))
+        (LLVMDisposeMessage text))
+      (LLVMDisposeModule module))
+    (layout/close! (mut state))
+    (target/close! (mut machine))
+    (fields/free-table! (mut source))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest invalid-and-duplicate-entry-adapters-do-not-add-a-public-function
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed signatures/Table))))
+        (mut state) (zeroed llvm/Lowerer)
+        owner
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "main"))
+        original
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))]
+    (match (llvm/init! (mut state) (mut model) a)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-entry"
+                                               (.context state))
+          (mut functions) (emit/new-functions a module)]
+      (match (entry/emit! (mut state) functions sigs owner)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error (emit/MissingCallee [_] 0) (_ (assert false)))))
+      (match (emit/declare! (mut state)
+                            (mut functions)
+                            sigs
+                            owner
+                            c"source.main")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (for invalid [(: 0 u32) (: 4294967295 u32)]
+        (let [(mut forged) original]
+          (set! (.result forged) invalid)
+          (set! (mut (.functions sigs)) owner forged)
+          (match (entry/emit! (mut state) functions sigs owner)
+            (Ok [_] (assert false))
+            (Err [error] (match error (emit/Signature [] 0) (_ (assert false)))))
+          (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)))
+      (set! (mut (.functions sigs)) owner original)
+      (match (entry/emit! (mut state) functions sigs owner)
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (let [function (emit/LLVMGetNamedFunction module c"main")]
+        (match (entry/emit! (mut state) functions sigs owner)
+          (Ok [_] (assert false))
+          (Err [error] (match error (emit/Duplicate [] 0) (_ (assert false)))))
+        (assert-eq (emit/LLVMGetNamedFunction module c"main") function)
+        (assert-eq (emit/LLVMCountBasicBlocks function) (: 1 u32)))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest nonreturning-entry-requires-the-callee-contract-and-marks-the-public-entry
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> never) (main))")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed signatures/Table))))
+        (mut state) (zeroed llvm/Lowerer)
+        owner
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "main"))
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))]
+    (match (llvm/init! (mut state) (mut model) a)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"nonreturning-entry"
+                                               (.context state))
+          (mut functions) (emit/new-functions a module)
+          type
+            (match (emit/prototype! (mut state) sigs sig)
+              (Ok [type] type)
+              (Err [_] (do (assert false) (emit/null))))
+          source (emit/LLVMAddFunction module c"source.main" type)]
+      (set! (mut (.handles functions)) owner source)
+      (match (entry/emit! (mut state) functions sigs owner)
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Signature [] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (emit/no-return! (.context state) source)
+      (match (entry/emit! (mut state) functions sigs owner)
+        (Ok [function]
+            (assert (!= (p/cast u64
+                                (emit/LLVMGetEnumAttributeAtIndex function
+                                                                  (: 4294967295
+                                                                     u32)
+                                                                  (emit/LLVMGetEnumAttributeKindForName c"noreturn"
+                                                                                                        8)))
+                        0)))
+        (Err [_] (assert false)))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))

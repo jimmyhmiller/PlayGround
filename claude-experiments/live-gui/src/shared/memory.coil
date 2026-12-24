@@ -1,0 +1,269 @@
+(module gui.memory)
+(import "coil.primitive" :as primitive)
+(import "gui.assert" :use [invalid-code-path])
+(import "coil.alloc" :as alloc)
+(import "live.rt" :as rt)
+(import "coil.arraylist" :use [ArrayList])
+
+; Memory arenas. A thing's lifetime is the arena it was pushed onto; nothing is
+; freed individually but a slab's storage, which a live edit builds again and
+; gives back to its arena to reuse (`free`). See docs/memory.md.
+
+;;; A bump region over memory someone else owns. `peak` is the high-water mark
+;;; of `used`, so per-frame usage is a number you can read, not a guess.
+(defstruct Arena
+  [(base (ptr u8))
+   (size i64)
+   (used i64)
+   (peak i64)
+   (temp-count i64)
+   ; storage a slab gave back: a live edit built its values again in other
+   ; storage of the arena. Slab storage that fits takes it, once the edit
+   ; that gave it back has landed (`FreeBlock`).
+   (free (ptr FreeBlock))])
+
+;;; Storage given back to an arena, at its own start: how many bytes it has, the
+;;; next, and the live edit that gave it back (`live.rt/epoch`), or -1 once a
+;;; frame has ended since. The edit that gave it back does not take it: a slab
+;;; the program holds twice (two copies of a struct that holds it) gives its
+;;; old storage back twice, and the second rebuild still reads from it.
+;;; Nothing smaller than one is given back.
+(defstruct FreeBlock [(size i64) (next (ptr FreeBlock)) (epoch i64)])
+
+;;; A saved `used` position; end-temp rewinds to it.
+(defstruct TempMemory [(arena (ptr Arena)) (used i64)])
+
+(defn arena-init [(arena (mut Arena)) (base (ptr u8)) (size i64)] (-> i64)
+  (set! (.base arena) base)
+  (set! (.size arena) size)
+  (set! (.used arena) 0)
+  (set! (.peak arena) 0)
+  (set! (.temp-count arena) 0)
+  (set! (.free arena) (primitive/cast (ptr FreeBlock) 0))
+  0)
+
+;;; An arena over the SIZE bytes at BASE that keeps itself in their first
+;;; bytes: its address is where its memory is, and does not move. A slab holds
+;;; the address of the arena it was pushed onto (`Slab`).
+(defn arena-in-place [(base (ptr u8)) (size i64)] (-> (ptr Arena))
+  (let [arena (primitive/cast (ptr Arena) base)
+        header (align-up (primitive/cast i64 (primitive/sizeof Arena)) 16)]
+    (arena-init (mut arena) (primitive/index base header) (- size header))
+    arena))
+
+(defn align-up [(value i64) (align i64)] (-> i64)
+  (* (/ (+ value (- align 1)) align) align))
+
+;;; Release everything pushed onto `arena` (no temp memory may be open).
+(defn arena-reset [(arena (ptr Arena))] (-> i64)
+  (if (!= (.temp-count arena) 0)
+      (invalid-code-path "arena-reset with temp memory open")
+      0)
+  (set! (.used arena) 0)
+  (set! (.free arena) (primitive/cast (ptr FreeBlock) 0))
+  0)
+
+;;; The blocks of LIST that are wholly below LIMIT, an address.
+(defn blocks-below [(list (ptr FreeBlock)) (limit i64)] (-> (ptr FreeBlock))
+  (let [(mut kept) (primitive/cast (ptr FreeBlock) 0)
+        (mut at) list]
+    (while (!= (primitive/cast i64 at) 0)
+      (let [next (.next at)]
+        (when (<= (+ (primitive/cast i64 at) (.size at)) limit)
+          (set! (.next at) kept)
+          (set! kept at))
+        (set! at next)))
+    kept))
+
+;;; Keep of ARENA's given-back storage only what is below `used`: the rest was
+;;; released with it.
+(defn keep-free-below-used! [(arena (ptr Arena))] (-> i64)
+  (let [limit (+ (primitive/cast i64 (.base arena)) (.used arena))]
+    (set! (.free arena) (blocks-below (.free arena) limit))
+    0))
+
+(defn in-list? [(list (ptr FreeBlock)) (block (ptr FreeBlock))] (-> bool)
+  (let [(mut at) list
+        (mut found) false]
+    (while (and (!= (primitive/cast i64 at) 0) (not found))
+      (if (= (primitive/cast i64 at) (primitive/cast i64 block))
+          (set! found true)
+          (set! at (.next at))))
+    found))
+
+;;; Take from ARENA's given-back storage the smallest block of at least SIZE
+;;; bytes aligned to ALIGN, zeroed, or null when none fits. The smallest, so a
+;;; small slab does not take the block a large one gave back and needs again.
+(defn take-free! [(arena (ptr Arena)) (size i64) (align i64)] (-> (ptr u8))
+  (let [(mut best) (primitive/cast (ptr FreeBlock) 0)
+        (mut best-prev) (primitive/cast (ptr FreeBlock) 0)
+        (mut prev) (primitive/cast (ptr FreeBlock) 0)
+        (mut at) (.free arena)]
+    (while (!= (primitive/cast i64 at) 0)
+      (when (and (>= (.size at) size)
+                 (= (% (primitive/cast i64 at) align) 0)
+                 (!= (.epoch at) (rt/epoch))
+                 (or (= (primitive/cast i64 best) 0) (< (.size at) (.size best))))
+        (set! best at)
+        (set! best-prev prev))
+      (set! prev at)
+      (set! at (.next at)))
+    (if (= (primitive/cast i64 best) 0)
+        (primitive/cast (ptr u8) 0)
+        (let [found (primitive/cast (ptr u8) best)]
+          (if (= (primitive/cast i64 best-prev) 0)
+              (set! (.free arena) (.next best))
+              (set! (.next best-prev) (.next best)))
+          (for [i 0 size] (set! (primitive/index found i) (primitive/cast u8 0)))
+          found))))
+
+;;; Give the SIZE bytes at P back to ARENA, in the live edit that is landing
+;;; (`FreeBlock`). Storage given back twice is given back once.
+(defn give-back! [(arena (ptr Arena)) (p (ptr u8)) (size i64)] (-> i64)
+  (let [block (primitive/cast (ptr FreeBlock) p)]
+    (when (and (>= size (primitive/cast i64 (primitive/sizeof FreeBlock)))
+               (not (in-list? (.free arena) block)))
+      (set! block (FreeBlock :size size :next (.free arena) :epoch (rt/epoch)))
+      (set! (.free arena) block)))
+  0)
+
+;;; What was given back to ARENA may be taken by anything: a frame has ended
+;;; since, so the edit that gave it back has landed (`gui.play.entry`).
+(defn settle-given! [(arena (ptr Arena))] (-> i64)
+  (let [(mut at) (.free arena)]
+    (while (!= (primitive/cast i64 at) 0)
+      (set! (.epoch at) -1)
+      (set! at (.next at))))
+  0)
+
+;;; Push `size` bytes aligned to `align`, left as they are: for space the
+;;; caller fills before it reads any of it (a buffer with its own count).
+;;; Running out is a hard error: the storage sizes in gui.api are the budget.
+(defn push-size-unzeroed [(arena (mut Arena)) (size i64) (align i64)]
+  (-> (ptr u8))
+  (let [start
+          (align-up (+ (primitive/cast i64 (.base arena)) (.used arena)) align)
+        offset (- start (primitive/cast i64 (.base arena)))
+        end (+ offset size)]
+    (if (> end (.size arena)) (invalid-code-path "arena out of memory") 0)
+    (set! (.used arena) end)
+    (if (> end (.peak arena)) (set! (.peak arena) end) 0)
+    (primitive/cast (ptr u8) start)))
+
+;;; Push `size` zeroed bytes aligned to `align`.
+(defn push-size [(arena (mut Arena)) (size i64) (align i64)] (-> (ptr u8))
+  (let [p (push-size-unzeroed (mut arena) size align)]
+    (for [i 0 size] (set! (primitive/index p i) (primitive/cast u8 0)))
+    p))
+
+;;; `(push-struct [T] (mut arena))`: one zeroed T.
+(defn push-struct [T] [(arena (mut Arena))] (-> (ptr T))
+  (primitive/cast (ptr T)
+                  (push-size (mut arena)
+                             (primitive/sizeof T)
+                             (primitive/alignof T))))
+
+;;; `(push-array [T] (mut arena) n)`: n zeroed T's.
+(defn push-array [T] [(arena (mut Arena)) (n i64)] (-> (ptr T))
+  (primitive/cast (ptr T)
+                  (push-size (mut arena)
+                             (* n (primitive/sizeof T))
+                             (primitive/alignof T))))
+
+;;; `(push-array-unzeroed [T] (mut arena) n)`: room for n T's, left as they
+;;; are (see `push-size-unzeroed`).
+(defn push-array-unzeroed [T] [(arena (mut Arena)) (n i64)] (-> (ptr T))
+  (primitive/cast (ptr T)
+                  (push-size-unzeroed (mut arena)
+                                      (* n (primitive/sizeof T))
+                                      (primitive/alignof T))))
+
+;;; Carve a child arena out of `parent`; it lives as long as that push does.
+(defn sub-arena [(parent (mut Arena)) (size i64)] (-> Arena)
+  (let [(mut child) (primitive/zeroed Arena)]
+    (arena-init (mut child) (push-size (mut parent) size 16) size)
+    (load child)))
+
+;;; Everything pushed between begin-temp and end-temp is released by end-temp.
+(defn begin-temp [(arena (ptr Arena))] (-> TempMemory)
+  (set! (.temp-count arena) (+ (.temp-count arena) 1))
+  (TempMemory :arena arena :used (.used arena)))
+
+(defn end-temp [(temp TempMemory)] (-> i64)
+  (let [arena (.arena temp)]
+    (if (< (.used arena) (.used temp))
+        (invalid-code-path "end-temp: arena rewound past this temp")
+        0)
+    (if (<= (.temp-count arena) 0)
+        (invalid-code-path "end-temp without begin-temp")
+        0)
+    (set! (.used arena) (.used temp))
+    (keep-free-below-used! arena)
+    (set! (.temp-count arena) (- (.temp-count arena) 1))
+    0))
+
+;;; Call at the end of every frame: no temp memory may still be open.
+(defn check-arena [(arena (ptr Arena))] (-> i64)
+  (if (!= (.temp-count arena) 0)
+      (invalid-code-path "temp memory left open at end of frame")
+      0))
+
+; ---------------------------------------------------------------- slabs
+; The app is live: an edit that changes a struct builds every value of it the
+; program holds again, as the struct is now. It cannot follow a bare pointer,
+; so a struct kept on an arena across frames is kept in a slab: a list whose
+; storage the arena gives, which an edit builds again onto the same arena.
+
+;;; An arena is an allocator: it gives memory from what slabs gave back
+;;; (`take-free!`) or by pushing, takes back what a slab gives back
+;;; (`give-back!`: an edit built the slab's values again elsewhere), and can
+;;; shrink a block in place. A list (`coil.arraylist`) over it keeps the arena's
+;;; address, which does not move when its header is in its own block
+;;; (`arena-in-place`).
+(impl alloc/Allocator Arena
+  (allocate [(self (ptr Arena)) (request (ref alloc/AllocRequest))]
+            (-> (Option (ptr i8)))
+            (let [align (if (> (.align request) 0) (.align request) 1)
+                  reused (take-free! self (.bytes request) align)]
+              (Some (primitive/cast (ptr i8)
+                                    (if (= (primitive/cast i64 reused) 0)
+                                        (push-size (mut self) (.bytes request) align)
+                                        reused)))))
+  (resize [(self (ptr Arena))
+           (memory (ptr i8))
+           (old (ref alloc/AllocRequest))
+           (new (ref alloc/AllocRequest))]
+          (-> bool)
+          (<= (.bytes new) (.bytes old)))
+  (remap [(self (ptr Arena))
+          (memory (ptr i8))
+          (old (ref alloc/AllocRequest))
+          (new (ref alloc/AllocRequest))]
+         (-> (Option (ptr i8)))
+         (if (<= (.bytes new) (.bytes old)) (Some memory) (None)))
+  (deallocate [(self (ptr Arena))
+               (memory (ptr i8))
+               (request (ref alloc/AllocRequest))]
+              (-> i64)
+              (give-back! self (primitive/cast (ptr u8) memory) (.bytes request))))
+
+;;; N values of T on an arena.
+(defstruct Slab [T] [(list (ArrayList T))])
+
+;;; `(push-slab [T] arena n)`: n zeroed T's on ARENA.
+(defn push-slab [T] [(arena (ptr Arena)) (n i64)] (-> (Slab T))
+  (let [(mut list) (ArrayList::new [T] (primitive/make-dyn alloc/Allocator arena))]
+    (reserve! (mut list) n)
+    (for [i 0 n] (push! (mut list) (primitive/zeroed T)))
+    (Slab :list list)))
+
+;;; How many values SLAB holds.
+(defn slab-count [T] [(slab (Slab T))] (-> i64)
+  (len (.list slab)))
+
+;;; The I'th value of SLAB.
+(defn slab-at [T] [(slab (Slab T)) (i i64)] (-> (ptr T))
+  (if (or (< i 0) (>= i (len (.list slab))))
+      (invalid-code-path "slab-at: index out of range")
+      0)
+  (primitive/index (.data (.list slab)) i))

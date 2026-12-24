@@ -1,0 +1,381 @@
+(module rewrite.inherent_methods)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.impl_selection" :as select)
+(import "rewrite.trait_queries" :as queries)
+(import "rewrite.trait_methods" :as methods)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Index method name and target family before comparing specialization patterns.
+; Entries borrow declaration/implementation IDs. Zero encodes an absent link;
+; other links are array index + 1, so the empty index allocates nothing.
+(defstruct Entry [(implementation u32) (method u32) (next u32) (receiver bool)])
+
+(defstruct Table
+  [(entries (ArrayList Entry))
+   (heads (HashMap u64 u32))
+   (families (HashMap u64 u32))])
+
+(defsum Error
+  (Signature [(method u32)])
+  (Duplicate [(first u32) (second u32)])
+  (Selection [(error select/Error)])
+  (Readiness [(error queries/Error)])
+  (Storage [(error types/Error)])
+  (Limit))
+
+(defsum Answer
+  (Missing)
+  (Found [(method u32) (implementation u32) (receiver u32)])
+  (Ambiguous [(first u32) (second u32)])
+  (Pending))
+
+(defstruct Work [(candidates (ArrayList u32)) (query queries/Work)])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :entries (ArrayList::new [Entry] a)
+    :heads (HashMap::new-scalar [u64 u32] a)
+    :families (HashMap::new-scalar [u64 u32] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.entries table)))
+  (free! (mut (.heads table)))
+  (free! (mut (.families table))))
+
+(defn new-work [(a (dyn Allocator))] (-> Work)
+  (Work :candidates (ArrayList::new [u32] a) :query (queries/new a)))
+
+(defn free-work! [(work (mut Work))] (-> void)
+  (free! (mut (.candidates work)))
+  (queries/free-work! (mut (.query work))))
+
+(defn accepts! [(work (mut Work))
+                (model types/Table)
+                (pattern impl/Definition)
+                (actual u32)]
+  (-> (Result bool Error))
+  (match (select/accepts! (mut (.solver (.query work))) model pattern actual)
+    (Ok [yes] (Ok yes))
+    (Err [error] (Err (Selection error)))))
+
+(defn equivalent! [(work (mut Work))
+                   (model types/Table)
+                   (left impl/Definition)
+                   (right impl/Definition)]
+  (-> (Result bool Error))
+  (try (Ok (and (try! (accepts! (mut work) model left (.target right)))
+                (try! (accepts! (mut work) model right (.target left)))))))
+
+(defn indirection? [(kind u32)] (-> bool)
+  (or (= kind k/POINTER) (= kind k/REFERENCE) (= kind k/MUTABLE-REFERENCE)))
+
+; Parameter names have no dispatch semantics. Compare target patterns with
+; independently owned generic parameters, first directly, then after peeling.
+(defn receiver! [(work (mut Work))
+                 (model types/Table)
+                 (definition impl/Definition)
+                 (sigs signatures/Table)
+                 (method u32)
+                 (sig signatures/Signature)] (-> (Result bool Error))
+  (try
+    (when (= (.count sig) 0) (break :try (Ok false)))
+    (let [(mut parameter) definition]
+      (set! (.owner parameter) method)
+      (set! (.target parameter)
+            (.type (get (.parameters sigs) (cast i64 (.start sig)))))
+      (when (try! (equivalent! (mut work) model definition parameter))
+        (break :try (Ok true)))
+      (loop (let [type (.target parameter)
+                  kind (.kind (get (.nodes model) (cast i64 type)))]
+              (when (not (indirection? kind)) (break))
+              (set! (.target parameter) (get (types/arguments model type) 0))))
+      (equivalent! (mut work) model definition parameter))))
+
+; Qualifiers are already resolved canonical types, so equal short spellings in
+; different modules cannot authorize each other's methods. Structural owners
+; share a family; pattern matching still decides receiver specialization.
+(defn family-key [(model types/Table) (type u32)] (-> u64)
+  (let [node (get (.nodes model) (cast i64 type))
+        kind (if (= (.kind node) k/APPLICATION) k/NOMINAL (.kind node))
+        identity
+          (if (or (= kind k/NOMINAL)
+                  (= kind k/SIGNED)
+                  (= kind k/UNSIGNED)
+                  (= kind k/FLOAT))
+              (.identity node)
+              0)]
+    (p/ior (p/ishl (cast u64 kind) 32) identity)))
+
+(defn same-family? [(model types/Table) (left u32) (right u32)] (-> bool)
+  (= (family-key model left) (family-key model right)))
+
+(defn head-key [(table Table) (name u32) (key u64)] (-> u32)
+  (match (get (.families table) key)
+    (Some [family]
+          (match (get (.heads table) (declarations/key name family))
+            (Some [head] head)
+            (_ (: 0 u32))))
+    (_ (: 0 u32))))
+
+(defn has-receiver? [(table Table) (name u32)] (-> bool)
+  (match (get (.heads table) (declarations/key name 0))
+    (Some [_] true)
+    (_ false)))
+
+(defn head [(table Table) (model types/Table) (name u32) (type u32)] (-> u32)
+  (head-key table name (family-key model type)))
+
+;
+; STAGING tables serve a metaprogram compiled before the program's transforms
+; run. The program's duplicate methods are its own error, reported by its
+; final build: a transform may yet retire one (a retained session's
+; resubmitted impl). Staging keeps the first.
+(defn build! [(model types/Table)
+              (env resolver/Environment)
+              (sigs signatures/Table)
+              (impls impl/Table)
+              (staging bool)]
+  (-> (Result Table Error))
+  (let [a (.alc (.nodes model))
+        (mut table) (new a)
+        (mut work) (new-work a)
+        (mut owners) (HashMap::new-scalar [u32 u32] a)
+        result
+          (try
+            (for id (range 0 (len (.definitions impls)))
+              (when (and (> id 0) (= (.trait (get (.definitions impls) id)) 0))
+                (set! (mut owners)
+                      (.owner (get (.definitions impls) id))
+                      (cast u32 id))))
+            (for id (range 1 (len (.declarations (.index env))))
+              (let [decl (get (.declarations (.index env)) id)]
+                (when (!= (.kind decl) 17) (continue))
+                (let [owner (methods/owner (.index env) (cast u32 id))
+                      implementation
+                        (match (get owners owner) (Some [id] id) (_ (continue)))
+                      definition
+                        (get (.definitions impls) (cast i64 implementation))
+                      sig
+                        (match (get (.functions sigs) (cast u32 id))
+                          (Some [sig] sig)
+                          (_ (break
+                               :try (Err [bool Error] (Signature (cast u32 id))))))
+                      receiver
+                        (try! (receiver! (mut work)
+                                         model
+                                         definition
+                                         sigs
+                                         (cast u32 id)
+                                         sig))
+                      name (methods/base (.symbols env) (.name decl))
+                      family-key (family-key model (.target definition))
+                      family
+                        (match (get (.families table) family-key)
+                          (Some [id] id)
+                          (_ (when (>= (len (.families table)) 4294967295)
+                               (break :try (Err [bool Error] (Limit))))
+                             (let [id (cast u32 (+ (len (.families table)) 1))]
+                               (set! (mut (.families table)) family-key id)
+                               id)))
+                      head (head table model name (.target definition))
+                      (mut previous) head
+                      (mut duplicate) false]
+                  (loop (when (= previous 0) (break))
+                    (let [entry (get (.entries table) (- (cast i64 previous) 1))
+                          other
+                            (get (.definitions impls)
+                                 (cast i64 (.implementation entry)))]
+                      (when (or (try! (equivalent! (mut work)
+                                                   model
+                                                   definition
+                                                   other))
+                                (and (not receiver)
+                                     (not (.receiver entry))
+                                     (same-family? model
+                                                   (.target definition)
+                                                   (.target other))))
+                        (when (not staging)
+                          (break
+                            :try
+                              (Err [bool Error]
+                                   (Duplicate (.method entry) (cast u32 id)))))
+                        (set! duplicate true)
+                        (break))
+                      (set! previous (.next entry))))
+                  (when duplicate (continue))
+                  (when (>= (len (.entries table)) 4294967295)
+                    (break :try (Err [bool Error] (Limit))))
+                  (when receiver
+                    (set! (mut (.heads table))
+                          (declarations/key name 0)
+                          (: 1 u32)))
+                  (push! (mut (.entries table))
+                         (Entry
+                           :implementation implementation
+                           :method (cast u32 id)
+                           :next head
+                           :receiver receiver))
+                  (set! (mut (.heads table))
+                        (declarations/key name family)
+                        (cast u32 (len (.entries table)))))))
+            (Ok [bool Error] true))]
+    (free! (mut owners))
+    (free-work! (mut work))
+    (match result
+      (Ok [_] (Ok table))
+      (Err [error] (free-table! (mut table)) (Err error)))))
+
+(defn method-of [(table Table) (head u32) (implementation u32)] (-> u32)
+  (let [(mut at) head
+        (mut method) (: 0 u32)]
+    (loop (when (= at 0) (break))
+      (let [entry (get (.entries table) (- (cast i64 at) 1))]
+        (when (= (.implementation entry) implementation)
+          (set! method (.method entry))
+          (break))
+        (set! at (.next entry))))
+    method))
+
+; Selection precedes bound proof, as for trait implementations. The eventual
+; method instantiation owns proof of inherited bounds and argument inference.
+(defn receiver-select-key! [(work (mut Work))
+                            (model types/Table)
+                            (table Table)
+                            (impls impl/Table)
+                            (name u32)
+                            (qualifier u64)
+                            (actual u32)] (-> (Result Answer Error))
+  (try
+    (when (not (try! (match (queries/closed! (mut (.query work)) model actual)
+                       (Ok [yes] (Ok [bool Error] yes))
+                       (Err [error] (Err [bool Error] (Readiness error))))))
+      (break :try (Ok (Pending))))
+    (clear! (mut (.candidates work)))
+    (let [head (head table model name actual)
+          (mut at) head]
+      (loop (when (= at 0) (break))
+        (let [entry (get (.entries table) (- (cast i64 at) 1))
+              definition
+                (get (.definitions impls) (cast i64 (.implementation entry)))]
+          (set! at (.next entry))
+          (when (and (.receiver entry)
+                     (or (= qualifier 0)
+                         (= (family-key model (.target definition)) qualifier))
+                     (try! (accepts! (mut work) model definition actual)))
+            (push! (mut (.candidates work)) (.implementation entry)))))
+      (match (select/choose-with-solver! (mut (.solver (.query work)))
+                                         model
+                                         impls
+                                         (slice (.candidates work)))
+        (Err [error] (Err (Selection error)))
+        (Ok [answer]
+            (match answer
+              (select/None [] (Ok (Missing)))
+              (select/Ambiguous [first second]
+                                (Ok (Ambiguous (method-of table head first)
+                                               (method-of table head second))))
+              (select/Winner [id]
+                             (Ok (Found (method-of table head id) id actual)))))))))
+
+; Try a pointer's own methods before peeling it. Fixed arrays borrow as slices
+; only if their own methods miss. The selected receiver is retained for coercion.
+(defn resolve-key! [(work (mut Work))
+                    (model (mut types/Table))
+                    (table Table)
+                    (impls impl/Table)
+                    (name u32)
+                    (qualifier u64)
+                    (actual u32)] (-> (Result Answer Error))
+  (try (let [(mut current) actual]
+         (loop (let [answer
+                       (try! (receiver-select-key! (mut work)
+                                                   model
+                                                   table
+                                                   impls
+                                                   name
+                                                   qualifier
+                                                   current))]
+                 (match answer (Missing [] 0) (_ (break :try (Ok answer)))))
+           (let [node (get (.nodes model) (cast i64 current))
+                 kind (.kind node)]
+             (cond (indirection? kind)
+                     (set! current (get (types/arguments model current) 0))
+                   (= kind k/ARRAY)
+                     (set! current
+                           (try! (match (types/intern! (mut model)
+                                                       k/SLICE
+                                                       0
+                                                       [(get (types/arguments model
+                                                                              current)
+                                                             0)])
+                                   (Ok [type] (Ok [u32 Error] type))
+                                   (Err [error]
+                                        (Err [u32 Error] (Storage error))))))
+                   :else (break))))
+         (Ok (Missing)))))
+
+(defn associated-key [(table Table) (name u32) (key u64)] (-> Answer)
+  (block
+    :associated
+      (let [(mut at) (head-key table name key)
+            (mut found) (: 0 u32)
+            (mut definition) (: 0 u32)]
+        (loop (when (= at 0) (break))
+          (let [entry (get (.entries table) (- (cast i64 at) 1))]
+            (set! at (.next entry))
+            (when (not (.receiver entry))
+              (when (!= found 0)
+                (break :associated (Ambiguous found (.method entry))))
+              (set! found (.method entry))
+              (set! definition (.implementation entry)))))
+        (if (= found 0) (Missing) (Found found definition 0)))))
+
+(defn associated [(model types/Table)
+                  (table Table)
+                  (impls impl/Table)
+                  (name u32)
+                  (qualifier u32)] (-> Answer)
+  (if (= qualifier 0)
+      (Missing)
+      (associated-key table name (family-key model qualifier))))
+
+(defn receiver-select! [(work (mut Work))
+                        (model types/Table)
+                        (table Table)
+                        (impls impl/Table)
+                        (name u32)
+                        (qualifier u32)
+                        (actual u32)] (-> (Result Answer Error))
+  (receiver-select-key! (mut work)
+                        model
+                        table
+                        impls
+                        name
+                        (if (= qualifier 0)
+                            (: 0 u64)
+                            (family-key model qualifier))
+                        actual))
+
+(defn resolve! [(work (mut Work))
+                (model (mut types/Table))
+                (table Table)
+                (impls impl/Table)
+                (name u32)
+                (qualifier u32)
+                (actual u32)] (-> (Result Answer Error))
+  (resolve-key! (mut work)
+                (mut model)
+                table
+                impls
+                name
+                (if (= qualifier 0) (: 0 u64) (family-key model qualifier))
+                actual))

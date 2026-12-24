@@ -1,0 +1,180 @@
+(module gui.app.font)
+(import "coil.primitive" :as primitive)
+(import "gui.api" :use [PlatformAPI FILE-MISSING])
+(import "gui.memory" :use [Arena push-array push-struct])
+(import "gui.math" :use *)
+(import "gui.assert" :use [invalid-code-path])
+(import "gui.render.group" :use [AtlasRect RenderGroup push-ui-sprite-scaled])
+(import "gui.assets.pxl" :use *)
+(import "gui.app.text" :use [Text text-new append append-byte append-int text-str log])
+
+; The app's one font: the pixel font of assets/ui.pxl (upper case, digits and
+; punctuation, 5 pixels wide on a 6-pixel advance), resolved once into atlas
+; rectangles. A missing file, a parse error or a missing glyph stops the app
+; with the file, line or name in the log, never a blank glyph.
+(const ATLAS-SIZE i64 1024)
+
+(const MAX-SPRITES i64 1024)
+
+;;; Pixels from one glyph's left edge to the next's, at scale 1.
+(const ADVANCE i64 6)
+
+;;; Pixels from one line's top to the next's, at scale 1.
+(const LINE-HEIGHT i64 9)
+
+(defstruct Font
+  [(loaded bool)
+   (atlas (ptr u8))
+   (atlas-width i64)
+   (atlas-height i64)
+   (glyphs (array AtlasRect 128))
+   (defined (array bool 128))])
+
+(defn fail-with [(platform (ptr PlatformAPI)) (t (ptr Text))] (-> i64)
+  (log platform t)
+  (invalid-code-path "the font failed to load (see the log line above)"))
+
+;;; Read a whole asset file into `arena`.
+(defn read-asset [(platform (ptr PlatformAPI))
+                  (arena (mut Arena))
+                  (path (slice u8))] (-> (slice u8))
+  (let [size (primitive/call-ptr (.file-size platform) (data path) (len path))]
+    (if (= size FILE-MISSING)
+        (let [(mut t) (text-new)]
+          (append (mut t) "missing asset file: ")
+          (append (mut t) path)
+          (fail-with platform (mut t)))
+        0)
+    (let [bytes (push-array [u8] (mut arena) (+ size 1))]
+      (if (not (primitive/call-ptr (.read-file-into platform)
+                                   (data path)
+                                   (len path)
+                                   bytes
+                                   size))
+          (let [(mut t) (text-new)]
+            (append (mut t) "could not read asset file: ")
+            (append (mut t) path)
+            (fail-with platform (mut t)))
+          0)
+      (slice::new [u8] bytes size))))
+
+(defn load-pxl [(platform (ptr PlatformAPI))
+                (arena (mut Arena))
+                (sheet (ptr SpriteSheet))
+                (path (slice u8))] (-> i64)
+  (let [text (read-asset platform (mut arena) path)]
+    (match (parse-pxl sheet text)
+      (Parsed [] 0)
+      (ParseError [line message]
+                  (let [(mut t) (text-new)]
+                    (append (mut t) path)
+                    (append (mut t) ":")
+                    (append-int (mut t) line)
+                    (append (mut t) ": ")
+                    (append (mut t) message)
+                    (fail-with platform (mut t)))))))
+
+;;; Make the sprite called `name` the glyph of character `c`.
+(defn glyph! [(platform (ptr PlatformAPI))
+              (sheet (ptr SpriteSheet))
+              (font (ptr Font))
+              (c i64)
+              (name (slice u8))] (-> i64)
+  (let [index (find-sprite sheet name)]
+    (if (< index 0)
+        (let [(mut t) (text-new)]
+          (append (mut t) "missing glyph sprite: ")
+          (append (mut t) name)
+          (fail-with platform (mut t)))
+        0)
+    (let [d (primitive/index (.sprites sheet) index)]
+      (set! (primitive/index (primitive/cast (ptr AtlasRect) (field font glyphs)) c)
+            (AtlasRect
+              :x (.x d)
+              :y (.y d)
+              :w (.w d)
+              :h (.h d)
+              :anchor-x (.anchor-x d)
+              :anchor-y (.anchor-y d)))
+      (set! (primitive/index (primitive/cast (ptr bool) (field font defined)) c)
+            true)
+      0)))
+
+;;; Load the font into `font`. Scratch (the files' text, the sheet) and the
+;;; atlas come from `arena`, which must outlive the font.
+(defn load-font [(font (ptr Font))
+                 (arena (mut Arena))
+                 (platform (ptr PlatformAPI))] (-> i64)
+  (let [sheet (push-struct [SpriteSheet] (mut arena))]
+    (sheet-init sheet (mut arena) ATLAS-SIZE ATLAS-SIZE MAX-SPRITES)
+    (load-pxl platform (mut arena) sheet "assets/palettes.pxl")
+    (load-pxl platform (mut arena) sheet "assets/ui.pxl")
+    (let [(mut t) (text-new)]
+      (for [i 0 26]
+        (set! t (text-new))
+        (append (mut t) "font_")
+        (append-byte (mut t) (primitive/cast u8 (+ #\A i)))
+        (glyph! platform sheet font (+ #\A i) (text-str (mut t))))
+      (for [i 0 10]
+        (set! t (text-new))
+        (append (mut t) "font_")
+        (append-int (mut t) i)
+        (glyph! platform sheet font (+ #\0 i) (text-str (mut t)))))
+    (glyph! platform sheet font #\. "font_period")
+    (glyph! platform sheet font #\, "font_comma")
+    (glyph! platform sheet font #\! "font_exclaim")
+    (glyph! platform sheet font #\? "font_question")
+    (glyph! platform sheet font #\: "font_colon")
+    (glyph! platform sheet font #\/ "font_slash")
+    (glyph! platform sheet font #\- "font_dash")
+    (glyph! platform sheet font #\+ "font_plus")
+    (glyph! platform sheet font #\' "font_apos")
+    (glyph! platform sheet font #\( "font_lparen")
+    (glyph! platform sheet font #\) "font_rparen")
+    (glyph! platform sheet font #\% "font_percent")
+    (glyph! platform sheet font #\< "font_lt")
+    (glyph! platform sheet font #\> "font_gt")
+    (glyph! platform sheet font #\[ "font_lbracket")
+    (glyph! platform sheet font #\] "font_rbracket")
+    (glyph! platform sheet font #\= "font_equals")
+    (glyph! platform sheet font #\* "font_star")
+    (glyph! platform sheet font #\# "font_hash")
+    (glyph! platform sheet font #\_ "font_underscore")
+    (glyph! platform sheet font #\" "font_quote")
+    (glyph! platform sheet font #\~ "font_tilde")
+    (glyph! platform sheet font #\\ "font_backslash")
+    (set! (.atlas font) (.pixels sheet))
+    (set! (.atlas-width font) (.width sheet))
+    (set! (.atlas-height font) (.height sheet))
+    (set! (.loaded font) true)
+    0))
+
+(defn upper [(c i64)] (-> i64)
+  (if (and (>= c #\a) (<= c #\z)) (- c 32) c))
+
+;;; How wide `s` is drawn at `scale`.
+(defn text-width [(s (slice u8)) (scale i64)] (-> f32)
+  (if (= (len s) 0)
+      0.0
+      (f32-of (- (* ADVANCE (* scale (len s))) scale))))
+
+;;; Draw `s` with its top-left at `p`, `scale` pixels per font pixel. Lower
+;;; case is drawn as upper case; a character the font lacks is a blank.
+(defn push-text [(group (ptr RenderGroup))
+                 (font (ptr Font))
+                 (s (slice u8))
+                 (p V2)
+                 (scale i64)
+                 (color V4)] (-> i64)
+  (let [(mut x) (.x p)]
+    (for [i 0 (len s)]
+      (let [c (upper (primitive/cast i64 (get s i)))]
+        (if (and (< c 128) (get (.defined font) c))
+            (push-ui-sprite-scaled group
+                                   (get (.glyphs font) c)
+                                   (v2 (load x) (.y p))
+                                   scale
+                                   color)
+            0)
+        (set! x (+ (load x) (f32-of (* ADVANCE scale))))))
+    0))

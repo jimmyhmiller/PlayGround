@@ -1,0 +1,10 @@
+;; An externref cannot be stored in linear memory, so it cannot be a field.
+(module t.externref-field)
+(import "coil.cc" :as cc)
+
+(extern js_get :cc (cc/C) [] (-> externref))
+
+(defstruct Holder [(r externref)])
+
+(defn main [] (-> i64)
+  (let [h (Holder :r (js_get))] 0))

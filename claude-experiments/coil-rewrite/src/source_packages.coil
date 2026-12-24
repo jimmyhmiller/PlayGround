@@ -1,0 +1,79 @@
+(module rewrite.source_packages)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+
+(defstruct Root [(id i64) (path (slice u8))])
+
+(defstruct Require [(owner i64) (id i64) (next u32)])
+
+; The command owns this state. Loader snapshots borrow the same state, so every
+; namespace resolution in staging contributes without retaining source buffers.
+; Requires use adjacency chains; closure visits each selected edge once.
+(defstruct State
+  [(roots (ArrayList Root))
+   (requires (ArrayList Require))
+   (heads (HashMap i64 u32))
+   (used (HashMap i64 bool))
+   (queue (ArrayList i64))])
+
+(defn new [(a (dyn Allocator))] (-> State)
+  (State
+    :roots (ArrayList::new [Root] a)
+    :requires (ArrayList::new [Require] a)
+    :heads (HashMap::new-scalar [i64 u32] a)
+    :used (HashMap::new-scalar [i64 bool] a)
+    :queue (ArrayList::new [i64] a)))
+
+(defn free! [(state (ptr State))] (-> void)
+  (free! (mut (.roots state)))
+  (free! (mut (.requires state)))
+  (free! (mut (.heads state)))
+  (free! (mut (.used state)))
+  (free! (mut (.queue state))))
+
+(defn require! [(state (ptr State)) (owner i64) (id i64)] (-> bool)
+  (if (>= (len (.requires state)) 4294967295)
+      false
+      (let [previous
+              (match (get (.heads state) owner) (Some [at] at) (_ (: 0 u32)))]
+        (push! (mut (.requires state))
+               (Require
+                 :owner owner
+                 :id id
+                 :next previous))
+        (set! (mut (.heads state)) owner (cast u32 (len (.requires state))))
+        true)))
+
+; Match the published spelling literally against canonical namespace paths.
+; A trailing slash is not silently normalized, nor is a relative root expanded.
+(defn contains-path? [(root (slice u8)) (path (slice u8))] (-> bool)
+  (let [n (len root)
+        size (len path)]
+    (and (>= size n)
+         (= root (subslice path 0 n))
+         (or (= size n) (and (> size n) (or (= root "/") (= (get path n) 47)))))))
+
+(defn activate! [(state (ptr State)) (id i64)] (-> void)
+  (when (not (contains? (.used state) id))
+    (set! (mut (.used state)) id true)
+    (push! (mut (.queue state)) id)))
+
+(defn note-path! [(state (ptr State)) (path (slice u8))] (-> void)
+  (for root (.roots state)
+    (when (contains-path? (.path root) path) (activate! state (.id root)))))
+
+(defn close-requires! [(state (ptr State))] (-> void)
+  (let [(mut at) 0]
+    (while (< at (len (.queue state)))
+      (let [owner (get (.queue state) at)
+            (mut edge)
+              (match (get (.heads state) owner)
+                (Some [edge] edge)
+                (_ (: 0 u32)))]
+        (while (!= edge 0)
+          (let [entry (get (.requires state) (- (cast i64 edge) 1))]
+            (activate! state (.id entry))
+            (set! edge (.next entry)))))
+      (set! at (+ at 1)))))

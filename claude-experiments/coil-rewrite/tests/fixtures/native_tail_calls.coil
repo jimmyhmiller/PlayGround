@@ -1,0 +1,52 @@
+(module nativeTailFixture)
+(import "coil.cc" :as cc)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive sub :isub)
+
+(defprimitive address :fnptr-of)
+
+(defprimitive invoke :call-ptr)
+
+(defprimitive fetch :load)
+
+(defn ordinary [(n i64)] (-> i64)
+  (if (same n 0) 42 (ordinary (sub n 1))))
+
+(defn direct :cc (cc/Tail) [(n i64)] (-> i64)
+  (if (same n 0) 42 (direct (sub n 1))))
+
+(defn swift :cc (cc/SwiftTail) [(n i64)] (-> i64)
+  (if (same n 0) 42 (swift (sub n 1))))
+
+(defn indirect :cc (cc/Tail) [(n i64)] (-> i64)
+  (if (same n 0) 42 (invoke (address indirect) (sub n 1))))
+
+(defn even :cc (cc/Tail) [(n i64)] (-> i64)
+  (if (same n 0) 42 (odd (sub n 1) 42)))
+
+(defn odd :cc (cc/Tail) [(n i64) (extra i64)] (-> i64)
+  (if (same n 0) extra (even (sub n 1))))
+
+(defn mutable :cc (cc/Tail) [(n i64)] (-> i64)
+  (if (same n 0)
+      42
+      (let [(mut next) n] (set! next (sub next 1)) (mutable next))))
+
+(defn read :cc (cc/Tail) [(p (ref i64))] (-> i64)
+  (fetch p))
+
+(defn local :cc (cc/Tail) [] (-> i64)
+  (let [(mut n) 42] (read n)))
+
+(defn main [] (-> i64)
+  (if (and (same (ordinary 1000000) 42)
+           (same (direct 1000000) 42)
+           (same (swift 1000000) 42)
+           (same (indirect 1000000) 42)
+           (same (even 1000000) 42)
+           (same (mutable 1000000) 42)
+           (same (local) 42))
+      42
+      1))

@@ -1,0 +1,7 @@
+(import "coil.fixedlist" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut xs) (InlineList::new [i64 4])]
+    (push! (mut xs) 5)
+    (push! (mut xs) 7)
+    (+ (len xs) (capacity xs) (if (full? xs) 100 0) (get xs 1))))

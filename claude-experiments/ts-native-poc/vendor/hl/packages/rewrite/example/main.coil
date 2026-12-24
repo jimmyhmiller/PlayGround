@@ -1,0 +1,10 @@
+;;; A tree rewritten from its leaves up by fold.rewrite's rules, and printed before and after.
+(module main)
+(import "let.grammar" :as g)
+(import "let.fold" :as fold)
+
+(defn main [] (-> i64)
+  (let [tree (g/parse "let y = 0 + 7 in { let z = y + 0; (z + 0) + 0 }" "example")]
+    (println "{}" (g/render tree false))
+    (println "{}" (g/render (fold/run tree) false))
+    0))

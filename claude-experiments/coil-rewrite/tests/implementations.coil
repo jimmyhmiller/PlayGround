@@ -1,0 +1,252 @@
+(module rewrite.tests.implementations)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(deftest implementation-owners-keep-methods-private-and-bind-generic-scopes
+  (let [(mut s)
+          (from-source "(module app) (defstruct Box [T] [(item T)]) (defstruct Widget [])
+           (deftrait Value [Self] (value [(x Self)] (-> i64))) (deftrait Marker [Self])
+           (impl Marker i64)
+           (impl Value i64 (value [(x i64)] (-> i64) x))
+           (impl [(T Value)] Value (Box T)
+             (value [(x (Box T))] (-> i64) (value (.item x)))
+             (extra [(x (Box T))] (-> i64) 42))
+           (impl Widget (value [(x Widget)] (-> i64) 42))
+           (impl Marker (ptr i64))
+           (defn value [] (-> i64) 42)")
+        (mut model) (types/new (malloc-allocator))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (kinds/new (malloc-allocator)))))
+        module (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        ordinary
+          (declarations/lookup (.index s)
+                               module
+                               (names/find (.symbols s) "value"))
+        (mut count) (: 0 u32)]
+    (assert-eq (.kind (get (.declarations (.index s)) (cast i64 ordinary)))
+               (: 1 u32))
+    (let [prior
+            (get (.declarations (.index s))
+                 (cast i64
+                       (.next (get (.declarations (.index s))
+                                   (cast i64 ordinary)))))]
+      (assert-eq (.kind prior) (: 15 u32))
+      (assert-eq (.next prior) (: 0 u32)))
+    (assert-eq (declarations/lookup (.index s)
+                                    module
+                                    (names/find (.symbols s) "extra"))
+               (: 0 u32))
+    (assert-eq (declarations/lookup (.index s) module 0) (: 0 u32))
+    (for owner (range 1 (len (.declarations (.index s))))
+      (let [decl (get (.declarations (.index s)) owner)]
+        (when (!= (.kind decl) 16) (continue))
+        (assert-eq (.name decl) (: 0 u32))
+        (assert-eq (.next decl) (: 0 u32))
+        (assert-eq (.module decl) module)
+        (let [file (get (.files (.store s)) (cast i64 (.file decl)))
+              tree
+                (match (.tree file)
+                  (Some [tree] tree)
+                  (_ (do (assert false) (zeroed syntax/Tree))))
+              src (slice (.bytes file))
+              implementation
+                (declarations/implementation-header tree src (.node decl))
+              header
+                (match (headers/read tree src decl)
+                  (Ok [header] header)
+                  (_ (do (assert false) (zeroed headers/Header))))]
+          (assert-eq (= (.trait implementation) 0) (= count 3))
+          (assert-eq (.arity header) (if (= count 2) (: 1 u32) (: 0 u32)))
+          (assert-eq (.body header) (.body implementation))
+          (assert (!= (.target implementation) 0))
+          (match (get (.entries parameters)
+                      (declarations/key (cast u32 owner) 0))
+            (Some [type] (assert-eq count (: 2 u32)) (assert-eq type (: 0 u32)))
+            (_ (assert (!= count 2)))))
+        (set! count (+ count 1))))
+    (assert-eq count (: 5 u32))
+    (assert-eq (len (.members (.index s))) 5)
+    (for id (range 1 (len (.declarations (.index s))))
+      (let [method (get (.declarations (.index s)) id)]
+        (when (!= (.kind method) 17) (continue))
+        (assert-eq (.next method) (: 0 u32))
+        (match (get (.members (.index s)) (cast u32 id))
+          (Some [key]
+                (let [owner
+                        (get (.declarations (.index s))
+                             (cast i64 (p/udiv key 4294967296)))]
+                  (assert-eq (.kind owner) (: 16 u32))
+                  (assert-eq (.file owner) (.file method))
+                  (assert-eq (.module owner) (.module method))))
+          (_ (assert false)))))
+    (kinds/free-table! (mut parameters))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest incomplete-implementation-headers-do-not-publish-parameter-tables
+  (for text ["(module app) (impl Marker)"
+             "(module app) (impl)"
+             "(module app) (impl [] Marker i64)"]
+    (let [(mut s) (from-source text)
+          (mut model) (types/new (malloc-allocator))]
+      (match (kinds/build! (mut model) (mut (.symbols s)) (environment s) 64)
+        (Ok [table]
+            (let [(mut owned) table] (kinds/free-table! (mut owned)))
+            (assert false))
+        (Err [error] (match error (kinds/Source [_] 0) (_ (assert false)))))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest method-signatures-inherit-binders-with-function-local-identities
+  (let [(mut s)
+          (from-source "(module app) (defstruct Box [T] [(item T)])
+           (deftrait Access [Self Out]
+             (get [(x (ref Self))] (-> Out))
+             (put [(x (mut Self)) (value Out)] (-> void)))
+           (impl [T] Access (Box T)
+             (get [(x (ref (Box T)))] (-> T) (.item x))
+             (put [(x (mut (Box T))) (value T)] (-> void) 0))")
+        (mut model) (types/new (malloc-allocator))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (kinds/new (malloc-allocator)))))
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new (malloc-allocator)))))
+        (mut instances) (instances/new (malloc-allocator))
+        integer
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut count) (: 0 u32)]
+    (for id (range 1 (len (.declarations (.index s))))
+      (let [decl (get (.declarations (.index s)) id)
+            trait (= (.kind decl) 15)]
+        (when (not (or trait (= (.kind decl) 17))) (continue))
+        (let [sig
+                (match (get (.functions sigs) (cast u32 id))
+                  (Some [sig] sig)
+                  (_ (do (assert false) (zeroed signatures/Signature))))
+              returns-value (= (names/spelling (.symbols s) (.name decl)) "get")]
+          (assert-eq (.flags sig) (: 2 u32))
+          (assert (!= (.generics sig) 0))
+          (assert-eq (= (.body sig) 0) trait)
+          (when returns-value
+            (let [result (get (.nodes model) (cast i64 (.result sig)))]
+              (assert-eq (.kind result) k/PARAMETER)
+              (assert-eq (.identity result)
+                         (declarations/key (cast u32 id)
+                                           (if trait (: 1 u32) (: 0 u32)))))
+            (when (not trait)
+              (match (instances/append! (mut instances)
+                                        (mut model)
+                                        sigs
+                                        parameters
+                                        (environment s)
+                                        (cast u32 id)
+                                        [integer])
+                (Ok [request]
+                    (match request
+                      (instances/Ready [instance]
+                                       (match (get (.functions (.signatures instances))
+                                                   instance)
+                                         (Some [concrete]
+                                               (assert-eq (.result concrete)
+                                                          integer)
+                                               (assert-eq (.flags concrete)
+                                                          (: 0 u32)))
+                                         (_ (assert false))))
+                      (_ (assert false))))
+                (_ (assert false)))))
+          (set! count (+ count 1)))))
+    (assert-eq count (: 4 u32))
+    (instances/free-table! (mut instances))
+    (signatures/free-table! (mut sigs))
+    (kinds/free-table! (mut parameters))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest inherited-method-bounds-stay-pending-until-discharged
+  (let [(mut s)
+          (from-source "(module app) (defstruct Box [T] [(item T)]) (deftrait Bound [Self])
+           (impl [(T Bound)] (Box T) (read [(x (Box T))] (-> T) (.item x)))")
+        (mut model) (types/new (malloc-allocator))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (kinds/new (malloc-allocator)))))
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new (malloc-allocator)))))
+        (mut registry) (instances/new (malloc-allocator))
+        integer
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (for id (range 1 (len (.declarations (.index s))))
+      (when (!= (.kind (get (.declarations (.index s)) id)) 17) (continue))
+      (match (instances/append! (mut registry)
+                                (mut model)
+                                sigs
+                                parameters
+                                (environment s)
+                                (cast u32 id)
+                                [integer])
+        (Ok [request]
+            (match request (instances/Pending [] 0) (_ (assert false))))
+        (_ (assert false))))
+    (assert-eq (len (.instances registry)) 1)
+    (assert-eq (len (.functions (.signatures registry))) 0)
+    (instances/free-table! (mut registry))
+    (signatures/free-table! (mut sigs))
+    (kinds/free-table! (mut parameters))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest malformed-trait-and-method-generic-headers-reject
+  (for text ["(module app) (deftrait Bad [])"
+             "(module app) (deftrait Bad [(Self Bound)])"
+             "(module app) (deftrait Bad [Self] :requires Missing)"
+             "(module app) (deftrait Bad [Self] (read [T] [(x T)] (-> T)))"
+             "(module app) (impl Bad i64 (read [T] [(x T)] (-> T) x))"]
+    (let [(mut s) (from-source text)
+          (mut model) (types/new (malloc-allocator))]
+      (match (kinds/build! (mut model) (mut (.symbols s)) (environment s) 64)
+        (Err [error] (match error (kinds/Source [_] 0) (_ (assert false))))
+        (Ok [table]
+            (let [(mut owned) table] (kinds/free-table! (mut owned)))
+            (assert false)))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))

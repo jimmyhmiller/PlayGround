@@ -1,0 +1,95 @@
+(module rewrite.code_doc)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "rewrite.code_storage" :as storage)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+;; `(primitive/code-doc NODE)`: the `;;;` doc comment written above NODE, or ""
+;; when it has none. As the original's ct-doc-at, it is recovered from the source
+;; text: a DOC LINE is one whose first non-blank characters are `;;;` (a longer
+;; run of `;` too), and the doc is the contiguous block of them ending on the line
+;; directly above NODE, each line without its `;`s and one following space,
+;; joined top-down with newlines.
+
+;; Offset of the first byte of the line holding OFF.
+(defn line-start [(text (slice u8)) (off i64)] (-> i64)
+  (let [(mut k) off]
+    (while (and (> k 0) (!= (get text (- k 1)) 10)) (set! k (- k 1)))
+    k))
+
+;; Past the `;;;` (and one space) of the doc line starting at LS, or -1.
+(defn doc-body [(text (slice u8)) (ls i64)] (-> i64)
+  (let [n (len text)
+        (mut k) ls]
+    (while (and (< k n) (or (= (get text k) 32) (= (get text k) 9)))
+      (set! k (+ k 1)))
+    (if (or (>= (+ k 2) n)
+            (not (and (= (get text k) 59)
+                      (= (get text (+ k 1)) 59)
+                      (= (get text (+ k 2)) 59))))
+        -1
+        (let [(mut b) (+ k 3)]
+          (while (and (< b n) (= (get text b) 59)) (set! b (+ b 1)))
+          (if (and (< b n) (= (get text b) 32)) (+ b 1) b)))))
+
+(defn line-end [(text (slice u8)) (ls i64)] (-> i64)
+  (let [n (len text)
+        (mut k) ls]
+    (while (and (< k n) (!= (get text k) 10)) (set! k (+ k 1)))
+    k))
+
+;; The doc of the node at OFF in TEXT, built in the context's generated pool.
+(defn doc-at! [(context (mut code/Context)) (text (slice u8)) (off i64)]
+  (-> (Result (slice u8) code/Error))
+  (try
+    (when (or (< off 0) (> off (len text))) (break :try (Ok "")))
+    (let [a (.alc (.regions context))
+          (mut lines) (ArrayList::new [(slice u8)] a)
+          (mut ls) (line-start text off)]
+      (loop (when (<= ls 0) (break))
+        (let [pls (line-start text (- ls 1))
+              body (doc-body text pls)]
+          (when (< body 0) (break))
+          (push! (mut lines) (subslice text body (line-end text pls)))
+          (set! ls pls)))
+      (if (= (len lines) 0)
+          (do (free! (mut lines)) (Ok ""))
+          (let [(mut out) (ArrayList::new [u8] a)
+                (mut i) (len lines)]
+            (loop (when (<= i 0) (break))
+              (set! i (- i 1))
+              (let [line (get lines i)]
+                (extend! (mut out) (data line) (len line)))
+              (when (> i 0) (push! (mut out) (: 10 u8))))
+            (free! (mut lines))
+            ; the text lives in the context's generated pool, as a string atom
+            (let [atom
+                    (storage/atom! (mut (.generated context))
+                                   (None [sources/Site])
+                                   2
+                                   (slice out))]
+              (free! (mut out))
+              (match atom
+                (Some [value]
+                      (code/text (load context) (p/cast (ptr i8) value)))
+                (_ (Err (code/Capacity))))))))))
+
+(defn doc! [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try (let [site
+               (match (try! (code/origin-of (load context) node))
+                 (Some [site] site)
+                 (_ (break :try (Ok ""))))
+             store (.store context)]
+         (when (>= (cast i64 (.file site)) (len (.files store)))
+           (break :try (Ok "")))
+         (match (sources/node (load store) site)
+           (Some [span]
+                 (doc-at! (mut context)
+                          (slice (.bytes (get (.files store)
+                                              (cast i64 (.file site)))))
+                          (cast i64 (.lo span))))
+           (_ (Ok ""))))))

@@ -1,0 +1,263 @@
+(module rewrite.retirement)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; A retained session's submission may retire accepted declarations so that it
+; can declare replacements; native code already accepted keeps what it bound.
+;   (retire-alias Name)            0: the module's alias Name
+;   (retire-trait Name)            1: the module's trait Name and every impl of it
+;   (retire-impl [T…] Trait Type)  2: the trait impl with exactly this pattern
+;   (retire-inherent [T…] Type)    3: the inherent impls with exactly this pattern
+;   (retire-defn Name)             4: the module's function (or macro) Name
+;   (retire-struct Name)           5: the module's struct Name and its impls
+;   (retire-sum Name)              6: the module's sum Name, its variants and impls
+;   (retire-def Name)              7: the module's runtime `def` Name
+;   (retire-const Name)            8: the module's `const` Name
+; Only accepted declarations retire: retiring something that is not there,
+; including anything of the submission itself, has no effect. The forms are
+; then consumed; they declare nothing.
+(defn kind [(head (slice u8))] (-> i64)
+  (cond (= head "retire-alias") 0
+        (= head "retire-trait") 1
+        (= head "retire-impl") 2
+        (= head "retire-inherent") 3
+        (= head "retire-defn") 4
+        (= head "retire-struct") 5
+        (= head "retire-sum") 6
+        (= head "retire-def") 7
+        (= head "retire-const") 8
+        :else -1))
+
+(defn head [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> (slice u8))
+  (let [n (s/at tree node)]
+    (if (or (!= (.tag n) 5)
+            (= (.first n) 0)
+            (not (syntax/symbol? (s/at tree (.first n)))))
+        ""
+        (s/symbol-name tree text (.first n)))))
+
+(defn form? [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> bool)
+  (>= (kind (head tree text node)) 0))
+
+; One spelling per node, whatever whitespace or source produced it.
+(defn canonical! [(out (mut StrBuf))
+                  (tree syntax/Tree)
+                  (text (slice u8))
+                  (node u32)] (-> void)
+  (let [n (s/at tree node)]
+    (if (or (= (.tag n) 5) (= (.tag n) 6))
+        (do
+          (push-str! (mut out) (if (= (.tag n) 6) "[" "("))
+          (let [(mut child) (.first n)
+                (mut first) true]
+            (loop (when (= child 0) (break))
+              (when (not first) (push-str! (mut out) " "))
+              (set! first false)
+              (canonical! (mut out) tree text child)
+              (set! child (s/next tree child))))
+          (push-str! (mut out) (if (= (.tag n) 6) "]" ")")))
+        (push-str! (mut out)
+                   (subslice text (cast i64 (.lo n)) (cast i64 (.hi n)))))))
+
+(defn nth [(tree syntax/Tree) (node u32) (i i64)] (-> u32)
+  (let [(mut child) (.first (s/at tree node))]
+    (for _ (range 0 i) (when (!= child 0) (set! child (s/next tree child))))
+    child))
+
+(defn count [(tree syntax/Tree) (node u32)] (-> i64)
+  (let [(mut child) (.first (s/at tree node))
+        (mut n) 0]
+    (loop (when (= child 0) (break))
+      (set! n (+ n 1))
+      (set! child (s/next tree child)))
+    n))
+
+; `(name [params] (-> ret) body…)`: the form that ends an impl's header.
+(defn method-form? [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> bool)
+  (and (!= node 0)
+       (= (.tag (s/at tree node)) 5)
+       (>= (count tree node) 3)
+       (= (.tag (s/at tree (nth tree node 1))) 6)
+       (let [ret (nth tree node 2)]
+         (and (= (.tag (s/at tree ret)) 5) (= (head tree text ret) "->")))))
+
+; An impl's header, `[T…] Trait Type` or `[T…] Type`, and whether it is inherent.
+(defstruct Header
+  [(text (slice u8)) (inherent bool) (trait (slice u8)) (type (slice u8))])
+
+(defn impl-header [(a (dyn Allocator))
+                   (tree syntax/Tree)
+                   (text (slice u8))
+                   (node u32)] (-> Header)
+  (let [base (if (= (.tag (s/at tree (nth tree node 1))) 6) 2 1)
+        inherent (method-form? tree text (nth tree node (+ base 1)))
+        end (+ base (if inherent 1 2))
+        (mut out) (StrBuf::new a)]
+    (for i (range 1 end)
+      (when (> i 1) (push-str! (mut out) " "))
+      (let [item (nth tree node i)]
+        (when (!= item 0) (canonical! (mut out) tree text item))))
+    (let [trait
+            (if inherent
+                ""
+                (let [item (nth tree node base)]
+                  (if (= item 0) "" (s/symbol-name tree text item))))
+          type
+            (let [item (nth tree node (+ base (if inherent 0 1)))]
+              (cond (= item 0) ""
+                    (= (.tag (s/at tree item)) 5) (head tree text item)
+                    :else (s/symbol-name tree text item)))]
+      (Header
+        :text (str out)
+        :inherent inherent
+        :trait trait
+        :type type))))
+
+(defstruct Retirement
+  [(kind i64) (module u32) (name (slice u8)) (header (slice u8))])
+
+(defn diagnostic [(tree syntax/Tree) (file u32) (node u32) (message (slice u8))]
+  (-> r/Diag)
+  (s/diagnostic tree file node message))
+
+(defn read [(a (dyn Allocator))
+            (tree syntax/Tree)
+            (text (slice u8))
+            (file u32)
+            (form modules/Form)] (-> (Result Retirement r/Diag))
+  (let [name (head tree text (.node form))
+        k (kind name)
+        items (- (count tree (.node form)) 1)]
+    (if (or (>= k 4) (= k 0) (= k 1))
+        (if (or (!= items 1)
+                (not (syntax/symbol? (s/at tree (nth tree (.node form) 1)))))
+            (let [(mut message) (StrBuf::new a)]
+              (push-str! (mut message) name)
+              (push-str! (mut message)
+                         ": expected exactly one declaration name")
+              (Err (diagnostic tree file (.node form) (str message))))
+            (Ok (Retirement
+                  :kind k
+                  :module (.module form)
+                  :name (s/symbol-name tree text (nth tree (.node form) 1))
+                  :header "")))
+        (let [vectored
+                (and (>= items 1)
+                     (= (.tag (s/at tree (nth tree (.node form) 1))) 6))
+              wanted (+ (if vectored 1 0) (if (= k 3) 1 2))]
+          (if (!= items wanted)
+              (Err (diagnostic tree
+                               file
+                               (.node form)
+                               (if (= k 3)
+                                   "retire-inherent: expected (retire-inherent [T…] Type)"
+                                   "retire-impl: expected (retire-impl [T…] Trait Type)")))
+              (let [(mut out) (StrBuf::new a)]
+                (for i (range 1 (+ items 1))
+                  (when (> i 1) (push-str! (mut out) " "))
+                  (canonical! (mut out) tree text (nth tree (.node form) i)))
+                (Ok (Retirement
+                      :kind k
+                      :module (.module form)
+                      :name ""
+                      :header (str out)))))))))
+
+(defn retires? [(a (dyn Allocator))
+                (retirement Retirement)
+                (tree syntax/Tree)
+                (text (slice u8))
+                (form modules/Form)] (-> bool)
+  (if (!= (.module retirement) (.module form))
+      false
+      (let [h (head tree text (.node form))
+            k (.kind retirement)
+            named
+              (if (>= (count tree (.node form)) 2)
+                  (let [item (nth tree (.node form) 1)]
+                    (if (syntax/symbol? (s/at tree item))
+                        (s/symbol-name tree text item)
+                        ""))
+                  "")]
+        (if (= h "impl")
+            (let [header (impl-header a tree text (.node form))]
+              (cond (= k 2)
+                      (and (not (.inherent header))
+                           (= (.text header) (.header retirement)))
+                    (= k 3)
+                      (and (.inherent header)
+                           (= (.text header) (.header retirement)))
+                    (= k 1)
+                      (and (not (.inherent header))
+                           (= (.trait header) (.name retirement)))
+                    (or (= k 5) (= k 6)) (= (.type header) (.name retirement))
+                    :else false))
+            (and (= named (.name retirement))
+                 (cond (= k 0) (= h "defalias")
+                       (= k 1) (= h "deftrait")
+                       (= k 4) (or (= h "defn") (= h "defn*") (= h "defmacro"))
+                       (= k 5) (= h "defstruct")
+                       (= k 6) (= h "defsum")
+                       (= k 7) (= h "def")
+                       (= k 8) (= h "const")
+                       :else false))))))
+
+; Apply the program's retirements to its accepted forms and consume them.
+; Returns whether any form was removed.
+(defn apply! [(a (dyn Allocator))
+              (graph (mut modules/Graph))
+              (store sources/Store)] (-> (Result bool r/Diag))
+  (block
+    :apply
+      (let [(mut retirements) (ArrayList::new [Retirement] a)
+            (mut any) false]
+        (for form (.forms graph)
+          (let [file (get (.files store) (cast i64 (.file form)))]
+            (match (.tree file)
+              (Some [tree]
+                    (when (form? tree (slice (.bytes file)) (.node form))
+                      (set! any true)
+                      (when (not (modules/accepted? graph (.file form)))
+                        (match (read a
+                                     tree
+                                     (slice (.bytes file))
+                                     (.file form)
+                                     form)
+                          (Ok [retirement] (push! (mut retirements) retirement))
+                          (Err [diag]
+                               (free! (mut retirements))
+                               (break :apply (Err diag)))))))
+              (_ 0))))
+        (if (not any)
+            (do (free! (mut retirements)) (Ok false))
+            (let [(mut kept) 0]
+              (for form (.forms graph)
+                (let [file (get (.files store) (cast i64 (.file form)))
+                      (mut drop) false]
+                  (match (.tree file)
+                    (Some [tree]
+                          (if (form? tree (slice (.bytes file)) (.node form))
+                              (set! drop true)
+                              (when (modules/accepted? graph (.file form))
+                                (for retirement retirements
+                                  (when (retires? a
+                                                  retirement
+                                                  tree
+                                                  (slice (.bytes file))
+                                                  form)
+                                    (set! drop true)
+                                    (break))))))
+                    (_ 0))
+                  (when (not drop)
+                    (set! (mut (.forms graph)) kept form)
+                    (set! kept (+ kept 1)))))
+              (while (> (len (.forms graph)) kept) (pop! (mut (.forms graph))))
+              (free! (mut retirements))
+              (Ok true))))))

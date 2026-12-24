@@ -1,0 +1,8 @@
+(import "coil.primitive" :as primitive)
+
+(defstruct P [(a i32) (b i32)])
+
+(static-assert (= (primitive/sizeof P) 8) "P size")
+
+(defn main [] (-> i64)
+  3)

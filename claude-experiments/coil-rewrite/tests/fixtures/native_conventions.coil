@@ -1,0 +1,52 @@
+(module nativeConventionFixture)
+(import "coil.cc" :as cc)
+
+(extern labs :cc (cc/C) [i64] (-> i64))
+
+(defprimitive add :iadd)
+
+(defprimitive sub :isub)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive address :fnptr-of)
+
+(defprimitive invoke :call-ptr)
+
+(defn c :cc (cc/C) [(x i64)] (-> i64)
+  (add x 1))
+
+(defn fast :cc (cc/Fast) [(x i64)] (-> i64)
+  (add x 1))
+
+(defn tail :cc (cc/Tail) [(x i64)] (-> i64)
+  (add x 1))
+
+(defn swift :cc (cc/SwiftTail) [(x i64)] (-> i64)
+  (add x 1))
+
+(defn generic :cc (cc/Fast) [T] [(x T)] (-> T)
+  x)
+
+(defn apply-fast [(f (fnptr (cc/Fast) [i64] i64))] (-> i64)
+  (invoke f 41))
+
+(defn recursive :cc (cc/Fast) [(n i64)] (-> i64)
+  (if (same n 0) 42 (recursive (sub n 1))))
+
+(defn main [] (-> i64)
+  (if (and (same (labs -42) 42)
+           (same (c 41) 42)
+           (same (fast 41) 42)
+           (same (tail 41) 42)
+           (same (swift 41) 42)
+           (same (invoke (address c) 41) 42)
+           (same (invoke (address fast) 41) 42)
+           (same (invoke (address tail) 41) 42)
+           (same (invoke (address swift) 41) 42)
+           (same (apply-fast (address fast)) 42)
+           (same (generic [i64] 42) 42)
+           (same (invoke (address generic [i64]) 42) 42)
+           (same (recursive 3) 42))
+      42
+      1))

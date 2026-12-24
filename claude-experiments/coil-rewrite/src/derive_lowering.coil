@@ -1,0 +1,174 @@
+(module rewrite.derive_lowering)
+(import "rewrite.derive_syntax" :as derive)
+(import "rewrite.code" :as code)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.names" :as names)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.declarations" :as declarations)
+(import "coil.reader" :as reader)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defsum Error (Syntax [(error derive/Error)]) (Source [(diag reader/Diag)]))
+
+(defstruct Projection [(file u32) (original u32)])
+
+(defn form? [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> bool)
+  (let [form (s/at tree node)
+        head (if (= (.tag form) 5) (.first form) 0)]
+    (and (syntax/symbol? (s/at tree head))
+         (= (s/symbol-name tree text head) "defderive"))))
+
+(defn checked [T] [(value (Result T code/Error))] (-> (Result T Error))
+  (match value
+    (Ok [value] (Ok value))
+    (Err [error] (Err (Syntax (derive/Code error))))))
+
+; This pass runs before any evaluator borrows the declaration generation.
+; Original files stay retained. Only generated Code functions get new files;
+; their forms occupy the directive's source-order position in the module graph.
+(defn session! [(source (mut loader/Session))] (-> (Result bool Error))
+  (try
+    (let [(mut any) false]
+      (for form (.forms (.graph source))
+        (let [file (get (.files (.store source)) (cast i64 (.file form)))]
+          (match (.tree file)
+            (Some [tree]
+                  (when (form? tree (slice (.bytes file)) (.node form))
+                    (set! any true)
+                    (break)))
+            (_ 0))))
+      (when (not any) (break :try (Ok false))))
+    (let [a (.alc (.files (.store source)))
+          start (len (.files (.store source)))
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          (mut forms) (ArrayList::new [modules/Form] a)
+          (mut projections) (ArrayList::new [Projection] a)
+          result
+            (try
+              (for form (.forms (.graph source))
+                (let [file
+                        (get (.files (.store source)) (cast i64 (.file form)))
+                      tree
+                        (match (.tree file)
+                          (Some [tree] tree)
+                          (_ (break
+                               :try
+                                 (Err [bool Error]
+                                      (Source (reader/mk-diag-src (cast i64
+                                                                        (.file form))
+                                                                  0
+                                                                  0
+                                                                  "defderive source is unavailable"))))))]
+                  (if (not (form? tree (slice (.bytes file)) (.node form)))
+                      (push! (mut forms) form)
+                      (let [site
+                              (sources/Site
+                                :file (.file form)
+                                :node (.node form))
+                            _admit
+                              (try! (checked (code/admit! (mut context)
+                                                          (.file form))))
+                            name
+                              (get (.modules (.graph source))
+                                   (cast i64 (.module form)))
+                            module
+                              (if (= name 0)
+                                  ""
+                                  (names/spelling (.symbols source) name))
+                            expanded
+                              (try! (match (derive/expand! (mut context)
+                                                           (code/pointer context
+                                                                         site)
+                                                           module
+                                                           site)
+                                      (Ok [value] (Ok [(ptr i8) Error] value))
+                                      (Err [error]
+                                           (Err [(ptr i8) Error] (Syntax error)))))
+                            document
+                              (try! (checked (material/materialize-forms! (mut context)
+                                                                          expanded
+                                                                          a
+                                                                          4294967295)))
+                            (mut path) (StrBuf::new a)]
+                        (push-str! (mut path) "<defderive>/")
+                        (push-str! (mut path) (slice (.path file)))
+                        (let [generated
+                                (sources/adopt-tree! (mut (.store source))
+                                                     (str path)
+                                                     (.source document)
+                                                     (.tree document))]
+                          (free! (mut path))
+                          (let [id
+                                  (match generated
+                                    (Some [id] id)
+                                    (_ (break
+                                         :try
+                                           (Err [bool Error]
+                                                (Syntax (derive/Invalid site
+                                                                        "defderive source capacity exhausted"))))))
+                                (mut node) (.first (s/at (.tree document) 0))]
+                            (push! (mut projections)
+                                   (Projection :file id :original (.file form)))
+                            (loop (when (= node 0) (break))
+                              (push! (mut forms)
+                                     (modules/Form
+                                       :file id
+                                       :node node
+                                       :module (.module form)))
+                              (set! node (s/next (.tree document) node)))))))))
+              (Ok [bool Error] true))]
+      (code/close! (mut context))
+      (let [published
+              (match result
+                (Err [error]
+                     (loop (when (<= (len (.files (.store source))) start)
+                             (break))
+                       (let [(mut file)
+                               (get (.files (.store source))
+                                    (- (len (.files (.store source))) 1))]
+                         (pop! (mut (.files (.store source))))
+                         (sources/release-file! (mut file))))
+                     (Err [bool Error] error))
+                (Ok [_]
+                    (free! (mut (.forms (.graph source))))
+                    (set! (.forms (.graph source)) forms)
+                    (set! forms (ArrayList::new [modules/Form] a))
+                    (for projection projections
+                      (modules/inherit-file! (mut (.graph source))
+                                             (.file projection)
+                                             (.original projection)))
+                    (match (.table source)
+                      (Some [table]
+                            (let [(mut old) table]
+                              (bindings/free-table! (mut old))))
+                      (_ 0))
+                    (set! (.table source) (None [bindings/Table]))
+                    (declarations/free-index! (mut (.index source)))
+                    (set! (.index source) (declarations/new a))
+                    (match (frontend/collect! (mut (.index source))
+                                              (mut (.symbols source))
+                                              (.graph source)
+                                              (.store source))
+                      (Err [diag] (Err [bool Error] (Source diag)))
+                      (Ok [_]
+                          (match (bindings/build-round a
+                                                       (mut (.symbols source))
+                                                       (.graph source)
+                                                       (.store source))
+                            (Err [diag] (Err [bool Error] (Source diag)))
+                            (Ok [table]
+                                (set! (.table source) (Some table))
+                                (Ok [bool Error] true)))))))]
+        (free! (mut forms))
+        (free! (mut projections))
+        published))))

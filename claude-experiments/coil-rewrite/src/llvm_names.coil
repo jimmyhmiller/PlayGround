@@ -1,0 +1,128 @@
+(module rewrite.llvm_names)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format! starts-with from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; Printed LLVM IR names each program function as the original compiler does:
+; its module-qualified name, and for a generic instance each type argument's
+; key after `__` (`coil.slice.subslice__u8`). Machine code and the JIT keep the
+; compiler's internal symbols; these names are for reading the IR.
+
+(extern LLVMSetValueName2 :cc (cc/C) [(ptr i8) (ptr i8) usize] (-> void))
+
+(extern LLVMGetValueName2 :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(extern LLVMCountBasicBlocks :cc (cc/C) [(ptr i8)] (-> u32))
+
+;; The original's key for TYPE, or false when it has none here.
+(defn type-key! [(out (mut StrBuf))
+                 (session loader/Session)
+                 (model types/Table)
+                 (type u32)] (-> bool)
+  (let [node (get (.nodes model) (cast i64 type))
+        kind (.kind node)
+        arguments (types/arguments model type)]
+    (cond (= kind k/NEVER) (do (push-str! (mut out) "never") true)
+          (= kind k/CODE) (do (push-str! (mut out) "code") true)
+          (= kind k/CODE-BUILDER) (do (push-str! (mut out) "codebuilder") true)
+          (= kind k/VOID) (do (push-str! (mut out) "void") true)
+          (= kind k/SIGNED) (do (format! (mut out) "i{}" (.identity node)) true)
+          (= kind k/UNSIGNED)
+            (do (format! (mut out) "u{}" (.identity node)) true)
+          (= kind k/FLOAT) (do (format! (mut out) "f{}" (.identity node)) true)
+          (= kind k/BOOL) (do (push-str! (mut out) "bool") true)
+          (= kind k/POINTER)
+            (do
+              (push-str! (mut out) "ptr_")
+              (type-key! (mut out) session model (get arguments 0)))
+          (or (= kind k/REFERENCE) (= kind k/MUTABLE-REFERENCE))
+            (do
+              (push-str! (mut out) "ref_")
+              (type-key! (mut out) session model (get arguments 0)))
+          (= kind k/SLICE)
+            (do
+              (push-str! (mut out) "slice_")
+              (type-key! (mut out) session model (get arguments 0)))
+          (or (= kind k/ARRAY) (= kind k/VECTOR))
+            (let [extent (get (.nodes model) (cast i64 (get arguments 1)))]
+              (if (!= (.kind extent) k/INTEGER-CONSTANT)
+                  false
+                  (do
+                    (format! (mut out)
+                             "{}{}_"
+                             (if (= kind k/ARRAY) "arr" "vec")
+                             (.identity extent))
+                    (type-key! (mut out) session model (get arguments 0)))))
+          (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+            (let [decl
+                    (get (.declarations (.index session))
+                         (cast i64 (.identity node)))
+                  module
+                    (modules/definition-name (.graph session)
+                                             (.symbols session)
+                                             (.store session)
+                                             (.module decl)
+                                             (.file decl))]
+              (when (> (len module) 0) (format! (mut out) "{}." module))
+              (push-str! (mut out)
+                         (names/spelling (.symbols session) (.name decl)))
+              (block :arguments
+                (for argument arguments
+                  (push-str! (mut out) "__")
+                  (when (not (type-key! (mut out) session model argument))
+                    (break :arguments false)))
+                true))
+          :else false)))
+
+;; Rename each defined function of HANDLES (instance -> LLVM function) that is a
+;; source function or an instance of one.
+(defn name-functions! [(session loader/Session)
+                       (model types/Table)
+                       (registry instances/Table)
+                       (handles (HashMap u32 (ptr i8)))] (-> void)
+  (for id handles
+    (match (get handles id)
+      (Some [function]
+            (let [(mut size) (: 0 usize)
+                  current (from-cstr (LLVMGetValueName2 function (mut size)))]
+              (when (and (starts-with current "rewrite.fn.")
+                         (> (LLVMCountBasicBlocks function) 0)
+                         (< (cast i64 id) (len (.instances registry))))
+                (let [owner (.owner (get (.instances registry) (cast i64 id)))
+                      decl
+                        (get (.declarations (.index session)) (cast i64 owner))]
+                  ; methods and anonymous functions carry their impl's or enclosing
+                  ; definition's mangling in the original; they keep internal names
+                  (when (= (.kind decl) 1)
+                    (let [(mut text) (StrBuf::new (.alc (.nodes model)))
+                          module
+                            (modules/definition-name (.graph session)
+                                                     (.symbols session)
+                                                     (.store session)
+                                                     (.module decl)
+                                                     (.file decl))
+                          (mut named) true]
+                      (when (> (len module) 0)
+                        (format! (mut text) "{}." module))
+                      (push-str! (mut text)
+                                 (names/spelling (.symbols session)
+                                                 (.name decl)))
+                      (for argument (instances/arguments registry id)
+                        (push-str! (mut text) "__")
+                        (when (not (type-key! (mut text) session model argument))
+                          (set! named false)
+                          (break)))
+                      (when named
+                        (LLVMSetValueName2 function
+                                           (p/cast (ptr i8) (data (str text)))
+                                           (cast usize (len (str text)))))
+                      (free! (mut text))))))))
+      (_ 0))))

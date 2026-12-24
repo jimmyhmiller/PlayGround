@@ -1,0 +1,403 @@
+(module rewrite.tests.native_objects)
+(import "rewrite.native_bytes" :as bytes)
+(import "rewrite.native_a64" :as a64)
+(import "rewrite.native_x64" :as x64)
+(import "rewrite.native_macho" :as macho)
+(import "rewrite.native_elf" :as elf)
+(import "rewrite.native_dwarf" :as dwarf)
+(import "rewrite.native_wasm" :as wasm)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.str" :use [from-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; Sample objects built with the native encoders and writers. tests/native_objects.py
+; builds the same objects with the original compiler's modules and compares the
+; bytes, checks them with llvm-readobj/llvm-dwarfdump, and links and runs them.
+(def SOURCE "(defn main [] (-> i64)\n  (abs -42))\n")
+
+; One unit's DWARF over the 40-byte sample text and two sources: a function with a
+; parameter and nested and sibling scoped locals, a function with none, and one
+; type of each kind.
+(defn sample-dwarf [(a (dyn Allocator))] (-> dwarf/Output)
+  (let [(mut pair) (ArrayList::new [dwarf/Field] a)
+        (mut none) (ArrayList::new [dwarf/Field] a)]
+    (push! (mut pair)
+           (dwarf/Field
+             :name "a"
+             :type 0
+             :offset 0))
+    (push! (mut pair)
+           (dwarf/Field
+             :name "b"
+             :type 1
+             :offset 8))
+    (let [types
+            [(dwarf/Type
+               :kind (dwarf/Base)
+               :name "i64"
+               :size 8
+               :encoding 5
+               :to 0
+               :fields none
+               :count 0)
+             (dwarf/Type
+               :kind (dwarf/Pointer)
+               :name ""
+               :size 8
+               :encoding 0
+               :to 0
+               :fields none
+               :count 0)
+             (dwarf/Type
+               :kind (dwarf/Pointer)
+               :name ""
+               :size 8
+               :encoding 0
+               :to -1
+               :fields none
+               :count 0)
+             (dwarf/Type
+               :kind (dwarf/Struct)
+               :name "Pair"
+               :size 16
+               :encoding 0
+               :to 0
+               :fields pair
+               :count 0)
+             (dwarf/Type
+               :kind (dwarf/Array)
+               :name ""
+               :size 32
+               :encoding 0
+               :to 0
+               :fields none
+               :count 4)]
+          functions
+            [(dwarf/Function
+               :name "main"
+               :source 0
+               :at 0
+               :text-offset 0
+               :length 32
+               :slot-bytes 32
+               :first-variable 0
+               :end-variable 4)
+             (dwarf/Function
+               :name "helper"
+               :source 1
+               :at 2
+               :text-offset 32
+               :length 8
+               :slot-bytes 0
+               :first-variable 4
+               :end-variable 4)]
+          variables
+            [(dwarf/Variable
+               :name "x"
+               :type 0
+               :slot 16
+               :indirect false
+               :param true
+               :source 0
+               :at 6
+               :start -1
+               :end -1)
+             (dwarf/Variable
+               :name "y"
+               :type 3
+               :slot 24
+               :indirect false
+               :param false
+               :source 0
+               :at 26
+               :start 8
+               :end 32)
+             (dwarf/Variable
+               :name "z"
+               :type 4
+               :slot 8
+               :indirect true
+               :param false
+               :source 0
+               :at 31
+               :start 12
+               :end 28)
+             (dwarf/Variable
+               :name "w"
+               :type 2
+               :slot 0
+               :indirect false
+               :param false
+               :source 0
+               :at 31
+               :start 32
+               :end -1)]
+          lines
+            [(dwarf/LineEvent
+               :text-offset 0
+               :source 0
+               :at 0
+               :prologue-end false)
+             (dwarf/LineEvent
+               :text-offset 8
+               :source 0
+               :at 25
+               :prologue-end true)
+             (dwarf/LineEvent
+               :text-offset 28
+               :source 0
+               :at 31
+               :prologue-end false)
+             (dwarf/LineEvent
+               :text-offset 32
+               :source 1
+               :at 4
+               :prologue-end false)
+             (dwarf/LineEvent
+               :text-offset 36
+               :source 0
+               :at 6
+               :prologue-end false)]
+          paths ["/tmp/sample.coil" "/tmp/helper.coil"]
+          texts [SOURCE "x\ny\nz\n"]
+          out
+            (match (dwarf/build a
+                                (dwarf/Unit
+                                  :main-path "/tmp/sample.coil"
+                                  :comp-dir "/tmp"
+                                  :paths paths
+                                  :texts texts
+                                  :types types
+                                  :functions functions
+                                  :variables variables
+                                  :lines lines
+                                  :text-length 40
+                                  :frame-register 29
+                                  :frame-bias 16))
+              (Ok [out] out)
+              (Err [_] (panic "native_objects: the sample DWARF did not build")))]
+      (free! (mut pair))
+      (free! (mut none))
+      out)))
+
+; main calls labs on -42 loaded from a local data symbol; the data section
+; holds a symbol pointer, a section-relative pointer and a weak definition.
+(defn sample-macho [(a (dyn Allocator))] (-> (ArrayList u8))
+  (let [(mut o) (macho/new a)
+        (mut s) (a64/new a)
+        (mut out) (ArrayList::new [u8] a)
+        text (macho/add-section! (mut o) "__TEXT" "__text" 2 0x80000400)
+        data (macho/add-section! (mut o) "__DATA" "__data" 3 0)
+        consts (macho/add-section! (mut o) "__TEXT" "__const" 4 0)
+        main (macho/add-symbol! (mut o) "_main" text 0 true)
+        labs (macho/add-symbol! (mut o) "_labs" 0 0 true)
+        _ (macho/add-symbol! (mut o) "ltmp0" text 0 false)
+        answer (macho/add-symbol! (mut o) "_answer" data 0 false)
+        _ (macho/add-weak-symbol! (mut o) "_weak" data 24)
+        _ (macho/add-symbol! (mut o) "_self" data 8 true)
+        ok (a64/new-label (mut s))
+        dw (sample-dwarf a)]
+    (a64/w! (mut s) (a64/stp-pre 29 30 31 -16))
+    (a64/w! (mut s) (a64/mov-sp 29 31))
+    (macho/add-reloc! (mut o)
+                      text
+                      (cast u32 (a64/off s))
+                      (macho/Sym answer)
+                      macho/PAGE21
+                      true
+                      2)
+    (a64/w! (mut s) (a64/adrp 8))
+    (macho/add-reloc! (mut o)
+                      text
+                      (cast u32 (a64/off s))
+                      (macho/Sym answer)
+                      macho/PAGEOFF12
+                      false
+                      2)
+    (a64/w! (mut s) (a64/add-imm 8 8 0))
+    (a64/w! (mut s) (a64/ldr-x 0 8 0))
+    (a64/cbnz-label! (mut s) 0 ok)
+    (a64/w! (mut s) (a64/brk 1))
+    (a64/bind-label! (mut s) ok)
+    (macho/add-reloc! (mut o)
+                      text
+                      (cast u32 (a64/off s))
+                      (macho/Sym labs)
+                      macho/BRANCH26
+                      true
+                      2)
+    (a64/w! (mut s) (a64/bl-raw))
+    (a64/w! (mut s) (a64/ldp-post 29 30 31 16))
+    (a64/w! (mut s) (a64/ret))
+    (match (a64/resolve-fixups! (mut s))
+      (Ok [_] 0)
+      (Err [_] (panic "native_objects: unresolved a64 label")))
+    (bytes/bytes! (mut (macho/section-buf (mut o) text)) (slice (.buf s)))
+    (let [d (macho/section-buf (mut o) data)]
+      (bytes/u64! (mut d) (p/cast u64 (: -42 i64)))
+      (bytes/u64! (mut d) 0)
+      (bytes/u64! (mut d) 4)
+      (bytes/u64! (mut d) 7))
+    (macho/add-reloc! (mut o) data 8 (macho/Sym main) macho/UNSIGNED false 3)
+    (macho/add-reloc! (mut o) data 16 (macho/Sect text) macho/UNSIGNED false 3)
+    (bytes/bytes! (mut (macho/section-buf (mut o) consts)) "coil")
+    (bytes/u8! (mut (macho/section-buf (mut o) consts)) 0)
+    (macho/section-align-at-least! (mut o) consts 4)
+    ; the debug sections, with each address relocated against the text section
+    (let [abbrev
+            (macho/add-section! (mut o) "__DWARF" "__debug_abbrev" 0 0x02000000)
+          info
+            (macho/add-section! (mut o) "__DWARF" "__debug_info" 0 0x02000000)
+          strs (macho/add-section! (mut o) "__DWARF" "__debug_str" 0 0x02000000)
+          line
+            (macho/add-section! (mut o) "__DWARF" "__debug_line" 0 0x02000000)]
+      (bytes/bytes! (mut (macho/section-buf (mut o) abbrev))
+                    (slice (.abbrev dw)))
+      (bytes/bytes! (mut (macho/section-buf (mut o) info)) (slice (.info dw)))
+      (bytes/bytes! (mut (macho/section-buf (mut o) strs)) (slice (.strs dw)))
+      (bytes/bytes! (mut (macho/section-buf (mut o) line)) (slice (.line dw)))
+      (for r (.relocs dw)
+        (macho/add-reloc! (mut o)
+                          (match (.section r) (Info [] info) (Line [] line))
+                          (cast u32 (.offset r))
+                          (macho/Sect text)
+                          macho/UNSIGNED
+                          false
+                          3)))
+    (match (macho/write o (mut out))
+      (Ok [_] 0)
+      (Err [_] (panic "native_objects: the sample Mach-O did not write")))
+    (macho/free-object! (mut o))
+    (a64/free-asm! (mut s))
+    (let [(mut d) dw] (dwarf/free-output! (mut d)))
+    out))
+
+; puts("elf ok"), then return a counter loaded from .data plus what a local
+; helper adds; .data also holds an absolute pointer to main.
+(defn sample-elf [(a (dyn Allocator))] (-> (ArrayList u8))
+  (let [(mut o) (elf/new a)
+        (mut s) (x64/new a)
+        (mut out) (ArrayList::new [u8] a)
+        text
+          (elf/add-section! (mut o)
+                            ".text"
+                            16
+                            elf/SHT-PROGBITS
+                            (| elf/SHF-ALLOC elf/SHF-EXECINSTR))
+        rodata
+          (elf/add-section! (mut o) ".rodata" 8 elf/SHT-PROGBITS elf/SHF-ALLOC)
+        data
+          (elf/add-section! (mut o)
+                            ".data"
+                            8
+                            elf/SHT-PROGBITS
+                            (| elf/SHF-ALLOC elf/SHF-WRITE))
+        bss
+          (elf/add-section! (mut o)
+                            ".bss"
+                            16
+                            elf/SHT-NOBITS
+                            (| elf/SHF-ALLOC elf/SHF-WRITE))
+        main (elf/add-func-symbol! (mut o) "main" text 0 true 0)
+        str (elf/add-symbol! (mut o) ".Lstr" rodata 0 false)
+        puts (elf/add-symbol! (mut o) "puts" 0 0 true)
+        counter (elf/add-symbol! (mut o) "counter" data 0 true)
+        _ (elf/add-symbol! (mut o) "scratch" bss 0 false)
+        helper (elf/add-func-symbol! (mut o) "helper" 0 0 false 0)
+        skip (x64/new-label (mut s))]
+    (elf/mark-nonexec-stack! (mut o))
+    (bytes/bytes! (mut (elf/section-buf (mut o) rodata)) "elf ok")
+    (bytes/u8! (mut (elf/section-buf (mut o) rodata)) 0)
+    (bytes/u64! (mut (elf/section-buf (mut o) data)) 40)
+    (bytes/u64! (mut (elf/section-buf (mut o) data)) 0)
+    (elf/add-reloc! (mut o) data 8 main elf/R-X86-64-64 0)
+    (bytes/zeros! (mut (elf/section-buf (mut o) bss)) 32)
+    (x64/push! (mut s) x64/RBP)
+    (x64/mov-rr! (mut s) x64/RBP x64/RSP)
+    (x64/lea-rip! (mut s) x64/RDI 0)
+    (elf/add-reloc! (mut o) text (- (x64/off s) 4) str elf/R-X86-64-PC32 -4)
+    (elf/add-reloc! (mut o)
+                    text
+                    (x64/call-rel32! (mut s))
+                    puts
+                    elf/R-X86-64-PLT32
+                    -4)
+    (x64/mov-rip! (mut s) x64/RAX 0)
+    (elf/add-reloc! (mut o) text (- (x64/off s) 4) counter elf/R-X86-64-PC32 -4)
+    (x64/jmp-label! (mut s) skip)
+    (x64/ud2! (mut s))
+    (x64/bind-label! (mut s) skip)
+    (elf/add-reloc! (mut o)
+                    text
+                    (x64/call-rel32! (mut s))
+                    helper
+                    elf/R-X86-64-PLT32
+                    -4)
+    (x64/pop! (mut s) x64/RBP)
+    (x64/ret! (mut s))
+    (elf/set-symbol-size! (mut o) main (x64/off s))
+    (elf/set-symbol! (mut o) helper text (x64/off s))
+    (x64/add-ri! (mut s) x64/RAX 2)
+    (x64/ret! (mut s))
+    (match (x64/resolve-fixups! (mut s))
+      (Ok [_] 0)
+      (Err [_] (panic "native_objects: unresolved x64 label")))
+    (bytes/bytes! (mut (elf/section-buf (mut o) text)) (slice (.buf s)))
+    (match (elf/write o (mut out))
+      (Ok [_] 0)
+      (Err [_] (panic "native_objects: the sample ELF did not write")))
+    (elf/free-object! (mut o))
+    (x64/free-asm! (mut s))
+    out))
+
+(defn save! [(a (dyn Allocator))
+             (dir (slice u8))
+             (name (slice u8))
+             (contents (slice u8))] (-> void)
+  (let [(mut path) (ArrayList::new [u8] a)]
+    (bytes/bytes! (mut path) dir)
+    (bytes/bytes! (mut path) name)
+    (match (fs/write-file a (slice path) contents)
+      (Ok [_] 0)
+      (Err [_] (panic "native_objects: cannot write {}{}" dir name)))
+    (free! (mut path))))
+
+; native_objects OUT-DIR/ [WASM-OBJECT...]: write the samples, and each
+; finalized wasm object as OUT-DIR/NAME.wasm for an input NAME.o.
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (< argc 2)
+      (do (println "usage: native_objects OUT-DIR/ [WASM-OBJECT...]") 2)
+      (let [a (malloc-allocator)
+            dir (from-cstr (load (p/index argv 1)))
+            (mut m) (sample-macho a)
+            (mut e) (sample-elf a)]
+        (save! a dir "sample-macho.o" (slice m))
+        (save! a dir "sample-elf.o" (slice e))
+        (free! (mut m))
+        (free! (mut e))
+        (for i (range 2 (cast i64 argc))
+          (let [path (from-cstr (load (p/index argv i)))
+                (mut out) (ArrayList::new [u8] a)
+                base
+                  (let [n (len path)
+                        (mut at) n]
+                    (for k (range 0 n)
+                      (when (= (get path k) 47) (set! at (+ k 1))))
+                    at)]
+            (match (fs/read-file a path)
+              (Err [_] (panic "native_objects: cannot read {}" path))
+              (Ok [obj]
+                  (match (wasm/finalize a obj wasm/STACK-DEFAULT (mut out))
+                    (Ok [_]
+                        (let [(mut name) (ArrayList::new [u8] a)]
+                          (bytes/bytes! (mut name)
+                                        (subslice path base (- (len path) 2)))
+                          (bytes/bytes! (mut name) ".wasm")
+                          (save! a dir (slice name) (slice out))
+                          (free! (mut name))))
+                    (Err [why] (println "{}: {}" path why)))))
+            (free! (mut out))))
+        0)))

@@ -1,0 +1,766 @@
+(module rewrite.pattern_syntax)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.code" :as code)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+
+(defsum Error
+  (Code [(error code/Error)])
+  (Matrix [(error matrix/Error)])
+  (Invalid [(node (ptr i8)) (message (slice u8))]))
+
+(defn tag! [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Result u32 Error))
+  (match (code/tag context node)
+    (Ok [tag] (Ok tag))
+    (Err [error] (Err (Code error)))))
+
+(defn at! [(context (mut code/Context)) (node (ptr i8)) (index i64)]
+  (-> (Result (ptr i8) Error))
+  (match (code/nth! (mut context) node index)
+    (Ok [node] (Ok node))
+    (Err [error] (Err (Code error)))))
+
+(defn count! [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result i64 Error))
+  (match (code/count! (mut context) node)
+    (Ok [count] (Ok count))
+    (Err [error] (Err (Code error)))))
+
+(defn text! [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Result (slice u8) Error))
+  (match (code/text context node)
+    (Ok [text] (Ok text))
+    (Err [error] (Err (Code error)))))
+
+(defn name? [(context (ref code/Context)) (node (ptr i8)) (text (slice u8))]
+  (-> bool)
+  (match (code/tag context node)
+    (Ok [tag]
+        (and (code/symbol? tag)
+             (match (code/text context node)
+               (Ok [name] (= name text))
+               (_ false))))
+    (_ false)))
+
+(defn literal? [(context (ref code/Context)) (node (ptr i8)) (tag u32)]
+  (-> bool)
+  (or (= tag 8)
+      (= tag 2)
+      (and (code/symbol? tag)
+           (match (code/text context node)
+             (Ok [text]
+                 (or (= text "true")
+                     (= text "false")
+                     (and (>= (len text) 3)
+                          (= (get text 0) 35)
+                          (= (get text 1) 92))))
+             (_ false)))))
+
+(defstruct Atom [(value (ptr i8)) (next u32)])
+
+(defstruct Arm
+  [(source (ptr i8)) (pattern (ptr i8)) (body u32) (bindings u32) (count u32)])
+
+(defstruct Input
+  [(schema matrix/Schema)
+   (atoms (ArrayList Atom))
+   (heads (HashMap u64 u32))
+   ; 0: unconstrained; 1: variants; 2: booleans only; 3: open literals.
+   (modes (ArrayList u8))
+   (arms (ArrayList Arm))
+   (patterns (ArrayList u32))
+   (bindings (ArrayList (ptr i8)))])
+
+(defn new [(a (dyn Allocator))] (-> Input)
+  (let [(mut input)
+          (Input
+            :schema (matrix/new a)
+            :atoms (ArrayList::new [Atom] a)
+            :heads (HashMap::new-scalar [u64 u32] a)
+            :modes (ArrayList::new [u8] a)
+            :arms (ArrayList::new [Arm] a)
+            :patterns (ArrayList::new [u32] a)
+            :bindings (ArrayList::new [(ptr i8)] a))]
+    (push! (mut (.atoms input)) (zeroed Atom))
+    (push! (mut (.modes input)) (: 0 u8))
+    input))
+
+(defn free-input! [(input (mut Input))] (-> void)
+  (matrix/free-schema! (mut (.schema input)))
+  (free! (mut (.atoms input)))
+  (free! (mut (.heads input)))
+  (free! (mut (.modes input)))
+  (free! (mut (.arms input)))
+  (free! (mut (.patterns input)))
+  (free! (mut (.bindings input))))
+
+(defn domain! [(input (mut Input))] (-> (Result u32 Error))
+  (match (matrix/deferred-domain! (mut (.schema input)))
+    (Ok [domain] (push! (mut (.modes input)) (: 0 u8)) (Ok domain))
+    (Err [error] (Err (Matrix error)))))
+
+; Canonical atoms compare as data; binders below keep their lexical identity.
+(defn atom! [(input (mut Input)) (context (ref code/Context)) (node (ptr i8))]
+  (-> (Result u32 Error))
+  (try (let [raw (try! (tag! context node))
+             tag (if (code/symbol? raw) (: 1 u32) raw)
+             hash
+               (p/ixor (p/imul (cast u64 tag) (: 1099511628211 u64))
+                       (if (= tag 8)
+                           (match (code/number context node 8)
+                             (Ok [n] (p/cast u64 n))
+                             (Err [error] (break :try (Err (Code error)))))
+                           (names/hash-name (try! (text! context node)))))
+             previous (match (get (.heads input) hash) (Some [head] head) (_ 0))
+             (mut at) previous]
+         (loop (when (= at 0) (break))
+           (let [entry (get (.atoms input) (cast i64 at))]
+             (let [raw (try! (tag! context (.value entry)))
+                   other (if (code/symbol? raw) (: 1 u32) raw)]
+               (when (and (= tag other)
+                          (if (= tag 8)
+                              (= (match (code/number context node 8)
+                                   (Ok [n] n)
+                                   (Err [error] (break :try (Err (Code error)))))
+                                 (match (code/number context (.value entry) 8)
+                                   (Ok [n] n)
+                                   (Err [error] (break :try (Err (Code error))))))
+                              (= (try! (text! context node))
+                                 (try! (text! context (.value entry))))))
+                 (break :try (Ok at))))
+             (set! at (.next entry))))
+         (when (not (matrix/room? (len (.atoms input)) 1))
+           (break :try (Err (Matrix (matrix/Limit)))))
+         (let [id (cast u32 (len (.atoms input)))]
+           (push! (mut (.atoms input)) (Atom :value node :next previous))
+           (set! (mut (.heads input)) hash id)
+           (Ok id)))))
+
+(defn settle-domain! [(input (mut Input)) (domain u32)] (-> void)
+  (let [mode (get (.modes input) (cast i64 domain))
+        shape (elem (mut (.domains (.schema input))) (cast i64 domain))]
+    (set! (.deferred shape) (<= mode 1))
+    (set! (.closed shape) (and (= mode 2) (= (.count shape) 2)))))
+
+(defn constructor! [(input (mut Input))
+                    (context (ref code/Context))
+                    (domain u32)
+                    (key (ptr i8))
+                    (arity i64)
+                    (variant bool)]
+  (-> (Result u32 Error))
+  (try (let [mode (get (.modes input) (cast i64 domain))
+             boolean (or (name? context key "true") (name? context key "false"))
+             wanted (if variant (: 1 u8) (if boolean (: 2 u8) (: 3 u8)))]
+         (when (or (and (= wanted 1) (> mode 1)) (and (> wanted 1) (= mode 1)))
+           (break
+             :try
+               (Err (Invalid key
+                             "match: one position is matched against both variants and literals"))))
+         (set! (mut (.modes input))
+               (cast i64 domain)
+               (if (or (= mode 3) (= wanted 3)) (: 3 u8) wanted))
+         (let [id (try! (atom! (mut input) context key))
+               hash (p/ior (p/ishl (cast u64 domain) 32) (cast u64 id))]
+           (match (get (.keys (.schema input)) hash)
+             (Some [constructor]
+                   (when (!= (cast i64
+                                   (.count (get (.constructors (.schema input))
+                                                (cast i64 constructor))))
+                             arity)
+                     (break
+                       :try
+                         (Err (Invalid key
+                                       "match: a variant is matched with different numbers of fields"))))
+                   (settle-domain! (mut input) domain)
+                   (break :try (Ok constructor)))
+             (_ 0))
+           (let [(mut fields) (ArrayList::new [u32] (.alc (.atoms input)))
+                 result
+                   (try
+                     (when (not (matrix/room? 0 arity))
+                       (break :try (Err (Matrix (matrix/Limit)))))
+                     (for _ (range 0 arity)
+                       (push! (mut fields) (try! (domain! (mut input)))))
+                     (match (matrix/constructor! (mut (.schema input))
+                                                 domain
+                                                 id
+                                                 (slice fields))
+                       (Ok [constructor]
+                           (settle-domain! (mut input) domain)
+                           (Ok constructor))
+                       (Err [error] (Err (Matrix error)))))]
+             (free! (mut fields))
+             result)))))
+
+; Constructor-list shape is independent of resolution. Types/arity are checked
+; later by ordinary MATCH, after scrutinee inference supplies the actual sum.
+(defn variant? [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result bool Error))
+  (try
+    (when (!= (try! (tag! context node)) 5) (break :try (Ok false)))
+    (let [n (try! (count! (mut context) node))]
+      (Ok (and (or (= n 1) (= n 2))
+               (code/symbol? (try! (tag! context
+                                         (try! (at! (mut context) node 0)))))
+               (or (= n 1)
+                   (= (try! (tag! context (try! (at! (mut context) node 1)))) 6)))))))
+
+(defstruct Frame
+  [(node (ptr i8))
+   (fields (ptr i8))
+   (constructor u32)
+   (start u32)
+   (count u32)
+   (progress u32)])
+
+; Structural binding patterns may be irrefutable, but cannot contain a literal
+; or variant test. Walk explicitly so deeply nested syntax never uses C stack.
+(defn structural! [(context (mut code/Context))
+                   (root (ptr i8))
+                   (a (dyn Allocator))] (-> (Result bool Error))
+  (let [(mut pending) (ArrayList::new [(ptr i8)] a)]
+    (let [answer
+            (try
+              (push! (mut pending) root)
+              (loop (when (= (len pending) 0) (break))
+                (let [node (get pending (- (len pending) 1))
+                      _pop (pop! (mut pending))
+                      tag (try! (tag! context node))]
+                  (when (or (= tag 9)
+                            (literal? context node tag)
+                            (try! (variant? (mut context) node)))
+                    (break
+                      :try
+                        (Err (Invalid root
+                                      "match: a struct or sequence pattern cannot hold a variant or literal pattern; match that field in the arm body"))))
+                  (when (or (= tag 5) (= tag 6))
+                    (let [n (try! (count! (mut context) node))]
+                      (for i (range (if (= tag 5) 1 0) n)
+                        (push! (mut pending) (try! (at! (mut context) node i))))))))
+              (Ok true))]
+      (free! (mut pending))
+      answer)))
+
+(defstruct Scan [(node (ptr i8)) (cursor code/Cursor)])
+
+; Generated Code may be a DAG or a live builder. Validate graph cycles without
+; copying syntax, before the pattern/binder traversals visit its occurrences.
+(defn acyclic! [(context (mut code/Context))
+                (root (ptr i8))
+                (a (dyn Allocator))] (-> (Result bool Error))
+  (let [(mut marks) (HashMap::new-scalar [u64 u8] a)
+        (mut work) (ArrayList::new [Scan] a)]
+    (let [answer
+            (try (let [(mut current) root]
+                   (loop (let [tag (try! (tag! context current))]
+                           (when (or (= tag 5) (= tag 6))
+                             (let [key (p/cast u64 current)
+                                   mark
+                                     (match (get marks key)
+                                       (Some [mark] mark)
+                                       (_ (: 0 u8)))]
+                               (when (= mark 1)
+                                 (break
+                                   :try
+                                     (Err (Code (code/Cyclic (match (code/origin-of context
+                                                                                    current)
+                                                               (Ok [origin]
+                                                                   origin)
+                                                               (Err [error]
+                                                                    (break
+                                                                      :try
+                                                                        (Err (Code error))))))))))
+                               (when (= mark 0)
+                                 (set! (mut marks) key (: 1 u8))
+                                 (push! (mut work)
+                                        (Scan
+                                          :node current
+                                          :cursor
+                                            (match (code/cursor (mut context)
+                                                                current)
+                                              (Ok [cursor] cursor)
+                                              (Err [error]
+                                                   (break
+                                                     :try (Err (Code error)))))))))))
+                     (loop (when (= (len work) 0) (break :try (Ok true)))
+                       (let [position (- (len work) 1)]
+                         (match (code/next! context
+                                            (mut (.cursor (elem (mut work)
+                                                                position))))
+                           (Some [child] (set! current child) (break))
+                           (_ (set! (mut marks)
+                                    (p/cast u64 (.node (get work position)))
+                                    (: 2 u8))
+                              (pop! (mut work)))))))))]
+      (free! (mut marks))
+      (free! (mut work))
+      answer)))
+
+(defn normalize! [(input (mut Input))
+                  (context (mut code/Context))
+                  (root (ptr i8))
+                  (domain u32)] (-> (Result u32 Error))
+  (let [a (.alc (.atoms input))
+        (mut work) (ArrayList::new [Frame] a)
+        (mut children) (ArrayList::new [u32] a)]
+    (let [answer
+            (try
+              (try! (acyclic! (mut context) root a))
+              (let [(mut current) root
+                    (mut family) domain
+                    (mut result) (: 0 u32)]
+                (loop (let [tag (try! (tag! context current))]
+                        (cond (literal? context current tag)
+                                (let [constructor
+                                        (try! (constructor! (mut input)
+                                                            context
+                                                            family
+                                                            current
+                                                            0
+                                                            false))]
+                                  (set! result
+                                        (match (matrix/pattern! (mut (.schema input))
+                                                                constructor
+                                                                [])
+                                          (Ok [id] id)
+                                          (Err [error]
+                                               (break :try (Err (Matrix error)))))))
+                              (= tag 9)
+                                (break
+                                  :try
+                                    (Err (Invalid current
+                                                  "match: a float literal is not a pattern; compare it in the arm body instead")))
+                              (= tag 10)
+                                (break
+                                  :try
+                                    (Err (Invalid current
+                                                  "match: a keyword is not a pattern")))
+                              (= tag 3)
+                                (break
+                                  :try
+                                    (Err (Invalid current
+                                                  "match: float, keyword and C-string literals are not patterns")))
+                              (code/symbol? tag) (set! result 0)
+                              (= tag 5)
+                                (let [n (try! (count! (mut context) current))
+                                      head
+                                        (if (> n 0)
+                                            (try! (at! (mut context) current 0))
+                                            current)]
+                                  (cond (and (= n 3) (name? context head "as"))
+                                          (do
+                                            (when (not (code/symbol? (try! (tag! context
+                                                                                 (try! (at! (mut context)
+                                                                                            current
+                                                                                            1))))))
+                                              (break
+                                                :try
+                                                  (Err (Invalid current
+                                                                "match: as requires an identifier"))))
+                                            (set! current
+                                                  (try! (at! (mut context)
+                                                             current
+                                                             2)))
+                                            (continue))
+                                        (and (= n 2) (name? context head "mut"))
+                                          (do
+                                            (when (not (code/symbol? (try! (tag! context
+                                                                                 (try! (at! (mut context)
+                                                                                            current
+                                                                                            1))))))
+                                              (break
+                                                :try
+                                                  (Err (Invalid current
+                                                                "match: mut requires an identifier"))))
+                                            (set! result 0))
+                                        (try! (variant? (mut context) current))
+                                          (let [fields
+                                                  (if (= n 1)
+                                                      current
+                                                      (try! (at! (mut context)
+                                                                 current
+                                                                 1)))
+                                                arity
+                                                  (if (= n 1)
+                                                      0
+                                                      (try! (count! (mut context)
+                                                                    fields)))
+                                                constructor
+                                                  (try! (constructor! (mut input)
+                                                                      context
+                                                                      family
+                                                                      head
+                                                                      arity
+                                                                      true))]
+                                            (if (= arity 0)
+                                                (set! result
+                                                      (match (matrix/pattern! (mut (.schema input))
+                                                                              constructor
+                                                                              [])
+                                                        (Ok [id] id)
+                                                        (Err [error]
+                                                             (break
+                                                               :try
+                                                                 (Err (Matrix error))))))
+                                                (do
+                                                  (push! (mut work)
+                                                         (Frame
+                                                           :node current
+                                                           :fields fields
+                                                           :constructor
+                                                             constructor
+                                                           :start
+                                                             (cast u32
+                                                                   (len children))
+                                                           :count
+                                                             (cast u32 arity)
+                                                           :progress 0))
+                                                  (set! current
+                                                        (try! (at! (mut context)
+                                                                   fields
+                                                                   0)))
+                                                  (set! family
+                                                        (get (.types (.schema input))
+                                                             (cast i64
+                                                                   (.start (get (.constructors (.schema input))
+                                                                                (cast i64
+                                                                                      constructor))))))
+                                                  (continue))))
+                                        :else
+                                          (do
+                                            (try! (structural! (mut context)
+                                                               current
+                                                               a))
+                                            (set! result 0))))
+                              (= tag 6)
+                                (do
+                                  (try! (structural! (mut context) current a))
+                                  (set! result 0))
+                              :else
+                                (break
+                                  :try
+                                    (Err (Invalid current
+                                                  "match: invalid pattern")))))
+                  (loop (when (= (len work) 0) (break :try (Ok result)))
+                    (let [position (- (len work) 1)
+                          frame (get work position)
+                          next (+ (.progress frame) 1)]
+                      (when (not (matrix/room? (len children) 1))
+                        (break :try (Err (Matrix (matrix/Limit)))))
+                      (push! (mut children) result)
+                      (if (< next (.count frame))
+                          (do
+                            (set! (.progress (elem (mut work) position)) next)
+                            (set! current
+                                  (try! (at! (mut context)
+                                             (.fields frame)
+                                             (cast i64 next))))
+                            (set! family
+                                  (get (.types (.schema input))
+                                       (+ (cast i64
+                                                (.start (get (.constructors (.schema input))
+                                                             (cast i64
+                                                                   (.constructor frame)))))
+                                          (cast i64 next))))
+                            (break))
+                          (do
+                            (set! result
+                                  (match (matrix/pattern! (mut (.schema input))
+                                                          (.constructor frame)
+                                                          (subslice (slice children)
+                                                                    (cast i64
+                                                                          (.start frame))
+                                                                    (len children)))
+                                    (Ok [id] id)
+                                    (Err [error]
+                                         (break :try (Err (Matrix error))))))
+                            (matrix/rewind! (mut children) (.start frame))
+                            (pop! (mut work)))))))))]
+      (free! (mut work))
+      (free! (mut children))
+      answer)))
+
+(defstruct Binding [(node (ptr i8)) (next u32)])
+
+(defn bind! [(input (mut Input))
+             (context (ref code/Context))
+             (node (ptr i8))
+             (heads (mut (HashMap u64 u32)))
+             (entries (mut (ArrayList Binding)))] (-> (Result bool Error))
+  (try (let [identity (code/effective-identity context node)
+             text (try! (text! context node))
+             hash
+               (p/ixor (names/hash-name text)
+                       (p/imul (.scope identity) (: 1099511628211 u64)))
+             first (match (get (load heads) hash) (Some [id] id) (_ 0))
+             (mut at) first]
+         (loop (when (= at 0) (break))
+           (let [entry (get (load entries) (cast i64 at))]
+             (match (code/identifier-equal? context node (.node entry) false)
+               (Ok [same]
+                   (when same
+                     (break
+                       :try
+                         (Err (Invalid node
+                                       "binding: duplicate identifier in pattern")))))
+               (Err [error] (break :try (Err (Code error)))))
+             (set! at (.next entry))))
+         (when (or (not (matrix/room? (len (load entries)) 1))
+                   (not (matrix/room? (len (.bindings input)) 1)))
+           (break :try (Err (Matrix (matrix/Limit)))))
+         (set! (mut heads) hash (cast u32 (len (load entries))))
+         (push! (mut entries) (Binding :node node :next first))
+         (push! (mut (.bindings input)) node)
+         (Ok true))))
+
+; Binder traversal is separate from constructor keys: two equally spelled names
+; with distinct lexical scopes remain distinct binders and reach emission intact.
+(defn whole-name! [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Result bool Error))
+  (try (if (and (code/symbol? (try! (tag! context node)))
+                (not (name? context node "_"))
+                (not (name? context node "&"))
+                (not (name? context node "...")))
+           (Ok true)
+           (Err (Invalid node
+                         "binding: expected an identifier for the whole-value name")))))
+
+(defn bindings! [(input (mut Input))
+                 (context (mut code/Context))
+                 (root (ptr i8))] (-> (Result bool Error))
+  (let [a (.alc (.atoms input))
+        (mut pending) (ArrayList::new [(ptr i8)] a)
+        (mut heads) (HashMap::new-scalar [u64 u32] a)
+        (mut entries) (ArrayList::new [Binding] a)
+        (mut fields) (HashMap::new-scalar [u32 bool] a)]
+    (let [answer
+            (try
+              (push! (mut entries) (zeroed Binding))
+              (push! (mut pending) root)
+              (loop (when (= (len pending) 0) (break))
+                (let [node (get pending (- (len pending) 1))
+                      _pop (pop! (mut pending))
+                      tag (try! (tag! context node))]
+                  (cond (or (literal? context node tag)
+                            (name? context node "_"))
+                          0
+                        (code/symbol? tag)
+                          (try! (bind! (mut input)
+                                       context
+                                       node
+                                       (mut heads)
+                                       (mut entries)))
+                        (= tag 6)
+                          (let [n (try! (count! (mut context) node))
+                                (mut end) n
+                                (mut suffix) n]
+                            (when (and (>= n 2)
+                                       (= (try! (tag! context
+                                                      (try! (at! (mut context)
+                                                                 node
+                                                                 (- n 2)))))
+                                          10)
+                                       (= (try! (text! context
+                                                       (try! (at! (mut context)
+                                                                  node
+                                                                  (- n 2)))))
+                                          "as"))
+                              (let [name (try! (at! (mut context) node (- n 1)))]
+                                (try! (whole-name! context name))
+                                (try! (bind! (mut input)
+                                             context
+                                             name
+                                             (mut heads)
+                                             (mut entries))))
+                              (set! end (- n 2))
+                              (set! suffix end))
+                            (for i (range 0 end)
+                              (let [child (try! (at! (mut context) node i))]
+                                (when (name? context child "&")
+                                  (when (!= (+ i 2) end)
+                                    (break
+                                      :try
+                                        (Err (Invalid child
+                                                      "binding: & must be followed by one final suffix pattern"))))
+                                  (set! suffix i)
+                                  (break))
+                                (when (= (try! (tag! context child)) 10)
+                                  (break
+                                    :try
+                                      (Err (Invalid child
+                                                    "binding: misplaced keyword in sequence pattern"))))))
+                            (when (< suffix end)
+                              (push! (mut pending)
+                                     (try! (at! (mut context) node (+ suffix 1)))))
+                            (for i (range 0 suffix)
+                              (push! (mut pending)
+                                     (try! (at! (mut context)
+                                                node
+                                                (- (- suffix 1) i))))))
+                        (= tag 5)
+                          (let [n (try! (count! (mut context) node))
+                                head
+                                  (if (= n 0)
+                                      node
+                                      (try! (at! (mut context) node 0)))]
+                            (cond (and (= n 3) (name? context head "as"))
+                                    (let [name (try! (at! (mut context) node 1))]
+                                      (try! (whole-name! context name))
+                                      (try! (bind! (mut input)
+                                                   context
+                                                   name
+                                                   (mut heads)
+                                                   (mut entries)))
+                                      (push! (mut pending)
+                                             (try! (at! (mut context) node 2))))
+                                  (and (= n 2) (name? context head "mut"))
+                                    (let [name (try! (at! (mut context) node 1))]
+                                      (try! (whole-name! context name))
+                                      (try! (bind! (mut input)
+                                                   context
+                                                   name
+                                                   (mut heads)
+                                                   (mut entries))))
+                                  (try! (variant? (mut context) node))
+                                    (when (= n 2)
+                                      (let [vector
+                                              (try! (at! (mut context) node 1))
+                                            count
+                                              (try! (count! (mut context)
+                                                            vector))]
+                                        (for i (range 0 count)
+                                          (push! (mut pending)
+                                                 (try! (at! (mut context)
+                                                            vector
+                                                            (- (- count 1) i)))))))
+                                  :else
+                                    (do
+                                      (when (or (= n 0)
+                                                (= (p/urem (cast u64 n) 2) 0))
+                                        (break
+                                          :try
+                                            (Err (Invalid node
+                                                          "binding: expected (Type :field pattern ...) constructor pattern"))))
+                                      (clear! (mut fields))
+                                      (for i (range 0 (/ (- n 1) 2))
+                                        (let [field
+                                                (try! (at! (mut context)
+                                                           node
+                                                           (+ (* i 2) 1)))]
+                                          (when (!= (try! (tag! context field))
+                                                    10)
+                                            (break
+                                              :try
+                                                (Err (Invalid field
+                                                              "binding: constructor fields must be named with keywords"))))
+                                          (let [key
+                                                  (try! (atom! (mut input)
+                                                               context
+                                                               field))]
+                                            (when (contains? fields key)
+                                              (break
+                                                :try
+                                                  (Err (Invalid field
+                                                                "binding: duplicate constructor field"))))
+                                            (set! (mut fields) key true))))
+                                      (for i (range 0 (/ (- n 1) 2))
+                                        (push! (mut pending)
+                                               (try! (at! (mut context)
+                                                          node
+                                                          (- (- n 1) (* i 2)))))))))
+                        :else
+                          (break
+                            :try
+                              (Err (Invalid node
+                                            "binding: expected an identifier, sequence, or constructor pattern"))))))
+              (Ok true))]
+      (free! (mut pending))
+      (free! (mut heads))
+      (free! (mut entries))
+      (free! (mut fields))
+      answer)))
+
+; Retain the original arm/body handles. Only its test pattern is normalized;
+; body macros must run later under the binders established by emitted matches.
+(defn read! [(context (mut code/Context)) (form (ptr i8)) (a (dyn Allocator))]
+  (-> (Result Input Error))
+  (let [(mut input) (new a)]
+    (let [answer
+            (try
+              (when (or (!= (try! (tag! context form)) 5)
+                        (< (try! (count! (mut context) form)) 3)
+                        (not (name? context
+                                    (try! (at! (mut context) form 0))
+                                    "match")))
+                (break
+                  :try
+                    (Err (Invalid form "match requires a scrutinee and arms"))))
+              (let [domain (try! (domain! (mut input)))
+                    n (try! (count! (mut context) form))]
+                (for i (range 2 n)
+                  (let [arm (try! (at! (mut context) form i))]
+                    (when (or (!= (try! (tag! context arm)) 5)
+                              (= (try! (count! (mut context) arm)) 0))
+                      (break
+                        :try (Err (Invalid arm "match: expected an arm list"))))
+                    (let [head (try! (at! (mut context) arm 0))
+                          tag (try! (tag! context head))
+                          direct
+                            (or (name? context head "_")
+                                (literal? context head tag)
+                                (= tag 9))
+                          start (if direct (: 1 u32) (: 2 u32))
+                          pattern
+                            (if direct
+                                head
+                                (let [count (try! (count! (mut context) arm))]
+                                  (when (or (< count 2)
+                                            (not (code/symbol? tag))
+                                            (!= (try! (tag! context
+                                                            (try! (at! (mut context)
+                                                                       arm
+                                                                       1))))
+                                                6))
+                                    (break
+                                      :try
+                                        (Err (Invalid arm
+                                                      "match: expected variant and binding vector, literal, or wildcard"))))
+                                  (match (code/list! (mut context)
+                                                     arm
+                                                     [head
+                                                      (try! (at! (mut context)
+                                                                 arm
+                                                                 1))]
+                                                     false)
+                                    (Ok [pattern] pattern)
+                                    (Err [error]
+                                         (break :try (Err (Code error)))))))
+                          id
+                            (try! (normalize! (mut input)
+                                              (mut context)
+                                              pattern
+                                              domain))
+                          bindings (cast u32 (len (.bindings input)))]
+                      (try! (bindings! (mut input) (mut context) pattern))
+                      (when (not (matrix/room? (len (.arms input)) 1))
+                        (break :try (Err (Matrix (matrix/Limit)))))
+                      (push! (mut (.patterns input)) id)
+                      (push! (mut (.arms input))
+                             (Arm
+                               :source arm
+                               :pattern pattern
+                               :body start
+                               :bindings bindings
+                               :count
+                                 (- (cast u32 (len (.bindings input))) bindings))))))
+                (Ok [bool Error] true)))]
+      (match answer
+        (Ok [_] (Ok input))
+        (Err [error] (free-input! (mut input)) (Err error))))))

@@ -1,0 +1,235 @@
+(module rewrite.tests.llvm_target)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.types" :as types)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMAddFunction :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(deftest native-target-lifetime-layout-and-empty-object
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)]
+    (match (llvm/init! (mut state) (mut model) a)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for level [(: 0 u32) (: 2 u32)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (Err [error]
+             (println "{}: {}" (.phase error) (.message error))
+             (target/free-error! a error)
+             (assert false)))
+      (assert (or (= (target/word-bits machine) 32)
+                  (= (target/word-bits machine) 64)))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"native-object"
+                                                 (.context state))]
+        (target/configure! machine module)
+        (match (target/object! machine a module)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error]
+               (println "{}: {}" (.phase error) (.message error))
+               (target/free-error! a error)
+               (assert false)))
+        (LLVMDisposeModule module))
+      (target/close! (mut machine))
+      (target/close! (mut machine)))
+    (match (target/open-native! (mut machine) a 4)
+      (Ok [_] (assert false))
+      (Err [error] (target/free-error! a error)))
+    (assert-eq (p/cast u64 (.handle machine)) 0)
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(deftest target-rejects-invalid-ir-and-keeps-an-open-machine-on-reopen
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)]
+    (match (llvm/init! (mut state) (mut model) a)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (let [handle (.handle machine)]
+      (match (target/open-native! (mut machine) a 2)
+        (Ok [_] (assert false))
+        (Err [error] (target/free-error! a error)))
+      (assert-eq (.handle machine) handle))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-native-object"
+                                               (.context state))
+          type
+            (llvm/LLVMFunctionType (llvm/LLVMVoidTypeInContext (.context state))
+                                   (p/cast (ptr (ptr i8)) 0)
+                                   0
+                                   0)
+          function (LLVMAddFunction module c"invalid" type)]
+      (LLVMAppendBasicBlockInContext (.context state) function c"unterminated")
+      (target/configure! machine module)
+      (for output [(target/ObjectOutput)
+                   (target/IROutput)
+                   (target/BitcodeOutput)]
+        (match (target/output! machine a module output)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (assert-eq (.phase error) "verify")
+               (assert (> (len (.message error)) 0))
+               (target/free-error! a error))))
+      (target/close! (mut machine))
+      (match (target/object! machine a module)
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+        (Err [error]
+             (assert-eq (.phase error) "target")
+             (target/free-error! a error)))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMBuildRet :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMConstInt :cc (cc/C) [(ptr i8) u64 i32] (-> (ptr i8)))
+
+(extern LLVMGetParam :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMSetFunctionCallConv :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMSetInstructionCallConv :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(deftest target-rejects-surviving-aarch64-cold-definitions-and-indirect-calls
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)]
+    (match (llvm/init! (mut state) (mut model) a) (Ok [_] 0) (_ (assert false)))
+    (for level [(: 0 u32) 2]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [triple (from-cstr (.triple machine))
+            arm
+              (or (coil.str/starts-with triple "arm64-")
+                  (coil.str/starts-with triple "aarch64-"))]
+        (for mode (range 0 3)
+          (let [module
+                  (LLVMModuleCreateWithNameInContext c"cold-abi"
+                                                     (.context state))
+                integer (llvm/LLVMIntTypeInContext (.context state) 64)
+                pointer [(llvm/LLVMPointerTypeInContext (.context state) 0)]
+                plain
+                  (llvm/LLVMFunctionType integer (p/cast (ptr (ptr i8)) 0) 0 0)
+                signature
+                  (if (= mode 2)
+                      (llvm/LLVMFunctionType integer
+                                             (data (: pointer (slice (ptr i8))))
+                                             1
+                                             0)
+                      plain)
+                function (LLVMAddFunction module c"cold.test" signature)]
+            (when (!= mode 2) (LLVMSetFunctionCallConv function 9))
+            (when (!= mode 0)
+              (let [entry
+                      (LLVMAppendBasicBlockInContext (.context state)
+                                                     function
+                                                     c"entry")
+                    builder (LLVMCreateBuilderInContext (.context state))]
+                (LLVMPositionBuilderAtEnd builder entry)
+                (if (= mode 1)
+                    (LLVMBuildRet builder (LLVMConstInt integer 42 0))
+                    (let [call
+                            (LLVMBuildCall2 builder
+                                            plain
+                                            (LLVMGetParam function 0)
+                                            (p/cast (ptr (ptr i8)) 0)
+                                            0
+                                            c"")]
+                      (LLVMSetInstructionCallConv call 9)
+                      (LLVMBuildRet builder call)))
+                (LLVMDisposeBuilder builder)))
+            (target/configure! machine module)
+            (assert-eq (target/conventions-supported? machine module)
+                       (not (and arm (!= mode 0))))
+            (match (target/object! machine a module)
+              (Ok [buffer]
+                  (assert (not (and arm (!= mode 0))))
+                  (target/LLVMDisposeMemoryBuffer buffer))
+              (Err [error]
+                   (assert (and arm (!= mode 0)))
+                   (assert-eq (.phase error) "object")
+                   (target/free-error! a error)))
+            (LLVMDisposeModule module))))
+      (target/close! (mut machine)))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(deftest serialized-ir-and-bitcode-outlive-module-and-context
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut ir) (target/null)
+        (mut bitcode) (target/null)]
+    (match (llvm/init! (mut state) (mut model) a) (Ok [_] 0) (_ (assert false)))
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"serialized-lifetime"
+                                               (.context state))]
+      (target/configure! machine module)
+      (match (target/output! machine a module (target/IROutput))
+        (Ok [buffer] (set! ir buffer))
+        (Err [error] (target/free-error! a error) (assert false)))
+      (match (target/output! machine a module (target/BitcodeOutput))
+        (Ok [buffer] (set! bitcode buffer))
+        (Err [error] (target/free-error! a error) (assert false)))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))
+    (target/close! (mut machine))
+    (assert (coil.str/starts-with (target/bytes ir)
+                                  "; ModuleID = 'serialized-lifetime'"))
+    (assert (> (len (target/bytes bitcode)) 4))
+    ; LLVM uses the bitcode wrapper on Mach-O and raw bitcode elsewhere.
+    (assert (or (and (= (get (target/bytes bitcode) 0) (: 66 u8))
+                     (= (get (target/bytes bitcode) 1) (: 67 u8)))
+                (and (= (get (target/bytes bitcode) 0) (: 222 u8))
+                     (= (get (target/bytes bitcode) 1) (: 192 u8))
+                     (= (get (target/bytes bitcode) 2) (: 23 u8))
+                     (= (get (target/bytes bitcode) 3) (: 11 u8)))))
+    (target/LLVMDisposeMemoryBuffer ir)
+    (target/LLVMDisposeMemoryBuffer bitcode)))

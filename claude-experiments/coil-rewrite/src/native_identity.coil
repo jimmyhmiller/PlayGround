@@ -1,0 +1,65 @@
+(module rewrite.native_identity)
+(import "rewrite.digest" :as digest)
+(import "coil.alloc" :use [Allocator])
+(import "coil.fs" :as fs)
+(import "coil.io" :use [IoError Reader read-some])
+(import "coil.primitive" :as p)
+
+(defsum Error (Io [(error IoError)]) (Limit []))
+
+; Every field has a fixed-width byte length. Lists have both a domain label
+; and a count, so field boundaries, order, and list boundaries are unambiguous.
+(defn number! [(state (ptr digest/Sha256)) (value u64)] (-> bool)
+  (let [(mut bytes) (zeroed (array u8 8))]
+    (for i (range 0 8)
+      (set! (index (mut bytes) i)
+            (p/cast u8 (p/iand (p/ishr value (p/cast u64 (* i 8))) 255))))
+    (digest/sha256-update! state (: bytes (slice u8)))))
+
+(defn field! [(state (ptr digest/Sha256)) (value (slice u8))] (-> bool)
+  (and (number! state (p/cast u64 (len value)))
+       (digest/sha256-update! state value)))
+
+(defn list! [(state (ptr digest/Sha256))
+             (label (slice u8))
+             (values (slice (slice u8)))] (-> bool)
+  (let [(mut ok)
+          (and (field! state label) (number! state (p/cast u64 (len values))))]
+    (for value values (when ok (set! ok (field! state value))))
+    ok))
+
+; Return a caller-owned hex digest without retaining a source-sized buffer.
+; Close errors replace success, while an earlier read/limit error is preserved.
+(defn file! [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Result (slice u8) Error))
+  (match (fs/open-file a path fs/O_RDONLY 0)
+    (Err [error] (Err (Io error)))
+    (Ok [value]
+        (let [(mut file) value
+              (mut reader) (zeroed Reader)
+              input (fs/File::reader (mut reader) (mut file))
+              (mut bytes) (zeroed (array u8 4096))
+              (mut state) (zeroed digest/Sha256)
+              (mut failure) (None [Error])]
+          (digest/sha256-init! (mut state))
+          (loop (match (read-some input
+                                  (p/cast (ptr i8) (data (: bytes (slice u8))))
+                                  4096)
+                  (Err [error] (set! failure (Some (Io error))) (break))
+                  (Ok [count]
+                      (when (= count 0) (break))
+                      (unless (digest/sha256-update! (mut state)
+                                                     (slice::new (data (: bytes
+                                                                          (slice u8)))
+                                                                 count))
+                        (set! failure (Some (Limit)))
+                        (break)))))
+          (match (close (mut file))
+            (Err [error]
+                 (match failure
+                   (None [] (set! failure (Some (Io error))))
+                   (_ 0)))
+            (_ 0))
+          (match failure
+            (Some [error] (Err error))
+            (_ (Ok (digest/sha256-hex a (mut state)))))))))

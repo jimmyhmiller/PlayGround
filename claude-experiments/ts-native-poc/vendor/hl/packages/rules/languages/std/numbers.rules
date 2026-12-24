@@ -1,0 +1,39 @@
+# The rules language's standard library: Ints. Size and sign, powers, 32-bit wrapping, and Ints
+# as hex and signed text. Every `.rules` and `.attrs` file calls these by name; a module's own
+# function by the same name comes first.
+rules hl.numbers
+
+fn abs(x: Int) -> Int = if x < 0 then 0 - x else x
+# -1, 0 or 1.
+fn sign(x: Int) -> Int = if x < 0 then -1 else if x > 0 then 1 else 0
+# `x`, or the end of `lo..hi` (both in) it is past.
+fn clamp(x: Int, lo: Int, hi: Int) -> Int = if x < lo then lo else if x > hi then hi else x
+
+# `base` multiplied by itself `exp` times (`exp` at least 0).
+fn pow(base: Int, exp: Int) -> Int = match exp {
+  _ if exp < 0 => panic "pow: the exponent {} is negative", exp
+  _ => fold out = 1 for i in 0..exp: out * base
+}
+
+# An Int as 32 bits are, as C and JavaScript wrap it: unsigned (0 up to 2^32 - 1), and signed by
+# two's complement (-2^31 up to 2^31 - 1).
+fn wrap-u32(x: Int) -> Int = ((x % 4294967296) + 4294967296) % 4294967296
+fn wrap-i32(x: Int) -> Int = match wrap-u32(x) {
+  u if u >= 2147483648 => u - 4294967296
+  u => u
+}
+
+# A non-negative Int in lower-case hex, in the fewest digits; and its last `width` digits, with
+# zeros before.
+fn hex-text(n: Int) -> Text = match n {
+  _ if n < 0 => panic "hex-text: {} is negative", n
+  _ if n < 16 => byte-text(hex-char(n))
+  _ => hex-text(n / 16) ++ byte-text(hex-char(n % 16))
+}
+fn hex-of-width(n: Int, width: Int) -> Text = match n {
+  _ if n < 0 => panic "hex-of-width: {} is negative", n
+  _ => join([byte-text(hex-char(n / pow(16, width - 1 - i) % 16)) for i in 0..width], "")
+}
+
+# An Int with its sign: "+3", "-3", and "0" for zero.
+fn signed-text(n: Int) -> Text = if n > 0 then "+" ++ int-text(n) else int-text(n)

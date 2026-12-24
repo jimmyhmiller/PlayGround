@@ -1,0 +1,769 @@
+(module rewrite.modules)
+(import "rewrite.syntax" :as s)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as imports)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as r)
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf])
+
+; Module zero is the raw anonymous context. Public roots infer named modules.
+; Named modules are session-wide,
+; not one-per-file: a source can change its current module several times.
+(defstruct Form [(file u32) (node u32) (module u32)])
+
+(defstruct Edge [(module u32) (import imports/Import)])
+
+; A public root selects its initial namespace as its executable entry scope.
+; Raw construction may contain several units and has no selected root.
+(defstruct Context [(module u32) (declared u32) (root bool) (bundled bool)])
+
+(defstruct Graph
+  [(modules (ArrayList u32))
+   (prelude (Option u32))
+   (hermetic bool)
+   (contexts (HashMap u32 Context))
+   (owners (ArrayList (Option u32)))
+   (by-name (HashMap u32 u32))
+   (aliases (HashMap u32 u32))
+   (implicit (HashMap u32 u64))
+   (definition-names (HashMap u32 u32))
+   ; Synthetic declaration/preparation files retain their actual source unit.
+   (source-files (HashMap u32 u32))
+   ; Loader headers are metadata until a whole-program transform returns
+   ; them as explicit forms. The distinction is observable in fixpoint order.
+   (headers-in-program bool)
+   (forms (ArrayList Form))
+   (edges (ArrayList Edge))
+   (hygiene (HashMap u32 u32))
+   (hygiene-edges (ArrayList Edge))
+   (hygiene-bundled (HashMap u32 bool))
+   (core-providers (ArrayList u32))
+   ; A retained session's accepted environment: files whose forms were
+   ; expanded and accepted by an earlier submission. Whole-program passes see
+   ; only the submission, as the reference's candidates hold only its forms;
+   ; the accepted forms stay in the program for resolution and checking.
+   (accepted (HashMap u32 bool))])
+
+(defn new [(a (dyn Allocator))] (-> Graph)
+  (let [(mut modules) (ArrayList::new [u32] a)
+        (mut owners) (ArrayList::new [(Option u32)] a)]
+    (push! (mut modules) (: 0 u32))
+    (push! (mut owners) (None [u32]))
+    (Graph
+      :modules modules
+      :prelude (None [u32])
+      :hermetic false
+      :contexts (HashMap::new-scalar [u32 Context] a)
+      :owners owners
+      :by-name (HashMap::new-scalar [u32 u32] a)
+      :aliases (HashMap::new-scalar [u32 u32] a)
+      :implicit (HashMap::new-scalar [u32 u64] a)
+      :definition-names (HashMap::new-scalar [u32 u32] a)
+      :source-files (HashMap::new-scalar [u32 u32] a)
+      :headers-in-program false
+      :forms (ArrayList::new [Form] a)
+      :hygiene (HashMap::new-scalar [u32 u32] a)
+      :hygiene-edges (ArrayList::new [Edge] a)
+      :hygiene-bundled (HashMap::new-scalar [u32 bool] a)
+      :edges (ArrayList::new [Edge] a)
+      :core-providers (ArrayList::new [u32] a)
+      :accepted (HashMap::new-scalar [u32 bool] a))))
+
+(defn free-graph! [(graph (mut Graph))] (-> void)
+  (free! (mut (.contexts graph)))
+  (free! (mut (.owners graph)))
+  (free! (mut (.modules graph)))
+  (free! (mut (.by-name graph)))
+  (free! (mut (.aliases graph)))
+  (free! (mut (.implicit graph)))
+  (free! (mut (.definition-names graph)))
+  (free! (mut (.source-files graph)))
+  (free! (mut (.forms graph)))
+  (free! (mut (.hygiene graph)))
+  (free! (mut (.hygiene-edges graph)))
+  (free! (mut (.hygiene-bundled graph)))
+  (free! (mut (.edges graph)))
+  (free! (mut (.core-providers graph)))
+  (free! (mut (.accepted graph))))
+
+(defn accepted? [(graph Graph) (file u32)] (-> bool)
+  (contains? (.accepted graph) file))
+
+(defn lookup [(graph Graph) (name u32)] (-> u32)
+  (match (get (.by-name graph) name) (Some [id] id) (_ 0)))
+
+; A configured lookup name routes imports to a source's declared module. It
+; never creates a canonical declaration context for generated identifiers.
+(defn import-target [(graph Graph) (name u32)] (-> u32)
+  (let [declared (lookup graph name)]
+    (if (!= declared 0)
+        declared
+        (match (get (.aliases graph) name) (Some [id] id) (_ 0)))))
+
+; Context lookup retains Some(0): zero is a valid implicit entry namespace.
+; Raw graph construction retains the conventional core. A loaded compilation
+; explicitly selects its prelude, including a deliberately core-free context.
+(defn prelude-module [(graph Graph) (symbols names/Names)] (-> u32)
+  (import-target graph
+                 (match (.prelude graph)
+                   (Some [name] name)
+                   (_ (names/find symbols "coil.core")))))
+
+(defn lookup-context [(graph Graph) (name u32)] (-> (Option u32))
+  (let [module (lookup graph name)]
+    (if (!= module 0)
+        (Some module)
+        (match (get (.implicit graph) name)
+          (Some [encoded]
+                (if (= encoded 0) (None) (Some (cast u32 (- encoded 1)))))
+          (_ (None))))))
+
+; Definition contexts can carry imports without admitting the producer's
+; declarations. An inferred root name must not capture an authored module.
+(defn lookup-definition-context [(graph Graph) (name u32)] (-> (Option u32))
+  (let [ordinary (lookup-context graph name)]
+    (match (get (.hygiene graph) name)
+      (None [] ordinary)
+      (Some [hygiene]
+            (match ordinary
+              (None [] (Some hygiene))
+              (Some [module]
+                    (match (get (.owners graph) (cast i64 module))
+                      (Some [file]
+                            (match (get (.contexts graph) file)
+                              (Some [context]
+                                    (if (and (.root context)
+                                             (= (.declared context) 0))
+                                        (Some hygiene)
+                                        ordinary))
+                              (_ ordinary)))
+                      (_ ordinary))))))))
+
+(defn import-count [(graph Graph)] (-> i64)
+  (+ (len (.edges graph)) (len (.hygiene-edges graph))))
+
+(defn import-edge [(graph Graph) (index i64)] (-> Edge)
+  (if (< index (len (.edges graph)))
+      (get (.edges graph) index)
+      (get (.hygiene-edges graph) (- index (len (.edges graph))))))
+
+; These IDs deliberately stay out of by-name: a later explicit import must
+; still load the real module and its declarations through ordinary admission.
+(defn reserve-hygiene! [(graph (mut Graph)) (name u32)] (-> (Option u32))
+  (match (get (.hygiene graph) name)
+    (Some [module] (Some module))
+    (_ (if (> (len (.modules graph)) 4294967295)
+           (None)
+           (let [module (cast u32 (len (.modules graph)))]
+             (push! (mut (.modules graph)) name)
+             (push! (mut (.owners graph)) (None [u32]))
+             (set! (mut (.hygiene graph)) name module)
+             (Some module))))))
+
+(defn implicit-name! [(symbols (mut names/Names)) (path (slice u8))]
+  (-> (Option u32))
+  (let [(mut start) 0
+        (mut end) (len path)
+        (mut text) (StrBuf::new (.alc (.entries symbols)))]
+    (for i (range 0 (len path)) (when (= (get path i) 47) (set! start (+ i 1))))
+    (cond (and (>= (- end start) 5) (= (subslice path (- end 5) end) ".coil"))
+            (set! end (- end 5))
+          (and (>= (- end start) 4) (= (subslice path (- end 4) end) ".scm"))
+            (set! end (- end 4))
+          :else 0)
+    (when (and (< start end) (>= (get path start) 48) (<= (get path start) 57))
+      (push! (mut text) (: 95 u8)))
+    (for i (range start end)
+      (let [byte (get path i)]
+        (push! (mut text)
+               (if (or (and (>= byte 97) (<= byte 122))
+                       (and (>= byte 65) (<= byte 90))
+                       (and (>= byte 48) (<= byte 57))
+                       (= byte 45)
+                       (= byte 95))
+                   byte
+                   (: 95 u8)))))
+    (when (= (len (.bytes text)) 0) (push-str! (mut text) "app"))
+    (let [result (names/intern! (mut symbols) (str text))]
+      (free! (mut text))
+      result)))
+
+(defn definition-name [(graph Graph)
+                       (symbols names/Names)
+                       (store sources/Store)
+                       (module u32)
+                       (file u32)] (-> (slice u8))
+  (let [name (get (.modules graph) (cast i64 module))
+        name
+          (if (!= name 0)
+              name
+              (match (get (.definition-names graph) module)
+                (Some [name] name)
+                (_ 0)))]
+    (if (= name 0) "" (names/spelling symbols name))))
+
+(defn inherit-file! [(graph (mut Graph)) (file u32) (original u32)] (-> void)
+  (let [owner
+          (match (get (.source-files graph) original)
+            (Some [file] file)
+            (_ original))]
+    (assert (!= file owner))
+    (set! (mut (.source-files graph)) file owner)))
+
+(defn definition-context? [(graph Graph)
+                           (symbols names/Names)
+                           (store sources/Store)
+                           (module u32)
+                           (file u32)] (-> bool)
+  (if (!= (get (.modules graph) (cast i64 module)) 0)
+      true
+      (let [name
+              (names/find symbols
+                          (definition-name graph symbols store module file))]
+        (and (not (contains? (.by-name graph) name))
+             (match (get (.implicit graph) name)
+               (Some [encoded] (= encoded (+ (cast u64 module) 1)))
+               (_ false))))))
+
+(defn register! [(graph (mut Graph)) (name u32)] (-> (Option u32))
+  (let [existing
+          (match (get (.by-name graph) name) (Some [id] id) (_ (: 0 u32)))]
+    (if (!= existing 0)
+        (Some existing)
+        (if (> (len (.modules graph)) 4294967295)
+            (None [u32])
+            (let [id (cast u32 (len (.modules graph)))]
+              (push! (mut (.modules graph)) name)
+              (push! (mut (.owners graph)) (None [u32]))
+              (set! (mut (.by-name graph)) name id)
+              (Some id))))))
+
+(defn rollback! [(graph (mut Graph)) (modules i64) (forms i64) (edges i64)]
+  (-> void)
+  (loop (when (<= (len (.modules graph)) modules) (break))
+    (let [name (get (.modules graph) (- (len (.modules graph)) 1))]
+      (when (!= name 0) (remove! (mut (.by-name graph)) name))
+      (remove! (mut (.definition-names graph))
+               (cast u32 (- (len (.modules graph)) 1)))
+      (pop! (mut (.modules graph)))
+      (pop! (mut (.owners graph)))))
+  (loop (when (<= (len (.forms graph)) forms) (break))
+    (pop! (mut (.forms graph))))
+  (loop (when (<= (len (.edges graph)) edges) (break))
+    (pop! (mut (.edges graph)))))
+
+;;; Scan a parsed source once. Failure rolls back graph records; interned names
+;;; remain valid session names. The caller schedules each file once. Source sites
+;;; survive for metaprograms even when a form is loader declaration syntax.
+(defn scan-context! [(graph (mut Graph))
+                     (symbols (mut names/Names))
+                     (store sources/Store)
+                     (file u32)
+                     (entry bool)
+                     (isolated bool)
+                     (initial-name (Option u32))
+                     (root bool)] (-> (Result i64 r/Diag))
+  (if (>= (cast i64 file) (len (.files store)))
+      (Err (r/mk-diag-src -1 0 0 "module scan: unknown file"))
+      (let [source (get (.files store) (cast i64 file))]
+        (match (.tree source)
+          (None []
+                (Err (r/mk-diag-src (cast i64 file)
+                                    0
+                                    0
+                                    "module scan: source has no syntax tree")))
+          (Some [tree]
+                (let [src (slice (.bytes source))
+                      saved-modules (len (.modules graph))
+                      saved-forms (len (.forms graph))
+                      saved-edges (len (.edges graph))
+                      (mut current) (: 0 u32)
+                      first (.first (imports/at tree 0))
+                      (mut node) first
+                      (mut initial) (: 0 u32)
+                      (mut declared) (: 0 u32)
+                      (mut failure) (None [r/Diag])]
+                  (match initial-name
+                    (Some [name]
+                          (match (register! (mut graph) name)
+                            (Some [module] (set! current module))
+                            (_ (set! failure
+                                     (Some (imports/diagnostic tree
+                                                               file
+                                                               node
+                                                               "module IDs exceed 32-bit limit"))))))
+                    (_ 0))
+                  ; A dependency's unnamed prefix shares global declarations,
+                  ; and must not inherit imports from the standalone entry.
+                  (when (and isolated
+                             (!= node 0)
+                             (let [form (imports/at tree node)
+                                   head (if (= (.tag form) 5) (.first form) 0)]
+                               (not (and (!= head 0)
+                                         (s/symbol? (imports/at tree head))
+                                         (= (imports/symbol-name tree src head)
+                                            "module")))))
+                    (if (> (len (.modules graph)) 4294967295)
+                        (set! failure
+                              (Some (imports/diagnostic tree
+                                                        file
+                                                        node
+                                                        "module IDs exceed 32-bit limit")))
+                        (do
+                          (set! current (cast u32 (len (.modules graph))))
+                          (push! (mut (.modules graph)) (: 0 u32))
+                          (push! (mut (.owners graph)) (None [u32])))))
+                  (set! initial current)
+                  (loop (when (or (= node 0)
+                                  (match failure
+                                    (Some [_] true)
+                                    (None [] false)))
+                          (break))
+                    (let [form (imports/at tree node)
+                          head (if (= (.tag form) 5) (.first form) 0)
+                          kind
+                            (if (and (!= head 0)
+                                     (s/symbol? (imports/at tree head)))
+                                (imports/symbol-name tree src head)
+                                "")]
+                      (cond (= kind "module")
+                              (let [name-node (imports/next tree head)]
+                                (if (or (= name-node 0)
+                                        (not (s/symbol? (imports/at tree
+                                                                    name-node))))
+                                    (set! failure
+                                          (Some (imports/diagnostic tree
+                                                                    file
+                                                                    node
+                                                                    "module: expected (module NAME)")))
+                                    (match (names/intern! (mut symbols)
+                                                          (imports/symbol-name tree
+                                                                               src
+                                                                               name-node))
+                                      (None []
+                                            (set! failure
+                                                  (Some (imports/diagnostic tree
+                                                                            file
+                                                                            node
+                                                                            "module name storage exceeds 32-bit limit"))))
+                                      (Some [name]
+                                            (match (register! (mut graph) name)
+                                              (None []
+                                                    (set! failure
+                                                          (Some (imports/diagnostic tree
+                                                                                    file
+                                                                                    node
+                                                                                    "module IDs exceed 32-bit limit"))))
+                                              (Some [id]
+                                                    (set! current id)
+                                                    (when (= declared 0)
+                                                      (set! declared id))))))))
+                            (= kind "import")
+                              (if (and (= (get (.modules graph)
+                                               (cast i64 current))
+                                          0)
+                                       (not entry))
+                                  (set! failure
+                                        (Some (imports/diagnostic tree
+                                                                  file
+                                                                  node
+                                                                  "import requires a (module …) declaration: add one (e.g. `(module app)`) at the top of the file, before any imports — otherwise imported types and functions cannot be resolved")))
+                                  (match (imports/parse (mut symbols)
+                                                        tree
+                                                        src
+                                                        file
+                                                        node)
+                                    (Err [d] (set! failure (Some d)))
+                                    (Ok [import]
+                                        (push! (mut (.edges graph))
+                                               (Edge
+                                                 :module current
+                                                 :import import)))))
+                            :else 0)
+                      (when (= node first) (set! initial current))
+                      (match failure
+                        (Some [_] (break))
+                        (None []
+                              (push! (mut (.forms graph))
+                                     (Form
+                                       :file file
+                                       :node node
+                                       :module current))))
+                      (set! node (.next form))))
+                  (when (match failure (None [] true) (_ false))
+                    (when (= (get (.modules graph) (cast i64 initial)) 0)
+                      (match (implicit-name! (mut symbols)
+                                             (slice (.path source)))
+                        (Some [name]
+                              (set! (mut (.definition-names graph))
+                                    initial
+                                    name)
+                              (let [encoded (+ (cast u64 initial) 1)]
+                                (match (get (.implicit graph) name)
+                                  (Some [prior]
+                                        (when (!= prior encoded)
+                                          (set! (mut (.implicit graph)) name 0)))
+                                  (_ (set! (mut (.implicit graph)) name encoded)))))
+                        (_ (set! failure
+                                 (Some (imports/diagnostic tree
+                                                           file
+                                                           first
+                                                           "implicit unit name storage limit")))))))
+                  (when (match failure (None [] true) (_ false))
+                    (set! (mut (.contexts graph))
+                          file
+                          (Context
+                            :module initial
+                            :declared declared
+                            :root root
+                            :bundled false))
+                    (match (get (.owners graph) (cast i64 initial))
+                      (None []
+                            (set! (mut (.owners graph))
+                                  (cast i64 initial)
+                                  (Some file)))
+                      (_ 0))
+                    (for i (range saved-forms (len (.forms graph)))
+                      (let [module (.module (get (.forms graph) i))]
+                        (match (get (.owners graph) (cast i64 module))
+                          (None []
+                                (set! (mut (.owners graph))
+                                      (cast i64 module)
+                                      (Some file)))
+                          (_ 0)))))
+                  (match failure
+                    (Some [d]
+                          (rollback! (mut graph)
+                                     saved-modules
+                                     saved-forms
+                                     saved-edges)
+                          (Err d))
+                    (None [] (Ok (- (len (.forms graph)) saved-forms))))))))))
+
+; Raw source construction retains its anonymous namespace semantics. Public
+; roots instead enter an inferred named namespace before any form is collected.
+(defn scan-mode! [(graph (mut Graph))
+                  (symbols (mut names/Names))
+                  (store sources/Store)
+                  (file u32)
+                  (entry bool)
+                  (isolated bool)] (-> (Result i64 r/Diag))
+  (scan-context! (mut graph)
+                 (mut symbols)
+                 store
+                 file
+                 entry
+                 isolated
+                 (None [u32])
+                 false))
+
+(defn scan-generated! [(graph (mut Graph))
+                       (symbols (mut names/Names))
+                       (store sources/Store)
+                       (file u32)
+                       (name u32)] (-> (Result i64 r/Diag))
+  (if (>= (cast i64 file) (len (.files store)))
+      (Err (r/mk-diag-src -1 0 0 "module scan: unknown generated file"))
+      (let [source (get (.files store) (cast i64 file))
+            initial
+              (match (.tree source)
+                (Some [tree]
+                      (let [first (.first (imports/at tree 0))
+                            root (imports/at tree first)
+                            head (if (= (.tag root) 5) (.first root) 0)]
+                        (if (= (imports/symbol-name tree
+                                                    (slice (.bytes source))
+                                                    head)
+                               "module")
+                            (None [u32])
+                            (Some name))))
+                (_ (None [u32])))]
+        (scan-context! (mut graph)
+                       (mut symbols)
+                       store
+                       file
+                       false
+                       false
+                       initial
+                       false))))
+
+(defn scan-root! [(graph (mut Graph))
+                  (symbols (mut names/Names))
+                  (store sources/Store)
+                  (file u32)]
+  (-> (Result i64 r/Diag))
+  (block
+    :root
+      (let [(mut initial) (None [u32])]
+        (when (< (cast i64 file) (len (.files store)))
+          (let [source (get (.files store) (cast i64 file))]
+            (match (.tree source)
+              (Some [tree]
+                    (let [first (.first (imports/at tree 0))
+                          form (imports/at tree first)
+                          head (if (= (.tag form) 5) (.first form) 0)]
+                      (when (!= (imports/symbol-name tree
+                                                     (slice (.bytes source))
+                                                     head)
+                                "module")
+                        (set! initial
+                              (match (implicit-name! (mut symbols)
+                                                     (slice (.path source)))
+                                (Some [name] (Some name))
+                                (_ (break
+                                     :root
+                                       (Err (imports/diagnostic tree
+                                                                file
+                                                                first
+                                                                "implicit unit name storage limit")))))))))
+              (_ 0))))
+        (scan-context! (mut graph)
+                       (mut symbols)
+                       store
+                       file
+                       true
+                       false
+                       initial
+                       true))))
+
+; Module zero is the standalone entry context. Only the entry loader may place
+; imports there; dependency scans retain their explicit module requirement.
+(defn scan! [(graph (mut Graph))
+             (symbols (mut names/Names))
+             (store sources/Store)
+             (file u32)]
+  (-> (Result i64 r/Diag))
+  (scan-mode! (mut graph) (mut symbols) store file false false))
+
+(defn scan-entry! [(graph (mut Graph))
+                   (symbols (mut names/Names))
+                   (store sources/Store)
+                   (file u32)]
+  (-> (Result i64 r/Diag))
+  (scan-mode! (mut graph) (mut symbols) store file true false))
+
+(defn scan-imported! [(graph (mut Graph))
+                      (symbols (mut names/Names))
+                      (store sources/Store)
+                      (file u32)]
+  (-> (Result i64 r/Diag))
+  (scan-mode! (mut graph) (mut symbols) store file false true))
+
+; Activation order is policy supplied by the loader, independent of imports.
+(defn activate-core! [(graph (mut Graph)) (module u32)] (-> void)
+  (push! (mut (.core-providers graph)) module))
+
+; Stable source grouping is shared by initial synthetic imports and staged
+; declaration batches. File projections require one contiguous logical range.
+(defn logical-file [(owners (HashMap u32 u32)) (file u32)] (-> u32)
+  (match (get owners file) (Some [owner] owner) (_ file)))
+
+(defn group-forms! [(forms (mut (ArrayList Form)))
+                    (owners (HashMap u32 u32))
+                    (files i64)] (-> void)
+  (let [a (.alc forms)
+        (mut starts) (ArrayList::new [u32] a)
+        (mut grouped) (ArrayList::new [Form] a)]
+    (for _ (range 0 files) (push! (mut starts) (: 0 u32)))
+    (for form (load forms)
+      (let [file (cast i64 (logical-file owners (.file form)))]
+        (set! (mut starts) file (+ (get starts file) 1))
+        (push! (mut grouped) (zeroed Form))))
+    (let [(mut offset) (: 0 u32)]
+      (for i (range 0 files)
+        (let [count (get starts i)]
+          (set! (mut starts) i offset)
+          (set! offset (+ offset count)))))
+    (for form (load forms)
+      (let [file (cast i64 (logical-file owners (.file form)))
+            at (get starts file)]
+        (set! (mut grouped) (cast i64 at) form)
+        (set! (mut starts) file (+ at 1))))
+    (free! (mut starts))
+    (free! (mut forms))
+    (set! forms grouped)))
+
+;; A (file, position) pair as one key.
+(defn form-key [(file u32) (at u32)] (-> u64)
+  (p/ior (p/ishl (cast u64 file) 32) (cast u64 at)))
+
+;; Visit MODULE's unvisited files: pushed last first, so the first runs next.
+(defn visit-module! [(module u32)
+                     (module-files (HashMap u32 (ArrayList u32)))
+                     (visited (mut (HashMap u32 bool)))
+                     (stack (mut (ArrayList u64)))] (-> void)
+  (match (get module-files module)
+    (Some [list]
+          (for j (range 0 (len list))
+            (let [file (get list (- (- (len list) 1) j))]
+              (when (not (contains? (load visited) file))
+                (set! (mut visited) file true)
+                (push! (mut stack) (form-key file 0))))))
+    (_ 0)))
+
+;; Run the depth-first walk until STACK is empty, appending each form to ORDER.
+;; A frame is a file and the position of its next form; a form that imports a
+;; module visits that module's unvisited files before the importer's next form.
+(defn drain-forms! [(graph Graph)
+                    (by-file (HashMap u32 (ArrayList u32)))
+                    (targets (HashMap u64 u32))
+                    (module-files (HashMap u32 (ArrayList u32)))
+                    (visited (mut (HashMap u32 bool)))
+                    (stack (mut (ArrayList u64)))
+                    (order (mut (ArrayList Form)))] (-> void)
+  (loop (when (= (len (load stack)) 0) (break))
+    (let [frame (get (load stack) (- (len (load stack)) 1))
+          file (cast u32 (p/udiv frame 4294967296))
+          at (cast i64 (cast u32 frame))]
+      (match (get by-file file)
+        (Some [list]
+              (if (>= at (len list))
+                  (pop! (mut stack))
+                  (let [form (get (.forms graph) (cast i64 (get list at)))]
+                    (set! (mut stack)
+                          (- (len (load stack)) 1)
+                          (form-key file (cast u32 (+ at 1))))
+                    (push! (mut order) form)
+                    (match (get targets (form-key (.file form) (.node form)))
+                      (Some [module]
+                            (when (!= module 0)
+                              (visit-module! module
+                                             module-files
+                                             (mut visited)
+                                             (mut stack))))
+                      (_ 0)))))
+        (_ (pop! (mut stack)))))))
+
+;; The program's forms in the reference's load order: imports load depth-first,
+;; so the forms of the module an `(import …)` names (and, before anything, the
+;; prelude's) come before the importer's forms after it. Top-level generators
+;; and `(meta …)` forms run in this order: an imported module's generators have
+;; produced their declarations before an importer's use them.
+(defn depth-first-forms [(graph Graph)
+                         (symbols names/Names)
+                         (a (dyn Allocator))] (-> (ArrayList Form))
+  (load-order-forms graph symbols a false))
+
+;; With PROGRAM, the order in which the reference's loader reads the whole
+;; program: the prelude, then each activated core provider in activation order,
+;; then the entry and the modules it reaches, each module at its first import;
+;; and forms generated in place of a source form (a cimport's declarations)
+;; where that form was, as the reference expands them while it loads.
+(defn load-order-forms [(graph Graph)
+                        (symbols names/Names)
+                        (a (dyn Allocator))
+                        (program bool)] (-> (ArrayList Form))
+  (let [(mut order) (ArrayList::new [Form] a)
+        (mut by-file) (HashMap::new-scalar [u32 (ArrayList u32)] a)
+        (mut files) (ArrayList::new [u32] a)
+        (mut module-files) (HashMap::new-scalar [u32 (ArrayList u32)] a)
+        (mut targets) (HashMap::new-scalar [u64 u32] a)
+        (mut visited) (HashMap::new-scalar [u32 bool] a)
+        (mut stack) (ArrayList::new [u64] a)]
+    ; A source a root's forms were synthesized into (`--use`'s imports) is part of
+    ; that root: its forms come first, as the reference prepends them.
+    (for i (range 0 (len (.forms graph)))
+      (let [form (get (.forms graph) i)
+            file
+              (if program
+                  (logical-file (.source-files graph) (.file form))
+                  (.file form))]
+        (when (not (contains? by-file file))
+          (set! (mut by-file) file (ArrayList::new [u32] a))
+          (push! (mut files) file))
+        (match (get by-file file)
+          (Some [list]
+                (let [(mut list) list]
+                  (push! (mut list) (cast u32 i))
+                  (set! (mut by-file) file list)))
+          (_ 0))
+        (when (not (contains? module-files (.module form)))
+          (set! (mut module-files) (.module form) (ArrayList::new [u32] a)))
+        (match (get module-files (.module form))
+          (Some [list]
+                (when (not (block :has
+                             (for f list (when (= f file) (break :has true)))
+                             false))
+                  (let [(mut list) list]
+                    (push! (mut list) file)
+                    (set! (mut module-files) (.module form) list))))
+          (_ 0))))
+    (for i (range 0 (import-count graph))
+      (let [edge (import-edge graph i)
+            import (.import edge)]
+        (set! (mut targets)
+              (form-key (.file import) (.node import))
+              (import-target graph (.target import)))))
+    (let [prelude (prelude-module graph symbols)]
+      (when program
+        (when (!= prelude 0)
+          (visit-module! prelude module-files (mut visited) (mut stack))
+          (drain-forms! graph
+                        by-file
+                        targets
+                        module-files
+                        (mut visited)
+                        (mut stack)
+                        (mut order)))
+        (for provider (.core-providers graph)
+          (when (!= provider 0)
+            (visit-module! provider module-files (mut visited) (mut stack))
+            (drain-forms! graph
+                          by-file
+                          targets
+                          module-files
+                          (mut visited)
+                          (mut stack)
+                          (mut order)))))
+      (for root files
+        (when (not (contains? visited root))
+          ; The prelude loads first, then each core provider in the order the
+          ; language selects them, then the root, as the reference loads them.
+          (when (!= prelude 0)
+            (visit-module! prelude module-files (mut visited) (mut stack))
+            (drain-forms! graph
+                          by-file
+                          targets
+                          module-files
+                          (mut visited)
+                          (mut stack)
+                          (mut order)))
+          (for provider (.core-providers graph)
+            (visit-module! provider module-files (mut visited) (mut stack))
+            (drain-forms! graph
+                          by-file
+                          targets
+                          module-files
+                          (mut visited)
+                          (mut stack)
+                          (mut order)))
+          (when (not (contains? visited root))
+            (set! (mut visited) root true)
+            (push! (mut stack) (form-key root 0))
+            (drain-forms! graph
+                          by-file
+                          targets
+                          module-files
+                          (mut visited)
+                          (mut stack)
+                          (mut order))))))
+    (for file files
+      (match (get by-file file)
+        (Some [list] (let [(mut list) list] (free! (mut list))))
+        (_ 0)))
+    (for module module-files
+      (match (get module-files module)
+        (Some [list] (let [(mut list) list] (free! (mut list))))
+        (_ 0)))
+    (free! (mut by-file))
+    (free! (mut files))
+    (free! (mut module-files))
+    (free! (mut targets))
+    (free! (mut visited))
+    (free! (mut stack))
+    order))

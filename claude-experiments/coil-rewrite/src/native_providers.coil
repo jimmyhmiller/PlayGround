@@ -1,0 +1,134 @@
+(module rewrite.native_providers)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.native_process" :as native-process)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.process" :as process)
+(import "coil.str" :use [StrBuf])
+(import "coil.slice" :use [subslice])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+
+; Provider recipes are project-authored shell commands. Package names and
+; compiler-owned capture paths are data and are quoted independently.
+(defn shell-quote! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (push! (mut out) (: 39 u8))
+  (for byte text
+    (if (= byte 39) (push-str! (mut out) "'\"'\"'") (push! (mut out) byte)))
+  (push! (mut out) (: 39 u8)))
+
+(defn shell! [(a (dyn Allocator)) (script (slice u8))] (-> bool)
+  (match (native-process/shell! a script)
+    (Ok [(process/Exited [code])] (= code 0))
+    (_ false)))
+
+(defn validation-error [(a (dyn Allocator)) (dep project/ManifestNativeDep)]
+  (-> (slice u8))
+  (project/sconcat3 a
+                    "native dependency '"
+                    (.name dep)
+                    (if (> (len (.pkg dep)) 0)
+                        "' was not found by pkg-config"
+                        "' flags-command failed")))
+
+(defn validate! [(a (dyn Allocator)) (deps (slice project/ManifestNativeDep))]
+  (-> (Result bool (slice u8)))
+  (block :validate
+    (for dep deps
+      (let [(mut command) (StrBuf::new a)]
+        (if (> (len (.pkg dep)) 0)
+            (do
+              (push-str! (mut command) "pkg-config --exists ")
+              (shell-quote! (mut command) (.pkg dep)))
+            (do
+              (push-str! (mut command) (.flags-command dep))
+              (push-str! (mut command) " >/dev/null")))
+        (let [ok (shell! a (str command))]
+          (free! (mut command))
+          (when (not ok) (break :validate (Err (validation-error a dep)))))))
+    (Ok true)))
+
+(defsum Request (Pkg [(value (slice u8))]) (Command [(value (slice u8))]))
+
+(defn request-error [(a (dyn Allocator)) (package (slice u8)) (request Request)]
+  (-> (slice u8))
+  (let [value (match request (Pkg [value] value) (Command [value] value))
+        suffix
+          (match request
+            (Pkg [_] "' was not found by pkg-config")
+            (Command [_] "' flags-command failed"))]
+    (project/sconcat3 a
+                      "dependency package '"
+                      package
+                      (project/sconcat3 a "' native dependency '" value suffix))))
+
+; The reference provider protocol returns whitespace-delimited argv, not shell
+; syntax. Copy each token before releasing capture bytes; quotes remain literal.
+(defn append-tokens! [(a (dyn Allocator))
+                      (flags (mut (ArrayList (slice u8))))
+                      (text (slice u8))] (-> void)
+  (let [(mut start) 0]
+    (for i (range 0 (+ (len text) 1))
+      (when (or (= i (len text))
+                (let [byte (get text i)]
+                  (or (= byte 32) (= byte 9) (= byte 10) (= byte 13))))
+        (when (> i start)
+          (push! (mut flags) (project/sconcat a (subslice text start i) "")))
+        (set! start (+ i 1))))))
+
+(defn request! [(a (dyn Allocator))
+                (package (slice u8))
+                (request Request)
+                (flags (mut (ArrayList (slice u8))))]
+  (-> (Result bool (slice u8)))
+  (block :flags
+    (let [path
+            (match (temp/path "native-flags")
+              (Ok [path] path)
+              (_ (break
+                   :flags (Err "cannot allocate native provider capture path"))))
+          (mut command) (StrBuf::new a)]
+      ; The no-op permits empty commands; the newline closes trailing comments.
+      ; Scope redirection over the whole recipe, including pkg-config's chain.
+      (push-str! (mut command) "( :; ")
+      (match request
+        (Pkg [value]
+             (push-str! (mut command) "pkg-config --libs-only-l ")
+             (shell-quote! (mut command) value)
+             (push-str! (mut command)
+                        " && pkg-config --libs-only-L --libs-only-other ")
+             (shell-quote! (mut command) value))
+        (Command [value] (push-str! (mut command) value)))
+      (push-str! (mut command) "\n) > ")
+      (shell-quote! (mut command) path)
+      (let [ok (shell! a (str command))
+            bytes (fs/read-file a path)]
+        (free! (mut command))
+        (artifacts/remove-file! a path)
+        (temp/free path)
+        (when (not ok)
+          (match bytes (Ok [text] (alloc/free [u8] a text)) (_ 0))
+          (break :flags (Err (request-error a package request))))
+        (match bytes
+          (Ok [text]
+              (append-tokens! a (mut flags) text)
+              (alloc/free [u8] a text))
+          (_ (break :flags (Err "cannot read native provider flags"))))))
+    (Ok true)))
+
+(defn flags! [(a (dyn Allocator))
+              (package (slice u8))
+              (deps (slice project/ManifestNativeDep))
+              (flags (mut (ArrayList (slice u8))))]
+  (-> (Result bool (slice u8)))
+  (block :providers
+    (for dep deps
+      (let [request
+              (if (> (len (.pkg dep)) 0)
+                  (Pkg (.pkg dep))
+                  (Command (.flags-command dep)))]
+        (match (request! a package request (mut flags))
+          (Err [error] (break :providers (Err error)))
+          (_ 0))))
+    (Ok true)))

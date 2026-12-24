@@ -1,0 +1,36 @@
+(import "coil.primitive" :as p)
+
+(defn read-after [(value (ref i32)) (place (ptr i32))] (-> i32)
+  (p/store! place 61)
+  value)
+
+(defn copied [(value (mut i32))] (-> i32)
+  (let [snapshot value] (p/store! value 64) snapshot))
+
+(defn aliased [(value (mut i32))] (-> i32)
+  (let [alias (mut value)] (p/store! value 65) alias))
+
+(defn write [(value (mut i32))] (-> i32)
+  (p/store! value 66)
+  value)
+
+(defn forwarded [(value (mut i32))] (-> i32)
+  (write (mut value)))
+
+(defn add-ref [(value (ref i32))] (-> i32)
+  (p/iadd value 1))
+
+(defn cast-ref [(value (ref i32))] (-> i64)
+  (p/cast i64 value))
+
+(deftest scalar-reference-value-semantics
+  (let [place (p/alloc-stack i32)]
+    (p/store! place 50)
+    (assert-eq (read-after (p/load place) place) (: 61 i32))
+    (p/store! place 50)
+    (assert-eq (read-after (p/iadd (p/load place) 0) place) (: 50 i32))
+    (assert-eq (copied place) (: 61 i32))
+    (assert-eq (aliased place) (: 65 i32))
+    (assert-eq (forwarded place) (: 66 i32))
+    (assert-eq (add-ref place) (: 67 i32))
+    (assert-eq (cast-ref place) 66)))

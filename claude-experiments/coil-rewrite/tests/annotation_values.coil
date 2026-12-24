@@ -1,0 +1,847 @@
+(module rewrite.tests.annotation_values)
+(import "rewrite.annotation_values" :as annotations)
+(import "rewrite.annotation_uses" :as uses)
+(import "rewrite.constant_values" :as values)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.constant_eval" :as constants)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code" :as code)
+(import "rewrite.llvm_target" :as target)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+
+(deftest annotation-uses-are-collected-before-ordered-value-publication
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool) (defannotation :number i64)
+          (defn first :flag false [] (-> i64) 42) (defn second :number 7 :flag true [] (-> i64) 42)")
+        (mut table)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (do (assert false) (annotations/new a))))
+        value
+          (values/Value
+            :low 42
+            :high 0
+            :type 1
+            :flags 0)]
+    (assert-eq (len (.uses table)) 3)
+    (assert-eq (len (.values table)) 0)
+    (match (annotations/publish! (mut table) 2 value)
+      (Err [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.values table)) 0)
+    (for id [(: 1 u32) 2 3]
+      (match (annotations/publish! (mut table) id value)
+        (Ok [_] 0)
+        (_ (assert false))))
+    (match (annotations/publish! (mut table) 1 value)
+      (Err [_] 0)
+      (_ (assert false)))
+    (match (annotations/value table 3)
+      (Some [stored] (assert-eq (.low stored) (: 42 u64)))
+      (_ (assert false)))
+    (annotations/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest unknown-and-duplicate-annotation-uses-fail-during-collection
+  (for text ["(defstruct Wrong :inline (Always) [])"
+             "(defn wrong :params [n] [] (-> i64) 42)"
+             "(defn wrong :inline (Always) :inline (Never) [] (-> i64) 42)"
+             "(defn main :unknown false [] (-> i64) 42)"
+             "(defannotation :flag bool) (defn main :flag false :flag true [] (-> i64) 42)"
+             "(defannotation :flag bool) (defstruct Record :flag false :flag true [])"]
+    ; A declaration's malformed annotation is its own error, collected while
+    ; every other declaration's uses are kept.
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)]
+      (match (uses/rejected! (environment source) a)
+        (Ok [errors]
+            (let [(mut owned) errors]
+              (assert-eq (len owned) 1)
+              (match (.error (get owned 0))
+                (uses/Source [_ _] 0)
+                (_ (assert false)))
+              (free! (mut owned))))
+        (Err [_] (assert false)))
+      (loader/free-session! (mut source)))))
+
+(deftest folded-metadata-publication-is-atomic-and-borrows-only-the-engine-lifetime
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool) (defn decorated :flag true [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut machine) (zeroed target/Machine)
+        (mut engine) (constants/new a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))
+        (mut candidate)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (do (assert false) (annotations/new a))))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (constants/open! (mut engine)
+                            (mut source)
+                            (mut model)
+                            (mut sigs)
+                            machine)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [view (.annotations model)]
+      (match (constants/publish-annotations! (mut engine) (mut candidate))
+        (Err [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.uses (load view))) 0)
+      (assert-eq (len (.uses candidate)) 1)
+      (let [use (get (.uses candidate) 0)
+            (mut body)
+              (match (bodies/check-annotation! (mut model)
+                                               (mut (.symbols source))
+                                               (environment source)
+                                               sigs
+                                               (.owner use)
+                                               (.value use)
+                                               (.schema use)
+                                               0
+                                               64
+                                               (mut (.registry engine))
+                                               (.parameters (.metadata engine))
+                                               (.fields (.metadata engine))
+                                               (mut (.bound engine))
+                                               (mut (.context engine)))
+                (Ok [body] body)
+                (_ (do (assert false) (zeroed bodies/Body))))
+            value
+              (match (constants/evaluate-body! (mut engine)
+                                               (mut body)
+                                               (mut (.registry engine))
+                                               machine
+                                               (mut invocation))
+                (Ok [value] value)
+                (_ (do (assert false) (zeroed values/Value))))]
+        (match (annotations/publish! (mut candidate) 1 value)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (bodies/free-body! (mut body)))
+      (match (constants/publish-annotations! (mut engine) (mut candidate))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.uses candidate)) 0)
+      (assert-eq (len (.uses (load view))) 1)
+      (match (annotations/value (load view) 1)
+        (Some [value] (assert-eq (.low value) (: 1 u64)))
+        (_ (assert false)))
+      (assert-eq view (.annotations model))
+      (match (constants/publish-annotations! (mut engine)
+                                             (mut (.annotations engine)))
+        (Err [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.uses (load view))) 1)
+      (let [(mut incomplete)
+              (match (uses/collect! (environment source) a)
+                (Ok [table] table)
+                (_ (do (assert false) (annotations/new a))))]
+        (match (constants/publish-annotations! (mut engine) (mut incomplete))
+          (Err [_] 0)
+          (_ (assert false)))
+        (match (annotations/value (load view) 1)
+          (Some [value] (assert-eq (.low value) (: 1 u64)))
+          (_ (assert false)))
+        (annotations/free-table! (mut incomplete))))
+    (constants/close! (mut engine))
+    (assert-eq (p/cast u64 (.annotations model)) (: 0 u64))
+    (annotations/free-table! (mut candidate))
+    (runtime/close! (mut invocation))
+    (target/close! (mut machine))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest annotation-prefixes-distinguish-layout-options-and-keyword-values
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool)
+          (defstruct Record :layout (Bits) :backing u8 :size 1 :align 1 :flag false [])
+          (def mode :fast) (def other :flag true :fast) (const KIND :fast)")
+        (mut table)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (do (assert false) (annotations/new a))))]
+    (assert-eq (len (.uses table)) 2)
+    (annotations/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest trait-and-implementation-annotation-prefixes-retain-their-own-scopes
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool) (defstruct Record [])
+          (deftrait Show [Self] (show :flag false [(x Self)] (-> i64)))
+          (impl Show Record (show :flag true [(x Record)] (-> i64) 42))")
+        (mut table)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (do (assert false) (annotations/new a))))]
+    (assert-eq (len (.uses table)) 2)
+    (assert (!= (.owner (get (.uses table) 0)) (.owner (get (.uses table) 1))))
+    (annotations/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest annotation-checking-resolves-forward-constants-and-rejects-invalid-dependencies
+  (for text ["(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)"
+             "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG 7)"
+             "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG OTHER) (const OTHER FLAG)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut machine) (zeroed target/Machine)
+          (mut engine) (constants/new a)
+          (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))
+          (mut candidate)
+            (match (uses/collect! (environment source) a)
+              (Ok [table] table)
+              (_ (do (assert false) (annotations/new a))))]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (constants/open! (mut engine)
+                              (mut source)
+                              (mut model)
+                              (mut sigs)
+                              machine)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (constants/check-annotation! (mut engine)
+                                          (get (.uses candidate) 0)
+                                          machine
+                                          (mut invocation))
+        (Ok [checked]
+            (let [(mut body) checked]
+              (assert (= text
+                         "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)"))
+              (let [value
+                      (match (constants/evaluate-body! (mut engine)
+                                                       (mut body)
+                                                       (mut (.registry engine))
+                                                       machine
+                                                       (mut invocation))
+                        (Ok [value] value)
+                        (_ (do (assert false) (zeroed values/Value))))]
+                (assert-eq (.low value) (: 1 u64)))
+              (assert-eq (len (.values candidate)) 0)
+              (bodies/free-body! (mut body))))
+        (Err [_]
+             (assert (not (= text
+                             "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)")))))
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        ; A value that does not check is its declaration's own error.
+        (Ok [_]
+            (if (= text
+                   "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)")
+                (do
+                  (assert-eq (len (.values (.annotations engine))) 1)
+                  (assert-eq (len (.failures (.annotations engine))) 0))
+                ; A constant of the wrong type fails its own declaration only.
+                (do
+                  (assert (= text
+                             "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG 7)"))
+                  (assert-eq (len (.values (.annotations engine))) 0)
+                  (assert-eq (len (.failures (.annotations engine))) 1))))
+        ; A dependency cycle fails the whole pass.
+        (Err [_]
+             (assert (= text
+                        "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG OTHER) (const OTHER FLAG)"))
+             (assert (not (= text
+                             "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)")))
+             (assert-eq (len (.values (.annotations engine))) 0)))
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        (Err [_] 0)
+        (_ (assert false)))
+      (match (constants/suspend! (mut engine)) (Ok [_] 0) (_ (assert false)))
+      (assert-eq (p/cast u64 (.annotations model)) (: 0 u64))
+      (assert-eq (p/cast u64 (.constants model)) (: 0 u64))
+      (match (constants/open! (mut engine)
+                              (mut source)
+                              (mut model)
+                              (mut sigs)
+                              machine)
+        (Ok [_]
+            (when (!= text
+                      "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)")
+              ; A reopened generation reports the same declaration's failure again.
+              (match (constants/evaluate-annotations! (mut engine)
+                                                      machine
+                                                      (mut invocation))
+                (Ok [_] 0)
+                (_ (assert false)))
+              (assert-eq (len (.values (.annotations engine))) 0)
+              (assert-eq (len (.failures (.annotations engine))) 1)
+              (match (constants/suspend! (mut engine))
+                (Ok [_] 0)
+                (_ (assert false))))
+            (when (= text
+                     "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)")
+              (match (constants/evaluate-annotations! (mut engine)
+                                                      machine
+                                                      (mut invocation))
+                (Ok [_] 0)
+                (_ (assert false)))
+              (assert-eq (len (.values (.annotations engine))) 1)
+              (match (constants/suspend! (mut engine))
+                (Ok [_] 0)
+                (_ (assert false)))
+              (let [(mut prepared) (.index source)
+                    (mut entries) (ArrayList::new [declarations/Declaration] a)]
+                (extend! (mut entries)
+                         (.data (.declarations prepared))
+                         (len (.declarations prepared)))
+                (set! (.declarations prepared) entries)
+                (let [owner (.owner (get (.retained engine) 0))]
+                  (set! (.node (elem (mut (.declarations prepared))
+                                     (cast i64 owner)))
+                        0))
+                (match (constants/open-index! (mut engine)
+                                              (mut source)
+                                              (p/cast (ptr declarations/Index)
+                                                      (mut prepared))
+                                              (mut model)
+                                              (mut sigs)
+                                              machine)
+                  (Err [_] 0)
+                  (_ (assert false)))
+                (assert (not (.ready engine)))
+                (free! (mut (.declarations prepared))))))
+        (Err [_]
+             (assert (not (= text
+                             "(defannotation :flag bool) (defn decorated :flag FLAG [] (-> i64) 42) (const FLAG true)")))))
+      (constants/close! (mut engine))
+      (annotations/free-table! (mut candidate))
+      (runtime/close! (mut invocation))
+      (target/close! (mut machine))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest annotation-pass-publishes-all-values-and-rejects-partial-results
+  (for text ["(defannotation :flag bool) (defn first :flag true [] (-> i64) 42) (defn second :flag false [] (-> i64) 42)"
+             "(defannotation :flag bool) (defn first :flag true [] (-> i64) 42) (defn second :flag 7 [] (-> i64) 42)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut machine) (zeroed target/Machine)
+          (mut engine) (constants/new a)
+          (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))
+          (mut candidate)
+            (match (uses/collect! (environment source) a)
+              (Ok [table] table)
+              (_ (do (assert false) (annotations/new a))))]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (constants/open! (mut engine)
+                              (mut source)
+                              (mut model)
+                              (mut sigs)
+                              machine)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        ; A value that does not check is its own declaration's failure; every
+        ; other declaration's value is still published.
+        (Ok [_]
+            (if (= text
+                   "(defannotation :flag bool) (defn first :flag true [] (-> i64) 42) (defn second :flag false [] (-> i64) 42)")
+                (do
+                  (assert-eq (len (.values (.annotations engine))) 2)
+                  (assert-eq (len (.failures (.annotations engine))) 0))
+                (let [failures (.failures (.annotations engine))]
+                  (assert-eq (len (.values (.annotations engine))) 1)
+                  (assert-eq (len failures) 1)
+                  (assert-eq (.owner (get (.uses (.annotations engine)) 0))
+                             (.owner (get (.uses candidate) 0)))
+                  (assert-eq (.owner (get failures 0))
+                             (.owner (get (.uses candidate) 1))))))
+        (Err [_] (assert false)))
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        (Err [_] 0)
+        (_ (assert false)))
+      (constants/close! (mut engine))
+      (annotations/free-table! (mut candidate))
+      (runtime/close! (mut invocation))
+      (target/close! (mut machine))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(import "rewrite.sources" :as sources)
+(import "rewrite.compiler_lowering" :as compiler)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "coil.reader" :as reader)
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest relocated-annotation-reuse-rejects-a-changed-later-value-before-copying
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool) (defannotation :number i64)
+          (defn first :flag true [] (-> i64) 42) (defn second :number 7 [] (-> i64) 42)")
+        (mut old)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (do (assert false) (annotations/new a))))]
+    (for id [(: 1 u32) 2]
+      (match (annotations/publish! (mut old)
+                                   id
+                                   (values/Value
+                                     :low (cast u64 id)
+                                     :high 0
+                                     :type 1
+                                     :flags 0))
+        (Ok [_] 0)
+        (_ (assert false))))
+    (for changed [false true]
+      (let [text
+              (if changed
+                  "(defannotation :flag bool) (defannotation :number i64) (defn first :flag true [] (-> i64) 42) (defn second :number 8 [] (-> i64) 42)"
+                  "; relocated\n(defannotation :flag bool) (defannotation :number i64) (defn first :flag true [] (-> i64) 1) (defn second :number 0x7 [] (-> i64) 99)")
+            file
+              (match (sources/add! (mut (.store source))
+                                   a
+                                   "<prepared>/annotations"
+                                   text
+                                   (reader/default-reader-config))
+                (Ok [file] file)
+                (_ (do (assert false) (: 0 u32))))
+            (mut prepared) (.index source)
+            (mut entries) (ArrayList::new [declarations/Declaration] a)]
+        (extend! (mut entries)
+                 (.data (.declarations prepared))
+                 (len (.declarations prepared)))
+        (set! (.declarations prepared) entries)
+        (for i (range 1 (len (.declarations prepared)))
+          (set! (.file (elem (mut (.declarations prepared)) i)) file))
+        (modules/inherit-file! (mut (.graph source)) file 0)
+        (let [env (compiler/environment-index source prepared)
+              (mut candidate)
+                (match (uses/collect! env a)
+                  (Ok [table] table)
+                  (_ (do (assert false) (annotations/new a))))]
+          (match (uses/reuse-prefix! env old (mut candidate))
+            (Ok [count]
+                (assert (not changed))
+                (assert-eq count (: 2 u32))
+                (assert-eq (.low (get (.values candidate) 1)) (: 2 u64)))
+            (Err [_] (assert changed) (assert-eq (len (.values candidate)) 0)))
+          (assert-eq (len (.values old)) 2)
+          (annotations/free-table! (mut candidate)))
+        (free! (mut (.declarations prepared)))))
+    (annotations/free-table! (mut old))
+    (loader/free-session! (mut source))))
+
+(deftest finishing-evaluation-moves-owned-values-beyond-metadata-and-source-lifetimes
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(const TEXT \"owned\") (defannotation :flag bool)
+          (defn decorated :flag true [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut machine) (zeroed target/Machine)
+        (mut engine) (constants/new a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (constants/open! (mut engine)
+                            (mut source)
+                            (mut model)
+                            (mut sigs)
+                            machine)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (constants/finish! (mut engine)) (Err [_] 0) (_ (assert false)))
+    (match (constants/evaluate-annotations! (mut engine)
+                                            machine
+                                            (mut invocation))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for owner (range 1 (len (.declarations (.index source))))
+      (when (= (.kind (get (.declarations (.index source)) owner)) 8)
+        (match (constants/publish! (mut engine)
+                                   (cast u32 owner)
+                                   machine
+                                   (mut invocation))
+          (Ok [_] 0)
+          (_ (assert false)))))
+    (let [(mut published)
+            (match (constants/finish! (mut engine))
+              (Ok [data] data)
+              (_ (do (assert false) (constants/new-published a))))]
+      (assert (not (.ready engine)))
+      (assert-eq (p/cast u64 (.constants model)) (: 0 u64))
+      (assert-eq (p/cast u64 (.annotations model)) (: 0 u64))
+      (constants/close! (mut engine))
+      (runtime/close! (mut invocation))
+      (loader/free-session! (mut source))
+      (signatures/free-table! (mut sigs))
+      (assert-eq (len (.values (.annotations published))) 1)
+      (for owner (.entries (.values published))
+        (match (values/value (.values published) owner)
+          (Some [value]
+                (match (values/bytes (.values published) value)
+                  (Some [text] (assert-eq text "owned"))
+                  (_ (assert false))))
+          (_ (assert false))))
+      (constants/free-published! (mut published)))
+    (target/close! (mut machine))
+    (types/free-table! (mut model))))
+
+(deftest checked-annotation-proof-allows-annotated-native-helpers-before-publication
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(extern labs [i64] (-> i64)) (defannotation :flag bool)
+          (defn helper :flag true [] (-> bool) (labs -42) true)
+          (defn decorated :flag (helper) [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut machine) (zeroed target/Machine)
+        (mut engine) (constants/new a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (constants/open! (mut engine)
+                            (mut source)
+                            (mut model)
+                            (mut sigs)
+                            machine)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [published (.annotations model)]
+      (assert-eq (len (.values (.annotations engine))) 0)
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        (Ok [_] 0)
+        (Err [error] (constants/free-error! a error) (assert false)))
+      (assert-eq (.annotations model) published)
+      (assert-eq (p/cast u64 (.annotation-uses model)) (: 0 u64))
+      (assert (annotations/complete? (.annotations engine)))
+      (assert-eq (len (.values (.annotations engine))) 2)
+      (assert-eq (.low (get (.values (.annotations engine)) 0)) (: 1 u64))
+      (assert-eq (.low (get (.values (.annotations engine)) 1)) (: 1 u64)))
+    (constants/close! (mut engine))
+    (runtime/close! (mut invocation))
+    (target/close! (mut machine))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(import "coil.str" :use [from-cstr])
+
+(extern getenv [(ptr i8)] (-> (ptr i8)))
+
+(extern unsetenv [(ptr i8)] (-> i32))
+
+(deftest failed-annotation-evaluation-restores-proof-without-publishing-or-replaying
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(extern getenv [(ptr i8)] (-> (ptr i8)))
+          (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+          (defprimitive cast :cast) (defprimitive raw :llvm-ir)
+          (defannotation :flag bool)
+          (defn once [] (-> bool)
+            (if (cast u64 (getenv c\"COIL_REWRITE_ANNOTATION_PROOF_ONCE\"))
+              (setenv c\"COIL_REWRITE_ANNOTATION_PROOF_ONCE\" c\"2\" 1)
+              (setenv c\"COIL_REWRITE_ANNOTATION_PROOF_ONCE\" c\"1\" 1)) true)
+          (defn broken [] (-> bool) (raw bool [] \"ret i1 %missing\"))
+          (defn first :flag (once) [] (-> i64) 42)
+          (defn second :flag (broken) [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut machine) (zeroed target/Machine)
+        (mut engine) (constants/new a)
+        (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))]
+    (unsetenv c"COIL_REWRITE_ANNOTATION_PROOF_ONCE")
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (constants/open! (mut engine)
+                            (mut source)
+                            (mut model)
+                            (mut sigs)
+                            machine)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [published (.annotations model)]
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        (Err [error] (constants/free-error! a error))
+        (_ (assert false)))
+      (assert-eq (from-cstr (getenv c"COIL_REWRITE_ANNOTATION_PROOF_ONCE")) "1")
+      (assert-eq (.annotations model) published)
+      (assert-eq (p/cast u64 (.annotation-uses model)) (: 0 u64))
+      (assert-eq (len (.values (.annotations engine))) 0)
+      (match (constants/evaluate-annotations! (mut engine)
+                                              machine
+                                              (mut invocation))
+        (Err [error] (constants/free-error! a error))
+        (_ (assert false)))
+      (assert-eq (from-cstr (getenv c"COIL_REWRITE_ANNOTATION_PROOF_ONCE")) "1"))
+    (unsetenv c"COIL_REWRITE_ANNOTATION_PROOF_ONCE")
+    (constants/close! (mut engine))
+    (runtime/close! (mut invocation))
+    (target/close! (mut machine))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest annotation-constant-demands-have-scoped-structural-metadata
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for valid [true false]
+      (let [(mut source)
+              (from-source (if valid
+                               "(extern labs [i64] (-> i64)) (defannotation :flag bool)
+                 (defn helper :flag true [] (-> bool) (labs -42) true)
+                 (const FLAG (helper))
+                 (defn decorated :flag FLAG [] (-> i64) 42)"
+                               "(extern labs [i64] (-> i64)) (defannotation :flag bool)
+                 (const FLAG (labs -42))
+                 (defn decorated :flag FLAG [] (-> i64) 42)"))
+            (mut model) (types/new a)
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new a))))
+            (mut engine) (constants/new a)
+            (mut invocation) (runtime/new (p/cast (ptr code/Context) 0))]
+        (match (constants/open! (mut engine)
+                                (mut source)
+                                (mut model)
+                                (mut sigs)
+                                machine)
+          (Ok [_] 0)
+          (_ (assert false)))
+        ; The helper's extern call cannot run at compile time: that is the
+        ; annotation's own failure, not the pass's.
+        (match (constants/evaluate-annotations! (mut engine)
+                                                machine
+                                                (mut invocation))
+          (Ok [_]
+              (when (not valid)
+                (assert-eq (len (.failures (.annotations engine))) 1)))
+          (Err [error] (constants/free-error! a error) (assert false)))
+        (assert-eq (p/cast u64 (.annotation-uses model)) (: 0 u64))
+        (if valid
+            (do
+              (assert (annotations/complete? (.annotations engine)))
+              (assert-eq (len (.values (.annotations engine))) 2))
+            (do
+              (assert-eq (len (.values (.annotations engine))) 0)
+              (match (constants/evaluate-annotations! (mut engine)
+                                                      machine
+                                                      (mut invocation))
+                (Err [error] (constants/free-error! a error))
+                (_ (assert false)))))
+        (constants/close! (mut engine))
+        (runtime/close! (mut invocation))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest closure-selection-retains-publications-when-an-earlier-owner-arrives-later
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool) (defn first :flag false [] (-> i64) 1)
+           (defn second :flag true [] (-> i64) 2)")
+        (mut available)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (assert false) (annotations/new a)))
+        first (.owner (get (.uses available) 0))
+        second (.owner (get (.uses available) 1))
+        (mut owners) (HashMap::new-scalar [u32 bool] a)
+        (mut empty) (annotations/new a)]
+    (set! (mut owners) second true)
+    (let [(mut previous)
+            (match (uses/select! empty
+                                 available
+                                 (p/cast (ptr (HashMap u32 bool)) (mut owners)))
+              (Ok [table] table)
+              (_ (assert false) (annotations/new a)))]
+      (assert-eq (len (.uses previous)) 1)
+      (assert-eq (.owner (get (.uses previous) 0)) second)
+      (match (annotations/publish! (mut previous)
+                                   1
+                                   (values/Value
+                                     :low 1
+                                     :high 0
+                                     :type 1
+                                     :flags 0))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (set! (mut owners) first true)
+      (let [(mut next)
+              (match (uses/select! previous
+                                   available
+                                   (p/cast (ptr (HashMap u32 bool))
+                                           (mut owners)))
+                (Ok [table] table)
+                (_ (assert false) (annotations/new a)))]
+        (assert-eq (len (.uses next)) 2)
+        (assert-eq (.owner (get (.uses next) 0)) second)
+        (assert-eq (.owner (get (.uses next) 1)) first)
+        (match (uses/reuse-prefix! (environment source) previous (mut next))
+          (Ok [count] (assert-eq count 1))
+          (_ (assert false)))
+        (assert-eq (len (.values next)) 1)
+        (assert-eq (.low (get (.values next) 0)) 1)
+        ; The source metadata remains complete and in source declaration order.
+        (assert-eq (len (.uses available)) 2)
+        (assert-eq (.owner (get (.uses available) 0)) first)
+        (annotations/free-table! (mut next)))
+      (annotations/free-table! (mut previous)))
+    (annotations/free-table! (mut empty))
+    (annotations/free-table! (mut available))
+    (free! (mut owners))
+    (loader/free-session! (mut source))))
+
+(deftest selection-refuses-to-forget-an-evaluated-annotation
+  (let [a (malloc-allocator)
+        (mut previous) (annotations/new a)
+        (mut available) (annotations/new a)
+        use
+          (annotations/Use
+            :owner 1
+            :scope 1
+            :file 0
+            :key 1
+            :site 1
+            :value 2
+            :schema 3)]
+    (push! (mut (.uses previous)) use)
+    (match (annotations/publish! (mut previous)
+                                 1
+                                 (values/Value
+                                   :low 1
+                                   :high 0
+                                   :type 1
+                                   :flags 0))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (uses/select! previous available (p/cast (ptr (HashMap u32 bool)) 0))
+      (Err [_] 0)
+      (Ok [table]
+          (let [(mut table) table] (annotations/free-table! (mut table)))
+          (assert false)))
+    (annotations/free-table! (mut previous))
+    (annotations/free-table! (mut available))))
+
+(deftest native-annotation-reuse-requires-source-schema-and-model-type-proof
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defannotation :flag bool) (defn first :flag true [] (-> i64) 42) (defn second :flag false [] (-> i64) 42)")
+        (mut structural)
+          (match (uses/collect! (environment source) a)
+            (Ok [table] table)
+            (_ (do (assert false) (annotations/new a))))
+        first (get (.uses structural) 0)
+        second (get (.uses structural) 1)
+        (mut published) (annotations/new a)
+        (mut partial) (annotations/new a)]
+    (push! (mut (.uses published)) first)
+    (push! (mut (.uses partial)) first)
+    (match (annotations/publish! (mut published)
+                                 1
+                                 (values/Value
+                                   :low 1
+                                   :high 0
+                                   :type 17
+                                   :flags 0))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (uses/published-use! (environment source) published first 17)
+      (Ok [present] (assert present))
+      (_ (assert false)))
+    (match (uses/published-use! (environment source) published second 17)
+      (Ok [present] (assert (not present)))
+      (_ (assert false)))
+    (for scenario [0 1 2 3]
+      (let [(mut use) first
+            (mut expected) (: 17 u32)]
+        (cond (= scenario 0) (set! expected 18)
+              (= scenario 1) (set! (.schema use) (+ (.schema use) 1))
+              (= scenario 2) (set! (.value use) (.value second))
+              :else 0)
+        (match (uses/published-use! (environment source)
+                                    (if (= scenario 3) partial published)
+                                    use
+                                    expected)
+          (Err [_] 0)
+          (_ (assert false)))))
+    (assert-eq (len (.values published)) 1)
+    (annotations/free-table! (mut partial))
+    (annotations/free-table! (mut published))
+    (annotations/free-table! (mut structural))
+    (loader/free-session! (mut source))))

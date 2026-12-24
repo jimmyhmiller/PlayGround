@@ -1,0 +1,207 @@
+(module rewrite.tests.workspace_namespaces)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.names" :as names)
+(import "rewrite.loader" :as loader)
+(import "rewrite.session_snapshot" :as snapshot)
+(import "rewrite.toolchain_layout" :use [dirname])
+(import "rewrite.files" :as files)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.str" :use [StrBuf format!])
+
+(defn intern! [(symbols (mut names/Names)) (text (slice u8))] (-> u32)
+  (match (names/intern! (mut symbols) text)
+    (Some [id] id)
+    (_ (do (assert false) 0))))
+
+(defn admitted? [(index catalog/Catalog)
+                 (symbols (mut names/Names))
+                 (name (slice u8))
+                 (path (slice u8))] (-> bool)
+  (let [namespace (intern! (mut symbols) name)
+        file (intern! (mut symbols) path)]
+    (match (catalog/admit! index (load symbols) namespace file)
+      (Ok [_] true)
+      (Err [(catalog/Workspace [_ _ _])] false)
+      (_ (do (assert false) false)))))
+
+(deftest package-and-directory-boundaries-use-complete-segments
+  (let [a (malloc-allocator)
+        (mut symbols) (names/new a)
+        (mut index) (catalog/new a)]
+    (match (catalog/configure-workspace! (mut index)
+                                         (mut symbols)
+                                         "space.pkg=/project/pkg\n")
+      (Ok [count] (assert-eq count 1))
+      (_ (assert false)))
+    (for name ["space.pkg.main" "space.pkg.deep.name"]
+      (assert (admitted? index (mut symbols) name "/project/pkg/src/main.coil")))
+    (for name ["space.pkg"
+               "space.pkg."
+               "space.pkg-other.main"
+               "space.pkgs.main"
+               "wrong.main"]
+      (assert (not (admitted? index
+                              (mut symbols)
+                              name
+                              "/project/pkg/src/main.coil"))))
+    (for path ["/project/pkg-other/main.coil" "/project/pkg" "/other/main.coil"]
+      (assert (admitted? index (mut symbols) "wrong.main" path)))
+    (catalog/free-catalog! (mut index))
+    (names/free-names! (mut symbols))))
+
+(deftest metadata-last-match-and-casefold-marker-do-not-change-prefix-rule
+  (let [a (malloc-allocator)
+        (mut symbols) (names/new a)
+        (mut index) (catalog/new a)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text)
+               "ignored line\nouter=/project\ninner!inner.casefold=/project/pkg\nempty=\n")
+    (match (catalog/configure-workspace! (mut index) (mut symbols) (str text))
+      (Ok [count] (assert-eq count 2))
+      (_ (assert false)))
+    (free! (mut text))
+    (assert (admitted? index (mut symbols) "inner.main" "/project/pkg/a.coil"))
+    (assert (not (admitted? index
+                            (mut symbols)
+                            "outer.main"
+                            "/project/pkg/a.coil")))
+    (match (catalog/configure-workspace! (mut index)
+                                         (mut symbols)
+                                         "inner=/project/pkg\nouter=/project")
+      (Ok [count] (assert-eq count 2))
+      (_ (assert false)))
+    (assert (admitted? index (mut symbols) "outer.main" "/project/pkg/a.coil"))
+    (assert (not (admitted? index
+                            (mut symbols)
+                            "inner.main"
+                            "/project/pkg/a.coil")))
+    (catalog/free-catalog! (mut index))
+    (names/free-names! (mut symbols))))
+
+(defn temporary [] (-> (slice u8))
+  (match (temp/path "workspace-source.coil")
+    (Ok [path] path)
+    (_ (do (assert false) ""))))
+
+(defn canonical-directory! [(symbols (mut names/Names)) (path (slice u8))]
+  (-> (slice u8))
+  (match (files/canonical! (mut symbols) (dirname path))
+    (Ok [id] (names/spelling (load symbols) id))
+    (_ (do (assert false) ""))))
+
+(deftest mappings-select-the-inventoried-name-and-are-not-admitted-before-inventory
+  (let [a (malloc-allocator)
+        path (temporary)
+        (mut symbols) (names/new a)
+        (mut index) (catalog/new a)
+        (mut text) (StrBuf::new a)]
+    (match (fs/write-file a path "(module wrong) { [ )")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (format! (mut text)
+             "space.pkg={}\n"
+             (canonical-directory! (mut symbols) path))
+    (match (catalog/configure-workspace! (mut index) (mut symbols) (str text))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [file
+            (match (files/canonical! (mut symbols) path)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          valid (intern! (mut symbols) "space.pkg.api")
+          wrong (intern! (mut symbols) "wrong")]
+      (match (catalog/map-source! (mut index) valid file)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (catalog/add-file! (mut index) (mut symbols) file)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (catalog/map-source! (mut index) wrong file)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (catalog/add-file! (mut index) (mut symbols) file)
+        (Err [(catalog/Workspace [namespace path prefix])]
+             (assert-eq namespace wrong)
+             (assert-eq path file)
+             (assert-eq (names/spelling symbols prefix) "space.pkg"))
+        (_ (assert false))))
+    (free! (mut text))
+    (catalog/free-catalog! (mut index))
+    (names/free-names! (mut symbols))
+    (temp/remove! path)
+    (temp/free path)))
+
+(deftest guest-marker-admission-keeps-guest-body-opaque
+  (let [a (malloc-allocator)
+        path (temporary)
+        (mut symbols) (names/new a)
+        (mut index) (catalog/new a)
+        (mut text) (StrBuf::new a)]
+    (format! (mut text)
+             "space.pkg={}\n"
+             (canonical-directory! (mut symbols) path))
+    (match (catalog/configure-workspace! (mut index) (mut symbols) (str text))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (fs/write-file a path "// coil-module: wrong\n{ [ )")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [file
+            (match (files/canonical! (mut symbols) path)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (match (catalog/add-source! (mut index) (mut symbols) file true)
+        (Err [(catalog/Workspace [_ _ _])] 0)
+        (_ (assert false)))
+      (match (fs/write-file a path "// coil-module: space.pkg.data\n{ [ )")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (catalog/add-source! (mut index) (mut symbols) file true)
+        (Ok [count] (assert-eq count 1))
+        (_ (assert false))))
+    (free! (mut text))
+    (catalog/free-catalog! (mut index))
+    (names/free-names! (mut symbols))
+    (temp/remove! path)
+    (temp/free path)))
+
+(deftest boundary-and-last-mapping-identity-survive-snapshot-close-orders
+  (for close-source-first [false true]
+    (let [a (malloc-allocator)
+          path (temporary)
+          (mut source) (loader/new a)
+          (mut text) (StrBuf::new a)]
+      (match (fs/write-file a path "(module space.pkg.actual)")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (format! (mut text)
+               "space.pkg={}\n"
+               (canonical-directory! (mut (.symbols source)) path))
+      (match (loader/configure-workspace! (mut source) (str text))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (loader/map-source! (mut source) "wrong" path)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (free! (mut text))
+      (let [(mut fork)
+              (match (snapshot/fork! (mut source))
+                (Ok [fork] fork)
+                (_ (do (assert false) (loader/new a))))]
+        (if close-source-first
+            (do
+              (loader/free-session! (mut source))
+              (match (loader/discover! (mut fork) path [])
+                (Err [(loader/Discovery [(catalog/Workspace [_ _ _])])] 0)
+                (_ (assert false)))
+              (loader/free-session! (mut fork)))
+            (do
+              (loader/free-session! (mut fork))
+              (match (loader/discover! (mut source) path [])
+                (Err [(loader/Discovery [(catalog/Workspace [_ _ _])])] 0)
+                (_ (assert false)))
+              (loader/free-session! (mut source)))))
+      (temp/remove! path)
+      (temp/free path))))

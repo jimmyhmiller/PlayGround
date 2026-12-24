@@ -1,0 +1,454 @@
+(module rewrite.llvm_types)
+(import "rewrite.types" :as types)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMContextCreate :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMContextDispose :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMIntTypeInContext :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMFloatTypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDoubleTypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMVoidTypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPointerTypeInContext :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMArrayType2 :cc (cc/C) [(ptr i8) u64] (-> (ptr i8)))
+
+(extern LLVMVectorType :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMStructTypeInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMFunctionType
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(defsum Error
+  (Closed)
+  (AlreadyOpen)
+  (InvalidModel)
+  (InvalidType [(id u32)])
+  (Unresolved [(id u32)])
+  (Unsupported [(id u32)]))
+
+; Caller-owned storage. The borrowed model struct must stay at a stable address
+; until close!; its append-only intern tables may grow. LLVM owns all type refs.
+; No LLVM handles or validated-state entries survive closing this context.
+(defstruct Lowerer
+  [(context (ptr i8))
+   (model (ptr types/Table))
+   (cache (ArrayList (ptr i8)))
+   (checked (ArrayList u8))
+   (variant-types (HashMap u64 (ptr i8)))
+   (function-types (HashMap u32 (ptr i8)))
+   ; Type IDs laid out as sums: integer words to the C ABI, never a single element.
+   (sums (HashMap u32 bool))
+   ; Optional borrowed semantic metadata, installed by the native layout provider.
+   (nominals fields/Table)
+   (field-types (ptr fields/Instances))])
+
+(defn init! [(lowerer (mut Lowerer))
+             (model (ptr types/Table))
+             (a (dyn Allocator))]
+  (-> (Result bool Error))
+  (cond (!= (p/cast u64 (.context lowerer)) 0) (Err (AlreadyOpen))
+        (= (p/cast u64 model) 0) (Err (InvalidModel))
+        (= (len (.nodes model)) 0) (Err (InvalidModel))
+        :else
+          (do
+            (set! (.context lowerer) (LLVMContextCreate))
+            (set! (.model lowerer) model)
+            (set! (.cache lowerer) (ArrayList::new [(ptr i8)] a))
+            (set! (.checked lowerer) (ArrayList::new [u8] a))
+            (set! (.variant-types lowerer)
+                  (HashMap::new-scalar [u64 (ptr i8)] a))
+            (set! (.function-types lowerer)
+                  (HashMap::new-scalar [u32 (ptr i8)] a))
+            (set! (.sums lowerer) (HashMap::new-scalar [u32 bool] a))
+            (set! (.nominals lowerer) (zeroed fields/Table))
+            (set! (.field-types lowerer) (p/cast (ptr fields/Instances) 0))
+            (Ok true))))
+
+; Transfer the context only when all its modules are transferred or disposed.
+; Cached types/semantic borrows are released first; no frontend data stays alive.
+(defn take-context! [(lowerer (mut Lowerer))] (-> (ptr i8))
+  (let [context (.context lowerer)]
+    (when (!= (p/cast u64 (.context lowerer)) 0)
+      (set! (.context lowerer) (p/cast (ptr i8) 0))
+      (set! (.model lowerer) (p/cast (ptr types/Table) 0))
+      (set! (.nominals lowerer) (zeroed fields/Table))
+      (set! (.field-types lowerer) (p/cast (ptr fields/Instances) 0))
+      (free! (mut (.cache lowerer)))
+      (free! (mut (.checked lowerer)))
+      (free! (mut (.variant-types lowerer)))
+      (free! (mut (.function-types lowerer)))
+      (free! (mut (.sums lowerer))))
+    context))
+
+(defn close! [(lowerer (mut Lowerer))] (-> void)
+  (let [context (take-context! (mut lowerer))]
+    (when (!= (p/cast u64 context) 0) (LLVMContextDispose context))))
+
+(defn ensure! [(lowerer (mut Lowerer))] (-> void)
+  (let [size (len (.nodes (.model lowerer)))]
+    (reserve! (mut (.cache lowerer)) size)
+    (reserve! (mut (.checked lowerer)) size)
+    (loop (when (>= (len (.cache lowerer)) size) (break))
+      (push! (mut (.cache lowerer)) (p/cast (ptr i8) 0))
+      (push! (mut (.checked lowerer)) (: 0 u8)))))
+
+(defn unresolved? [(kind u32)] (-> bool)
+  (or (= kind k/INFERENCE-SCOPE)
+      (= kind k/INFERENCE)
+      (= kind k/UNRESOLVED-TYPE)
+      (= kind k/UNRESOLVED-APPLICATION)
+      (= kind k/UNRESOLVED-CONSTANT)
+      (= kind k/WRITTEN-CONVENTION-NAME)
+      (= kind k/WRITTEN-CONVENTION-VALUE)
+      (= kind k/PARAMETER)
+      (= kind k/PARAMETER-APPLICATION)
+      (= kind k/PACK)
+      (= kind k/DYNAMIC)
+      (= kind k/ERROR)))
+
+;;; The type LLVM's wasm backend lowers to `externref`. LLVM 23 spells it as the
+;;; target type `target("wasm.externref")`; earlier versions as a pointer in
+;;; address space 10. Each rejects or miscompiles the other's spelling.
+(extern LLVMGetVersion :cc (cc/C) [(ptr u32) (ptr u32) (ptr u32)] (-> void))
+
+(extern LLVMTargetExtTypeInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr u32) u32]
+        (-> (ptr i8)))
+
+(defn externref-type [(ctx (ptr i8))] (-> (ptr i8))
+  (let [(mut major) (: 0 u32)
+        (mut minor) (: 0 u32)
+        (mut patch) (: 0 u32)]
+    (LLVMGetVersion (mut major) (mut minor) (mut patch))
+    (if (>= major 23)
+        (LLVMTargetExtTypeInContext ctx
+                                    c"wasm.externref"
+                                    (p/cast (ptr (ptr i8)) 0)
+                                    0
+                                    (p/cast (ptr u32) 0)
+                                    0)
+        (LLVMPointerTypeInContext ctx 10))))
+
+(defn scalar? [(kind u32)] (-> bool)
+  (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT) (= kind k/BOOL)))
+
+(defn runtime? [(kind u32)] (-> bool)
+  (or (scalar? kind)
+      (= kind k/CODE)
+      (= kind k/CODE-BUILDER)
+      (= kind k/EXTERNREF)
+      (= kind k/POINTER)
+      (= kind k/REFERENCE)
+      (= kind k/MUTABLE-REFERENCE)
+      (= kind k/SLICE)
+      (= kind k/DYNAMIC-TRAIT)
+      (= kind k/ARRAY)
+      (= kind k/VECTOR)
+      (= kind k/FUNCTION)
+      (= kind k/NOMINAL)
+      (= kind k/APPLICATION)))
+
+;;; Validate complete structural dependencies even where opaque LLVM pointers do
+;;; not require pointee lowering. This prevents unresolved pointees slipping in.
+(defn shape [(table types/Table) (id u32)] (-> (Option Error))
+  (let [node (get (.nodes table) (cast i64 id))
+        kind (.kind node)
+        args (types/arguments table id)
+        count (len args)
+        (mut failure) (None [Error])]
+    (for child args
+      (when (or (= child 0) (>= child id))
+        (set! failure (Some (InvalidType id)))
+        (break)))
+    (if (match failure (Some [_] true) (None [] false))
+        failure
+        (cond (unresolved? kind) (Some (Unresolved id))
+              (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+                (if (and (= count 0)
+                         (> (.identity node) 0)
+                         (<= (.identity node) 65535))
+                    (None [Error])
+                    (Some (InvalidType id)))
+              (= kind k/FLOAT)
+                (if (and (= count 0)
+                         (or (= (.identity node) 32) (= (.identity node) 64)))
+                    (None [Error])
+                    (Some (InvalidType id)))
+              (or (= kind k/BOOL)
+                  (= kind k/VOID)
+                  (= kind k/NEVER)
+                  (= kind k/CODE)
+                  (= kind k/CODE-BUILDER)
+                  (= kind k/EXTERNREF))
+                (if (and (= count 0) (= (.identity node) 0))
+                    (None [Error])
+                    (Some (InvalidType id)))
+              (or (= kind k/INTEGER-CONSTANT) (= kind k/RESOLVED-CONVENTION))
+                (if (= count 0) (None [Error]) (Some (InvalidType id)))
+              (or (= kind k/NOMINAL) (= kind k/DYNAMIC-TRAIT))
+                (if (and (= count 0) (> (.identity node) 0))
+                    (None [Error])
+                    (Some (InvalidType id)))
+              (or (= kind k/POINTER)
+                  (= kind k/REFERENCE)
+                  (= kind k/MUTABLE-REFERENCE)
+                  (= kind k/SLICE))
+                (if (or (!= count 1) (!= (.identity node) 0))
+                    (Some (InvalidType id))
+                    (let [child
+                            (.kind (get (.nodes table) (cast i64 (get args 0))))]
+                      (if (or (runtime? child)
+                              (= child k/VOID)
+                              (= child k/NEVER)
+                              (unresolved? child))
+                          (None [Error])
+                          (Some (Unsupported id)))))
+              (or (= kind k/ARRAY) (= kind k/VECTOR))
+                (if (or (!= count 2) (!= (.identity node) 0))
+                    (Some (InvalidType id))
+                    (let [elem
+                            (.kind (get (.nodes table) (cast i64 (get args 0))))
+                          extent (get (.nodes table) (cast i64 (get args 1)))
+                          n (.identity extent)]
+                      (cond (unresolved? elem) (Some (Unresolved (get args 0)))
+                            (unresolved? (.kind extent))
+                              (Some (Unresolved (get args 1)))
+                            (or (!= (.kind extent) k/INTEGER-CONSTANT)
+                                (< (p/cast i64 n) 0))
+                              (Some (InvalidType id))
+                            (= kind k/ARRAY)
+                              (if (runtime? elem)
+                                  (None [Error])
+                                  (Some (Unsupported id)))
+                            (and (> n 0)
+                                 (<= n 4294967295)
+                                 (or (scalar? elem)
+                                     (= elem k/POINTER)
+                                     (= elem k/REFERENCE)
+                                     (= elem k/MUTABLE-REFERENCE)))
+                              (None [Error])
+                            :else (Some (InvalidType id)))))
+              (= kind k/FUNCTION)
+                (if (or (< count 2) (!= (.identity node) 0))
+                    (Some (InvalidType id))
+                    (let [convention
+                            (.kind (get (.nodes table) (cast i64 (get args 0))))]
+                      (when (!= convention k/RESOLVED-CONVENTION)
+                        (set! failure (Some (Unresolved (get args 0)))))
+                      (for i (range 1 count)
+                        (let [part
+                                (.kind (get (.nodes table)
+                                            (cast i64 (get args i))))]
+                          (when (not (or (runtime? part)
+                                         (unresolved? part)
+                                         (and (= i (- count 1))
+                                              (or (= part k/VOID)
+                                                  (= part k/NEVER)))))
+                            (set! failure (Some (Unsupported (get args i)))))))
+                      failure))
+              :else (Some (Unsupported id))))))
+
+(defstruct CheckFrame [(id u32) (progress i64)])
+
+(defn validate! [(lowerer (mut Lowerer)) (root u32)] (-> (Result bool Error))
+  (let [table (.model lowerer)
+        (mut pending) (ArrayList::new [CheckFrame] (.alc (.checked lowerer)))
+        (mut failure) (None [Error])]
+    (push! (mut pending) (CheckFrame :id root :progress -1))
+    (loop (when (= (len pending) 0) (break))
+      (let [position (- (len pending) 1)
+            frame (get pending position)
+            id (.id frame)]
+        (cond (!= (get (.checked lowerer) (cast i64 id)) 0) (pop! (mut pending))
+              (< (.progress frame) 0)
+                (match (shape (load table) id)
+                  (Some [error] (set! failure (Some error)) (break))
+                  (None [] (set! (.progress (elem (mut pending) position)) 0)))
+              :else
+                (let [children (types/arguments (load table) id)]
+                  (if (< (.progress frame) (len children))
+                      (let [child (get children (.progress frame))]
+                        (set! (.progress (elem (mut pending) position))
+                              (+ (.progress frame) 1))
+                        (when (= (get (.checked lowerer) (cast i64 child)) 0)
+                          (push! (mut pending)
+                                 (CheckFrame :id child :progress -1))))
+                      (do
+                        (set! (mut (.checked lowerer)) (cast i64 id) (: 1 u8))
+                        (pop! (mut pending))))))))
+    (free! (mut pending))
+    (match failure (Some [error] (Err error)) (None [] (Ok true)))))
+
+(defn create! [(lowerer (mut Lowerer)) (id u32)] (-> (Result (ptr i8) Error))
+  (let [table (.model lowerer)
+        node (get (.nodes table) (cast i64 id))
+        kind (.kind node)
+        ctx (.context lowerer)
+        args (types/arguments (load table) id)]
+    (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+            (Ok (LLVMIntTypeInContext ctx (cast u32 (.identity node))))
+          (= kind k/FLOAT)
+            (Ok (if (= (.identity node) 32)
+                    (LLVMFloatTypeInContext ctx)
+                    (LLVMDoubleTypeInContext ctx)))
+          (= kind k/BOOL) (Ok (LLVMIntTypeInContext ctx 1))
+          (or (= kind k/VOID) (= kind k/NEVER)) (Ok (LLVMVoidTypeInContext ctx))
+          (= kind k/EXTERNREF) (Ok (externref-type ctx))
+          (or (= kind k/CODE)
+              (= kind k/CODE-BUILDER)
+              (= kind k/POINTER)
+              (= kind k/REFERENCE)
+              (= kind k/MUTABLE-REFERENCE)
+              (= kind k/FUNCTION))
+            (Ok (LLVMPointerTypeInContext ctx 0))
+          (or (= kind k/SLICE) (= kind k/DYNAMIC-TRAIT))
+            (let [fields
+                    [(LLVMPointerTypeInContext ctx 0)
+                     (if (= kind k/DYNAMIC-TRAIT)
+                         (LLVMPointerTypeInContext ctx 0)
+                         (LLVMIntTypeInContext ctx 64))]]
+              (Ok (LLVMStructTypeInContext ctx
+                                           (data (: fields (slice (ptr i8))))
+                                           2
+                                           0)))
+          (or (= kind k/ARRAY) (= kind k/VECTOR))
+            (let [element (get (.cache lowerer) (cast i64 (get args 0)))
+                  extent
+                    (.identity (get (.nodes table) (cast i64 (get args 1))))]
+              (if (= kind k/ARRAY)
+                  (Ok (LLVMArrayType2 element extent))
+                  (Ok (LLVMVectorType element (cast u32 extent)))))
+          :else (Err (Unsupported id)))))
+
+(defn lower! [(lowerer (mut Lowerer)) (root u32)] (-> (Result (ptr i8) Error))
+  (if (= (p/cast u64 (.context lowerer)) 0)
+      (Err (Closed))
+      (if (or (= root 0) (>= (cast i64 root) (len (.nodes (.model lowerer)))))
+          (Err (InvalidType root))
+          (do
+            (ensure! (mut lowerer))
+            (match (validate! (mut lowerer) root)
+              (Err [e] (Err e))
+              (Ok [_]
+                  (let [(mut pending)
+                          (ArrayList::new [u32] (.alc (.cache lowerer)))
+                        (mut failure) (None [Error])]
+                    (push! (mut pending) root)
+                    (loop (when (= (len pending) 0) (break))
+                      (let [id (get pending (- (len pending) 1))]
+                        (if (!= (p/cast u64
+                                        (get (.cache lowerer) (cast i64 id)))
+                                0)
+                            (pop! (mut pending))
+                            (let [node
+                                    (get (.nodes (.model lowerer))
+                                         (cast i64 id))
+                                  aggregate
+                                    (or (= (.kind node) k/ARRAY)
+                                        (= (.kind node) k/VECTOR))
+                                  child
+                                    (if aggregate
+                                        (get (types/arguments (load (.model lowerer))
+                                                              id)
+                                             0)
+                                        0)]
+                              (if (and aggregate
+                                       (= (p/cast u64
+                                                  (get (.cache lowerer)
+                                                       (cast i64 child)))
+                                          0))
+                                  (push! (mut pending) child)
+                                  (match (create! (mut lowerer) id)
+                                    (Err [e] (set! failure (Some e)) (break))
+                                    (Ok [type]
+                                        (set! (mut (.cache lowerer))
+                                              (cast i64 id)
+                                              type)
+                                        (pop! (mut pending)))))))))
+                    (free! (mut pending))
+                    (match failure
+                      (Some [e] (Err e))
+                      (None [] (Ok (get (.cache lowerer) (cast i64 root))))))))))))
+
+(defn get! [(lowerer (mut Lowerer)) (root u32)] (-> (Result (ptr i8) Error))
+  (cond (= (p/cast u64 (.context lowerer)) 0) (Err (Closed))
+        (or (= root 0) (>= (cast i64 root) (len (.nodes (.model lowerer)))))
+          (Err (InvalidType root))
+        (and (< (cast i64 root) (len (.cache lowerer)))
+             (!= (p/cast u64 (get (.cache lowerer) (cast i64 root))) 0))
+          (Ok (get (.cache lowerer) (cast i64 root)))
+        :else (lower! (mut lowerer) root)))
+
+;;; Structural LLVM function type, separate from a function pointer's value
+;;; representation. This does not perform Coil's aggregate/C ABI classification
+;;; or attach calling-convention/function attributes; the function emitter owns
+;;; those decisions after checking/layout. LLVM copies the parameter type list.
+(defn build-signature! [(lowerer (mut Lowerer)) (root u32)]
+  (-> (Result (ptr i8) Error))
+  (match (get! (mut lowerer) root)
+    (Err [error] (Err error))
+    (Ok [_]
+        (let [node (get (.nodes (.model lowerer)) (cast i64 root))]
+          (if (!= (.kind node) k/FUNCTION)
+              (Err (InvalidType root))
+              (let [args (types/arguments (load (.model lowerer)) root)
+                    (mut parameters)
+                      (ArrayList::new [(ptr i8)] (.alc (.cache lowerer)))
+                    (mut failure) (None [Error])
+                    (mut ret) (p/cast (ptr i8) 0)]
+                (for i (range 1 (len args))
+                  (match (get! (mut lowerer) (get args i))
+                    (Err [error] (set! failure (Some error)) (break))
+                    (Ok [type]
+                        (if (= i (- (len args) 1))
+                            (set! ret type)
+                            (push! (mut parameters) type)))))
+                (let [result
+                        (match failure
+                          (Some [error] (Err [(ptr i8) Error] error))
+                          (None []
+                                (Ok [(ptr i8) Error]
+                                    (LLVMFunctionType ret
+                                                      (.data parameters)
+                                                      (cast u32
+                                                            (len parameters))
+                                                      0))))]
+                  (free! (mut parameters))
+                  result)))))))
+
+; Canonical function types are immutable. Retain one LLVM prototype per type,
+; avoiding a parameter allocation for each repeated indirect call or address.
+(defn raw-signature! [(lowerer (mut Lowerer)) (root u32)]
+  (-> (Result (ptr i8) Error))
+  (if (= (p/cast u64 (.context lowerer)) 0)
+      (Err (Closed))
+      (match (get (.function-types lowerer) root)
+        (Some [type] (Ok type))
+        (None []
+              (match (build-signature! (mut lowerer) root)
+                (Err [error] (Err error))
+                (Ok [type]
+                    (set! (mut (.function-types lowerer)) root type)
+                    (Ok type)))))))

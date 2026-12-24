@@ -1,0 +1,6 @@
+(defn main [] (-> i64)
+  (let [(mut log) 1]
+    (block :work
+      (defer (set! log (* log 10)))
+      (return-from :work 0))
+    log))

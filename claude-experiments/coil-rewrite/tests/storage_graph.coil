@@ -1,0 +1,339 @@
+(module rewrite.tests.storage_graph)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.storage_graph" :as graph)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.tests.type_fixtures"
+        :use
+        [from-source environment parse resolved])
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf format!])
+
+(deftest storage-graph-orders-inline-fields-and-stops-at-indirection
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module graphTest)
+          (defstruct Node [(next (ptr Node)) (children (slice Node)) (value i32)])
+          (defsum List (Empty) (Cons [(value Node) (next (ptr List))]))
+          (defstruct Outer [(items (array List 2)) (node Node)])")
+        (mut model) (types/new a)
+        (mut source)
+          (match (fields/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed fields/Table))))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut bound) (fields/new-instances a)
+        (mut storage) (graph/new a)
+        written (parse (mut model) (mut s) "graphTest" "Outer")
+        root (resolved (mut model) (environment s) written)]
+    (assert-eq (sizeof graph/Frame) 20)
+    (match (graph/check! (mut storage)
+                         source
+                         (mut bound)
+                         (mut model)
+                         parameters
+                         root)
+      (Ok [complete] (assert complete))
+      (_ (assert false)))
+    (assert-eq (get (.order storage) (- (len (.order storage)) 1)) root)
+    (let [count (len (.order storage))]
+      (match (graph/check! (mut storage)
+                           source
+                           (mut bound)
+                           (mut model)
+                           parameters
+                           root)
+        (Ok [complete] (assert complete))
+        (_ (assert false)))
+      (assert-eq (len (.order storage)) count))
+    (assert-eq (len (.work storage)) 0)
+    (assert-eq (len (.active storage)) 0)
+    (graph/free-table! (mut storage))
+    (fields/free-instances! (mut bound))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+;; The whole program TEXT is refused by its declarations, with MESSAGE, as the
+;; reference refuses it; STAGING asks the staging build instead.
+(defn refused [(text (slice u8)) (staging bool) (message (slice u8))] (-> void)
+  (let [(mut s) (from-source text)
+        (mut model) (types/new (malloc-allocator))]
+    (match (fields/build-mode! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64
+                               staging)
+      (Err [(signatures/Source [diag])] (assert-eq (.msg diag) message))
+      (Ok [table]
+          (let [(mut table) table] (fields/free-table! (mut table)))
+          (assert false))
+      (_ (assert false)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(defstruct Fixture
+  [(session loader/Session)
+   (model types/Table)
+   (source fields/Table)
+   (parameters kinds/Table)
+   (bound fields/Instances)
+   (storage graph/Table)])
+
+;; The storage graph answers while a program stages, before the whole-program
+;; containment check refuses a self-containing type (see refused).
+(defn fixture [(text (slice u8))] (-> Fixture)
+  (let [a (malloc-allocator)
+        (mut s) (from-source text)
+        (mut model) (types/new a)
+        source
+          (match (fields/build-mode! (mut model)
+                                     (mut (.symbols s))
+                                     (environment s)
+                                     64
+                                     true)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed fields/Table))))
+        parameters
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))]
+    (Fixture
+      :session s
+      :model model
+      :source source
+      :parameters parameters
+      :bound (fields/new-instances a)
+      :storage (graph/new a))))
+
+(defn free-fixture! [(f (mut Fixture))] (-> void)
+  (graph/free-table! (mut (.storage f)))
+  (fields/free-instances! (mut (.bound f)))
+  (kinds/free-table! (mut (.parameters f)))
+  (fields/free-table! (mut (.source f)))
+  (types/free-table! (mut (.model f)))
+  (loader/free-session! (mut (.session f))))
+
+(defn type! [(f (mut Fixture)) (text (slice u8))] (-> u32)
+  (let [written (parse (mut (.model f)) (mut (.session f)) "graphTest" text)]
+    (resolved (mut (.model f)) (environment (.session f)) written)))
+
+(defn checked! [(f (mut Fixture)) (root u32)] (-> (Result bool graph/Error))
+  (graph/check! (mut (.storage f))
+                (.source f)
+                (mut (.bound f))
+                (mut (.model f))
+                (.parameters f)
+                root))
+
+(deftest inline-cycles-through-structs-sums-and-zero-arrays-are-rejected
+  (let [(mut f)
+          (fixture "(module graphTest)
+          (defstruct Self [(value Self)])
+          (defstruct A [(b B)]) (defstruct B [(a A)])
+          (defsum Sum (Empty) (Next [(value Sum)]))
+          (defstruct Zero [(values (array Zero 0))])
+          (defstruct Generic [T] [(value T) (next (Generic T))])
+          (defstruct Swap [T U] [(next (Swap U T))])
+          (defstruct Mixed [(value i32) (bad Self)])
+          (defstruct PendingCycle [(unknown (dyn Trait)) (bad Self)])")]
+    (refused "(module graphTest) (defstruct Self [(value Self)]) (defstruct A [(b B)]) (defstruct B [(a A)])"
+             false
+             "struct 'graphTest.Self' contains itself by value (graphTest.Self -> graphTest.Self), so it would have no finite size; hold the inner one through a pointer, e.g. (ptr ...)")
+    (for text ["Self"
+               "A"
+               "Sum"
+               "Zero"
+               "(Generic i32)"
+               "(Swap i32 i64)"
+               "Mixed"
+               "PendingCycle"]
+      (let [root (type! (mut f) text)]
+        (for _ (range 0 2)
+          (match (checked! (mut f) root)
+            (Err [(graph/Cycle [type parent])]
+                 (assert (!= type 0))
+                 (assert (!= parent 0)))
+            (_ (assert false)))
+          (assert (not (contains? (.finite (.storage f)) root)))
+          (assert-eq (len (.active (.storage f))) 0)
+          (assert-eq (len (.work (.storage f))) 0))))
+    (let [root (type! (mut f) "(ptr Self)")]
+      (match (checked! (mut f) root)
+        (Ok [complete] (assert complete))
+        (_ (assert false))))
+    (free-fixture! (mut f))))
+
+(deftest symbolic-fields-stay-pending-and-do-not-pollute-later-requests
+  (let [(mut f)
+          (fixture "(module graphTest)
+          (defstruct Box [T] [(value T)])
+          (defstruct Unknown [(value (dyn Trait))])
+          (defstruct Bounded [(T Trait)] [(value T)])")]
+    ; A bitfield outside a (layout/Bits) struct never reaches storage: its
+    ; declaration is refused, staging or not, as the reference refuses it.
+    (for staging [false true]
+      (refused "(module graphTest) (defstruct Bits [(value :bits 3)])"
+               staging
+               "defstruct 'Bits': field 'value' is a bitfield, and only a (layout/Bits) struct has them"))
+    (for text ["Unknown"]
+      (let [root (type! (mut f) text)]
+        (match (checked! (mut f) root)
+          (Ok [complete] (assert (not complete)))
+          (_ (assert false)))
+        (assert (not (contains? (.finite (.storage f)) root)))
+        (assert-eq (len (.pending (.storage f))) 0)
+        (assert-eq (len (.active (.storage f))) 0)))
+    ; A bounded parameter's storage is its argument's, as for a plain one.
+    (let [root (type! (mut f) "(Bounded i32)")]
+      (match (checked! (mut f) root)
+        (Ok [complete] (assert complete))
+        (_ (assert false))))
+    (let [parameter
+            (match (types/intern! (mut (.model f)) k/PARAMETER 4294967296 [])
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (match (checked! (mut f) parameter)
+        (Ok [complete] (assert (not complete)))
+        (_ (assert false))))
+    (let [root (type! (mut f) "(Box (Box i32))")]
+      (match (checked! (mut f) root)
+        (Ok [complete] (assert complete))
+        (_ (assert false))))
+    (free-fixture! (mut f))))
+
+(deftest growing-generic-storage-stops-at-the-instantiation-depth-guard
+  (let [(mut f)
+          (fixture "(module graphTest) (defstruct Grow [T] [(value (Grow (ptr T)))])")
+        root (type! (mut f) "(Grow i32)")]
+    (match (checked! (mut f) root)
+      (Err [(graph/Expansion [id])] (assert (!= id 0)))
+      (_ (assert false)))
+    (assert (not (contains? (.finite (.storage f)) root)))
+    (assert-eq (len (.work (.storage f))) 0)
+    (assert-eq (len (.active (.storage f))) 0)
+    (free-fixture! (mut f))))
+
+(deftest invalid-storage-shapes-fail-before-dependency-indexing
+  (let [(mut f) (fixture "(module graphTest)")]
+    (for text ["void" "never" "(array void 1)"]
+      (let [root (type! (mut f) text)]
+        (match (checked! (mut f) root)
+          (Err [(graph/Invalid [_])] 0)
+          (_ (assert false)))))
+    (let [scalar (type! (mut f) "i32")]
+      (for extent [(: 18446744073709551615 u64) (: 0 u64)]
+        (let [count
+                (match (types/intern! (mut (.model f))
+                                      k/INTEGER-CONSTANT
+                                      extent
+                                      [])
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))
+              root
+                (match (types/intern! (mut (.model f))
+                                      (if (= extent 0) k/VECTOR k/ARRAY)
+                                      0
+                                      [scalar count])
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))]
+          (match (checked! (mut f) root)
+            (Err [(graph/Invalid [_])] 0)
+            (_ (assert false))))))
+    (for kind [k/POINTER k/ARRAY k/FUNCTION]
+      (let [root
+              (match (types/intern! (mut (.model f)) kind 0 [])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))]
+        (match (checked! (mut f) root)
+          (Err [(graph/Invalid [_])] 0)
+          (_ (assert false)))))
+    (match (checked! (mut f) 0)
+      (Err [(graph/Invalid [_])] 0)
+      (_ (assert false)))
+    (free-fixture! (mut f))))
+
+(deftest deep-shared-nominal-dependencies-use-linear-iterative-work
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module graphTest)\n")
+    (for i (range 0 2000)
+      (format! (mut text)
+               "(defstruct N{} [(left N{}) (right N{})])\n"
+               i
+               (+ i 1)
+               (+ i 1)))
+    (push-str! (mut text) "(defstruct N2000 [(value i32)])")
+    (let [(mut f) (fixture (str text))
+          root (type! (mut f) "N0")]
+      (match (checked! (mut f) root)
+        (Ok [complete] (assert complete))
+        (_ (assert false)))
+      (assert-eq (len (.finite (.storage f))) 2002)
+      (assert-eq (len (.order (.storage f))) 2002)
+      (assert-eq (get (.order (.storage f)) 2001) root)
+      (let [shared (type! (mut f) "N1000")]
+        (match (checked! (mut f) shared)
+          (Ok [complete] (assert complete))
+          (_ (assert false)))
+        (assert-eq (len (.order (.storage f))) 2002))
+      (free-fixture! (mut f)))
+    (free! (mut text))))
+
+(deftest symbolic-array-extents-remain-pending-without-hiding-inline-cycles
+  (let [(mut f)
+          (fixture "(module graphTest)
+          (defstruct Sized [(const N i64)] [(values (array i32 N))])
+          (defstruct Recursive [(const N i64)] [(values (array (Recursive N) N))])")]
+    (refused "(module graphTest) (defstruct Recursive [(const N i64)] [(values (array (Recursive N) N))])"
+             false
+             "struct 'graphTest.Recursive' contains itself by value ((graphTest.Recursive N) -> (graphTest.Recursive N)), so it would have no finite size; hold the inner one through a pointer, e.g. (ptr ...)")
+    (for text ["(Sized 0)" "(Recursive 0)"]
+      (let [concrete (type! (mut f) text)
+            owner
+              (cast u32
+                    (.identity (get (.nodes (.model f)) (cast i64 concrete))))
+            parameter
+              (match (types/intern! (mut (.model f))
+                                    k/PARAMETER
+                                    (declarations/key owner 0)
+                                    [])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            symbolic
+              (match (types/intern! (mut (.model f))
+                                    k/APPLICATION
+                                    (cast u64 owner)
+                                    [parameter])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))]
+        (if (= text "(Sized 0)")
+            (do
+              (match (checked! (mut f) symbolic)
+                (Ok [complete] (assert (not complete)))
+                (_ (assert false)))
+              (match (checked! (mut f) concrete)
+                (Ok [complete] (assert complete))
+                (_ (assert false))))
+            (match (checked! (mut f) symbolic)
+              (Err [(graph/Cycle [_ _])] 0)
+              (_ (assert false))))
+        (assert (not (contains? (.finite (.storage f)) symbolic)))))
+    (free-fixture! (mut f))))

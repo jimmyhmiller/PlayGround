@@ -1,0 +1,392 @@
+(module rewrite.native_elf)
+(import "rewrite.native_bytes" :as bytes)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; ELF64 ET_REL writer for x86-64, with the Mach-O writer's model: sections by
+; 1-based ordinal (0 = undefined), symbols by caller index. write puts every
+; local symbol before every global one, as ELF requires, gives each section
+; with relocations a .rela section, and renumbers relocations to match.
+(const R-X86-64-64 (: 1 u32))  ; S + A
+
+(const R-X86-64-PC32 (: 2 u32))  ; S + A - P
+
+(const R-X86-64-PLT32 (: 4 u32))  ; L + A - P, for call/jmp
+
+(const R-X86-64-32 (: 10 u32))  ; S + A, zero-extended
+
+(const R-X86-64-32S (: 11 u32))  ; S + A, sign-extended
+
+(const SHT-PROGBITS (: 1 u32))
+
+(const SHT-SYMTAB (: 2 u32))
+
+(const SHT-STRTAB (: 3 u32))
+
+(const SHT-RELA (: 4 u32))
+
+(const SHT-NOBITS (: 8 u32))
+
+(const SHF-WRITE (: 1 u64))
+
+(const SHF-ALLOC (: 2 u64))
+
+(const SHF-EXECINSTR (: 4 u64))
+
+; align is in bytes, as ELF stores it
+(defstruct Section
+  [(name (slice u8)) (buf (ArrayList u8)) (align u64) (type u32) (flags u64)])
+
+; function marks STT_FUNC, so linkers and debuggers see a sized function;
+; object marks STT_OBJECT, a sized datum (a copy relocation copies its size)
+(defstruct Symbol
+  [(name (slice u8))
+   (section u32)
+   (offset u64)
+   (external bool)
+   (function bool)
+   (size u64)
+   (object bool)])
+
+(defstruct Reloc
+  [(section u32) (offset u64) (symbol u32) (type u32) (addend i64)])
+
+(defstruct Object
+  [(sections (ArrayList Section))
+   (symbols (ArrayList Symbol))
+   (relocs (ArrayList Reloc))
+   (a (dyn Allocator))])
+
+(defsum Error (BadSection [(ordinal u32)]) (BadSymbol [(index u32)]))
+
+(defn new [(a (dyn Allocator))] (-> Object)
+  (Object
+    :sections (ArrayList::new [Section] a)
+    :symbols (ArrayList::new [Symbol] a)
+    :relocs (ArrayList::new [Reloc] a)
+    :a a))
+
+(defn free-object! [(o (mut Object))] (-> void)
+  (for i (range 0 (len (.sections o)))
+    (free! (mut (.buf (elem (mut (.sections o)) i)))))
+  (free! (mut (.sections o)))
+  (free! (mut (.symbols o)))
+  (free! (mut (.relocs o))))
+
+(defn add-section! [(o (mut Object))
+                    (name (slice u8))
+                    (align u64)
+                    (type u32)
+                    (flags u64)] (-> u32)
+  (push! (mut (.sections o))
+         (Section
+           :name name
+           :buf (ArrayList::new [u8] (.a o))
+           :align align
+           :type type
+           :flags flags))
+  (cast u32 (len (.sections o))))
+
+; An empty unallocated .note.GNU-stack declares a non-executable stack; without it
+; Linux linkers fall back to an executable stack for the whole program.
+(defn mark-nonexec-stack! [(o (mut Object))] (-> void)
+  (add-section! (mut o) ".note.GNU-stack" 1 SHT-PROGBITS 0))
+
+(defn add-symbol! [(o (mut Object))
+                   (name (slice u8))
+                   (section u32)
+                   (offset u64)
+                   (external bool)] (-> u32)
+  (push! (mut (.symbols o))
+         (Symbol
+           :name name
+           :section section
+           :offset offset
+           :external external
+           :function false
+           :size 0
+           :object false))
+  (cast u32 (- (len (.symbols o)) 1)))
+
+(defn add-func-symbol! [(o (mut Object))
+                        (name (slice u8))
+                        (section u32)
+                        (offset u64)
+                        (external bool)
+                        (size u64)] (-> u32)
+  (push! (mut (.symbols o))
+         (Symbol
+           :name name
+           :section section
+           :offset offset
+           :external external
+           :function true
+           :size size
+           :object false))
+  (cast u32 (- (len (.symbols o)) 1)))
+
+(defn add-reloc! [(o (mut Object))
+                  (section u32)
+                  (offset u64)
+                  (symbol u32)
+                  (type u32)
+                  (addend i64)] (-> void)
+  (push! (mut (.relocs o))
+         (Reloc
+           :section section
+           :offset offset
+           :symbol symbol
+           :type type
+           :addend addend)))
+
+(defn section [(o (mut Object)) (ordinal u32)] (-> (ptr Section))
+  (elem (mut (.sections o)) (- (cast i64 ordinal) 1)))
+
+(defn section-buf [(o (mut Object)) (ordinal u32)] (-> (ptr (ArrayList u8)))
+  (p/field (section (mut o) ordinal) buf))
+
+(defn section-len [(o (mut Object)) (ordinal u32)] (-> u64)
+  (cast u64 (len (.buf (section (mut o) ordinal)))))
+
+; An offset aligned within a section is aligned in memory only when the section is.
+(defn section-align-at-least! [(o (mut Object)) (ordinal u32) (align u64)]
+  (-> void)
+  (let [s (section (mut o) ordinal)]
+    (when (< (.align s) align) (set! (.align s) align))))
+
+; For a function whose place or size is known only after its body is emitted.
+(defn set-symbol! [(o (mut Object)) (index u32) (section u32) (offset u64)]
+  (-> void)
+  (let [s (elem (mut (.symbols o)) (cast i64 index))]
+    (set! (.section s) section)
+    (set! (.offset s) offset)))
+
+(defn set-symbol-size! [(o (mut Object)) (index u32) (size u64)] (-> void)
+  (set! (.size (elem (mut (.symbols o)) (cast i64 index))) size))
+
+(defn set-symbol-object! [(o (mut Object)) (index u32) (size u64)] (-> void)
+  (let [s (elem (mut (.symbols o)) (cast i64 index))]
+    (set! (.object s) true)
+    (set! (.size s) size)))
+
+; Append a NUL-terminated string, returning its offset.
+(defn string! [(b (mut (ArrayList u8))) (s (slice u8))] (-> u64)
+  (let [at (cast u64 (len b))] (bytes/bytes! (mut b) s) (push! (mut b) 0) at))
+
+(defn header! [(out (mut (ArrayList u8)))
+               (name u64)
+               (type u32)
+               (flags u64)
+               (at u64)
+               (size u64)
+               (link u64)
+               (info u64)
+               (align u64)
+               (entsize u64)] (-> void)
+  (bytes/u32! (mut out) name)
+  (bytes/u32! (mut out) (cast u64 type))
+  (bytes/u64! (mut out) flags)
+  (bytes/u64! (mut out) 0)
+  (bytes/u64! (mut out) at)
+  (bytes/u64! (mut out) size)
+  (bytes/u32! (mut out) link)
+  (bytes/u32! (mut out) info)
+  (bytes/u64! (mut out) align)
+  (bytes/u64! (mut out) entsize))
+
+(defn check [(o Object)] (-> (Result bool Error))
+  (block :check
+    (for s (.symbols o)
+      (when (> (cast i64 (.section s)) (len (.sections o)))
+        (return-from :check (Err (BadSection (.section s))))))
+    (for r (.relocs o)
+      (when (or (= (.section r) 0)
+                (> (cast i64 (.section r)) (len (.sections o))))
+        (return-from :check (Err (BadSection (.section r)))))
+      (when (>= (cast i64 (.symbol r)) (len (.symbols o)))
+        (return-from :check (Err (BadSymbol (.symbol r))))))
+    (Ok true)))
+
+; Layout: ELF header | section contents | .rela sections | .symtab .strtab
+; .shstrtab | section headers: null, the caller's sections, one .rela.NAME per
+; section with relocations, then .symtab .strtab .shstrtab. The object is
+; appended to out.
+(defn write [(o Object) (out (mut (ArrayList u8)))] (-> (Result bool Error))
+  (try
+    (try! (check o))
+    (let [a (.a o)
+          nsect (len (.sections o))
+          (mut order) (ArrayList::new [u32] a)
+          (mut perm) (ArrayList::new [u32] a)
+          (mut nlocal) (: 0 u64)
+          (mut relcount) (ArrayList::new [u64] a)
+          (mut shstr) (ArrayList::new [u8] a)
+          (mut shname) (ArrayList::new [u64] a)
+          (mut relname) (ArrayList::new [u64] a)
+          (mut strtab) (ArrayList::new [u8] a)
+          (mut symtab) (ArrayList::new [u8] a)
+          (mut soff) (ArrayList::new [u64] a)
+          (mut reloff) (ArrayList::new [u64] a)
+          (mut nsh) (+ 1 (cast u64 nsect))
+          (mut pos) (: 64 u64)
+          base (cast u64 (len out))]
+      ; symbol table index 0 is the null entry; locals, then globals defined or not
+      (for s (.symbols o) (push! (mut perm) 0))
+      (for global [false true]
+        (for i (range 0 (len (.symbols o)))
+          (when (= (.external (get (.symbols o) i)) global)
+            (set! (mut perm) i (cast u32 (+ (len order) 1)))
+            (push! (mut order) (cast u32 i))
+            (unless global (set! nlocal (+ nlocal 1))))))
+      (for s (.sections o) (push! (mut relcount) 0))
+      (for r (.relocs o)
+        (let [i (- (cast i64 (.section r)) 1)]
+          (set! (mut relcount) i (+ (get relcount i) 1))))
+      ; section ordinals are header indices; a .rela.NAME follows for each with relocations
+      (for i (range 0 nsect) (when (> (get relcount i) 0) (set! nsh (+ nsh 1))))
+      (push! (mut shstr) 0)
+      (for i (range 0 nsect)
+        (let [s (get (.sections o) i)]
+          (push! (mut shname) (string! (mut shstr) (.name s)))
+          (if (> (get relcount i) 0)
+              (do
+                (push! (mut relname) (cast u64 (len shstr)))
+                (bytes/bytes! (mut shstr) ".rela")
+                (string! (mut shstr) (.name s)))
+              (push! (mut relname) 0))))
+      (let [symtab-name (string! (mut shstr) ".symtab")
+            strtab-name (string! (mut shstr) ".strtab")
+            shstrtab-name (string! (mut shstr) ".shstrtab")]
+        (push! (mut strtab) 0)
+        (bytes/zeros! (mut symtab) 24)
+        ; st_info is bind << 4 | type: bind 1 global, type 2 function
+        (for ci order
+          (let [s (get (.symbols o) (cast i64 ci))]
+            (bytes/u32! (mut symtab) (string! (mut strtab) (.name s)))
+            (bytes/u8! (mut symtab)
+                       (| (if (.external s) (: 16 u64) 0)
+                          (cond (.function s) 2 (.object s) 1 :else 0)))
+            (bytes/u8! (mut symtab) 0)
+            (bytes/u16! (mut symtab) (cast u64 (.section s)))
+            (bytes/u64! (mut symtab) (.offset s))
+            (bytes/u64! (mut symtab) (.size s))))
+        ; file offsets; SHT_NOBITS occupies no file space
+        (for s (.sections o)
+          (set! pos (bytes/align-up pos (.align s)))
+          (push! (mut soff) pos)
+          (unless (= (.type s) SHT-NOBITS)
+            (set! pos (+ pos (cast u64 (len (.buf s)))))))
+        (for i (range 0 nsect)
+          (if (> (get relcount i) 0)
+              (do
+                (set! pos (bytes/align-up pos 8))
+                (push! (mut reloff) pos)
+                (set! pos (+ pos (* 24 (get relcount i)))))
+              (push! (mut reloff) 0)))
+        (let [symtab-off (bytes/align-up pos 8)
+              strtab-off (+ symtab-off (cast u64 (len symtab)))
+              shstrtab-off (+ strtab-off (cast u64 (len strtab)))
+              shoff (bytes/align-up (+ shstrtab-off (cast u64 (len shstr))) 8)]
+          (reserve! (mut out)
+                    (+ (len out) (cast i64 shoff) (* 64 (cast i64 (+ nsh 3)))))
+          ; ELFCLASS64, little-endian, SYSV; ET_REL for EM_X86_64
+          (bytes/bytes! (mut out) [0x7F 0x45 0x4C 0x46 2 1 1 0])
+          (bytes/zeros! (mut out) 8)
+          (bytes/u16! (mut out) 1)
+          (bytes/u16! (mut out) 62)
+          (bytes/u32! (mut out) 1)
+          (bytes/u64! (mut out) 0)
+          (bytes/u64! (mut out) 0)
+          (bytes/u64! (mut out) shoff)
+          (bytes/u32! (mut out) 0)
+          (for v [(: 64 u64) 0 0 64 (+ nsh 3) (+ nsh 2)]
+            (bytes/u16! (mut out) v))
+          (for i (range 0 nsect)
+            (let [s (get (.sections o) i)]
+              (unless (= (.type s) SHT-NOBITS)
+                (bytes/pad-to! (mut out) (+ base (get soff i)))
+                (bytes/bytes! (mut out) (slice (.buf s))))))
+          ; Elf64_Rela: r_offset, r_info = symbol << 32 | type, r_addend
+          (for si (range 0 nsect)
+            (when (> (get relcount si) 0)
+              (bytes/pad-to! (mut out) (+ base (get reloff si)))
+              (for r (.relocs o)
+                (when (= (cast i64 (.section r)) (+ si 1))
+                  (bytes/u64! (mut out) (.offset r))
+                  (bytes/u32! (mut out) (cast u64 (.type r)))
+                  (bytes/u32! (mut out)
+                              (cast u64 (get perm (cast i64 (.symbol r)))))
+                  (bytes/u64! (mut out) (p/cast u64 (.addend r)))))))
+          (bytes/pad-to! (mut out) (+ base symtab-off))
+          (bytes/bytes! (mut out) (slice symtab))
+          (bytes/bytes! (mut out) (slice strtab))
+          (bytes/bytes! (mut out) (slice shstr))
+          (bytes/pad-to! (mut out) (+ base shoff))
+          (bytes/zeros! (mut out) 64)
+          (for i (range 0 nsect)
+            (let [s (get (.sections o) i)]
+              (header! (mut out)
+                       (get shname i)
+                       (.type s)
+                       (.flags s)
+                       (get soff i)
+                       (cast u64 (len (.buf s)))
+                       0
+                       0
+                       (.align s)
+                       0)))
+          (for i (range 0 nsect)
+            (when (> (get relcount i) 0)
+              (header! (mut out)
+                       (get relname i)
+                       SHT-RELA
+                       0
+                       (get reloff i)
+                       (* 24 (get relcount i))
+                       nsh
+                       (cast u64 (+ i 1))
+                       8
+                       24)))
+          ; .symtab's sh_info is the first global's index: the locals plus the null entry
+          (header! (mut out)
+                   symtab-name
+                   SHT-SYMTAB
+                   0
+                   symtab-off
+                   (cast u64 (len symtab))
+                   (+ nsh 1)
+                   (+ nlocal 1)
+                   8
+                   24)
+          (header! (mut out)
+                   strtab-name
+                   SHT-STRTAB
+                   0
+                   strtab-off
+                   (cast u64 (len strtab))
+                   0
+                   0
+                   1
+                   0)
+          (header! (mut out)
+                   shstrtab-name
+                   SHT-STRTAB
+                   0
+                   shstrtab-off
+                   (cast u64 (len shstr))
+                   0
+                   0
+                   1
+                   0)))
+      (free! (mut order))
+      (free! (mut perm))
+      (free! (mut relcount))
+      (free! (mut shstr))
+      (free! (mut shname))
+      (free! (mut relname))
+      (free! (mut strtab))
+      (free! (mut symtab))
+      (free! (mut soff))
+      (free! (mut reloff))
+      (Ok true))))

@@ -1,0 +1,12 @@
+; Every kind of syntax the reader produces.
+(def answer 42)
+
+(def ratio -1.5)
+
+(def text "tab\there \"quoted\" \\ done")
+
+(def bytes c"nul-free")
+
+(def option :keyword)
+
+(def code '(quoted [vector] `(quasi ~unquoted ~@spliced)))

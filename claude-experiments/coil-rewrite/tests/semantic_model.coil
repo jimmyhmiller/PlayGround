@@ -1,0 +1,102 @@
+(module rewrite.tests.semantic_model)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.code_semantic_types" :as query)
+(import "rewrite.code" :as code)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.loader" :as loader)
+(import "rewrite.session_snapshot" :as snapshot)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(deftest checked-source-types-survive-helper-forks-and-generic-instantiation
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut source)
+          (from-source "(module app)
+          (defstruct Point [(value i64)])
+          (defn identity [T] [(x T)] (-> T) (do x))
+          (defn getf [] (-> f64) 1.25)
+          (defn constant-float [] (-> f32) 1.25) (const computed (constant-float))
+          (defannotation :flag bool) (defn mark [] (-> bool) true)
+          (defn main :flag (mark) [] (-> i64) (getf) (identity [i64] 17))")
+        (mut prepared) (compiler/new-prepared source)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/check-retained! (mut prepared) (mut source) 0 machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (let [facts (.semantic prepared)
+          (mut fork)
+            (match (snapshot/fork! (mut source))
+              (Ok [fork] fork)
+              (_ (do (assert false) (zeroed loader/Session))))
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store fork))) a)
+          root
+            (match (code/admit! (mut context) 0)
+              (Ok [root] root)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          file (get (.files (.store fork)) 0)
+          tree
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))]
+      (assert (.complete facts))
+      (assert (> (len (.facts facts)) 0))
+      (assert (> (len (.definitions (.fields facts))) 0))
+      (match (.traits facts)
+        (Some [traits] (assert (.ready traits)))
+        (_ (assert false)))
+      (for expected ["f64" "T" "i64" "f32" "bool"]
+        (let [needle
+                (cond (= expected "f64") "(getf)"
+                      (= expected "T") "(do x)"
+                      (= expected "f32") "(constant-float)"
+                      (= expected "bool") "(mark)"
+                      :else "17")
+              (mut found) 0]
+          (for i (range 1 (len (.nodes tree)))
+            (when (= (syntax/text tree
+                                  (slice (.bytes file))
+                                  (get (.nodes tree) i))
+                     needle)
+              (set! found (+ found 1))
+              (let [node
+                      (code/pointer context
+                                    (sources/Site :file 0 :node (cast u32 i)))
+                    copied
+                      (match (copy/copy! (mut context) node)
+                        (Ok [copy] copy)
+                        (_ (do (assert false) root)))]
+                (for input [node copied]
+                  (match (query/query! (mut context) facts input)
+                    (Ok [(Some [type])]
+                        (match (code/text context type)
+                          (Ok [name] (assert-eq name expected))
+                          (_ (assert false))))
+                    (_ (assert false)))))))
+          (assert-eq found 1)))
+      ; Containers/declarations are not expressions, and constructed datum has
+      ; no checked identity even when it spells an existing integer.
+      (let [datum
+              (match (code/number! (mut context) root 17 false)
+                (Ok [node] node)
+                (_ (do (assert false) root)))]
+        (for input [root datum]
+          (match (query/query! (mut context) facts input)
+            (Ok [(None [])] 0)
+            (_ (assert false))))
+        (match (query/query! (mut context) (p/cast (ptr semantic/Table) 0) root)
+          (Ok [(None [])] 0)
+          (_ (assert false))))
+      (code/close! (mut context))
+      (loader/free-session! (mut fork)))
+    (compiler/close-prepared! (mut prepared))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))

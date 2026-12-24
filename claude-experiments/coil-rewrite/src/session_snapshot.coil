@@ -1,0 +1,220 @@
+(module rewrite.session_snapshot)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+
+; Mutable indexes are independent; immutable source buffers retain leases.
+; This is an invocation-local fork, used only when a pipeline must retain its
+; metaprogram definitions while replacing the program being compiled.
+(defn copy-list [T] [(a (dyn Allocator)) (source (ArrayList T))]
+  (-> (ArrayList T))
+  (let [(mut result) (ArrayList::new [T] a)]
+    (extend! (mut result) (.data source) (len source))
+    result))
+
+; All map keys and values copied through this helper are scalar metadata.
+; The catalog's owning conflict lists are copied separately below.
+(defn copy-scalar-map [K V] [(a (dyn Allocator)) (source (HashMap K V))]
+  (-> (HashMap K V))
+  (let [(mut result) (HashMap::new-scalar [K V] a)]
+    (for key source
+      (match (get source key)
+        (Some [value] (set! (mut result) key value))
+        (_ 0)))
+    result))
+
+(defn copy-names [(a (dyn Allocator)) (source names/Names)]
+  (-> (Option names/Names))
+  (let [(mut result)
+          (names/Names
+            :entries (copy-list a (.entries source))
+            :bytes (copy-list a (.bytes source))
+            :slots (copy-list a (.slots source))
+            :scoped (p/cast (ptr names/Scoped) 0))]
+    (if (= (p/cast u64 (.scoped source)) 0)
+        (Some result)
+        (match (alloc/create [names/Scoped] a)
+          (None [] (names/free-names! (mut result)) (None))
+          (Some [scoped]
+                (store! scoped
+                        (names/Scoped
+                          :identities
+                            (copy-scalar-map a (.identities (.scoped source)))
+                          :heads (copy-scalar-map a (.heads (.scoped source)))))
+                (set! (.scoped result) scoped)
+                (Some result))))))
+
+(defn copy-catalog [(a (dyn Allocator)) (source catalog/Catalog)]
+  (-> catalog/Catalog)
+  (let [(mut result)
+          (catalog/Catalog
+            :by-name (copy-scalar-map a (.by-name source))
+            :indexed (copy-scalar-map a (.indexed source))
+            :providers (copy-scalar-map a (.providers source))
+            :mapped (copy-scalar-map a (.mapped source))
+            :boundaries (copy-list a (.boundaries source))
+            :strict (.strict source)
+            :overlay (.overlay source)
+            :order (copy-list a (.order source))
+            :conflicts (HashMap::new-scalar [u32 (ArrayList u32)] a))]
+    (for key (.conflicts source)
+      (match (get (.conflicts source) key)
+        (Some [paths] (set! (mut (.conflicts result)) key (copy-list a paths)))
+        (_ 0)))
+    result))
+
+(defn copy-graph [(a (dyn Allocator)) (source modules/Graph)] (-> modules/Graph)
+  (modules/Graph
+    :modules (copy-list a (.modules source))
+    :prelude (.prelude source)
+    :hermetic (.hermetic source)
+    :headers-in-program (.headers-in-program source)
+    :contexts (copy-scalar-map a (.contexts source))
+    :owners (copy-list a (.owners source))
+    :by-name (copy-scalar-map a (.by-name source))
+    :aliases (copy-scalar-map a (.aliases source))
+    :implicit (copy-scalar-map a (.implicit source))
+    :definition-names (copy-scalar-map a (.definition-names source))
+    :source-files (copy-scalar-map a (.source-files source))
+    :forms (copy-list a (.forms source))
+    :hygiene (copy-scalar-map a (.hygiene source))
+    :hygiene-edges (copy-list a (.hygiene-edges source))
+    :hygiene-bundled (copy-scalar-map a (.hygiene-bundled source))
+    :edges (copy-list a (.edges source))
+    :core-providers (copy-list a (.core-providers source))
+    :accepted (copy-scalar-map a (.accepted source))))
+
+(defn copy-index [(a (dyn Allocator)) (source declarations/Index)]
+  (-> declarations/Index)
+  (declarations/Index
+    :declarations (copy-list a (.declarations source))
+    :by-name (copy-scalar-map a (.by-name source))
+    :namespaces (copy-scalar-map a (.namespaces source))
+    :members (copy-scalar-map a (.members source))
+    :deferred (copy-list a (.deferred source))
+    :annotations (copy-scalar-map a (.annotations source))
+    :runtime-defs (copy-scalar-map a (.runtime-defs source))
+    :lambdas (copy-scalar-map a (.lambdas source))))
+
+(defn copy-bindings [(a (dyn Allocator)) (source bindings/Table)]
+  (-> bindings/Table)
+  (bindings/Table
+    :restricted (copy-list a (.restricted source))
+    :exports (copy-scalar-map a (.exports source))
+    :first (copy-list a (.first source))
+    :next (copy-list a (.next source))
+    :targets (copy-list a (.targets source))
+    :aliases (copy-scalar-map a (.aliases source))
+    :declaration-aliases (copy-scalar-map a (.declaration-aliases source))
+    :core-edge (copy-list a (.core-edge source))
+    :core-owners (copy-scalar-map a (.core-owners source))))
+
+(defn fork-source! [(source (mut loader/Session))]
+  (-> (Result loader/Session loader/Failure))
+  (let [a (.alc (.files (.store source)))]
+    (match (sources/snapshot! (mut (.store source)))
+      (Err [_] (Err (loader/Limit)))
+      (Ok [store]
+          (match (copy-names a (.symbols source))
+            (None []
+                  (let [(mut store) store] (sources/free-store! (mut store)))
+                  (Err (loader/Limit)))
+            (Some [symbols]
+                  (Ok (loader/Session
+                        :symbols symbols
+                        :store store
+                        :catalog (copy-catalog a (.catalog source))
+                        :graph (copy-graph a (.graph source))
+                        :index (copy-index a (.index source))
+                        :table
+                          (match (.table source)
+                            (Some [table] (Some (copy-bindings a table)))
+                            (_ (None [bindings/Table])))
+                        :loaded (copy-scalar-map a (.loaded source))
+                        :phase-owned (copy-scalar-map a (.phase-owned source))
+                        :packages (.packages source)
+                        :cross-target (.cross-target source)
+                        :units (.units source)
+                        :override-path (.override-path source)
+                        :override-text (.override-text source)
+                        :bundled-libs (.bundled-libs source)
+                        :bundled-sdk (.bundled-sdk source)
+                        :bundled-prelude (.bundled-prelude source)
+                        :reader (.reader source)
+                        :started (.started source)
+                        :diagnostics (p/cast (ptr diagnostics/Sink) 0)
+                        :overlay (.overlay source)
+                        :lint-params (.lint-params source)
+                        :facts
+                          (if (and (!= (p/cast u64 (.facts source)) 0)
+                                   (facts/retain! (.facts source)))
+                              (.facts source)
+                              (p/cast (ptr facts/Table) 0))
+                        :language (.language source)
+                        :virtuals (copy-virtuals a (.virtuals source))))))))))
+
+(defn copy-virtuals [(a (dyn Allocator)) (source (HashMap u32 (slice u8)))]
+  (-> (HashMap u32 (slice u8)))
+  (let [(mut result) (HashMap::new-scalar [u32 (slice u8)] a)]
+    (for path source
+      (match (get source path)
+        (Some [text]
+              (match (alloc/alloc [u8] a (len text))
+                (Some [owned]
+                      (for i (range 0 (len text))
+                        (store! (p/index (data owned) i) (get text i)))
+                      (set! (mut result) path owned))
+                (_ 0)))
+        (_ 0)))
+    result))
+
+;; A session that has loaded nothing, over SOURCE's namespace catalog: fresh
+;; loader tables for a program compiled apart from SOURCE's, sharing its
+;; diagnostics. It runs with SOURCE's language.
+(defn fresh! [(source (mut loader/Session))]
+  (-> (Result loader/Session loader/Failure))
+  (let [a (.alc (.files (.store source)))]
+    (match (copy-names a (.symbols source))
+      (None [] (Err (loader/Limit)))
+      (Some [symbols]
+            (let [(mut session) (loader/new a)
+                  sink (.diagnostics source)]
+              (names/free-names! (mut (.symbols session)))
+              (set! (.symbols session) symbols)
+              (catalog/free-catalog! (mut (.catalog session)))
+              (set! (.catalog session) (copy-catalog a (.catalog source)))
+              (set! (.packages session) (.packages source))
+              (set! (.cross-target session) (.cross-target source))
+              (set! (.bundled-libs session) (.bundled-libs source))
+              (set! (.bundled-sdk session) (.bundled-sdk source))
+              (set! (.bundled-prelude session) (.bundled-prelude source))
+              (set! (.overlay session) (.overlay source))
+              (set! (.overlay (.catalog session)) (.overlay source))
+              (set! (.lint-params session) (.lint-params source))
+              (free! (mut (.virtuals session)))
+              (set! (.virtuals session) (copy-virtuals a (.virtuals source)))
+              (if (and (!= (p/cast u64 sink) 0)
+                       (not (diagnostics/retain! sink)))
+                  (do (loader/free-session! (mut session)) (Err (loader/Limit)))
+                  (do (set! (.diagnostics session) sink) (Ok session))))))))
+
+(defn fork! [(source (mut loader/Session))]
+  (-> (Result loader/Session loader/Failure))
+  (match (fork-source! (mut source))
+    (Err [error] (Err error))
+    (Ok [fork]
+        (let [(mut fork) fork
+              sink (.diagnostics source)]
+          (if (and (!= (p/cast u64 sink) 0) (not (diagnostics/retain! sink)))
+              (do (loader/free-session! (mut fork)) (Err (loader/Limit)))
+              (do (set! (.diagnostics fork) sink) (Ok fork)))))))

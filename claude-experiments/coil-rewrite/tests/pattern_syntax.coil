@@ -1,0 +1,348 @@
+(module rewrite.tests.pattern_syntax)
+(import "rewrite.pattern_syntax" :as patterns)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest code-patterns-normalize-variants-without-resolving-binders
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "patterns"
+                               "(Wrap [(as whole (Some [site]))]) (Wrap [(None)])"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [node] node)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        (mut input) (patterns/new a)
+        domain
+          (match (patterns/domain! (mut input))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        first (match (code/nth! (mut context) root 0) (Ok [node] node) (_ root))
+        second
+          (match (code/nth! (mut context) root 1) (Ok [node] node) (_ root))
+        one
+          (match (patterns/normalize! (mut input) (mut context) first domain)
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        two
+          (match (patterns/normalize! (mut input) (mut context) second domain)
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (assert (!= one 0))
+    (assert (!= two 0))
+    (let [(mut program)
+            (match (matrix/compile! (.schema input) domain [one two])
+              (Ok [program] program)
+              (_ (do (assert false) (zeroed matrix/Program))))]
+      (assert (.deferred program))
+      (assert-eq (len (.uses program)) 2)
+      (matrix/free-program! (mut program)))
+    (patterns/free-input! (mut input))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest source-arms-retain-bodies-and-prove-only-the-coverage-known-before-typing
+  (let [programs
+          ["(match value (Wrap [(Some [site])] (body site)) (Wrap [(None)] 0) (Empty [] 1))"
+           "(match value (Wrap [(Some [site])] site) (Empty [] 1))"
+           "(match value (true 42) (false 0))"
+           "(match value (0 0) (9 42) (_ 1))"]]
+    (for i (range 0 (len programs))
+      (let [a (malloc-allocator)
+            (mut store) (sources/new a)
+            file
+              (match (sources/add! (mut store)
+                                   a
+                                   "patterns"
+                                   (get programs i)
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [node] node)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            form
+              (match (code/nth! (mut context) root 0) (Ok [node] node) (_ root))
+            (mut input)
+              (match (patterns/read! (mut context) form a)
+                (Ok [input] input)
+                (_ (do (assert false) (zeroed patterns/Input))))
+            (mut program)
+              (match (matrix/compile! (.schema input)
+                                      1
+                                      (slice (.patterns input)))
+                (Ok [program] program)
+                (_ (do (assert false) (zeroed matrix/Program))))]
+        (assert-eq (.deferred program) (< i 2))
+        (let [arm (get (.arms input) 0)
+              source
+                (match (code/nth! (mut context) form 2)
+                  (Ok [node] node)
+                  (_ root))]
+          (assert-eq (p/cast u64 (.source arm)) (p/cast u64 source))
+          (assert-eq (.body arm) (if (< i 2) (: 2 u32) (: 1 u32))))
+        (when (= i 0)
+          (assert-eq (len (.bindings input)) 1)
+          (match (code/text context (get (.bindings input) 0))
+            (Ok [text] (assert-eq text "site"))
+            (_ (assert false))))
+        (matrix/free-program! (mut program))
+        (patterns/free-input! (mut input))
+        (code/close! (mut context))
+        (sources/free-store! (mut store))))))
+
+(deftest invalid-pattern-positions-and-duplicate-binders-do-not-publish-an-input
+  (for text ["(match value (Wrap [(as x (Some [x]))] x) (_ 0))"
+             "(match value (Pair [(Some [x]) (Some [x])] x) (_ 0))"
+             "(match value (Wrap [(Record x (Some [y]))] x) (_ 0))"
+             "(match value (Wrap [[x 1]] x) (_ 0))"
+             "(match value (Wrap [1] 42) (Wrap [(Some [x])] x) (_ 0))"
+             "(match value (Wrap [(Some [x])] x) (Wrap [(Some [x y])] x) (_ 0))"
+             "(match value (1.5 42) (_ 0))"
+             "(match value (:key 42) (_ 0))"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "patterns"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [node] node)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          form
+            (match (code/nth! (mut context) root 0) (Ok [node] node) (_ root))]
+      (match (patterns/read! (mut context) form a)
+        (Err [(patterns/Invalid [_ _])] 0)
+        (Ok [input]
+            (let [(mut input) input] (patterns/free-input! (mut input)))
+            (assert false))
+        (_ (assert false)))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest literal-value-canonicalization-and-shadowed-rows-are-not-spelling-dependent
+  (for text ["(match value (42 1) (0x2a 2) (_ 3))"
+             "(match value (Wrap [_] 1) (Wrap [(Some [x])] x) (Empty [] 3))"
+             "(match value (0 1) (9 2))"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "patterns"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [node] node)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          form
+            (match (code/nth! (mut context) root 0) (Ok [node] node) (_ root))
+          (mut input)
+            (match (patterns/read! (mut context) form a)
+              (Ok [input] input)
+              (_ (do (assert false) (zeroed patterns/Input))))]
+      (match (matrix/compile! (.schema input) 1 (slice (.patterns input)))
+        (Err [_] 0)
+        (Ok [program]
+            (let [(mut program) program] (matrix/free-program! (mut program)))
+            (assert false)))
+      (patterns/free-input! (mut input))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest equally-spelled-binders-with-distinct-lexical-scopes-keep-their-original-handles
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "patterns"
+                               "(match value (Pair [x x] body))"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (match (code/admit! (mut context) file)
+            (Ok [node] node)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        form (match (code/nth! (mut context) root 0) (Ok [node] node) (_ root))
+        arm (match (code/nth! (mut context) form 2) (Ok [node] node) (_ root))
+        vector (match (code/nth! (mut context) arm 1) (Ok [node] node) (_ root))
+        first
+          (match (code/nth! (mut context) vector 0) (Ok [node] node) (_ root))
+        second
+          (match (code/nth! (mut context) vector 1) (Ok [node] node) (_ root))]
+    (set! (mut (.identities context))
+          (p/cast u64 first)
+          (code/identity-record 7 "" code/FRESH))
+    (set! (mut (.identities context))
+          (p/cast u64 second)
+          (code/identity-record 8 "" code/FRESH))
+    (let [(mut input)
+            (match (patterns/read! (mut context) form a)
+              (Ok [input] input)
+              (_ (do (assert false) (zeroed patterns/Input))))]
+      (assert-eq (len (.bindings input)) 2)
+      (assert-eq (p/cast u64 (get (.bindings input) 0)) (p/cast u64 first))
+      (assert-eq (p/cast u64 (get (.bindings input) 1)) (p/cast u64 second))
+      (assert-eq (.scope (code/effective-identity context
+                                                  (get (.bindings input) 0)))
+                 (: 7 u64))
+      (assert-eq (.scope (code/effective-identity context
+                                                  (get (.bindings input) 1)))
+                 (: 8 u64))
+      (patterns/free-input! (mut input)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(defn code-value [T] [(result (Result T code/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(defn syntax-value [T] [(result (Result T patterns/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(deftest generated-deep-patterns-normalize-without-recursion-or-body-copies
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        builder (code-value (code/builder! (mut context)))
+        prototype (code-value (code/freeze! (mut context) builder))
+        end (code-value (code/atom! (mut context) prototype 1 "End"))
+        link (code-value (code/atom! (mut context) prototype 1 "Link"))
+        (mut current)
+          (code-value (code/list! (mut context) prototype [end] false))
+        (mut input) (patterns/new a)
+        domain (syntax-value (patterns/domain! (mut input)))
+        depth 2048]
+    (for _ (range 0 depth)
+      (let [fields
+              (code-value (code/list! (mut context) prototype [current] true))]
+        (set! current
+              (code-value (code/list! (mut context)
+                                      prototype
+                                      [link fields]
+                                      false)))))
+    (let [pattern
+            (syntax-value (patterns/normalize! (mut input)
+                                               (mut context)
+                                               current
+                                               domain))
+          (mut program)
+            (match (matrix/compile! (.schema input) domain [pattern])
+              (Ok [program] program)
+              (_ (do (assert false) (zeroed matrix/Program))))]
+      (assert (.deferred program))
+      (assert-eq (len (.nodes program)) (+ depth 3))
+      (assert-eq (len (.atoms input)) 3)
+      (matrix/free-program! (mut program)))
+    (patterns/free-input! (mut input))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest generated-pattern-cycles-reject-and-shared-subpatterns-remain-valid
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        builder (code-value (code/builder! (mut context)))
+        live (code-value (code/freeze! (mut context) builder))
+        name (code-value (code/atom! (mut context) live 1 "Wrap"))
+        fields (code-value (code/list! (mut context) live [live] true))
+        cycle (code-value (code/list! (mut context) live [name fields] false))
+        (mut input) (patterns/new a)
+        domain (syntax-value (patterns/domain! (mut input)))]
+    (code-value (code/push! (mut context) builder cycle))
+    (match (patterns/normalize! (mut input) (mut context) cycle domain)
+      (Err [(patterns/Code [(code/Cyclic [_])])] 0)
+      (_ (assert false)))
+    (let [leaf-name (code-value (code/atom! (mut context) live 1 "Leaf"))
+          leaf (code-value (code/list! (mut context) live [leaf-name] false))
+          pair (code-value (code/atom! (mut context) live 1 "Pair"))
+          shared (code-value (code/list! (mut context) live [leaf leaf] true))
+          pattern
+            (code-value (code/list! (mut context) live [pair shared] false))]
+      (syntax-value (patterns/normalize! (mut input)
+                                         (mut context)
+                                         pattern
+                                         domain)))
+    (patterns/free-input! (mut input))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest structural-binding-discovery-uses-field-and-sequence-grammar
+  (for text ["(match value (Wrap [(Point :left x :right y)] body))"
+             "(match value (Wrap [[head & tail :as whole]] body))"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "patterns"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root (code-value (code/admit! (mut context) file))
+          form (code-value (code/nth! (mut context) root 0))
+          (mut input) (syntax-value (patterns/read! (mut context) form a))]
+      (for name (.bindings input)
+        (let [text (code-value (code/text context name))]
+          (assert (!= text "Point"))
+          (assert (!= text "Wrap"))
+          (assert (!= text "&"))))
+      (assert (or (= (len (.bindings input)) 2) (= (len (.bindings input)) 3)))
+      (patterns/free-input! (mut input))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest invalid-structural-binding-markers-and-field-duplicates-reject
+  (for text ["(match value (Wrap [[x & y z]] body))"
+             "(match value (Wrap [[x :bad y]] body))"
+             "(match value (Wrap [[x :as _]] body))"
+             "(match value (Wrap [(Point :x a :x b)] body))"
+             "(match value (Wrap [(Point x a)] body))"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "patterns"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root (code-value (code/admit! (mut context) file))
+          form (code-value (code/nth! (mut context) root 0))]
+      (match (patterns/read! (mut context) form a)
+        (Err [(patterns/Invalid [_ _])] 0)
+        (Ok [input]
+            (let [(mut input) input] (patterns/free-input! (mut input)))
+            (assert false))
+        (_ (assert false)))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))

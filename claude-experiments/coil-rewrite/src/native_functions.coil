@@ -1,0 +1,159 @@
+(module rewrite.native_functions)
+(import "rewrite.types" :as types)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format! to-cstr free-cstr])
+
+; One declaration generation owns these identities. The engine retains every
+; image supplying their addresses, including roots from older generations.
+; Reserved identities survive failed compilation; only materialized addresses
+; are published. Type arguments are canonical IDs in that engine's model.
+; Requests borrow argument storage from the image-local specialization registry;
+; that storage is independent of the catalog's owned argument pool.
+(defstruct Entry [(owner u32) (start u32) (count u32) (next u32) (address u64)])
+
+(defstruct Table
+  [(entries (ArrayList Entry))
+   (arguments (ArrayList u32))
+   (buckets (HashMap u64 u32))])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (let [(mut entries) (ArrayList::new [Entry] a)]
+    (push! (mut entries) (zeroed Entry))
+    (Table
+      :entries entries
+      :arguments (ArrayList::new [u32] a)
+      :buckets (HashMap::new-scalar [u64 u32] a))))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.entries table)))
+  (free! (mut (.arguments table)))
+  (free! (mut (.buckets table))))
+
+; Function identities outlive an executable scope; addresses never do.
+(defn forget-addresses! [(table (mut Table))] (-> void)
+  (for i (range 1 (len (.entries table)))
+    (set! (.address (elem (mut (.entries table)) i)) 0)))
+
+(defn request! [(table (mut Table)) (owner u32) (arguments (slice u32))]
+  (-> (Option u32))
+  (block
+    :request
+      (let [hash (types/fingerprint owner 0 arguments)
+            first
+              (match (get (.buckets table) hash) (Some [id] id) (_ (: 0 u32)))
+            (mut id) first]
+        (loop (when (= id 0) (break))
+          (let [entry (get (.entries table) (cast i64 id))
+                (mut same) (= (.owner entry) owner)]
+            (set! same (and same (= (cast i64 (.count entry)) (len arguments))))
+            (when same
+              (for i (range 0 (len arguments))
+                (when (!= (get (.arguments table)
+                               (+ (cast i64 (.start entry)) i))
+                          (get arguments i))
+                  (set! same false)
+                  (break))))
+            (when same (break :request (Some id)))
+            (set! id (.next entry))))
+        (if (not (types/fits? (len (.entries table))
+                              (len (.arguments table))
+                              (len arguments)))
+            (None [u32])
+            (let [id (cast u32 (len (.entries table)))
+                  start (cast u32 (len (.arguments table)))]
+              (for argument arguments (push! (mut (.arguments table)) argument))
+              (push! (mut (.entries table))
+                     (Entry
+                       :owner owner
+                       :start start
+                       :count (cast u32 (len arguments))
+                       :next first
+                       :address 0))
+              (set! (mut (.buckets table)) hash id)
+              (Some id))))))
+
+(defstruct Symbol [(identity u32) (instance u32) (entry bool) (address u64)])
+
+(defstruct Image [(table (ptr Table)) (symbols (ArrayList Symbol))])
+
+(defn new-image [(table (ptr Table)) (a (dyn Allocator))] (-> Image)
+  (Image :table table :symbols (ArrayList::new [Symbol] a)))
+
+(defn free-image! [(image (mut Image))] (-> void)
+  (free! (mut (.symbols image))))
+
+(defn symbol-name! [(text (mut StrBuf)) (symbol Symbol)] (-> void)
+  (clear! (mut (.bytes text)))
+  (if (.entry symbol)
+      (format! (mut text) "rewrite.entry")
+      (format! (mut text) "rewrite.fn.{}" (.instance symbol))))
+
+(defn bind! [(session jit/Session) (a (dyn Allocator)) (image (ref Image))]
+  (-> (Result bool target/Error))
+  (let [(mut text) (StrBuf::new a)
+        (mut failure) (None [target/Error])]
+    (for symbol (.symbols image)
+      (when (= (.address symbol) 0) (continue))
+      (symbol-name! (mut text) symbol)
+      (let [name (to-cstr a (str text))]
+        (if (not (target/present? name))
+            (set! failure
+                  (Some (target/error a
+                                      "jit"
+                                      "cannot allocate native function name")))
+            (match (jit/bind! session a name (.address symbol) true)
+              (Err [error] (set! failure (Some error)))
+              (_ 0)))
+        (free-cstr a name))
+      (match failure (Some [_] (break)) (_ 0)))
+    (free! (mut text))
+    (match failure (Some [error] (Err error)) (_ (Ok true)))))
+
+; All fallible lookups, including the argv adapter, precede publication. The
+; caller clears a failed child image, and no catalog address can point into it.
+(defn publish! [(session jit/Session) (a (dyn Allocator)) (image (mut Image))]
+  (-> (Result u64 target/Error))
+  (let [(mut text) (StrBuf::new a)
+        (mut failure) (None [target/Error])
+        (mut resolved) (ArrayList::new [u64] a)
+        (mut adapter) (: 0 u64)]
+    (match (jit/lookup! session a c"rewrite.macro")
+      (Ok [value] (set! adapter value))
+      (Err [error] (set! failure (Some error))))
+    (for i (range 0 (len (.symbols image)))
+      (when (match failure (Some [_] true) (_ false)) (break))
+      (let [symbol (get (.symbols image) i)
+            table (.table image)]
+        (when (or (= (.identity symbol) 0)
+                  (>= (cast i64 (.identity symbol)) (len (.entries table))))
+          (set! failure
+                (Some (target/error a "jit" "invalid native function identity")))
+          (break))
+        (when (!= (.address symbol) 0)
+          (push! (mut resolved) (.address symbol))
+          (continue))
+        (symbol-name! (mut text) symbol)
+        (let [name (to-cstr a (str text))]
+          (if (not (target/present? name))
+              (set! failure
+                    (Some (target/error a
+                                        "jit"
+                                        "cannot allocate native function name")))
+              (match (jit/lookup! session a name)
+                (Ok [value] (push! (mut resolved) value))
+                (Err [error] (set! failure (Some error)))))
+          (free-cstr a name))))
+    (when (match failure (None [] true) (_ false))
+      (let [table (.table image)]
+        (for i (range 0 (len (.symbols image)))
+          (let [symbol (get (.symbols image) i)]
+            (set! (.address (elem (mut (.entries table))
+                                  (cast i64 (.identity symbol))))
+                  (get resolved i))))))
+    (free! (mut resolved))
+    (free! (mut text))
+    (match failure (Some [error] (Err error)) (_ (Ok adapter)))))

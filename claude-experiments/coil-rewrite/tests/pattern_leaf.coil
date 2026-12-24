@@ -1,0 +1,101 @@
+(module rewrite.tests.pattern_leaf)
+(import "rewrite.pattern_leaf" :as leaf)
+(import "rewrite.pattern_bind" :as bind)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(defn cv [T] [(result (Result T code/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(defn sv [T] [(result (Result T syntax/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(deftest unique-leaf-binders-reuse-guarded-payloads-and-group-other-aliases
+  (for text ["(match value (Wrap [(Some [x])] body) (_ fallback))"
+             "(match value (Wrap [(Some [(as x y)])] body) (_ fallback))"
+             "(match value (Wrap [(Some [(mut x)])] body) (_ fallback))"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "leaf"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root (cv (code/admit! (mut context) file))
+          form (cv (code/nth! (mut context) root 0))
+          (mut input) (sv (syntax/read! (mut context) form a))
+          (mut program)
+            (match (matrix/compile! (.schema input) 1 (slice (.patterns input)))
+              (Ok [value] value)
+              (_ (do (assert false) (zeroed matrix/Program))))
+          (mut guards) (HashMap::new-scalar [u64 u32] a)
+          (mut eligible) (leaf/eligible! input program a)
+          (mut layout) (zeroed emit/Layout)]
+      (set! (.paths layout) (ArrayList::new [(ptr i8)] a))
+      (for _ (.paths program)
+        (push! (mut (.paths layout)) (sv (emit/fresh! (mut context) "payload"))))
+      ; This source's first arm follows its sole named branch at each switch.
+      (let [(mut at) (: 1 u32)]
+        (loop (let [node (get (.nodes program) (cast i64 at))]
+                (when (= (.kind node) 0)
+                  (assert-eq (.arm node) (: 0 u32))
+                  (break))
+                (let [branch (get (.branches program) (cast i64 (.start node)))]
+                  (set! (mut guards)
+                        (leaf/guard-key (.path node) (.constructor branch))
+                        (.paths branch))
+                  (set! at (.node branch))))))
+      (let [(mut bindings) (sv (leaf/collect! (mut context) input 0 guards a))
+            (mut plan)
+              (sv (leaf/plan! (mut context) (mut layout) bindings eligible 0))]
+        (assert (.reverse plan))
+        (let [first (get bindings 0)]
+          (cond (= (.kind first) 2)
+                  (do
+                    (assert-eq (len (.wrappers plan)) 1)
+                    (assert-eq (.kind (get (.wrappers plan) 0)) (: 2 u32)))
+                (= (len bindings) 1)
+                  (do
+                    (assert-eq (len (.wrappers plan)) 0)
+                    (assert-eq (p/cast u64
+                                       (get (.paths layout)
+                                            (cast i64 (.path first))))
+                               (p/cast u64 (.pattern first))))
+                :else
+                  (do
+                    (assert-eq (len bindings) 2)
+                    (assert-eq (len (.wrappers plan)) 2)
+                    (assert-eq (len (.slots plan)) 2)
+                    (assert-eq (p/cast u64 (get (.slots plan) 0))
+                               (p/cast u64 (.pattern first)))
+                    (assert-eq (p/cast u64 (get (.slots plan) 1))
+                               (p/cast u64 (.pattern (get bindings 1)))))))
+        (bind/free! (mut plan))
+        (free! (mut bindings)))
+      ; Missing ancestry must fail rather than reuse a sibling's projection.
+      (clear! (mut guards))
+      (match (leaf/collect! (mut context) input 0 guards a)
+        (Err [(syntax/Invalid [_ _])] 0)
+        (Ok [bindings]
+            (let [(mut bindings) bindings] (free! (mut bindings)))
+            (assert false))
+        (_ (assert false)))
+      (emit/free-layout! (mut layout))
+      (free! (mut guards))
+      (free! (mut eligible))
+      (matrix/free-program! (mut program))
+      (syntax/free-input! (mut input))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))

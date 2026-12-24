@@ -1,0 +1,135 @@
+(module rewrite.tests.native_layout_corpus)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.str" :use [from-cstr])
+
+(defn environment [(session loader/Session)] (-> resolver/Environment)
+  (resolver/Environment
+    :bindings
+      (match (.table session)
+        (Some [table] table)
+        (None [] (zeroed bindings/Table)))
+    :graph (.graph session)
+    :store (.store session)
+    :symbols (.symbols session)
+    :index (.index session)))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (block :done
+    (when (!= argc 4)
+      (println "usage: native-layout-corpus ENTRY SOURCE_ROOT CORE_SOURCE")
+      (break :done 1))
+    (let [a (malloc-allocator)
+          (mut s) (loader/new a)
+          (mut model) (types/new a)
+          (mut source) (fields/new a)
+          (mut parameters) (kinds/new a)
+          (mut machine) (zeroed target/Machine)
+          (mut layouts) (zeroed layout/Table)
+          (mut failed) false
+          (mut ready) 0
+          (mut pending) 0
+          (mut unsupported) 0]
+      (match (loader/discover! (mut s)
+                               (from-cstr (load (index argv 2)))
+                               ["prelude.coil"
+                                "metashim.coil"
+                                "metashim_wasm.coil"
+                                "sample.coil"])
+        (Err [_] (set! failed true))
+        (Ok [_] 0))
+      (when (not failed)
+        (match (loader/discover! (mut s) (from-cstr (load (index argv 3))) [])
+          (Err [_] (set! failed true))
+          (Ok [_] 0)))
+      (when (not failed)
+        (match (loader/run! (mut s)
+                            (from-cstr (load (index argv 1)))
+                            "coil.core")
+          (Err [_] (set! failed true))
+          (Ok [_] 0)))
+      (when (not failed)
+        (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+          (Err [_] (set! failed true))
+          (Ok [built] (fields/free-table! (mut source)) (set! source built))))
+      (when (not failed)
+        (match (kinds/build! (mut model) (mut (.symbols s)) (environment s) 64)
+          (Err [_] (set! failed true))
+          (Ok [built]
+              (kinds/free-table! (mut parameters))
+              (set! parameters built))))
+      (when (not failed)
+        (match (target/open-native! (mut machine) a 0)
+          (Ok [_] 0)
+          (Err [error] (target/free-error! a error) (set! failed true))))
+      (when (not failed)
+        (match (layout/init! (mut layouts)
+                             (p/cast (ptr types/Table) (mut model))
+                             (.layout machine)
+                             8
+                             a)
+          (Ok [_] 0)
+          (Err [_] (set! failed true))))
+      (when (not failed)
+        (for owner (.definitions source)
+          (match (get (.definitions source) owner)
+            (None [] (assert false))
+            (Some [definition]
+                  (when (= (.arity (.header definition)) 0)
+                    (let [root
+                            (match (types/intern! (mut model)
+                                                  k/NOMINAL
+                                                  (cast u64 owner)
+                                                  [])
+                              (Ok [id] id)
+                              (Err [_] (do (assert false) 0)))]
+                      (match (layout/get! (mut layouts)
+                                          source
+                                          (.index s)
+                                          parameters
+                                          root)
+                        (Ok [_] (set! ready (+ ready 1)))
+                        (Err [error]
+                             (match error
+                               (layout/Pending [_] (set! pending (+ pending 1)))
+                               (layout/Types [type-error]
+                                             (match type-error
+                                               (llvm/Unresolved [_]
+                                                                (set! pending
+                                                                      (+ pending
+                                                                         1)))
+                                               (llvm/Unsupported [_]
+                                                                 (set! unsupported
+                                                                       (+ unsupported
+                                                                          1)))
+                                               (_ (set! failed true))))
+                               (layout/Representation [_]
+                                                      (set! unsupported
+                                                            (+ unsupported 1)))
+                               (_ (println "native layout failed at type {}"
+                                           root)
+                                  (set! failed true)))))))))))
+      (println "native layouts: {} nongeneric roots ready, {} pending, {} unsupported; {} cached layouts, {} field offsets; failed={}"
+               ready
+               pending
+               unsupported
+               (len (.records layouts))
+               (len (.offsets layouts))
+               failed)
+      (layout/close! (mut layouts))
+      (target/close! (mut machine))
+      (fields/free-table! (mut source))
+      (kinds/free-table! (mut parameters))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s))
+      (cond failed 1 (or (> pending 0) (> unsupported 0)) 2 :else 0))))

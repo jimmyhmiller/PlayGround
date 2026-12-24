@@ -1,0 +1,223 @@
+(module rewrite.pipeline_registration)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+(import "coil.str" :use [StrBuf format!])
+
+; Registration metadata borrows source sites. Function IDs belong to the
+; declaration generation against which resolution was performed.
+(defsum Phase (BeforeExpand) (AfterExpand) (Ownership) (Read))
+
+(defsum Kind (Transform) (TransformOnce) (Checker))
+
+(defstruct Registration
+  [(site sources/Site)
+   (module u32)
+   (function u32)
+   (phase Phase)
+   (explicit-phase bool)
+   (kind Kind)])
+
+(defstruct Resolved [(registration Registration) (owner u32)])
+
+(defsum Error
+  (Invalid [(site sources/Site) (message (slice u8))])
+  ; Reported, as the original reports it, with no source location.
+  (Unlocated [(message (slice u8))]))
+
+; Like the reference, only the two supported registration shapes are pipeline
+; declarations. A malformed application remains ordinary top-level syntax.
+(defn recognized? [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> bool)
+  (let [root (s/at tree node)
+        head (.first root)
+        name (s/symbol-name tree text head)
+        (mut count) 0
+        (mut child) head]
+    (while (!= child 0)
+      (set! count (+ count 1))
+      (set! child (s/next tree child)))
+    (and (= (.tag root) 5)
+         (or (= count 2) (= count 4))
+         (syntax/symbol? (s/at tree head))
+         (or (= name "transform") (= name "transform-once") (= name "checker")))))
+
+(defn phase-of [(env resolver/Environment)
+                (module u32)
+                (tree syntax/Tree)
+                (text (slice u8))
+                (value u32)] (-> (Option Phase))
+  (block
+    :phase
+      (let [node (s/at tree value)
+            ctor (.first node)]
+        (when (or (!= (.tag node) 5)
+                  (= ctor 0)
+                  (!= (s/next tree ctor) 0)
+                  (not (syntax/symbol? (s/at tree ctor))))
+          (break :phase (None)))
+        (let [found (resolver/lookup-site env module tree text ctor 16384)]
+          (when (or (= (.first found) 0) (!= (.second found) 0))
+            (break :phase (None)))
+          (let [variant
+                  (get (.declarations (.index env)) (cast i64 (.first found)))
+                key
+                  (match (get (.members (.index env)) (.first found))
+                    (Some [key] key)
+                    (_ (break :phase (None))))
+                owner
+                  (get (.declarations (.index env))
+                       (cast i64 (p/udiv key 4294967296)))]
+            (when (or (!= (.kind owner) 5)
+                      (!= (names/spelling (.symbols env) (.name owner)) "Phase")
+                      (!= (names/spelling (.symbols env)
+                                          (get (.modules (.graph env))
+                                               (cast i64 (.module owner))))
+                          "coil.phase"))
+              (break :phase (None)))
+            (let [name (names/spelling (.symbols env) (.name variant))]
+              (cond (= name "BeforeExpand") (Some (BeforeExpand))
+                    (= name "AfterExpand") (Some (AfterExpand))
+                    (= name "Ownership") (Some (Ownership))
+                    (= name "Read") (Some (Read))
+                    :else (None))))))))
+
+(defn wrong-phase [(env resolver/Environment) (head (slice u8))] (-> Error)
+  (let [(mut text) (StrBuf::new (.alc (.files (.store env))))]
+    (format! (mut text)
+             "error: {}: :phase takes a coil.phase.Phase, such as (phase/BeforeExpand), (phase/AfterExpand), (phase/Ownership) or (phase/Read), with (import \"coil.phase\" :as phase)"
+             head)
+    (Unlocated (str text))))
+
+(defn read [(env resolver/Environment) (form modules/Form)]
+  (-> (Result Registration Error))
+  (try (let [site (sources/Site :file (.file form) :node (.node form))
+             file (get (.files (.store env)) (cast i64 (.file form)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (Invalid site
+                                      "pipeline registration source is unavailable")))))
+             text (slice (.bytes file))
+             head (.first (s/at tree (.node form)))
+             name (s/symbol-name tree text head)
+             function (s/next tree head)
+             keyword (s/next tree function)
+             explicit (!= keyword 0)
+             kind
+               (cond (= name "checker") (Checker)
+                     (= name "transform-once") (TransformOnce)
+                     :else (Transform))
+             phase
+               (if explicit
+                   (let [value (s/next tree keyword)]
+                     (when (or (!= (.tag (s/at tree keyword)) 10)
+                               (!= (s/symbol-name tree text keyword) "phase"))
+                       (break :try (Err (wrong-phase env name))))
+                     (match (phase-of env (.module form) tree text value)
+                       (Some [phase] phase)
+                       (_ (break :try (Err (wrong-phase env name))))))
+                   (Ownership))]
+         (when (not (recognized? tree text (.node form)))
+           (break
+             :try (Err (Invalid site "invalid pipeline registration shape"))))
+         (when (and explicit
+                    (match kind (TransformOnce [] true) (_ false))
+                    (match phase (Read [] false) (_ true)))
+           (break
+             :try
+               (Err (Invalid site
+                             "transform-once: expected `(transform-once FN)`"))))
+         (when (match kind (Checker [] true) (_ false))
+           (when (match phase (Read [] true) (_ false))
+             (break
+               :try
+                 (Err (Invalid site
+                               "checker: a checker runs on a program, not as a reader: (phase/Read) is a transform's"))))
+           (when (and explicit (match phase (BeforeExpand [] false) (_ true)))
+             (break
+               :try
+                 (Err (Invalid site
+                               "checker: a checker's :phase is (phase/BeforeExpand), or none")))))
+         (Ok (Registration
+               :site site
+               :module (.module form)
+               :function function
+               :phase phase
+               :explicit-phase explicit
+               :kind kind)))))
+
+(defn resolve [(env resolver/Environment)
+               (model types/Table)
+               (table signatures/Table)
+               (registration Registration)] (-> (Result Resolved Error))
+  (try
+    ; Read registrations select a reader provider, rather than a program pass.
+    (when (match (.phase registration) (Read [] true) (_ false))
+      (break :try (Ok (Resolved :registration registration :owner 0))))
+    (let [site (.site registration)
+          file (get (.files (.store env)) (cast i64 (.file site)))
+          tree
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (break
+                   :try
+                     (Err (Invalid site
+                                   "pipeline registration source is unavailable")))))
+          found
+            (resolver/lookup-site env
+                                  (.module registration)
+                                  tree
+                                  (slice (.bytes file))
+                                  (.function registration)
+                                  2)
+          sig
+            (match (get (.functions table) (.first found))
+              (Some [sig] sig)
+              (_ (break
+                   :try
+                     (Err (Invalid site
+                                   "pipeline function must be a [(prog Code)] -> Code function in scope")))))]
+      (when (or (!= (.second found) 0)
+                (not (syntax/symbol? (s/at tree (.function registration))))
+                (not (signatures/code-macro? model table sig)))
+        (break
+          :try
+            (Err (Invalid site
+                          "pipeline function must be a [(prog Code)] -> Code function in scope"))))
+      (Ok (Resolved :registration registration :owner (.first found))))))
+
+; Order and duplicates are observable. Do not deduplicate callable identities:
+; two authored registrations intentionally mean two pass invocations.
+(defn collect! [(out (mut (ArrayList Resolved)))
+                (env resolver/Environment)
+                (model types/Table)
+                (table signatures/Table)] (-> (Result bool Error))
+  (let [before (len out)
+        (mut error) (None [Error])]
+    (for form (.forms (.graph env))
+      (let [file (get (.files (.store env)) (cast i64 (.file form)))]
+        (match (.tree file)
+          (Some [tree]
+                (when (recognized? tree (slice (.bytes file)) (.node form))
+                  (match (read env form)
+                    (Err [problem] (set! error (Some problem)))
+                    (Ok [registration]
+                        (match (resolve env model table registration)
+                          (Err [problem] (set! error (Some problem)))
+                          (Ok [resolved] (push! (mut out) resolved)))))))
+          (_ 0)))
+      (when (match error (Some [_] true) (_ false)) (break)))
+    (match error
+      (Some [error] (while (> (len out) before) (pop! (mut out))) (Err error))
+      (_ (Ok true)))))

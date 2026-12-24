@@ -1,0 +1,64 @@
+(module rewrite.tests.integer_literals)
+(import "rewrite.integer_literals" :as integers)
+(import "coil.primitive" :as p)
+
+(defn parsed [(text (slice u8))] (-> integers/Literal)
+  (match (integers/parse text)
+    (Some [value] value)
+    (_ (do (assert false) (zeroed integers/Literal)))))
+
+(deftest wide-magnitudes-parse-radices-signs-and-separators-without-overflow
+  (for text ["18446744073709551615"
+             "+18446744073709551615"
+             "0xffff_ffff_ffff_ffff"
+             "0o1777777777777777777777"
+             "0b1111111111111111111111111111111111111111111111111111111111111111"]
+    (let [value (parsed text)]
+      (assert-eq (.low value) (p/cast u64 (: -1 i64)))
+      (assert-eq (.high value) (: 0 u64))
+      (assert (integers/fits? value 64 false))))
+  (let [value (parsed "340282366920938463463374607431768211455")]
+    (assert-eq (.low value) (p/cast u64 (: -1 i64)))
+    (assert-eq (.high value) (p/cast u64 (: -1 i64)))
+    (assert (integers/fits? value 128 false))
+    (assert (not (integers/fits? value 128 true))))
+  (for text [""
+             "+"
+             "-"
+             "word"
+             "1__0"
+             "_10"
+             "10_"
+             "0x_1"
+             "0b2"
+             "0o8"
+             "340282366920938463463374607431768211456"
+             "0x1_00000000_00000000_00000000_00000000"]
+    (match (integers/parse text) (None [] 0) (_ (assert false)))))
+
+(deftest wide-range-checks-preserve-signed-limits-and-radix-bit-patterns
+  (assert (integers/fits? (parsed "-170141183460469231731687303715884105728")
+                          128
+                          true))
+  (assert (not (integers/fits? (parsed "170141183460469231731687303715884105728")
+                               128
+                               true)))
+  (assert (integers/fits? (parsed "0xffffffffffffffffffffffffffffffff")
+                          128
+                          true))
+  (assert (not (integers/fits? (parsed "-18446744073709551615") 64 false)))
+  (assert (not (integers/fits? (parsed "-9223372036854775809") 64 true)))
+  (for width [(: 0 u64) (: 63 u64) (: 65536 u64)]
+    (assert (not (integers/fits? (parsed "18446744073709551615") width false))))
+  (let [value (integers/encode (parsed "-18446744073709551616"))]
+    (assert-eq (.low value) (: 0 u64))
+    (assert-eq (.high value) (p/cast u64 (: -1 i64)))
+    (assert (integers/valid-bits? value 128 true))
+    (assert (integers/valid-bits? value 256 true))
+    (assert (not (integers/valid-bits? value 128 false)))))
+
+(deftest reader-words-and-wide-magnitudes-have-distinct-unsigned-range-rules
+  (assert (integers/word-fits? 64 false -1))
+  (assert (integers/word-fits? 128 false -9223372036854775808))
+  (assert (not (integers/word-fits? 63 false -1)))
+  (assert (not (integers/fits? (parsed "-18446744073709551615") 128 false))))

@@ -1,0 +1,454 @@
+(module rewrite.type_constraints)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+; A graph of equations, separate from rigid declaration-owned parameters.
+; Only variables have links; immutable structural types remain shared. Work is
+; bounded by graph depth, not by the size of an unfolded type expression.
+(defstruct Pair [(left u32) (right u32) (cursor u32)])
+
+(defstruct Frame [(type u32) (cursor u32) (mark u32)])
+
+(defstruct Change [(variable u32) (previous u32) (preference bool)])
+
+(defstruct Graph
+  [(links (HashMap u32 u32))
+   (preferences (HashMap u32 u32))
+   (seen (HashMap u64 bool))
+   (resolved (HashMap u32 u64))
+   (pairs (ArrayList Pair))
+   (work (ArrayList Frame))
+   (arguments (ArrayList u32))
+   (changes (ArrayList Change))
+   (marks (ArrayList u32))])
+
+(defsum Error
+  (Invalid [(type u32)])
+  (Mismatch [(left u32) (right u32)])
+  (Unbound [(variable u32)])
+  (Cycle [(type u32)])
+  (Storage [(error types/Error)]))
+
+(defn new [(a (dyn Allocator))] (-> Graph)
+  (Graph
+    :links (HashMap::new-scalar [u32 u32] a)
+    :preferences (HashMap::new-scalar [u32 u32] a)
+    :seen (HashMap::new-scalar [u64 bool] a)
+    :resolved (HashMap::new-scalar [u32 u64] a)
+    :pairs (ArrayList::new [Pair] a)
+    :work (ArrayList::new [Frame] a)
+    :arguments (ArrayList::new [u32] a)
+    :changes (ArrayList::new [Change] a)
+    :marks (ArrayList::new [u32] a)))
+
+(defn reset! [(graph (mut Graph))] (-> void)
+  (clear! (mut (.links graph)))
+  (clear! (mut (.preferences graph)))
+  (when (> (len (.seen graph)) 0) (clear! (mut (.seen graph))))
+  (when (> (len (.resolved graph)) 0) (clear! (mut (.resolved graph))))
+  (clear! (mut (.pairs graph)))
+  (clear! (mut (.work graph)))
+  (clear! (mut (.arguments graph)))
+  (clear! (mut (.changes graph)))
+  (clear! (mut (.marks graph))))
+
+(defn free! [(graph (mut Graph))] (-> void)
+  (free! (mut (.links graph)))
+  (free! (mut (.preferences graph)))
+  (free! (mut (.seen graph)))
+  (free! (mut (.resolved graph)))
+  (free! (mut (.pairs graph)))
+  (free! (mut (.work graph)))
+  (free! (mut (.arguments graph)))
+  (free! (mut (.changes graph)))
+  (free! (mut (.marks graph))))
+
+(defn valid? [(model types/Table) (type u32)] (-> bool)
+  (and (!= type 0) (< (cast i64 type) (len (.nodes model)))))
+
+(defn variable! [(model (mut types/Table))] (-> (Result u32 Error))
+  ; A fresh canonical node's own index is its nonce. No mutable global counter,
+  ; declaration binder ordinal, or fabricated source parameter is involved.
+  (match (types/intern! (mut model)
+                        k/INFERENCE
+                        (cast u64 (len (.nodes model)))
+                        [])
+    (Ok [id] (Ok id))
+    (Err [error] (Err (Storage error)))))
+
+; Constructor occurrences keep their variable identities across checker
+; retries. The scope key is metadata, not a child type: semantic type walks
+; cannot substitute its source identity or increase the variable's type depth.
+; Binding state remains in Graph, so distinct checks share no solved choices.
+(defn source-variable! [(model (mut types/Table))
+                        (owner u32)
+                        (site u32)
+                        (position u32)]
+  (-> (Result u32 Error))
+  (try (let [scope
+               (match (types/intern! (mut model)
+                                     k/INFERENCE-SCOPE
+                                     (declarations/key owner site)
+                                     [])
+                 (Ok [id] id)
+                 (Err [error] (break :try (Err (Storage error)))))]
+         (match (types/intern! (mut model)
+                               k/INFERENCE
+                               (declarations/key scope position)
+                               [])
+           (Ok [id] (Ok id))
+           (Err [error] (Err (Storage error)))))))
+
+; Undo records exist only while a caller has an active transaction. Compression
+; uses the same write barrier as equations, so rollback restores equivalence
+; classes as well as direct bindings. Zero means an absent previous link.
+(defn link! [(graph (mut Graph)) (variable u32) (type u32)] (-> void)
+  (let [previous
+          (match (get (.links graph) variable) (Some [id] id) (_ (: 0 u32)))]
+    (when (!= previous type)
+      (when (> (len (.marks graph)) 0)
+        (push! (mut (.changes graph))
+               (Change
+                 :variable variable
+                 :previous previous
+                 :preference false)))
+      (set! (mut (.links graph)) variable type))))
+
+(defn prefer! [(graph (mut Graph)) (variable u32) (type u32)] (-> void)
+  (when (not (contains? (.preferences graph) variable))
+    (when (> (len (.marks graph)) 0)
+      (push! (mut (.changes graph))
+             (Change
+               :variable variable
+               :previous 0
+               :preference true)))
+    (set! (mut (.preferences graph)) variable type)))
+
+(defn checkpoint! [(graph (mut Graph))] (-> u32)
+  (let [mark (cast u32 (len (.changes graph)))]
+    (push! (mut (.marks graph)) mark)
+    (cast u32 (len (.marks graph)))))
+
+(defn commit! [(graph (mut Graph)) (mark u32)] (-> void)
+  (assert (and (> mark 0) (= (cast i64 mark) (len (.marks graph)))))
+  (pop! (mut (.marks graph)))
+  (when (= (len (.marks graph)) 0) (clear! (mut (.changes graph)))))
+
+(defn rollback! [(graph (mut Graph)) (mark u32)] (-> void)
+  (assert (and (> mark 0) (= (cast i64 mark) (len (.marks graph)))))
+  (let [boundary (get (.marks graph) (- (len (.marks graph)) 1))]
+    (loop (when (<= (len (.changes graph)) (cast i64 boundary)) (break))
+      (let [entry (get (.changes graph) (- (len (.changes graph)) 1))]
+        (if (.preference entry)
+            (remove! (mut (.preferences graph)) (.variable entry))
+            (if (= (.previous entry) 0)
+                (remove! (mut (.links graph)) (.variable entry))
+                (set! (mut (.links graph)) (.variable entry) (.previous entry))))
+        (pop! (mut (.changes graph))))))
+  (pop! (mut (.marks graph)))
+  (when (> (len (.resolved graph)) 0) (clear! (mut (.resolved graph))))
+  (when (> (len (.seen graph)) 0) (clear! (mut (.seen graph))))
+  (clear! (mut (.pairs graph)))
+  (clear! (mut (.work graph)))
+  (clear! (mut (.arguments graph))))
+
+(defn root! [(graph (mut Graph)) (type u32)] (-> u32)
+  (let [(mut root) type
+        (mut at) type]
+    (loop (match (get (.links graph) root)
+            (Some [next] (set! root next))
+            (_ (break))))
+    (loop (when (= at root) (break))
+      (let [next (match (get (.links graph) at) (Some [next] next) (_ root))]
+        (link! (mut graph) at root)
+        (set! at next)))
+    root))
+
+; A numeric default is a preference, never an equation. Strong information
+; can still choose another width/category; the operand's eventual coercion
+; validates that choice. Constructor inference supplies only weak literals here.
+(defn numeric-default! [(graph (mut Graph))
+                        (model types/Table)
+                        (variable u32)
+                        (type u32)]
+  (-> (Result bool Error))
+  (try
+    (when (not (valid? model variable)) (break :try (Err (Invalid variable))))
+    (when (not (valid? model type)) (break :try (Err (Invalid type))))
+    (let [node (get (.nodes model) (cast i64 type))
+          kind (.kind node)
+          root (root! (mut graph) variable)]
+      (when (not (and (= (.count node) 0)
+                      (or (= kind k/SIGNED)
+                          (= kind k/UNSIGNED)
+                          (= kind k/FLOAT))))
+        (break :try (Err (Invalid type))))
+      (when (= (.kind (get (.nodes model) (cast i64 root))) k/INFERENCE)
+        (prefer! (mut graph) root type))
+      (Ok true))))
+
+; Equations are symmetric and exact; argument coercions and weak literal
+; defaults belong to the caller. Cycles can exist provisionally, but resolve!
+; rejects them before any canonical result is returned. After an equation error
+; callers discard/reset or roll back a checkpoint before trying another branch.
+(defn equate! [(graph (mut Graph)) (model types/Table) (left u32) (right u32)]
+  (-> (Result bool Error))
+  (try
+    (when (not (valid? model left)) (break :try (Err (Invalid left))))
+    (when (not (valid? model right)) (break :try (Err (Invalid right))))
+    (when (> (len (.resolved graph)) 0) (clear! (mut (.resolved graph))))
+    (when (> (len (.seen graph)) 0) (clear! (mut (.seen graph))))
+    (clear! (mut (.pairs graph)))
+    (push! (mut (.pairs graph))
+           (Pair
+             :left left
+             :right right
+             :cursor 0))
+    (loop (when (= (len (.pairs graph)) 0) (break))
+      (let [position (- (len (.pairs graph)) 1)
+            frame (get (.pairs graph) position)
+            l (root! (mut graph) (.left frame))
+            r (root! (mut graph) (.right frame))
+            ln (get (.nodes model) (cast i64 l))
+            rn (get (.nodes model) (cast i64 r))
+            pair (declarations/key (if (< l r) l r) (if (< l r) r l))]
+        (cond (= l r) (pop! (mut (.pairs graph)))
+              (or (= (.kind ln) k/INFERENCE) (= (.kind rn) k/INFERENCE))
+                (do
+                  (if (and (= (.kind ln) k/INFERENCE)
+                           (= (.kind rn) k/INFERENCE))
+                      (let [winner (if (< l r) l r)
+                            loser (if (< l r) r l)]
+                        (match (get (.preferences graph) loser)
+                          (Some [type] (prefer! (mut graph) winner type))
+                          (_ 0))
+                        (link! (mut graph) loser winner))
+                      (link! (mut graph)
+                             (if (= (.kind ln) k/INFERENCE) l r)
+                             (if (= (.kind ln) k/INFERENCE) r l)))
+                  (pop! (mut (.pairs graph))))
+              (or (!= (.kind ln) (.kind rn))
+                  (!= (.identity ln) (.identity rn))
+                  (!= (.count ln) (.count rn)))
+                (break :try (Err (Mismatch l r)))
+              (and (= (.cursor frame) 0) (contains? (.seen graph) pair))
+                (pop! (mut (.pairs graph)))
+              (< (.cursor frame) (.count ln))
+                (do
+                  (when (= (.cursor frame) 0)
+                    (set! (mut (.seen graph)) pair true))
+                  (set! (.cursor (elem (mut (.pairs graph)) position))
+                        (+ (.cursor frame) 1))
+                  (push! (mut (.pairs graph))
+                         (Pair
+                           :left
+                             (get (types/arguments model l)
+                                  (cast i64 (.cursor frame)))
+                           :right
+                             (get (types/arguments model r)
+                                  (cast i64 (.cursor frame)))
+                           :cursor 0)))
+              :else (pop! (mut (.pairs graph))))))
+    (Ok true)))
+
+; A resolved record packs [first unbound variable, normalized type ID]. A zero
+; type ID marks an active DFS node, even after an unbound child is discovered.
+; Partial and closed publication share this cache; checking readiness never
+; repeats a traversal or changes the meaning of an already solved equation.
+(defn record-type [(record u64)] (-> u32)
+  (cast u32 record))
+
+(defn record-hole [(record u64)] (-> u32)
+  (cast u32 (p/udiv record (: 4294967296 u64))))
+
+; Each shared structural node is rebuilt at most once per equation generation.
+; Reading child IDs afresh avoids borrowing argument storage across interning.
+(defn normalize! [(graph (mut Graph)) (model (mut types/Table)) (type u32)]
+  (-> (Result u64 Error))
+  (let [result
+          (try
+            (when (not (valid? model type)) (break :try (Err (Invalid type))))
+            (clear! (mut (.work graph)))
+            (clear! (mut (.arguments graph)))
+            (let [root (root! (mut graph) type)]
+              (push! (mut (.work graph))
+                     (Frame
+                       :type root
+                       :cursor 0
+                       :mark 0))
+              (loop (when (= (len (.work graph)) 0) (break))
+                (let [position (- (len (.work graph)) 1)
+                      frame (get (.work graph) position)
+                      id (.type frame)
+                      node (get (.nodes model) (cast i64 id))]
+                  (when (= (.cursor frame) 0)
+                    (match (get (.resolved graph) id)
+                      (Some [done]
+                            (when (= (record-type done) 0)
+                              (break :try (Err (Cycle id))))
+                            (pop! (mut (.work graph)))
+                            (continue))
+                      (_ 0))
+                    (when (= (.kind node) k/INFERENCE)
+                      (set! (mut (.resolved graph)) id (declarations/key id id))
+                      (pop! (mut (.work graph)))
+                      (continue))
+                    (set! (mut (.resolved graph)) id (: 0 u64))
+                    (set! (.cursor (elem (mut (.work graph)) position)) 1)
+                    (continue))
+                  (if (<= (.cursor frame) (.count node))
+                      (let [child
+                              (root! (mut graph)
+                                     (get (types/arguments model id)
+                                          (- (cast i64 (.cursor frame)) 1)))]
+                        (match (get (.resolved graph) child)
+                          (Some [done]
+                                (when (= (record-type done) 0)
+                                  (break :try (Err (Cycle child))))
+                                (let [active
+                                        (match (get (.resolved graph) id)
+                                          (Some [record] record)
+                                          (_ (: 0 u64)))]
+                                  (when (and (= (record-hole active) 0)
+                                             (!= (record-hole done) 0))
+                                    (set! (mut (.resolved graph))
+                                          id
+                                          (declarations/key (record-hole done)
+                                                            0))))
+                                (push! (mut (.arguments graph))
+                                       (record-type done))
+                                (set! (.cursor (elem (mut (.work graph))
+                                                     position))
+                                      (+ (.cursor frame) 1)))
+                          (_ (push! (mut (.work graph))
+                                    (Frame
+                                      :type child
+                                      :cursor 0
+                                      :mark (cast u32 (len (.arguments graph))))))))
+                      (let [args
+                              (subslice (slice (.arguments graph))
+                                        (cast i64 (.mark frame))
+                                        (len (.arguments graph)))
+                            (mut same) true]
+                        (for i (range 0 (len args))
+                          (when (!= (get args i)
+                                    (get (types/arguments model id) i))
+                            (set! same false)
+                            (break)))
+                        (let [done
+                                (if same
+                                    id
+                                    (match (types/intern! (mut model)
+                                                          (.kind node)
+                                                          (.identity node)
+                                                          args)
+                                      (Ok [done] done)
+                                      (Err [error]
+                                           (break :try (Err (Storage error))))))]
+                          (let [active
+                                  (match (get (.resolved graph) id)
+                                    (Some [record] record)
+                                    (_ (: 0 u64)))]
+                            (set! (mut (.resolved graph))
+                                  id
+                                  (declarations/key (record-hole active) done)))
+                          (loop (when (<= (len (.arguments graph))
+                                          (cast i64 (.mark frame)))
+                                  (break))
+                            (pop! (mut (.arguments graph))))
+                          (pop! (mut (.work graph))))))))
+              (match (get (.resolved graph) root)
+                (Some [done] (Ok done))
+                (_ (Err (Invalid type))))))]
+    (match result
+      (Err [_]
+           (when (> (len (.resolved graph)) 0) (clear! (mut (.resolved graph)))))
+      (_ 0))
+    result))
+
+; Partial types stay in the checker. Only resolve! can publish a closed result.
+(defn partial! [(graph (mut Graph)) (model (mut types/Table)) (type u32)]
+  (-> (Result u32 Error))
+  (try (Ok (record-type (try! (normalize! (mut graph) (mut model) type))))))
+
+(defn resolve! [(graph (mut Graph)) (model (mut types/Table)) (type u32)]
+  (-> (Result u32 Error))
+  (try (let [record (try! (normalize! (mut graph) (mut model) type))]
+         (if (= (record-hole record) 0)
+             (Ok (record-type record))
+             (Err (Unbound (record-hole record)))))))
+
+; Complete only the requested root. Defaults in another open block must remain
+; provisional. Traverse open dependencies once, collecting defaults before any
+; equation invalidates the normalization records. Scalar defaults cannot create
+; new holes, so one application pass followed by strict publication suffices.
+(defn complete! [(graph (mut Graph)) (model (mut types/Table)) (type u32)]
+  (-> (Result u32 Error))
+  (let [mark (checkpoint! (mut graph))
+        result
+          (try
+            (let [record (try! (normalize! (mut graph) (mut model) type))]
+              (when (= (record-hole record) 0)
+                (break :try (Ok (record-type record)))))
+            (when (> (len (.seen graph)) 0) (clear! (mut (.seen graph))))
+            (clear! (mut (.work graph)))
+            (clear! (mut (.arguments graph)))
+            (push! (mut (.work graph))
+                   (Frame
+                     :type type
+                     :cursor 0
+                     :mark 0))
+            (loop (when (= (len (.work graph)) 0) (break))
+              (let [position (- (len (.work graph)) 1)
+                    frame (get (.work graph) position)
+                    id (root! (mut graph) (.type frame))
+                    node (get (.nodes model) (cast i64 id))
+                    key (declarations/key id 0)]
+                (when (= (.cursor frame) 0)
+                  (when (or (contains? (.seen graph) key)
+                            (match (get (.resolved graph) id)
+                              (Some [record] (= (record-hole record) 0))
+                              (_ false)))
+                    (pop! (mut (.work graph)))
+                    (continue))
+                  (set! (mut (.seen graph)) key true)
+                  (when (= (.kind node) k/INFERENCE)
+                    (match (get (.preferences graph) id)
+                      (Some [fallback]
+                            (push! (mut (.arguments graph)) id)
+                            (push! (mut (.arguments graph)) fallback))
+                      (_ 0))
+                    (pop! (mut (.work graph)))
+                    (continue)))
+                (if (< (.cursor frame) (.count node))
+                    (do
+                      (set! (.cursor (elem (mut (.work graph)) position))
+                            (+ (.cursor frame) 1))
+                      (push! (mut (.work graph))
+                             (Frame
+                               :type
+                                 (get (types/arguments model id)
+                                      (cast i64 (.cursor frame)))
+                               :cursor 0
+                               :mark 0)))
+                    (pop! (mut (.work graph))))))
+            (let [(mut i) (: 0 i64)]
+              (loop (when (>= i (len (.arguments graph))) (break))
+                (try! (equate! (mut graph)
+                               model
+                               (get (.arguments graph) i)
+                               (get (.arguments graph) (+ i 1))))
+                (set! i (+ i 2))))
+            (clear! (mut (.arguments graph)))
+            (resolve! (mut graph) (mut model) type))]
+    (match result
+      (Ok [_] (commit! (mut graph) mark))
+      (_ (rollback! (mut graph) mark)))
+    result))

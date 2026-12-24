@@ -1,0 +1,43 @@
+(module rewrite.project_link)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+; Link inputs retain authored order and individual argv boundaries. Both a
+; direct command and a wrapper use the same collection before adding providers.
+(defn append-parts! [(a (dyn Allocator))
+                     (frameworks (slice (slice u8)))
+                     (libs (slice (slice u8)))
+                     (authored (slice (slice u8)))
+                     (search (slice (slice u8)))
+                     (objects (slice (slice u8)))
+                     (flags (mut (ArrayList (slice u8))))] (-> void)
+  (for framework frameworks
+    (push! (mut flags) "-framework")
+    (push! (mut flags) framework))
+  (for library libs (push! (mut flags) (project/sconcat a "-l" library)))
+  (for flag authored (push! (mut flags) flag))
+  (for directory search (push! (mut flags) "-L") (push! (mut flags) directory))
+  (for object objects (push! (mut flags) object)))
+
+(defn append! [(a (dyn Allocator))
+               (manifest (ptr project/Manifest))
+               (flags (mut (ArrayList (slice u8))))] (-> void)
+  (append-parts! a
+                 (slice (load (.frameworks manifest)))
+                 (slice (load (.libs manifest)))
+                 (slice (load (.flags manifest)))
+                 (slice (load (.search-paths manifest)))
+                 (slice (load (.objects manifest)))
+                 (mut flags)))
+
+(defn append-set! [(a (dyn Allocator))
+                   (link (ptr project/ManifestLinkSet))
+                   (flags (mut (ArrayList (slice u8))))] (-> void)
+  (append-parts! a
+                 (slice (load (.frameworks link)))
+                 (slice (load (.libs link)))
+                 (slice (load (.flags link)))
+                 (slice (load (.search-paths link)))
+                 (slice (load (.objects link)))
+                 (mut flags)))

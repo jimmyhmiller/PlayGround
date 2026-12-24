@@ -1,0 +1,527 @@
+; src/compiler/formatter/formedit.coil — addressing and replacing whole forms.
+;
+; `coil balance` repairs source an agent has already broken. This is the other half:
+; a way to edit Coil that cannot break it in the first place.
+;
+; A text patch can straddle a delimiter, so applying one can turn a readable file into
+; an unreadable one. A form-addressed edit cannot: the caller names a FORM and supplies
+; a REPLACEMENT FORM, the replacement is read and rejected unless it is complete and
+; balanced, and the splice happens at the form's own byte boundaries. There is no
+; intermediate state in which the delimiters are wrong, so the class of damage does not
+; arise. This is the design every Clojure agent harness converged on, and the reason
+; they did is that it removes the failure instead of detecting it.
+;
+; ADDRESSING. A form is named by its leading items: `defn parse-args`, `defstruct
+; Point`, `impl Show Point`, `impl [T] Show (Box T)`. The address is itself read as
+; Coil, then compared item-by-item against the form's items — so `(Box T)` is one item
+; and whitespace inside it does not matter. Matching is a PREFIX: `defn` alone names
+; every `defn` in the file, which is reported as an ambiguity listing all of them, and
+; is the cheapest way to find out what a file contains.
+;
+; Nesting is a separate flag rather than a path separator, because `/` is an ordinary
+; character in Coil symbols (`primitive/load`) and `Point/show` is genuinely ambiguous:
+;
+;     coil edit f.coil --in 'impl Show Point' --form 'show' --replace
+;
+; A miss never silently does nothing. Not-found lists the forms that do exist;
+; ambiguous lists the ones that matched. Both are how a caller discovers the right
+; address on the second try instead of resorting to a text patch.
+(module rewrite.formedit)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "rewrite.balance" :use *)
+
+; ---- the form tree ---------------------------------------------------------
+; A flat array with child/sibling links rather than boxed nodes: the tree is built
+; once, walked a handful of times, and never mutated.
+;
+; `start` includes any reader-macro prefix glyph, so replacing `'(a b)` replaces the
+; quote too. `tok-lo`/`tok-hi` bound the node's tokens, which is what item comparison
+; uses — comparing tokens rather than raw bytes makes matching insensitive to how the
+; form happens to be laid out.
+(defstruct FNode
+  [(start i64)
+   (end i64)
+   (listp bool)
+   (tok-lo i64)
+   (tok-hi i64)
+   (first-child i64)
+   (last-child i64)
+   (next i64)])
+
+(defstruct Tree
+  [(nodes (ArrayList FNode)) (toks (ArrayList Tok)) (src (slice u8)) (ok bool)])
+
+(defn fnode [(t (ptr Tree)) (i i64)] (-> (ptr FNode))
+  (elem (field t nodes) i))
+
+(defn new-node [(t (ptr Tree)) (start i64) (listp bool) (tok-lo i64)] (-> i64)
+  (let [slot (primitive/alloc-stack FNode)
+        idx (len (.nodes t))]
+    (set! (.start slot) start)
+    (set! (.end slot) -1)
+    (set! (.listp slot) listp)
+    (set! (.tok-lo slot) tok-lo)
+    (set! (.tok-hi slot) -1)
+    (set! (.first-child slot) -1)
+    (set! (.last-child slot) -1)
+    (set! (.next slot) -1)
+    (push! (mut (.nodes t)) (load slot))
+    idx))
+
+(defn attach! [(t (ptr Tree)) (parent i64) (child i64)] (-> i64)
+  (let [p (fnode t parent)]
+    (if (< (.last-child p) 0)
+        (set! (.first-child p) child)
+        (set! (.next (fnode t (load (field p last-child)))) child))
+    (set! (.last-child p) child)
+    0))
+
+;;; Read `src` into a tree of forms. Node 0 is the whole file; its children are the
+;;; top-level forms. `ok` is false when the delimiters do not balance — an address
+;;; cannot be resolved against a file whose structure is unknown, so callers must run
+;;; `coil balance` first rather than get an answer derived from a guess.
+(defn build-tree [(a (dyn Allocator)) (src (slice u8)) (t (ptr Tree))] (-> i64)
+  (let [sc (primitive/alloc-stack Scan)
+        (mut stack) (ArrayList::new [i64] a)
+        (mut prefix) -1
+        (mut i) 0
+        (mut ok) true]
+    (set! (.nodes t) (ArrayList::new [FNode] a))
+    (set! (.src t) src)
+    (scan a src sc)
+    (new-node t 0 true 0)
+    (push! (mut stack) 0)
+    (let [n (len (.toks sc))]
+      (loop (if (or (>= (load i) n) (not (load ok)))
+                (break)
+                (let [tk (elem (field sc toks) (load i))
+                      kind (.kind tk)
+                      start
+                        (if (>= (load prefix) 0)
+                            (load prefix)
+                            (.start tk))
+                      depth (len (load stack))
+                      parent (get (load stack) (primitive/isub depth 1))]
+                  (cond (= kind TK-PREFIX)
+                          (when (< (load prefix) 0)
+                            (store! prefix (load (field tk start)))
+                            0)
+                        (= kind TK-ATOM)
+                          (let [idx (new-node t start false (load i))]
+                            (store! (field (fnode t idx) end)
+                                    (load (field tk end)))
+                            (store! (field (fnode t idx) tok-hi)
+                                    (primitive/iadd (load i) 1))
+                            (attach! t parent idx)
+                            (store! prefix -1)
+                            0)
+                        (= kind TK-OPEN)
+                          (let [idx (new-node t start true (load i))]
+                            (attach! t parent idx)
+                            (push! (mut stack) idx)
+                            (store! prefix -1)
+                            0)
+                        :else
+                          ; a close with nothing open means `build-tree` was handed source
+                          ; whose delimiters do not balance
+                          (if (<= depth 1)
+                              (store! ok false)
+                              (let [idx
+                                      (get (load stack)
+                                           (primitive/isub depth 1))]
+                                (store! (field (fnode t idx) end)
+                                        (load (field tk end)))
+                                (store! (field (fnode t idx) tok-hi)
+                                        (primitive/iadd (load i) 1))
+                                (pop! [i64] (mut stack))
+                                0)))
+                  (set! i (primitive/iadd (load i) 1))
+                  0))))
+    ; anything still open is an unterminated form
+    (when (> (len (load stack)) 1) (store! ok false) 0)
+    ; an unterminated string emits no token at all, so its text would vanish silently
+    (when (>= (load (field sc bad-string)) 0)
+      (store! ok false)
+      0)
+    (set! (.toks t) (.toks sc))
+    (set! (.ok t) (load ok))
+    (set! (.end (fnode t 0)) (len src))
+    (set! (.tok-hi (fnode t 0)) (len (.toks sc)))
+    0))
+
+(defn node-text [(t (ptr Tree)) (i i64)] (-> (slice u8))
+  (let [p (fnode t i)]
+    (subslice (.src t) (.start p) (.end p))))
+
+(defn tok-text [(t (ptr Tree)) (i i64)] (-> (slice u8))
+  (let [tk (elem (field t toks) i)]
+    (subslice (.src t) (.start tk) (.end tk))))
+
+; ---- matching --------------------------------------------------------------
+; Two nodes are the same item when their TOKEN sequences match. Comparing tokens
+; rather than bytes is what makes `(Box T)` and `(Box  T)` the same address, and it
+; costs nothing: both trees already hold their tokens.
+(defn node-eq [(ta (ptr Tree)) (ia i64) (tb (ptr Tree)) (ib i64)] (-> bool)
+  (let [pa (fnode ta ia)
+        pb (fnode tb ib)
+        na (primitive/isub (.tok-hi pa) (.tok-lo pa))
+        nb (primitive/isub (.tok-hi pb) (.tok-lo pb))
+        (mut same) (= na nb)
+        (mut j) 0]
+    (loop (if (or (>= (load j) na) (not (load same)))
+              (break)
+              (do
+                (unless (= (tok-text ta
+                                     (primitive/iadd (load (field pa tok-lo))
+                                                     (load j)))
+                           (tok-text tb
+                                     (primitive/iadd (load (field pb tok-lo))
+                                                     (load j))))
+                  (store! same false)
+                  0)
+                (set! j (primitive/iadd (load j) 1)))))
+    (load same)))
+
+(defn child-at [(t (ptr Tree)) (parent i64) (k i64)] (-> i64)
+  (let [(mut cur) (.first-child (fnode t parent))
+        (mut i) 0]
+    (loop (if (or (< (load cur) 0) (>= (load i) k))
+              (break)
+              (do
+                (set! cur (.next (fnode t (load cur))))
+                (set! i (primitive/iadd (load i) 1)))))
+    (load cur)))
+
+(defn count-children [(t (ptr Tree)) (parent i64)] (-> i64)
+  (let [(mut cur) (.first-child (fnode t parent))
+        (mut n) 0]
+    (loop (if (< (load cur) 0)
+              (break)
+              (do
+                (set! n (primitive/iadd (load n) 1))
+                (set! cur (.next (fnode t (load cur)))))))
+    (load n)))
+
+; Does form `cand` begin with the address's items? A PREFIX match, so `defn` matches
+; every defn and `defn parse-args` matches one — the short address is how a caller
+; asks what is in the file.
+(defn form-matches? [(t (ptr Tree)) (cand i64) (at (ptr Tree)) (nitems i64)]
+  (-> bool)
+  (if (not (.listp (fnode t cand)))
+      false
+      (if (< (count-children t cand) nitems)
+          false
+          (let [(mut ok) true
+                (mut j) 0]
+            (loop (if (or (>= (load j) nitems) (not (load ok)))
+                      (break)
+                      (do
+                        (unless (node-eq t
+                                         (child-at t cand (load j))
+                                         at
+                                         (child-at at 0 (load j)))
+                          (store! ok false)
+                          0)
+                        (set! j (primitive/iadd (load j) 1)))))
+            (load ok)))))
+
+;;; Every child of `parent` matching the address, appended to `out` as node indices.
+(defn find-forms [(a (dyn Allocator))
+                  (t (ptr Tree))
+                  (parent i64)
+                  (at (ptr Tree))
+                  (out (mut (ArrayList i64)))] (-> i64)
+  (let [nitems (count-children at 0)
+        (mut cur) (.first-child (fnode t parent))]
+    (loop (if (< (load cur) 0)
+              (break)
+              (do
+                (when (form-matches? t (load cur) at nitems)
+                  (push! (mut out) (load cur))
+                  0)
+                (set! cur (.next (fnode t (load cur)))))))
+    0))
+
+; ---- reporting -------------------------------------------------------------
+; A miss must say what IS there. An agent that gets "not found" and a list of real
+; addresses fixes its call; one that gets "not found" falls back to a text patch,
+; which is the thing this tool exists to make unnecessary.
+(defn describe-form [(t (ptr Tree)) (i i64)] (-> (slice u8))
+  (let [p (fnode t i)]
+    (if (not (.listp p))
+        (node-text t i)
+        (let [h (.first-child p)]
+          (if (< h 0)
+              "()"
+              (let [second (.next (fnode t h))]
+                (if (< second 0)
+                    (node-text t h)
+                    (subslice (.src t)
+                              (.start (fnode t h))
+                              (.end (fnode t second))))))))))
+
+;;; One `  kind name` line per candidate node index.
+(defn render-list [(a (dyn Allocator)) (t (ptr Tree)) (idxs (ArrayList i64))]
+  (-> (slice u8))
+  (let [n (len idxs)
+        (mut sb) (StrBuf::new a)
+        (mut i) 0]
+    (loop (if (>= (load i) n)
+              (break)
+              (do
+                (push-str! (mut sb) "  ")
+                (push-str! (mut sb) (describe-form t (get idxs (load i))))
+                (push! (mut sb) (: 10 u8))
+                (set! i (primitive/iadd (load i) 1)))))
+    (str (load sb))))
+
+;;; Every list child of `parent`, for the not-found listing.
+(defn all-forms [(a (dyn Allocator)) (t (ptr Tree)) (parent i64)]
+  (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] a)
+        (mut cur) (.first-child (fnode t parent))]
+    (loop (if (< (load cur) 0)
+              (break)
+              (do
+                (when (load (field (fnode t (load cur)) listp))
+                  (push! (mut out) (load cur))
+                  0)
+                (set! cur (.next (fnode t (load cur)))))))
+    (load out)))
+
+; ---- operations ------------------------------------------------------------
+(const OP-REPLACE 0)
+
+(const OP-BEFORE 1)
+
+(const OP-AFTER 2)
+
+(const OP-DELETE 3)
+
+(const OP-SHOW 4)
+
+; `--list` needs no address at all: it answers "what is in this file, and what may I
+; say to name it" in one call, which is what a caller otherwise learns by guessing
+; wrong once and reading the not-found listing.
+(const OP-LIST 5)
+
+;;; What one `coil edit` invocation did, or why it did nothing.
+(defsum EditOutcome
+  (EText [(text (slice u8))])  ; the new file, or the form under --show
+  (ENotFound [(listing (slice u8))])
+  (EAmbiguous [(listing (slice u8)) (n i64)])
+  (EBadInput [(why (slice u8))]))
+
+; The replacement must read as one or more COMPLETE, BALANCED forms. This is the gate
+; that makes the whole command safe: nothing is ever spliced that could leave the file
+; unreadable, so the caller's mistake stays their mistake instead of becoming a broken
+; file that some other tool has to repair.
+(defn check-replacement [(a (dyn Allocator)) (text (slice u8)) (rt (ptr Tree))]
+  (-> (slice u8))
+  (build-tree a text rt)
+  (if (not (.ok rt))
+      "replacement does not read as complete forms: its delimiters do not balance"
+      (if (= (count-children rt 0) 0)
+          "replacement is empty; use --delete to remove a form"
+          "")))
+
+; Splice `text` in place of bytes [lo, hi) of `src`.
+(defn splice [(a (dyn Allocator))
+              (src (slice u8))
+              (lo i64)
+              (hi i64)
+              (text (slice u8))] (-> (slice u8))
+  (let [(mut sb) (StrBuf::new a)]
+    (push-str! (mut sb) (subslice src 0 lo))
+    (push-str! (mut sb) text)
+    (push-str! (mut sb) (subslice src hi (len src)))
+    (str (load sb))))
+
+; Extend past trailing spaces and one newline, so deleting a form takes the line it
+; sat on rather than leaving an empty one behind.
+(defn extend-over-eol [(src (slice u8)) (hi i64)] (-> i64)
+  (let [n (len src)
+        (mut i) hi]
+    (loop (if (and (< (load i) n)
+                   (or (= (primitive/cast i64 (get src (load i))) #\space)
+                       (= (primitive/cast i64 (get src (load i))) #\tab)))
+              (set! i (primitive/iadd (load i) 1))
+              (break)))
+    (if (and (< (load i) n)
+             (= (primitive/cast i64 (get src (load i))) #\newline))
+        (primitive/iadd (load i) 1)
+        hi)))
+
+; Is the line starting at `i` blank (only whitespace before its newline)?
+(defn blank-line-at? [(src (slice u8)) (i i64)] (-> bool)
+  (let [n (len src)
+        (mut j) i]
+    (loop (if (and (< (load j) n)
+                   (or (= (primitive/cast i64 (get src (load j))) #\space)
+                       (= (primitive/cast i64 (get src (load j))) #\tab)))
+              (set! j (primitive/iadd (load j) 1))
+              (break)))
+    (and (< (load j) n) (= (primitive/cast i64 (get src (load j))) #\newline))))
+
+(defn skip-line [(src (slice u8)) (i i64)] (-> i64)
+  (let [n (len src)
+        (mut j) i]
+    (loop (if (and (< (load j) n)
+                   (!= (primitive/cast i64 (get src (load j))) #\newline))
+              (set! j (primitive/iadd (load j) 1))
+              (break)))
+    (if (< (load j) n) (primitive/iadd (load j) 1) (load j))))
+
+; Does a blank line sit immediately above the form starting at `lo`?
+(defn blank-line-before? [(src (slice u8)) (lo i64)] (-> bool)
+  (and (>= lo 2)
+       (and (= (primitive/cast i64 (get src (primitive/isub lo 1))) #\newline)
+            (= (primitive/cast i64 (get src (primitive/isub lo 2))) #\newline))))
+
+; How much to remove for a delete. Taking only the form and its newline leaves the
+; blank lines on BOTH sides of it, so a file spaced one-blank-line-per-form comes back
+; with two at the seam. When a blank line already sits above the form, the blank lines
+; below it come out too, and the seam is left exactly as the file had it elsewhere.
+(defn delete-end [(src (slice u8)) (lo i64) (hi i64)] (-> i64)
+  (let [(mut e) (extend-over-eol src hi)]
+    (when (blank-line-before? src lo)
+      (loop (if (blank-line-at? src (load e))
+                (store! e (skip-line src (load e)))
+                (break)))
+      0)
+    (load e)))
+
+;;; Resolve `addr` (optionally inside the enclosing forms named by `ins`) and apply `op`.
+;;; `content` is ignored by --delete and --show.
+(defn edit-src [(a (dyn Allocator))
+                (src (slice u8))
+                (ins (ArrayList (slice u8)))
+                (addr (slice u8))
+                (op i64)
+                (content (slice u8))] (-> EditOutcome)
+  (let [t (primitive/alloc-stack Tree)
+        at (primitive/alloc-stack Tree)
+        rt (primitive/alloc-stack Tree)
+        (mut parent) 0
+        (mut i) 0
+        (mut failed) false
+        (mut outcome) (EBadInput "")]
+    (build-tree a src t)
+    (if (not (.ok t))
+        (EBadInput "this file's delimiters do not balance; run `coil balance` on it first")
+        (do
+          ; descend through each --in, so a member is addressed inside its own form
+          (loop (if (or (>= (load i) (len ins)) (load failed))
+                    (break)
+                    (let [seg (get ins (load i))
+                          (mut hits) (ArrayList::new [i64] a)]
+                      (build-tree a seg at)
+                      (find-forms a t (load parent) at (mut hits))
+                      (let [n (len (load hits))]
+                        (cond (= n 0)
+                                (do
+                                  (store! outcome
+                                          (ENotFound (render-list a
+                                                                  t
+                                                                  (all-forms a
+                                                                             t
+                                                                             (load parent)))))
+                                  (store! failed true)
+                                  0)
+                              (> n 1)
+                                (do
+                                  (store! outcome
+                                          (EAmbiguous (render-list a
+                                                                   t
+                                                                   (load hits))
+                                                      n))
+                                  (store! failed true)
+                                  0)
+                              :else (store! parent (get (load hits) 0))))
+                      (set! i (primitive/iadd (load i) 1))
+                      0)))
+          (if (load failed)
+              (load outcome)
+              (if (= op OP-LIST)
+                  (EText (render-list a t (all-forms a t (load parent))))
+                  (let [(mut hits) (ArrayList::new [i64] a)]
+                    (build-tree a addr at)
+                    (find-forms a t (load parent) at (mut hits))
+                    (let [n (len (load hits))]
+                      (cond (= n 0)
+                              (ENotFound (render-list a
+                                                      t
+                                                      (all-forms a
+                                                                 t
+                                                                 (load parent))))
+                            (> n 1) (EAmbiguous (render-list a t (load hits)) n)
+                            :else
+                              (let [target (get (load hits) 0)
+                                    p (fnode t target)
+                                    lo (load (field p start))
+                                    hi (load (field p end))]
+                                (cond (= op OP-SHOW)
+                                        (EText (node-text t target))
+                                      (= op OP-DELETE)
+                                        (EText (splice a
+                                                       src
+                                                       lo
+                                                       (delete-end src lo hi)
+                                                       ""))
+                                      :else
+                                        (let [why
+                                                (check-replacement a content rt)]
+                                          (if (!= why "")
+                                              (EBadInput why)
+                                              (if (= op OP-REPLACE)
+                                                  (EText (splice a
+                                                                 src
+                                                                 lo
+                                                                 hi
+                                                                 content))
+                                                  (insert-form a
+                                                               src
+                                                               lo
+                                                               hi
+                                                               op
+                                                               content)))))))))))))))
+
+; Column of the byte at `lo`, by scanning back to the previous newline.
+(defn col-of [(src (slice u8)) (lo i64)] (-> i64)
+  (let [(mut i) lo]
+    (loop (if (and (> (load i) 0)
+                   (!= (primitive/cast i64
+                                       (get src (primitive/isub (load i) 1)))
+                       #\newline))
+              (set! i (primitive/isub (load i) 1))
+              (break)))
+    (primitive/isub lo (load i))))
+
+; Insert a new form before or after a TOP-LEVEL one, separated by a blank line.
+;
+; Only top level, because inserting deeper means choosing the new form's indentation,
+; and a wrong choice there is precisely what makes `balance` have to guess later. The
+; caller who wants a nested insert should `--replace` the enclosing form, where the
+; layout is theirs to write and is spliced verbatim.
+(defn insert-form [(a (dyn Allocator))
+                   (src (slice u8))
+                   (lo i64)
+                   (hi i64)
+                   (op i64)
+                   (content (slice u8))] (-> EditOutcome)
+  (if (!= (col-of src lo) 0)
+      (EBadInput "--insert-before/--insert-after only apply to top-level forms; to add a nested form, --replace the form that contains it")
+      (let [(mut sb) (StrBuf::new a)]
+        (if (= op OP-BEFORE)
+            (do
+              (push-str! (mut sb) content)
+              (push-str! (mut sb) "\n\n")
+              (EText (splice a src lo lo (str (load sb)))))
+            (do
+              (push-str! (mut sb) "\n\n")
+              (push-str! (mut sb) content)
+              (EText (splice a src hi hi (str (load sb)))))))))

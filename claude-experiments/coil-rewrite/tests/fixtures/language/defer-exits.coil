@@ -1,0 +1,29 @@
+(defsum Fault (Missing))
+
+(defn find [(key i64)] (-> (Result i64 Fault))
+  (if (= key 1) (Ok 10) (Err (Missing))))
+
+(defn lookup [(key i64)] (-> (Result i64 Fault))
+  (try
+    (println "open {}" key)
+    (defer (println "close {}" key))
+    (Ok (+ (try! (find key)) 1))))
+
+(defn main [] (-> i64)
+  (let [(mut log) 1]
+    (scope :work
+      (defer (set! log (* log 10)))
+      (defer (set! log (+ log 2)))
+      (return-from :work 0))
+    (println "{}" log))
+  (for key (range 1 3)
+    (match (lookup key)
+      (Ok [v] (println "found {}" v))
+      (Err [_] (println "missing {}" key))))
+  (let [(mut n) 0]
+    (for i (range 0 5)
+      (defer (set! n (+ n 1)))
+      (when (= i 2) (continue))
+      (when (= i 3) (break)))
+    (println "n {}" n))
+  0)

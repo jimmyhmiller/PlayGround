@@ -1,0 +1,24 @@
+;;; Which `let` each name in a program means, as let.scopes says: every name is shown with where
+;;; it is and the symbol it is bound to. `let y = y + 1 in …` reads the `y` around it, so the
+;;; second `y` read is the first binding, and the last two reads are the second.
+(module main)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "hl.symtab" :as sym)
+(import "let.grammar" :as g)
+(import "let.scopes" :as scopes)
+
+(defn names [(n g/Node) (a sym/Analysis)] (-> void)
+  (when (or (= (.kind n) (g/KBind)) (= (.kind n) (g/KVar)))
+    (println "{} {} at {}: symbol {}"
+             (if (= (.kind n) (g/KBind)) "binds" "reads")
+             (.text n) (.lo n)
+             (match (get (.bindings a) (.lo n)) (Some [s] s) (None [] -1))))
+  (for kid (.kids n) (names kid a))
+  0)
+
+(defn main [] (-> i64)
+  (let [tree (g/parse "let y = 1 in let y = y + 1 in y + y" "example")
+        a (scopes/analysis tree (ArrayList::new [(slice u8)] (malloc-allocator)))]
+    (names tree a)
+    0))

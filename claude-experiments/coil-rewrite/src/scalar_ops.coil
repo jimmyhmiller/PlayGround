@@ -1,0 +1,92 @@
+(module rewrite.scalar_ops)
+(import "coil.primitive" :as p)
+(import "rewrite.type_kinds" :as k)
+
+; Numeric schema: 0..11 arithmetic, 16..21 comparisons, 32..37 integer specials.
+(const UNKNOWN (: 4294967295 u32))
+
+(defn read [(name (slice u8))] (-> u32)
+  (cond (or (= name "iadd") (= name "fadd")) 0
+        (or (= name "isub") (= name "fsub")) 1
+        (or (= name "imul") (= name "fmul")) 2
+        (or (= name "idiv") (= name "fdiv")) 3
+        (or (= name "irem") (= name "frem")) 4
+        (= name "udiv") 5
+        (= name "urem") 6
+        (= name "iand") 7
+        (= name "ior") 8
+        (= name "ixor") 9
+        (= name "ishl") 10
+        (= name "ishr") 11
+        (or (= name "icmp-lt") (= name "fcmp-lt")) 16
+        (or (= name "icmp-le") (= name "fcmp-le")) 17
+        (or (= name "icmp-gt") (= name "fcmp-gt")) 18
+        (or (= name "icmp-ge") (= name "fcmp-ge")) 19
+        (or (= name "icmp-eq") (= name "fcmp-eq")) 20
+        (or (= name "icmp-ne") (= name "fcmp-ne")) 21
+        (= name "rotl") 32
+        (= name "rotr") 33
+        (= name "mulhi") 34
+        (= name "iadd-overflow?") 35
+        (= name "isub-overflow?") 36
+        (= name "imul-overflow?") 37
+        :else UNKNOWN))
+
+(defn comparison? [(op u32)] (-> bool)
+  (and (>= op 16) (<= op 21)))
+
+(defn special? [(op u32)] (-> bool)
+  (and (>= op 32) (<= op 37)))
+
+(defn boolean-result? [(op u32)] (-> bool)
+  (or (comparison? op) (and (>= op 35) (<= op 37))))
+
+(defn numeric? [(kind u32)] (-> bool)
+  (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT)))
+
+(defn valid? [(op u32) (kind u32)] (-> bool)
+  (and (numeric? kind)
+       (or (comparison? op)
+           (and (!= kind k/FLOAT) (special? op))
+           (<= op (if (= kind k/FLOAT) 4 11)))))
+
+; LLVMOpcode and comparison predicates from llvm-c/Core.h.
+(defn llvm-op [(op u32) (kind u32)] (-> u32)
+  (if (= kind k/FLOAT)
+      (cond (= op 0) 9 (= op 1) 11 (= op 2) 13 (= op 3) 16 :else 19)
+      (cond (= op 0) 8
+            (= op 1) 10
+            (= op 2) 12
+            (= op 3) (if (= kind k/SIGNED) 15 14)
+            (= op 4) (if (= kind k/SIGNED) 18 17)
+            (= op 5) 14
+            (= op 6) 17
+            (= op 7) 23
+            (= op 8) 24
+            (= op 9) 25
+            (= op 10) 20
+            :else (if (= kind k/SIGNED) 22 21))))
+
+(defn predicate [(op u32) (kind u32)] (-> u32)
+  (if (= kind k/FLOAT)
+      (cond (= op 16) 4 (= op 17) 5 (= op 18) 2 (= op 19) 3 (= op 20) 1 :else 6)
+      (cond (= op 16) (if (= kind k/SIGNED) 40 36)
+            (= op 17) (if (= kind k/SIGNED) 41 37)
+            (= op 18) (if (= kind k/SIGNED) 38 34)
+            (= op 19) (if (= kind k/SIGNED) 39 35)
+            (= op 20) 32
+            :else 33)))
+
+; Unary integer schema: complement, count-leading/trailing-zero, popcount, bswap.
+(defn read-unary [(name (slice u8))] (-> u32)
+  (cond (= name "inot") 0
+        (= name "clz") 1
+        (= name "ctz") 2
+        (= name "popcount") 3
+        (= name "bswap") 4
+        :else UNKNOWN))
+
+(defn unary-valid? [(op u32) (kind u32) (bits u64)] (-> bool)
+  (and (<= op 4)
+       (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+       (or (!= op 4) (= bits 8) (= (p/urem bits (: 16 u64)) 0))))

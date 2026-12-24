@@ -1,0 +1,318 @@
+(module rewrite.x64_wide)
+(import "rewrite.native_view" :use [View])
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+
+; The x64 backend keeps every integer in one 64-bit register or slot, so an
+; integer wider than 64 bits (i128, u128) would silently lose its high word.
+; A program that reaches a function computing with one is refused before
+; emission, naming the function, at the first node of its body that names a
+; wide type, as the original's wide_ints scan does; a function nothing reaches
+; (the standard library's i128 implementations, in most programs) costs nothing.
+
+(defstruct Scan
+  [(view View)
+   (a (dyn Allocator))
+   (registry (ptr instances/Table))
+   ; 1 wide, 0 not (and while being decided: a recursive type through a pointer)
+   (nominal (HashMap u32 u32))])
+
+(defn tnode [(scan (ref Scan)) (type u32)] (-> types/Node)
+  (get (.nodes (.model (.view scan))) (cast i64 type)))
+
+(defn targs [(scan (ref Scan)) (type u32)] (-> (slice u32))
+  (types/arguments (.model (.view scan)) type))
+
+;; Does a value of type `t` hold an integer wider than 64 bits anywhere in it:
+;; itself, a field, an element, a pointee, a function pointer's signature?
+(defn wide-type? [(scan (mut Scan)) (t u32)] (-> bool)
+  (let [node (tnode scan t)
+        kind (.kind node)]
+    (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED)) (> (.identity node) 64)
+          (or (= kind k/POINTER)
+              (= kind k/REFERENCE)
+              (= kind k/MUTABLE-REFERENCE)
+              (= kind k/ARRAY)
+              (= kind k/SLICE)
+              (= kind k/VECTOR))
+            (wide-type? (mut scan) (get (targs scan t) 0))
+          (= kind k/FUNCTION)
+            (block :found
+              (for i (range 1 (len (targs scan t)))
+                (when (wide-type? (mut scan) (get (targs scan t) i))
+                  (break :found true)))
+              false)
+          (ir/nominal? (.model (.view scan)) t)
+            (match (get (.nominal scan) t)
+              (Some [known] (= known 1))
+              (_ (do
+                   (set! (mut (.nominal scan)) t 0)
+                   (let [view (.view scan)
+                         table (.layouts view)
+                         wide
+                           (match (layout/get! (mut table)
+                                               (.source view)
+                                               (.index view)
+                                               (.parameters view)
+                                               t)
+                             (Ok [_]
+                                 (let [span
+                                         (match (get (.entries (.bound (load table)))
+                                                     t)
+                                           (Some [span] span)
+                                           (_ (zeroed fields/Span)))]
+                                   (block :found
+                                     (for field (fields/bound-types (.bound (load table))
+                                                                    span)
+                                       (when (wide-type? (mut scan) field)
+                                         (break :found true)))
+                                     false)))
+                             (Err [_] false))]
+                     (set! (mut (.nominal scan)) t (if wide 1 0))
+                     wide))))
+          :else false)))
+
+(defn signature [(scan (ref Scan)) (instance u32)]
+  (-> (Option signatures/Signature))
+  (get (.functions (.sigs (.view scan))) instance))
+
+(defn wide-signature? [(scan (mut Scan)) (instance u32)] (-> bool)
+  (match (signature scan instance)
+    (Some [sig]
+          (or (wide-type? (mut scan) (.result sig))
+              (block :found
+                (for i (range 0 (cast i64 (.count sig)))
+                  (when (wide-type? (mut scan)
+                                    (.type (get (.parameters (.sigs (.view scan)))
+                                                (+ (cast i64 (.start sig)) i))))
+                    (break :found true)))
+                false)))
+    (_ false)))
+
+;; Whether node `n` itself names a wide type, as the original's wide scan asks.
+(defn wide-node? [(scan (mut Scan)) (body ir/Body) (n ir/Node)] (-> bool)
+  (let [kind (.kind n)
+        t (.type n)]
+    (cond (= t 0) false
+          (or (= kind ir/WIDE-INTEGER)
+              (= kind ir/CAST)
+              (= kind ir/ZEROED)
+              (= kind ir/LLVM-IR)
+              (= kind ir/STRUCT)
+              (= kind ir/SUM)
+              (ir/constant? kind)
+              (= kind ir/INTEGER))
+            (wide-type? (mut scan) t)
+          (or (= kind ir/ALLOC) (= kind ir/HEAP) (= kind ir/STATIC))
+            (wide-type? (mut scan) t)
+          (or (= kind ir/CALL) (= kind ir/FUNCTION-ADDRESS))
+            (wide-signature? (mut scan) (.payload n))
+          (= kind ir/INDIRECT-CALL)
+            (wide-type? (mut scan)
+                        (.type (get (.nodes body)
+                                    (cast i64
+                                          (get (.operands body)
+                                               (cast i64 (.start n)))))))
+          :else false)))
+
+(defn wide-function? [(scan (mut Scan)) (instance u32) (body ir/Body)] (-> bool)
+  (or (wide-signature? (mut scan) instance)
+      (block :found
+        (for n (.nodes body)
+          (when (wide-node? (mut scan) body n) (break :found true)))
+        false)))
+
+;; The first node of a body, in preorder, that itself names a wide type.
+(defn wide-site [(scan (mut Scan)) (body ir/Body)] (-> u32)
+  (let [(mut work) (ArrayList::new [u32] (.a scan))
+        (mut found) (: 0 u32)]
+    (push! (mut work) (.root body))
+    (loop (when (or (= (len work) 0) (!= found 0)) (break))
+      (let [id (match (pop! (mut work)) (Some [id] id) (_ (: 0 u32)))
+            n (get (.nodes body) (cast i64 id))]
+        (if (and (wide-node? (mut scan) body n) (!= (.site n) 0))
+            (set! found id)
+            (for i (range 0 (cast i64 (.count n)))
+              (push! (mut work)
+                     (get (.operands body)
+                          (+ (cast i64 (.start n))
+                             (- (- (cast i64 (.count n)) 1) i))))))))
+    (free! (mut work))
+    found))
+
+;; The functions a program runs, from its roots (its entry, then its C
+;; exports) through calls and function addresses, in the order a preorder walk
+;; meets them.
+(defn reachable [(scan (ref Scan))
+                 (bodies (HashMap u32 ir/Body))
+                 (roots (slice u32))] (-> (ArrayList u32))
+  (let [(mut out) (ArrayList::new [u32] (.a scan))
+        (mut seen) (HashMap::new-scalar [u32 bool] (.a scan))
+        (mut work) (ArrayList::new [u32] (.a scan))
+        (mut k) 0]
+    (for root roots
+      (when (not (contains? seen root))
+        (push! (mut out) root)
+        (set! (mut seen) root true)))
+    (loop (when (>= k (len out)) (break))
+      (match (get bodies (get out k))
+        (Some [body]
+              (clear! (mut work))
+              (push! (mut work) (.root body))
+              (loop (when (= (len work) 0) (break))
+                (let [id (match (pop! (mut work)) (Some [id] id) (_ (: 0 u32)))
+                      n (get (.nodes body) (cast i64 id))]
+                  (when (or (= (.kind n) ir/CALL)
+                            (= (.kind n) ir/FUNCTION-ADDRESS))
+                    (when (not (contains? seen (.payload n)))
+                      (set! (mut seen) (.payload n) true)
+                      (push! (mut out) (.payload n))))
+                  ; children in reverse, so the first is walked first
+                  (for i (range 0 (cast i64 (.count n)))
+                    (push! (mut work)
+                           (get (.operands body)
+                                (+ (cast i64 (.start n))
+                                   (- (- (cast i64 (.count n)) 1) i))))))))
+        (_ 0))
+      (set! k (+ k 1)))
+    (free! (mut seen))
+    (free! (mut work))
+    out))
+
+;; A site of a session file as the programmer wrote it. Macro expansion
+;; writes generated files whose nodes keep their authored origin, a file of
+;; the origin store; the diagnostic names that file, shared into the session's
+;; store. A node with no origin, or a constructed one, stays where it is.
+(defstruct Located [(file u32) (lo i64) (hi i64)])
+
+(defn located [(store (ptr sources/Store)) (file u32) (node u32)] (-> Located)
+  (let [tree
+          (match (.tree (get (.files (load store)) (cast i64 file)))
+            (Some [tree] tree)
+            (_ (zeroed syntax/Tree)))
+        fallback
+          (Located
+            :file file
+            :lo (cast i64 (.lo (s/at tree node)))
+            :hi (cast i64 (.hi (s/at tree node))))]
+    (block
+      :found
+        (let [(mut at-store) store
+              (mut at-file) file
+              (mut at-node) node]
+          (loop (let [here
+                        (match (if (>= (cast i64 at-file)
+                                       (len (.files (load at-store))))
+                                   (None [syntax/Tree])
+                                   (.tree (get (.files (load at-store))
+                                               (cast i64 at-file))))
+                          (Some [tree] tree)
+                          (_ (break :found fallback)))
+                      context (.context here)
+                      origin
+                        (if (= (p/cast u64 context) 0)
+                            (None [(Option sources/Site)])
+                            (get (.origins (load context)) at-node))]
+                  (match origin
+                    (Some [(Some [site])]
+                          (when (= (p/cast u64 (.origin-store (load context)))
+                                   0)
+                            (break :found fallback))
+                          (set! at-store (.origin-store (load context)))
+                          (set! at-file (.file site))
+                          (set! at-node (.node site)))
+                    (Some [(None [])] (break :found fallback))
+                    (_ (let [span (s/at here at-node)
+                             authored at-store]
+                         (match (sources/share! (mut store)
+                                                (mut authored)
+                                                at-file)
+                           (Ok [shared]
+                               (break
+                                 :found
+                                   (Located
+                                     :file shared
+                                     :lo (cast i64 (.lo span))
+                                     :hi (cast i64 (.hi span)))))
+                           (_ (break :found fallback))))))))))))
+
+(defn message [(scan (ref Scan))
+               (env resolver/Environment)
+               (instance u32)
+               (main u32)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a scan))
+        (mut name) (StrBuf::new (.a scan))
+        owner
+          (.owner (get (.instances (load (.registry scan))) (cast i64 instance)))]
+    ; a program's entry keeps the unqualified name it links under
+    (if (and (!= main 0) (= instance main))
+        (push-str! (mut name) "main")
+        (match (artifact-names/qualified! (mut name) env owner)
+          (Err [_] (push-str! (mut name) "<unnamed function>"))
+          (_ 0)))
+    (format! (mut out)
+             "the x64 backend does not support integers wider than 64 bits (i128, u128) yet, and '{}' computes with one; build with the LLVM backend (the default) or --backend arm64"
+             (str name))
+    (free! (mut name))
+    (str out)))
+
+;; The refusal of a program whose roots reach a function computing with a
+;; wide integer, located at that function's first wide node. `main` is the
+;; process entry's instance, or 0 for an object without one.
+(defn refusal [(store (ptr sources/Store))
+               (env resolver/Environment)
+               (view View)
+               (registry (ptr instances/Table))
+               (bodies (HashMap u32 ir/Body))
+               (roots (slice u32))
+               (main u32)
+               (a (dyn Allocator))] (-> (Option r/Diag))
+  (let [(mut scan)
+          (Scan
+            :view view
+            :a a
+            :registry registry
+            :nominal (HashMap::new-scalar [u32 u32] a))
+        (mut order) (reachable scan bodies roots)
+        (mut result) (None [r/Diag])]
+    (for instance order
+      (when (match (get bodies instance)
+              (Some [body] (wide-function? (mut scan) instance body))
+              (_ (wide-signature? (mut scan) instance)))
+        (let [owner
+                (.owner (get (.instances (load registry)) (cast i64 instance)))
+              decl (get (.declarations (.index env)) (cast i64 owner))
+              site
+                (match (get bodies instance)
+                  (Some [body]
+                        (let [id (wide-site (mut scan) body)]
+                          (if (= id 0)
+                              (.node decl)
+                              (.site (get (.nodes body) (cast i64 id))))))
+                  (_ (.node decl)))
+              at (located store (.file decl) site)]
+          (set! result
+                (Some (r/mk-diag-src (cast i64 (.file at))
+                                     (.lo at)
+                                     (.hi at)
+                                     (message scan env instance main)))))
+        (break)))
+    (free! (mut order))
+    (free! (mut (.nominal scan)))
+    result))

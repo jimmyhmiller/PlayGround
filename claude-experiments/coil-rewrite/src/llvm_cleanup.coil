@@ -1,0 +1,105 @@
+(module rewrite.llvm_cleanup)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.llvm_drop" :as drop)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.declarations" :as declarations)
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try])
+
+; Borrows one checked plan and the module's declared destructor helpers. Only
+; the anchor index is owned here; no typed expressions or owner records copy.
+(defstruct Context
+  [(plan (ptr flow/Plan))
+   (helpers (ptr drop/Table))
+   (heads (HashMap u64 u32))
+   (next (ArrayList u32))])
+
+(defstruct Value [(handle (ptr i8)) (place bool)])
+
+(defsum Error (Owner [(slot u32)]) (Unavailable [(node u32)]))
+
+(defn new [(plan (ptr flow/Plan))
+           (helpers (ptr drop/Table))
+           (a (dyn Allocator))] (-> Context)
+  (let [(mut ctx)
+          (Context
+            :plan plan
+            :helpers helpers
+            :heads (HashMap::new-scalar [u64 u32] a)
+            :next (ArrayList::new [u32] a))]
+    (when (> (len (.cleanups plan)) 0)
+      (push! (mut (.next ctx)) (: 0 u32))
+      (for _ (.cleanups plan) (push! (mut (.next ctx)) (: 0 u32)))
+      (for i (range 0 (len (.cleanups plan)))
+        (let [index (- (- (len (.cleanups plan)) 1) i)
+              action (get (.cleanups plan) index)
+              key
+                (declarations/key (.node action)
+                                  (if (.before action) (: 1 u32) (: 0 u32)))
+              prior
+                (match (get (.heads ctx) key)
+                  (Some [entry] entry)
+                  (_ (: 0 u32)))]
+          (set! (mut (.next ctx)) (+ index 1) prior)
+          (set! (mut (.heads ctx)) key (cast u32 (+ index 1))))))
+    ctx))
+
+(defn close! [(ctx (mut Context))] (-> void)
+  (free! (mut (.heads ctx)))
+  (free! (mut (.next ctx))))
+
+(defn first [(ctx (ref Context)) (node u32) (before bool)] (-> u32)
+  (match (get (.heads ctx)
+              (declarations/key node (if before (: 1 u32) (: 0 u32))))
+    (Some [entry] entry)
+    (_ 0)))
+
+(defn after? [(ctx (ptr Context)) (node u32)] (-> bool)
+  (and (!= (p/cast u64 ctx) 0) (!= (first (load ctx) node false) 0)))
+
+(defn value [(ctx (ref Context))
+             (model types/Table)
+             (sigs signatures/Table)
+             (sig signatures/Signature)
+             (body ir/Body)
+             (parameters (slice (ptr i8)))
+             (values (slice (ptr i8)))
+             (slot u32)] (-> (Result Value Error))
+  (try
+    (when (>= (cast i64 slot) (len (.owners (.plan ctx))))
+      (break :try (Err (Owner slot))))
+    (let [owner (get (.owners (.plan ctx)) (cast i64 slot))
+          kind (p/udiv (.key owner) 4294967296)
+          index (cast u32 (.key owner))]
+      (when (= kind 1)
+        (when (or (>= index (.count sig))
+                  (>= (cast i64 index) (len parameters)))
+          (break :try (Err (Owner slot))))
+        (let [type
+                (.type (get (.parameters sigs)
+                            (+ (cast i64 (.start sig)) (cast i64 index))))]
+          (when (!= type (.type owner)) (break :try (Err (Owner slot))))
+          (break
+            :try
+              (Ok (Value
+                    :handle (get parameters (cast i64 index))
+                    :place (ir/aggregate? model type))))))
+      (when (or (and (!= kind 0) (!= kind 2) (!= kind 3))
+                (= index 0)
+                (>= (cast i64 index) (len (.nodes body)))
+                (>= (cast i64 index) (len values)))
+        (break :try (Err (Owner slot))))
+      (let [type (.type (get (.nodes body) (cast i64 index)))
+            handle (get values (cast i64 index))
+            place
+              (and (ir/reference? model type)
+                   (= (ir/pointee model type) (.type owner)))]
+        (when (or (= (p/cast u64 handle) 0)
+                  (and (not place) (!= type (.type owner))))
+          (break :try (Err (Unavailable index))))
+        (Ok (Value :handle handle :place place))))))

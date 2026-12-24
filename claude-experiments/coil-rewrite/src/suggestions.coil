@@ -1,0 +1,1027 @@
+(module rewrite.suggestions)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.code_program" :as program)
+(import "rewrite.code_authored"
+        :as
+        authored
+        :use
+        [synthesized? authored? user-site span file-text column-at Extent])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.mem" :use [bits->f64])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+;; `(primitive/suggest NODE MSG REPLACEMENT)` and `(primitive/delete NODE MSG)`,
+;; as the original's autofix (comptime.coil, Suggestion and sug-freeze-from!).
+;; A checker only RECORDS a proposed rewrite: its warning goes to the sink as any
+;; other, and the fix waits here, its replacement a Code value of the running
+;; invocation, until the invocation returns. Then every fix it recorded is
+;; rendered back to source text (`freeze!`) into the sink's fix table, before the
+;; invocation's Code context can release what the replacements borrow.
+
+;; A recorded fix. RECORD is its warning in the sink; FILE, LO and HI the node's
+;; span in the invocation context's store; COL its 0-based column; LOCALS the
+;; spellings in REPL the checker resolved to a local (a range of `locals`).
+(defstruct Pending
+  [(record u32)
+   (file u32)
+   (lo i64)
+   (hi i64)
+   (col i64)
+   (repl (ptr i8))
+   (delete bool)
+   (group u64)
+   (locals-start u32)
+   (locals-count u32)])
+
+;; One engine's fixes awaiting their invocation's end. PROTECTED holds the files
+;; that supply the registered checkers (by their immutable byte buffers, which
+;; sharing never copies): a fix never rewrites the rules a run is driven by.
+(defstruct Recorder
+  [(pending (ArrayList Pending))
+   (locals (ArrayList (slice u8)))
+   (protected (HashMap u64 bool))])
+
+(defn new [(a (dyn Allocator))] (-> Recorder)
+  (Recorder
+    :pending (ArrayList::new [Pending] a)
+    :locals (ArrayList::new [(slice u8)] a)
+    :protected (HashMap::new-scalar [u64 bool] a)))
+
+(defn free-recorder! [(recorder (mut Recorder))] (-> void)
+  (free! (mut (.pending recorder)))
+  (free! (mut (.locals recorder)))
+  (free! (mut (.protected recorder))))
+
+(defn count [(recorder (ref Recorder))] (-> i64)
+  (len (.pending recorder)))
+
+(defn file-key [(file sources/File)] (-> u64)
+  (p/cast u64 (.data (.bytes file))))
+
+(defn protect! [(recorder (mut Recorder)) (file sources/File)] (-> void)
+  (set! (mut (.protected recorder)) (file-key file) true))
+
+(defn protected? [(recorder (ref Recorder))
+                  (store (ref sources/Store))
+                  (file u32)] (-> bool)
+  (and (< (cast i64 file) (len (.files store)))
+       (contains? (.protected recorder)
+                  (file-key (get (.files store) (cast i64 file))))))
+
+; ---- recording ------------------------------------------------------------------
+;; Record the fix of warning RECORD at NODE, unless no fix may touch it: a node an
+;; expansion synthesized, one in no file the user wrote, or one in a file that
+;; supplies the checkers. LOCAL answers the local identity a symbol of the
+;; replacement resolved to (0 for none), for the renderer's hygiene.
+(defn record! [(recorder (mut Recorder))
+               (context (mut code/Context))
+               (view program/View)
+               (node (ptr i8))
+               (repl (ptr i8))
+               (record u32)
+               (delete bool)
+               (group u64)]
+  (-> (Result bool code/Error))
+  (try
+    (when (synthesized? (load context) node) (break :try (Ok false)))
+    (let [site
+            (match (user-site (load context) node)
+              (Some [site] site)
+              (_ (break :try (Ok false))))]
+      (when (protected? recorder (load (.store context)) (.file site))
+        (break :try (Ok false)))
+      (let [range
+              (match (span (load context) site)
+                (Some [range] range)
+                (_ (break :try (Ok false))))
+            start (len (.locals recorder))]
+        (when (not delete)
+          (try! (scan-locals! (mut recorder) (mut context) view repl)))
+        (push! (mut (.pending recorder))
+               (Pending
+                 :record record
+                 :file (.file site)
+                 :lo (.lo range)
+                 :hi (.hi range)
+                 :col
+                   (column-at (file-text (load context) (.file site))
+                              (.lo range))
+                 :repl repl
+                 :delete delete
+                 :group group
+                 :locals-start (cast u32 start)
+                 :locals-count (cast u32 (- (len (.locals recorder)) start))))
+        (Ok true)))))
+
+(defn member? [(items (slice (slice u8))) (text (slice u8))] (-> bool)
+  (block :found (for item items (when (= item text) (break :found true))) false))
+
+;; The capturable spellings of REPL: identifiers transported out of the author's
+;; program that the checker resolved to a local, collected while the replacement
+;; still holds the nodes the binding facts are keyed by.
+(defn scan-locals! [(recorder (mut Recorder))
+                    (context (mut code/Context))
+                    (view program/View)
+                    (repl (ptr i8))] (-> (Result bool code/Error))
+  (let [start (len (.locals recorder))
+        (mut work) (ArrayList::new [(ptr i8)] (.alc (.pending recorder)))
+        result
+          (try
+            (push! (mut work) repl)
+            (loop (when (= (len work) 0) (break :try (Ok true)))
+              (let [x (get work (- (len work) 1))
+                    tag (try! (code/tag (load context) x))]
+                (pop! (mut work))
+                (cond (code/symbol? tag)
+                        (when (and (authored? (load context) x)
+                                   (!= (try! (program/binding-of (load context)
+                                                                 view
+                                                                 x))
+                                       0))
+                          (let [text (try! (code/text (load context) x))]
+                            (when (not (member? (subslice (slice (.locals recorder))
+                                                          start
+                                                          (len (.locals recorder)))
+                                                text))
+                              (push! (mut (.locals recorder)) text))))
+                      (code/list? tag)
+                        (let [n (try! (code/count! (mut context) x))]
+                          (for i (range 0 n)
+                            (push! (mut work)
+                                   (try! (code/nth! (mut context)
+                                                    x
+                                                    (- (- n 1) i))))))
+                      :else 0))))]
+    (free! (mut work))
+    result))
+
+; ---- rendering ------------------------------------------------------------------
+(defstruct Rename [(spelling (slice u8)) (scope u64) (name StrBuf)])
+
+;; What the replacement in progress keeps of the author's text, so the comments
+;; between kept nodes come along (the original's SugGap).
+(defstruct Gap
+  [(on bool)
+   (file u32)
+   (lo i64)
+   (end i64)
+   (emitted (ArrayList i64))
+   (carried (ArrayList i64))])
+
+;; One invocation's fixes rendered together (the original's SugBatch): INDEX maps
+;; each fix's (file, lo) to its position, -2 when two share it; GROUPS counts each
+;; group's fixes; ON is set while the composed rendering is made; OPEN holds the
+;; fixes being rendered, outermost first; ABSORBED, those the composed rendering
+;; in progress used; PLAIN, whether the outermost renames nothing.
+(defstruct Batch
+  [(on bool)
+   (plain bool)
+   (index (HashMap u64 i64))
+   (groups (HashMap u64 i64))
+   (open (ArrayList i64))
+   (absorbed (ArrayList i64))])
+
+(defstruct Renderer
+  [(context (ptr code/Context))
+   (recorder (ptr Recorder))
+   (start i64)
+   (renames (ArrayList Rename))
+   (gap Gap)
+   (batch Batch)])
+
+(defn pending-at [(r (ref Renderer)) (i i64)] (-> Pending)
+  (get (.pending (load (.recorder r))) i))
+
+(defn locals-of [(r (ref Renderer)) (s Pending)] (-> (slice (slice u8)))
+  (subslice (slice (.locals (load (.recorder r))))
+            (cast i64 (.locals-start s))
+            (+ (cast i64 (.locals-start s)) (cast i64 (.locals-count s)))))
+
+;; Source text for X when it is the author's syntax from a file the user wrote that
+;; no rule supplies, else "": such a node is written as its original bytes.
+(defn verbatim [(r (ref Renderer)) (x (ptr i8))] (-> (slice u8))
+  (let [context (load (.context r))]
+    (if (not (authored? context x))
+        ""
+        (match (user-site context x)
+          (Some [site]
+                (if (protected? (load (.recorder r))
+                                (load (.store context))
+                                (.file site))
+                    ""
+                    (match (span context site)
+                      (Some [range]
+                            (let [text (file-text context (.file site))]
+                              (if (or (< (.lo range) 0)
+                                      (> (.hi range) (len text))
+                                      (> (.lo range) (.hi range)))
+                                  ""
+                                  (subslice text (.lo range) (.hi range)))))
+                      (_ ""))))
+          (_ "")))))
+
+(defn verbatim-site [(r (ref Renderer)) (x (ptr i8))] (-> (Option Extent))
+  (match (user-site (load (.context r)) x)
+    (Some [site] (span (load (.context r)) site))
+    (_ (None))))
+
+(defn verbatim-file [(r (ref Renderer)) (x (ptr i8))] (-> u32)
+  (match (user-site (load (.context r)) x)
+    (Some [site] (.file site))
+    (_ (: 4294967295 u32))))
+
+;; A symbol the rule minted: a template's literal or a fresh identifier.
+(defn introduced? [(r (ref Renderer)) (x (ptr i8))] (-> bool)
+  (let [context (load (.context r))]
+    (match (code/tag context x)
+      (Ok [tag]
+          (and (code/symbol? tag)
+               (match (code/metadata context x)
+                 (Some [id]
+                       (or (and (= (.origin id) code/AUTHORED)
+                                (> (.scope id) 0))
+                           (= (.origin id) code/FRESH)))
+                 (_ false))))
+      (_ false))))
+
+(defn scope-of [(r (ref Renderer)) (x (ptr i8))] (-> u64)
+  (.scope (code/effective-identity (load (.context r)) x)))
+
+(defn rename-find [(r (ref Renderer)) (spelling (slice u8)) (scope u64)]
+  (-> (slice u8))
+  (block :found
+    (for e (.renames r)
+      (when (and (= (.spelling e) spelling) (= (.scope e) scope))
+        (break :found (str (.name e)))))
+    ""))
+
+;; The spelling X renders as, or "" when its own spelling stands.
+(defn rename-of [(r (ref Renderer)) (x (ptr i8))] (-> (slice u8))
+  (if (not (introduced? r x))
+      ""
+      (match (code/text (load (.context r)) x)
+        (Ok [text] (rename-find r text (scope-of r x)))
+        (_ ""))))
+
+(defn scan-seen! [(r (mut Renderer))
+                  (x (ptr i8))
+                  (seen (mut (ArrayList (slice u8))))]
+  (-> (Result bool code/Error))
+  (try (let [context (.context r)
+             tag (try! (code/tag (load context) x))]
+         (cond (code/symbol? tag)
+                 (let [text (try! (code/text (load context) x))]
+                   (when (not (member? (slice seen) text))
+                     (push! (mut seen) text)))
+               (code/list? tag)
+                 (for i (range 0 (try! (code/count! (mut context) x)))
+                   (try! (scan-seen! (mut r)
+                                     (try! (code/nth! (mut context) x i))
+                                     (mut seen))))
+               :else 0)
+         (Ok true))))
+
+;; `spelling__1`, `__2`, … skipping any spelling the replacement already uses.
+;; The name is owned by the rename entry; SEEN borrows it while it is alive.
+(defn mint! [(r (mut Renderer))
+             (seen (mut (ArrayList (slice u8))))
+             (spelling (slice u8))
+             (scope u64)] (-> void)
+  (let [(mut k) 1]
+    (loop (let [(mut text) (StrBuf::new (.alc (.renames r)))]
+            (format! (mut text) "{}__{}" spelling k)
+            (if (member? (slice seen) (str text))
+                (do (free! (mut text)) (set! k (+ k 1)))
+                (do
+                  (push! (mut (.renames r))
+                         (Rename
+                           :spelling spelling
+                           :scope scope
+                           :name text))
+                  (push! (mut seen)
+                         (str (.name (get (.renames r) (- (len (.renames r)) 1)))))
+                  (break)))))))
+
+(defn clear-renames! [(r (mut Renderer))] (-> void)
+  (for e (.renames r) (let [(mut name) (.name e)] (free! (mut name))))
+  (clear! (mut (.renames r))))
+
+(defn assign! [(r (mut Renderer))
+               (x (ptr i8))
+               (locals (slice (slice u8)))
+               (seen (mut (ArrayList (slice u8))))]
+  (-> (Result bool code/Error))
+  (try (let [context (.context r)
+             tag (try! (code/tag (load context) x))]
+         (cond (code/symbol? tag)
+                 (when (introduced? r x)
+                   (let [text (try! (code/text (load context) x))
+                         scope (scope-of r x)]
+                     (when (and (member? locals text)
+                                (= (len (rename-find r text scope)) 0))
+                       (mint! (mut r) (mut seen) text scope))))
+               (code/list? tag)
+                 (for i (range 0 (try! (code/count! (mut context) x)))
+                   (try! (assign! (mut r)
+                                  (try! (code/nth! (mut context) x i))
+                                  locals
+                                  (mut seen))))
+               :else 0)
+         (Ok true))))
+
+;; Disambiguate the identifiers the rule introduced whose spelling is a local the
+;; replacement could capture; each rule identity becomes `name__N`.
+(defn renames! [(r (mut Renderer)) (repl (ptr i8)) (locals (slice (slice u8)))]
+  (-> (Result bool code/Error))
+  (clear-renames! (mut r))
+  (if (= (len locals) 0)
+      (Ok true)
+      (let [(mut seen) (ArrayList::new [(slice u8)] (.alc (.renames r)))
+            result
+              (try
+                (try! (scan-seen! (mut r) repl (mut seen)))
+                (assign! (mut r) repl locals (mut seen)))]
+        (free! (mut seen))
+        result)))
+
+(defn renames? [(r (mut Renderer)) (x (ptr i8)) (locals (slice (slice u8)))]
+  (-> (Result bool code/Error))
+  (try (let [context (.context r)
+             tag (try! (code/tag (load context) x))]
+         (cond (and (code/symbol? tag) (introduced? r x))
+                 (Ok (member? locals (try! (code/text (load context) x))))
+               (code/list? tag)
+                 (block :found
+                   (for i (range 0 (try! (code/count! (mut context) x)))
+                     (when (try! (renames? (mut r)
+                                           (try! (code/nth! (mut context) x i))
+                                           locals))
+                       (break :found (Ok true))))
+                   (Ok false))
+               :else (Ok false)))))
+
+(defn plain? [(r (mut Renderer)) (s Pending)] (-> (Result bool code/Error))
+  (try (Ok (or (= (.locals-count s) 0)
+               (not (try! (renames? (mut r) (.repl s) (locals-of r s))))))))
+
+; ---- composing one invocation's nested rewrites ---------------------------------
+(defn batch-key [(file u32) (lo i64)] (-> u64)
+  (+ (* (cast u64 file) (: 4294967296 u64)) (cast u64 lo)))
+
+(defn batch-begin! [(r (mut Renderer)) (start i64) (end i64)] (-> void)
+  (clear! (mut (.index (.batch r))))
+  (clear! (mut (.groups (.batch r))))
+  (clear! (mut (.open (.batch r))))
+  (clear! (mut (.absorbed (.batch r))))
+  (for i (range start end)
+    (let [s (pending-at r i)
+          key (batch-key (.file s) (.lo s))]
+      (set! (mut (.index (.batch r)))
+            key
+            (match (get (.index (.batch r)) key) (Some [_] -2) (_ i)))
+      (set! (mut (.groups (.batch r)))
+            (.group s)
+            (+ (match (get (.groups (.batch r)) (.group s)) (Some [k] k) (_ 0))
+               1)))))
+
+(defn open? [(r (ref Renderer)) (j i64)] (-> bool)
+  (block :open
+    (for k (.open (.batch r)) (when (= k j) (break :open true)))
+    false))
+
+;; The fix whose rewrite replaces X wherever a replacement reuses X verbatim, or -1.
+(defn subst [(r (mut Renderer)) (x (ptr i8)) (text (slice u8))]
+  (-> (Result i64 code/Error))
+  (try (if (or (not (.on (.batch r))) (not (.plain (.batch r))))
+           (Ok -1)
+           (match (verbatim-site r x)
+             (None [] (Ok -1))
+             (Some [range]
+                   (match (get (.index (.batch r))
+                               (batch-key (verbatim-file r x) (.lo range)))
+                     (None [] (Ok -1))
+                     (Some [j]
+                           (if (< j 0)
+                               (Ok -1)
+                               (let [s (pending-at r j)]
+                                 (Ok (if (and (= (.hi s) (.hi range))
+                                              (not (.delete s))
+                                              (try! (plain? (mut r) s))
+                                              (or (= (.group s) 0)
+                                                  (match (get (.groups (.batch r))
+                                                              (.group s))
+                                                    (Some [k] (= k 1))
+                                                    (_ false)))
+                                              (not (open? r j))
+                                              (= (comment-marks text) 0))
+                                         j
+                                         -1)))))))))))
+
+(defn absorb! [(r (mut Renderer)) (j i64)] (-> void)
+  (when (not (block :seen
+               (for k (.absorbed (.batch r)) (when (= k j) (break :seen true)))
+               false))
+    (push! (mut (.absorbed (.batch r))) j)))
+
+; ---- layout ---------------------------------------------------------------------
+;; `coil fmt`'s line budget, and the largest useful indentation for a replacement.
+(const WIDTH (: 120 i64))
+
+(defn layout-col [(col i64)] (-> i64)
+  (if (> col WIDTH) WIDTH col))
+
+(defn has-newline? [(text (slice u8))] (-> bool)
+  (block :found (for byte text (when (= byte 10) (break :found true))) false))
+
+(defn spaces! [(buf (mut (ArrayList u8))) (n i64)] (-> void)
+  (for _ (range 0 n) (push! (mut buf) (: 32 u8))))
+
+(defn newline! [(buf (mut (ArrayList u8))) (col i64)] (-> void)
+  (push! (mut buf) (: 10 u8))
+  (spaces! (mut buf) (layout-col col)))
+
+;; The column the next byte written to BUF lands in, its first byte at START.
+(defn cur-col [(buf (ArrayList u8)) (start i64)] (-> i64)
+  (let [n (len buf)
+        (mut i) n]
+    (loop (when (or (<= i 0) (= (get buf (- i 1)) 10)) (break))
+      (set! i (- i 1)))
+    (if (= i 0) (+ start n) (- n i))))
+
+(defn append! [(buf (mut (ArrayList u8))) (text (slice u8))] (-> void)
+  (extend! (mut buf) (data text) (len text)))
+
+;; Copy verbatim text written at column FROM into a form now at column TO,
+;; shifting every later line by the difference (a leftward shift only removes spaces).
+(defn reindent! [(buf (mut (ArrayList u8)))
+                 (text (slice u8))
+                 (from i64)
+                 (to i64)] (-> void)
+  (let [n (len text)
+        delta (- (layout-col to) from)
+        (mut i) 0]
+    (loop (when (>= i n) (break))
+      (let [c (get text i)]
+        (push! (mut buf) c)
+        (set! i (+ i 1))
+        (when (= c 10)
+          (if (> delta 0)
+              (spaces! (mut buf) delta)
+              (let [drop (- 0 delta)
+                    (mut k) 0]
+                (loop (if (and (< k drop) (< i n) (= (get text i) 32))
+                          (do (set! i (+ i 1)) (set! k (+ k 1)))
+                          (break))))))))))
+
+(defn decimal [(a (dyn Allocator)) (value i64)] (-> StrBuf)
+  (let [(mut text) (StrBuf::new a)] (format! (mut text) "{}" value) text))
+
+;; The width of X laid out on one line; verbatim text that already spans lines,
+;; or that a carried comment leads, reports a width nothing fits in.
+(defn width! [(r (mut Renderer)) (x (ptr i8))] (-> (Result i64 code/Error))
+  (try (let [context (.context r)
+             rn (rename-of r x)
+             v (if (> (len rn) 0) "" (verbatim r x))]
+         (if (> (len v) 0)
+             (let [j (try! (subst (mut r) x v))]
+               (cond (>= j 0)
+                       (do
+                         (push! (mut (.open (.batch r))) j)
+                         (let [w
+                                 (try! (width! (mut r) (.repl (pending-at r j))))]
+                           (pop! (mut (.open (.batch r))))
+                           (Ok w)))
+                     (has-newline? v) (Ok 1000000000)
+                     (try! (gap-commented? (mut r) x)) (Ok 1000000000)
+                     :else (Ok (len v))))
+             (let [tag (try! (code/tag (load context) x))]
+               (cond (= tag 8)
+                       (let [(mut text)
+                               (decimal (.alc (.renames r))
+                                        (try! (code/integer (load context) x)))
+                             w (len (str text))]
+                         (free! (mut text))
+                         (Ok w))
+                     (code/symbol? tag)
+                       (Ok (if (> (len rn) 0)
+                               (len rn)
+                               (len (try! (code/text (load context) x)))))
+                     (= tag 10)
+                       (Ok (+ 1 (len (try! (code/text (load context) x)))))
+                     (= tag 2)
+                       (Ok (+ 2 (len (try! (code/text (load context) x)))))
+                     (= tag 3)
+                       (Ok (+ 3 (len (try! (code/text (load context) x)))))
+                     (code/list? tag)
+                       (let [n (try! (code/count! (mut context) x))
+                             (mut w) 2]
+                         (for i (range 0 n)
+                           (set! w
+                                 (+ w
+                                    (+ (if (> i 0) 1 0)
+                                       (try! (width! (mut r)
+                                                     (try! (code/nth! (mut context)
+                                                                      x
+                                                                      i))))))))
+                         (Ok w))
+                     ; the original measures every other atom, a float's too, as 3
+                     :else (Ok 3)))))))
+
+(defn atom! [(r (mut Renderer)) (buf (mut (ArrayList u8))) (x (ptr i8))]
+  (-> (Result bool code/Error))
+  (try (let [context (load (.context r))
+             tag (try! (code/tag context x))]
+         (cond (= tag 8)
+                 (let [(mut text)
+                         (decimal (.alc (.renames r))
+                                  (try! (code/integer context x)))]
+                   (append! (mut buf) (str text))
+                   (free! (mut text)))
+               ; the shortest decimal that reads back as the same f64
+               (= tag 9)
+                 (let [(mut text) (StrBuf::new (.alc (.renames r)))]
+                   (format! (mut text)
+                            "{:?}"
+                            (bits->f64 (try! (code/float-bits context x))))
+                   (append! (mut buf) (str text))
+                   (free! (mut text)))
+               (code/symbol? tag)
+                 (let [rn (rename-of r x)]
+                   (append! (mut buf)
+                            (if (> (len rn) 0) rn (try! (code/text context x)))))
+               (= tag 10)
+                 (do
+                   (push! (mut buf) (: 58 u8))
+                   (append! (mut buf) (try! (code/text context x))))
+               (= tag 2)
+                 (do
+                   (push! (mut buf) (: 34 u8))
+                   (append! (mut buf) (try! (code/text context x)))
+                   (push! (mut buf) (: 34 u8)))
+               (= tag 3)
+                 (do
+                   (push! (mut buf) (: 99 u8))
+                   (push! (mut buf) (: 34 u8))
+                   (append! (mut buf) (try! (code/text context x)))
+                   (push! (mut buf) (: 34 u8)))
+               :else (append! (mut buf) "<?>"))
+         (Ok true))))
+
+;; The bytes a list's head renders as, which layout and clause pairing measure.
+(defn head-display! [(r (mut Renderer)) (x (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try (let [context (.context r)]
+         (if (= (try! (code/count! (mut context) x)) 0)
+             (Ok "")
+             (let [h (try! (code/nth! (mut context) x 0))
+                   rn (rename-of r h)
+                   v (if (> (len rn) 0) "" (verbatim r h))]
+               (cond (> (len rn) 0) (Ok rn)
+                     (> (len v) 0) (Ok v)
+                     (code/symbol? (try! (code/tag (load context) h)))
+                       (code/text (load context) h)
+                     :else (Ok "")))))))
+
+(defn clause-style? [(head (slice u8))] (-> bool)
+  (or (= head "cond") (= head "case") (= head "case-by")))
+
+; ---- carrying the author's comments across a rewrite ----------------------------
+(defn gap-begin! [(r (mut Renderer)) (s Pending)] (-> (Result bool code/Error))
+  (set! (.on (.gap r)) true)
+  (set! (.file (.gap r)) (.file s))
+  (set! (.lo (.gap r)) (.lo s))
+  (set! (.end (.gap r)) (.hi s))
+  (clear! (mut (.emitted (.gap r))))
+  (clear! (mut (.carried (.gap r))))
+  (collect-emitted! (mut r) (.repl s)))
+
+(defn gap-text [(r (ref Renderer))] (-> (slice u8))
+  (file-text (load (.context r)) (.file (.gap r))))
+
+;; Is X one of the author's nodes inside the span being replaced?
+(defn in-span? [(r (ref Renderer)) (x (ptr i8))] (-> bool)
+  (and (.on (.gap r))
+       (match (user-site (load (.context r)) x)
+         (Some [site]
+               (and (= (.file site) (.file (.gap r)))
+                    (match (span (load (.context r)) site)
+                      (Some [range]
+                            (and (>= (.lo range) (.lo (.gap r)))
+                                 (<= (.hi range) (.end (.gap r)))
+                                 (< (.lo range) (.hi range))))
+                      (_ false))))
+         (_ false))))
+
+;; Record the author's nodes the rendering of X writes, as emit! decides it.
+(defn collect-emitted! [(r (mut Renderer)) (x (ptr i8))]
+  (-> (Result bool code/Error))
+  (try (let [context (.context r)
+             rn (rename-of r x)
+             v (if (> (len rn) 0) "" (verbatim r x))]
+         (cond (> (len rn) 0) 0
+               (> (len v) 0)
+                 (when (in-span? r x)
+                   (match (verbatim-site r x)
+                     (Some [range]
+                           (push! (mut (.emitted (.gap r))) (.lo range))
+                           (push! (mut (.emitted (.gap r))) (.hi range)))
+                     (_ 0)))
+               (code/list? (try! (code/tag (load context) x)))
+                 (for i (range 0 (try! (code/count! (mut context) x)))
+                   (try! (collect-emitted! (mut r)
+                                           (try! (code/nth! (mut context) x i)))))
+               :else 0)
+         (Ok true))))
+
+;; Where the comments leading the author's node at [LO,HI) begin: past the last kept
+;; node ending at or before it, or the span's start. -1 inside a kept node.
+(defn lead-start [(r (ref Renderer)) (lo i64) (hi i64)] (-> i64)
+  (let [es (.emitted (.gap r))
+        (mut start) (.lo (.gap r))]
+    (block :lead
+      (for i (range 0 (/ (len es) 2))
+        (let [elo (get es (* i 2))
+              ehi (get es (+ (* i 2) 1))]
+          (cond (and (<= ehi lo) (> ehi start)) (set! start ehi)
+                (and (<= elo lo) (>= ehi hi) (or (< elo lo) (> ehi hi)))
+                  (break :lead -1))))
+      start)))
+
+;; The next comment in TEXT[FROM, TO), or -1; a `;` in a string or a character
+;; literal is none.
+(defn next-comment [(text (slice u8)) (from i64) (to i64)] (-> i64)
+  (let [(mut i) from
+        (mut instr) false]
+    (block :scan
+      (while (< i to)
+        (let [c (get text i)]
+          (cond instr
+                  (cond (= c 92) (set! i (+ i 2))
+                        (= c 34) (do (set! instr false) (set! i (+ i 1)))
+                        :else (set! i (+ i 1)))
+                (= c 34) (do (set! instr true) (set! i (+ i 1)))
+                (= c 92) (set! i (+ i 2))
+                (= c 59) (break :scan i)
+                :else (set! i (+ i 1)))))
+      -1)))
+
+(defn carried? [(r (ref Renderer)) (at i64)] (-> bool)
+  (block :seen
+    (for c (.carried (.gap r)) (when (= c at) (break :seen true)))
+    false))
+
+;; The comment starting at AT, to the end of its line, without trailing blanks.
+(defn comment-text [(text (slice u8)) (at i64)] (-> (slice u8))
+  (let [n (len text)
+        (mut e) at]
+    (while (and (< e n) (!= (get text e) 10)) (set! e (+ e 1)))
+    (while (and (> e at)
+                (let [c (get text (- e 1))] (or (= c 32) (= c 9) (= c 13))))
+      (set! e (- e 1)))
+    (subslice text at e)))
+
+;; Write the comments of TEXT[FROM, TO) not yet written, each on its own line at
+;; COL; LEAD breaks the line before each one, else after it.
+(defn put-comments! [(r (mut Renderer))
+                     (buf (mut (ArrayList u8)))
+                     (text (slice u8))
+                     (from i64)
+                     (to i64)
+                     (col i64)
+                     (lead bool)] (-> void)
+  (let [(mut at) (next-comment text from to)]
+    (while (>= at 0)
+      (when (not (carried? r at))
+        (push! (mut (.carried (.gap r))) at)
+        (when lead (newline! (mut buf) col))
+        (append! (mut buf) (comment-text text at))
+        (when (not lead) (newline! (mut buf) col)))
+      (let [(mut e) at]
+        (while (and (< e to) (!= (get text e) 10)) (set! e (+ e 1)))
+        (set! at (next-comment text e to))))))
+
+;; Does the author's node X have leading comments not yet written?
+(defn gap-commented? [(r (mut Renderer)) (x (ptr i8))]
+  (-> (Result bool code/Error))
+  (Ok (and (in-span? r x)
+           (match (verbatim-site r x)
+             (Some [range]
+                   (let [text (gap-text r)
+                         from (lead-start r (.lo range) (.hi range))]
+                     (and (>= from 0)
+                          (block :found
+                            (let [(mut at) (next-comment text from (.lo range))]
+                              (while (>= at 0)
+                                (when (not (carried? r at)) (break :found true))
+                                (let [(mut e) at]
+                                  (while (and (< e (.lo range))
+                                              (!= (get text e) 10))
+                                    (set! e (+ e 1)))
+                                  (set! at (next-comment text e (.lo range))))))
+                            false))))
+             (_ false)))))
+
+(defn carry-at! [(r (mut Renderer))
+                 (buf (mut (ArrayList u8)))
+                 (x (ptr i8))
+                 (col i64)] (-> void)
+  (when (in-span? r x)
+    (match (verbatim-site r x)
+      (Some [range]
+            (let [from (lead-start r (.lo range) (.hi range))]
+              (when (>= from 0)
+                (put-comments! (mut r)
+                               (mut buf)
+                               (gap-text r)
+                               from
+                               (.lo range)
+                               col
+                               false))))
+      (_ 0))))
+
+;; Comments after the last kept node of the span go after the rendered form.
+(defn carry-tail! [(r (mut Renderer))
+                   (buf (mut (ArrayList u8)))
+                   (hi i64)
+                   (col i64)] (-> void)
+  (when (.on (.gap r))
+    (let [text (gap-text r)
+          from (lead-start r hi hi)]
+      (when (not (or (< from 0) (> hi (len text))))
+        (put-comments! (mut r) (mut buf) text from hi col true)))))
+
+;; Render X into BUF as source text; START is the column BUF's first byte is at.
+(defn emit! [(r (mut Renderer))
+             (buf (mut (ArrayList u8)))
+             (x (ptr i8))
+             (start i64)] (-> (Result bool code/Error))
+  (try (let [context (.context r)
+             rn (rename-of r x)
+             v (if (> (len rn) 0) "" (verbatim r x))]
+         (if (> (len v) 0)
+             (let [j (try! (subst (mut r) x v))]
+               (carry-at! (mut r) (mut buf) x (cur-col (load buf) start))
+               (if (>= j 0)
+                   (do
+                     (absorb! (mut r) j)
+                     (push! (mut (.open (.batch r))) j)
+                     (try! (emit! (mut r)
+                                  (mut buf)
+                                  (.repl (pending-at r j))
+                                  start))
+                     (pop! (mut (.open (.batch r)))))
+                   (match (verbatim-site r x)
+                     (Some [range]
+                           (reindent! (mut buf)
+                                      v
+                                      (column-at (file-text (load context)
+                                                            (verbatim-file r x))
+                                                 (.lo range))
+                                      (cur-col (load buf) start)))
+                     (_ 0))))
+             (let [col (cur-col (load buf) start)
+                   tag (try! (code/tag (load context) x))]
+               (if (not (code/list? tag))
+                   (try! (atom! (mut r) (mut buf) x))
+                   (let [n (try! (code/count! (mut context) x))
+                         vector (= tag 6)]
+                     (push! (mut buf) (if vector (: 91 u8) (: 40 u8)))
+                     (when (> n 0)
+                       (if (<= (+ col (try! (width! (mut r) x))) WIDTH)
+                           ; fits: one line, single spaces
+                           (for i (range 0 n)
+                             (when (> i 0) (push! (mut buf) (: 32 u8)))
+                             (try! (emit! (mut r)
+                                          (mut buf)
+                                          (try! (code/nth! (mut context) x i))
+                                          start)))
+                           ; breaks: the head stays and the rest align under the first
+                           ; argument; `cond`/`case` pair up their clauses
+                           (let [h
+                                   (if vector
+                                       ""
+                                       (try! (head-display! (mut r) x)))
+                                 pairs (and (not vector) (clause-style? h))
+                                 ind (if vector (+ col 1) (+ (+ col (len h)) 2))
+                                 step (if pairs 2 1)]
+                             (try! (emit! (mut r)
+                                          (mut buf)
+                                          (try! (code/nth! (mut context) x 0))
+                                          start))
+                             (let [(mut i) 1]
+                               (while (< i n)
+                                 (if (= i 1)
+                                     (push! (mut buf) (: 32 u8))
+                                     (newline! (mut buf) ind))
+                                 (let [(mut k) 0]
+                                   (while (and (< k step) (< (+ i k) n))
+                                     (let [it
+                                             (try! (code/nth! (mut context)
+                                                              x
+                                                              (+ i k)))]
+                                       (when (> k 0)
+                                         (if (try! (gap-commented? (mut r) it))
+                                             (do
+                                               (push! (mut buf) (: 32 u8))
+                                               (push! (mut buf) (: 32 u8))
+                                               (carry-at! (mut r)
+                                                          (mut buf)
+                                                          it
+                                                          (+ ind 2)))
+                                             (if (<= (+ (+ (cur-col (load buf)
+                                                                    start)
+                                                           1)
+                                                        (try! (width! (mut r)
+                                                                      it)))
+                                                     WIDTH)
+                                                 (push! (mut buf) (: 32 u8))
+                                                 (newline! (mut buf) (+ ind 2)))))
+                                       (try! (emit! (mut r) (mut buf) it start))
+                                       (set! k (+ k 1)))))
+                                 (set! i (+ i step)))))))
+                     (push! (mut buf) (if vector (: 93 u8) (: 41 u8)))))))
+         (Ok true))))
+
+;; The comment marks in TEXT, `;` inside a string excepted: the comment guard.
+(defn comment-marks [(text (slice u8))] (-> i64)
+  (let [n (len text)
+        (mut i) 0
+        (mut instr) false
+        (mut count) 0]
+    (while (< i n)
+      (let [c (get text i)]
+        (if instr
+            (if (= c 92)
+                (set! i (+ i 2))
+                (do (when (= c 34) (set! instr false)) (set! i (+ i 1))))
+            (do
+              (if (= c 34)
+                  (set! instr true)
+                  (when (= c 59) (set! count (+ count 1))))
+              (set! i (+ i 1))))))
+    count))
+
+;; Would splicing REPLACEMENT over TEXT[LO, HI) lose a comment?
+(defn drops-comment? [(text (slice u8))
+                      (lo i64)
+                      (hi i64)
+                      (replacement (slice u8))] (-> bool)
+  (if (or (< lo 0) (> hi (len text)) (> lo hi))
+      false
+      (> (comment-marks (subslice text lo hi)) (comment-marks replacement))))
+
+;; A fix's replacement as text, laid out as if it began at column COL.
+(defn render-at! [(r (mut Renderer))
+                  (s Pending)
+                  (col i64)
+                  (out (mut (ArrayList u8)))] (-> (Result bool code/Error))
+  (try
+    (clear! (mut out))
+    (try! (renames! (mut r) (.repl s) (locals-of r s)))
+    (try! (gap-begin! (mut r) s))
+    (set! (.plain (.batch r)) (= (len (.renames r)) 0))
+    (let [start (layout-col col)]
+      (try! (emit! (mut r) (mut out) (.repl s) start))
+      ; with no node kept from the replaced span its comments have no anchor:
+      ; the comment guard withholds the fix instead of moving them
+      (when (> (len (.emitted (.gap r))) 0)
+        (carry-tail! (mut r) (mut out) (.hi s) start)))
+    (clear-renames! (mut r))
+    (set! (.on (.gap r)) false)
+    (Ok true)))
+
+(defn pool! [(sink (mut diagnostics/Sink)) (text (slice u8))] (-> (Option u32))
+  (if (> (len text) (- 4294967295 (len (.text sink))))
+      (None)
+      (let [start (cast u32 (len (.text sink)))]
+        (extend! (mut (.text sink)) (data text) (len text))
+        (Some start))))
+
+;; Render every fix recorded since START into SINK's fix table, then forget them.
+;; Each is rendered at its own column (what --fix writes) and at the `help: try: `
+;; column; a fix whose replacement reuses a node another fix of this batch
+;; rewrites also gets the composed rendering, and the fixes it absorbed.
+(defn freeze! [(recorder (mut Recorder))
+               (context (mut code/Context))
+               (sink (mut diagnostics/Sink))
+               (start i64)]
+  (-> (Result bool code/Error))
+  (let [a (.alc (.pending recorder))
+        end (len (.pending recorder))
+        (mut r)
+          (Renderer
+            :context (p/cast (ptr code/Context) (mut context))
+            :recorder (p/cast (ptr Recorder) (mut recorder))
+            :start start
+            :renames (ArrayList::new [Rename] a)
+            :gap
+              (Gap
+                :on false
+                :file 0
+                :lo 0
+                :end 0
+                :emitted (ArrayList::new [i64] a)
+                :carried (ArrayList::new [i64] a))
+            :batch
+              (Batch
+                :on false
+                :plain true
+                :index (HashMap::new-scalar [u64 i64] a)
+                :groups (HashMap::new-scalar [u64 i64] a)
+                :open (ArrayList::new [i64] a)
+                :absorbed (ArrayList::new [i64] a)))
+        (mut rendered) (ArrayList::new [u8] a)
+        (mut help) (ArrayList::new [u8] a)
+        (mut composed) (ArrayList::new [u8] a)
+        first (len (.fixes sink))
+        result
+          (try
+            (batch-begin! (mut r) start end)
+            (for i (range start end)
+              (let [s (pending-at r i)
+                    (mut fix)
+                      (diagnostics/Fix
+                        :record (.record s)
+                        :source -1
+                        :lo 0
+                        :hi 0
+                        :delete (.delete s)
+                        :group (.group s)
+                        :rendered-start 0
+                        :rendered-count 0
+                        :help-start 0
+                        :help-count 0
+                        :composed-start 0
+                        :composed-count 0
+                        :absorbed-start 0
+                        :absorbed-count 0)
+                    warning (get (.records sink) (cast i64 (.record s)))]
+                (set! (.source fix) (.source warning))
+                (set! (.lo fix) (.lo warning))
+                (set! (.hi fix) (.hi warning))
+                (when (not (.delete s))
+                  (push! (mut (.open (.batch r))) i)
+                  (try! (render-at! (mut r) s (.col s) (mut rendered)))
+                  (try! (render-at! (mut r) s 11 (mut help)))
+                  (clear! (mut (.absorbed (.batch r))))
+                  (set! (.on (.batch r)) true)
+                  (try! (render-at! (mut r) s (.col s) (mut composed)))
+                  (set! (.on (.batch r)) false)
+                  (pop! (mut (.open (.batch r))))
+                  (match (pool! (mut sink) (slice rendered))
+                    (Some [at]
+                          (set! (.rendered-start fix) at)
+                          (set! (.rendered-count fix) (cast u32 (len rendered))))
+                    (_ (break :try (Err (code/Capacity)))))
+                  (match (pool! (mut sink) (slice help))
+                    (Some [at]
+                          (set! (.help-start fix) at)
+                          (set! (.help-count fix) (cast u32 (len help))))
+                    (_ (break :try (Err (code/Capacity)))))
+                  (when (> (len (.absorbed (.batch r))) 0)
+                    (match (pool! (mut sink) (slice composed))
+                      (Some [at]
+                            (set! (.composed-start fix) at)
+                            (set! (.composed-count fix)
+                                  (cast u32 (len composed))))
+                      (_ (break :try (Err (code/Capacity)))))
+                    (set! (.absorbed-start fix)
+                          (cast u32 (len (.absorbed sink))))
+                    (set! (.absorbed-count fix)
+                          (cast u32 (len (.absorbed (.batch r)))))
+                    ; ABSORBED names fixes of this batch by their table position
+                    (for j (.absorbed (.batch r))
+                      (push! (mut (.absorbed sink))
+                             (cast u32 (+ first (- j start)))))))
+                (push! (mut (.fixes sink)) fix)))
+            (Ok true))]
+    (free! (mut rendered))
+    (free! (mut help))
+    (free! (mut composed))
+    (clear-renames! (mut r))
+    (free! (mut (.renames r)))
+    (free! (mut (.emitted (.gap r))))
+    (free! (mut (.carried (.gap r))))
+    (free! (mut (.index (.batch r))))
+    (free! (mut (.groups (.batch r))))
+    (free! (mut (.open (.batch r))))
+    (free! (mut (.absorbed (.batch r))))
+    ; the pending fixes and their locals borrowed the invocation; drop them
+    (let [locals
+            (if (< start end)
+                (cast i64 (.locals-start (get (.pending recorder) start)))
+                (len (.locals recorder)))]
+      (while (> (len (.pending recorder)) start)
+        (pop! (mut (.pending recorder))))
+      (while (> (len (.locals recorder)) locals)
+        (pop! (mut (.locals recorder)))))
+    result))

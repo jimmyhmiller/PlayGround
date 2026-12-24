@@ -1,0 +1,98 @@
+(module rewrite.header_scan)
+(import "coil.reader" :as r)
+(import "rewrite.lexer" :as lexer)
+
+; Locate complete top-level forms in a byte stream. The production lexer still
+; classifies and validates each completed prefix; this scanner only establishes
+; safe cut points, including character literals whose byte is a delimiter.
+(defstruct Scanner
+  [(depth i64)
+   (string bool)
+   (escape bool)
+   (comment bool)
+   (character i64)
+   (tails i64)
+   (start bool)
+   (hash bool)
+   (unquote bool)])
+
+(defn new [] (-> Scanner)
+  (Scanner
+    :depth 0
+    :string false
+    :escape false
+    :comment false
+    :character 0
+    :tails 0
+    :start true
+    :hash false
+    :unquote false))
+
+(defn feed! [(s (mut Scanner)) (byte u8)] (-> bool)
+  (let [c (cast i64 byte)
+        (mut complete) false
+        (mut handled) false]
+    (cond (.comment s)
+            (do (when (= c 10) (set! (.comment s) false)) (set! handled true))
+          (.string s)
+            (do
+              (cond (.escape s) (set! (.escape s) false)
+                    (= c 92) (set! (.escape s) true)
+                    (= c 34)
+                      (do (set! (.string s) false) (set! (.start s) true))
+                    :else 0)
+              (set! handled true))
+          :else 0)
+    (when (not handled)
+      (cond (= (.character s) 1)
+              (do
+                (set! (.tails s) (- (r/utf8-need c) 1))
+                (set! (.character s)
+                      (if (> (.tails s) 0) 3 (if (r/sh-is-alpha c) 2 0)))
+                (set! (.start s) true)
+                (set! handled true))
+            (= (.character s) 3)
+              (if (and (>= c 128) (<= c 191))
+                  (do
+                    (set! (.tails s) (- (.tails s) 1))
+                    (when (<= (.tails s) 0) (set! (.character s) 0))
+                    (set! handled true))
+                  (set! (.character s) 0))
+            (= (.character s) 2)
+              (if (r/sh-is-alnum c) (set! handled true) (set! (.character s) 0))
+            :else 0))
+    (when (not handled)
+      (cond (and (= c 92) (or (.start s) (.hash s)))
+              (do (set! (.character s) 1) (set! (.hash s) false))
+            (= c 59)
+              (do
+                (set! (.comment s) true)
+                (set! (.start s) true)
+                (set! (.hash s) false))
+            (= c 34) (do (set! (.string s) true) (set! (.hash s) false))
+            (or (= c 40) (= c 91))
+              (do
+                (set! (.depth s) (+ (.depth s) 1))
+                (set! (.start s) true)
+                (set! (.hash s) false))
+            (or (= c 41) (= c 93))
+              (do
+                (set! (.depth s) (- (.depth s) 1))
+                (when (<= (.depth s) 0)
+                  (set! complete true)
+                  (set! (.depth s) 0))
+                (set! (.start s) true)
+                (set! (.hash s) false))
+            (or (lexer/whitespace? c)
+                (= c 39)
+                (= c 96)
+                (= c 126)
+                (= c 44)
+                (and (= c 64) (.unquote s)))
+              (do (set! (.start s) true) (set! (.hash s) false))
+            :else
+              (do
+                (set! (.hash s) (and (.start s) (= c 35)))
+                (set! (.start s) false)))
+      (set! (.unquote s) (or (= c 126) (= c 44))))
+    complete))

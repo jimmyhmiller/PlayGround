@@ -1,0 +1,60 @@
+(module rewrite.source_docs)
+(import "coil.str" :use [StrBuf])
+(import "coil.slice" :use [subslice])
+
+; Source comments share the code-doc rule: contiguous doc lines immediately
+; above the declaration's physical line. No annotation or definition is executed.
+(defn line-start [(text (slice u8)) (offset i64)] (-> i64)
+  (let [(mut start) offset]
+    (while (and (> start 0) (!= (get text (- start 1)) 10))
+      (set! start (- start 1)))
+    start))
+
+(defn line-end [(text (slice u8)) (start i64)] (-> i64)
+  (let [(mut end) start]
+    (while (and (< end (len text)) (!= (get text end) 10)) (set! end (+ end 1)))
+    end))
+
+(defn body-start [(text (slice u8)) (start i64)] (-> i64)
+  (let [(mut at) start]
+    (while (and (< at (len text)) (or (= (get text at) 32) (= (get text at) 9)))
+      (set! at (+ at 1)))
+    (if (or (>= (+ at 2) (len text))
+            (!= (get text at) 59)
+            (!= (get text (+ at 1)) 59)
+            (!= (get text (+ at 2)) 59))
+        -1
+        (do
+          (set! at (+ at 3))
+          (while (and (< at (len text)) (= (get text at) 59))
+            (set! at (+ at 1)))
+          (if (and (< at (len text)) (= (get text at) 32)) (+ at 1) at)))))
+
+(defn comment! [(out (mut StrBuf)) (text (slice u8)) (offset i64)] (-> void)
+  (clear! (mut (.bytes out)))
+  (when (and (>= offset 0) (<= offset (len text)))
+    (let [end (line-start text offset)
+          (mut start) end]
+      (while (> start 0)
+        (let [previous (line-start text (- start 1))]
+          (when (< (body-start text previous) 0) (break))
+          (set! start previous)))
+      (while (< start end)
+        (let [next (line-end text start)]
+          (push-str! (mut out) (subslice text (body-start text start) next))
+          (set! start (+ next 1))
+          (when (< start end) (push! (mut out) (: 10 u8))))))))
+
+(defn lower [(byte u8)] (-> u8)
+  (if (and (>= byte 65) (<= byte 90)) (+ byte (: 32 u8)) byte))
+
+(defn contains-ci? [(text (slice u8)) (query (slice u8))] (-> bool)
+  (block :found
+    (for i (range 0 (+ (- (len text) (len query)) 1))
+      (let [(mut same) true]
+        (for j (range 0 (len query))
+          (when (!= (lower (get text (+ i j))) (lower (get query j)))
+            (set! same false)
+            (break)))
+        (when same (break :found true))))
+    false))

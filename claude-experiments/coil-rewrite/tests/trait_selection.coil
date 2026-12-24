@@ -1,0 +1,114 @@
+(module rewrite.tests.trait_selection)
+(import "rewrite.impl_selection" :as select)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest trait-bound-identities-include-imports-multiple-traits-and-inherited-methods
+  (let [(mut source)
+          (from-source "(module origin) (export Bound Other Trait)
+           (deftrait Bound [Self]) (deftrait Other [Self]) (deftrait Trait [Self])
+           (module app) (import \"origin\" :as api)
+           (defn f [(T api/Bound api/Other)] [(x T)] (-> T) x)
+           (defstruct Box [(T api/Bound)] [])
+           (impl [(T api/Bound)] api/Trait (Box T) (m [(x (Box T))] (-> i64) 42))")
+        (mut table)
+          (match (bounds/build! (malloc-allocator)
+                                (mut (.symbols source))
+                                (environment source))
+            (Ok [table] table)
+            (_ (do (assert false) (bounds/new (malloc-allocator)))))
+        origin
+          (modules/lookup (.graph source)
+                          (names/find (.symbols source) "origin"))
+        bound
+          (declarations/lookup (.index source)
+                               origin
+                               (names/find (.symbols source) "Bound"))
+        other
+          (declarations/lookup (.index source)
+                               origin
+                               (names/find (.symbols source) "Other"))
+        (mut count) 0]
+    (for id (range 1 (len (.declarations (.index source))))
+      (let [decl (get (.declarations (.index source)) id)
+            traits (bounds/traits table (cast u32 id) 0)]
+        (when (= (len traits) 0) (continue))
+        (assert-eq (get traits 0) bound)
+        (if (= (.kind decl) 1)
+            (do (assert-eq (len traits) 2) (assert-eq (get traits 1) other))
+            (assert-eq (len traits) 1))
+        (assert-eq (len (bounds/traits table (cast u32 id) 1)) 0)
+        (set! count (+ count 1))))
+    (assert-eq count 4)
+    (assert-eq (len (.traits table)) 4)
+    (bounds/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest unresolved-and-wrong-kind-bounds-do-not-publish-tables
+  (for text ["(module app) (defn f [(T Missing)] [(x T)] (-> T) x)"
+             "(module app) (defstruct Wrong []) (defn f [(T Wrong)] [(x T)] (-> T) x)"]
+    (let [(mut source) (from-source text)]
+      (match (bounds/build! (malloc-allocator)
+                            (mut (.symbols source))
+                            (environment source))
+        (Err [_] 0)
+        (Ok [table]
+            (let [(mut owned) table] (bounds/free-table! (mut owned)))
+            (assert false)))
+      (loader/free-session! (mut source)))))
+
+(deftest specificity-is-order-independent-and-incomparable-overlaps-remain-ambiguous
+  (let [(mut source)
+          (from-source "(module app) (defstruct Pair [A B] []) (deftrait Trait [Self])
+           (impl [A B] Trait (Pair A B))
+           (impl [T] Trait (Pair T T))
+           (impl Trait (Pair i64 i64))
+           (impl [B] Trait (Pair i64 B))
+           (impl [A] Trait (Pair A bool))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table)
+          (match (impl/build! (mut model)
+                              (mut (.symbols source))
+                              (environment source)
+                              64)
+            (Ok [table] table)
+            (_ (do (assert false) (impl/new (malloc-allocator)))))]
+    (for order [[(: 1 u32) (: 2 u32) (: 3 u32)]
+                [(: 1 u32) (: 3 u32) (: 2 u32)]
+                [(: 2 u32) (: 1 u32) (: 3 u32)]
+                [(: 2 u32) (: 3 u32) (: 1 u32)]
+                [(: 3 u32) (: 1 u32) (: 2 u32)]
+                [(: 3 u32) (: 2 u32) (: 1 u32)]]
+      (match (select/choose! model table (: order (slice u32)))
+        (Ok [answer]
+            (match answer
+              (select/Winner [id] (assert-eq id (: 3 u32)))
+              (_ (assert false))))
+        (_ (assert false))))
+    (for order [[(: 1 u32) (: 4 u32) (: 5 u32)]
+                [(: 5 u32) (: 1 u32) (: 4 u32)]
+                [(: 4 u32) (: 5 u32) (: 1 u32)]]
+      (match (select/choose! model table (: order (slice u32)))
+        (Ok [answer]
+            (match answer
+              (select/Ambiguous [first second] (assert (!= first second)))
+              (_ (assert false))))
+        (_ (assert false))))
+    (match (select/choose! model table [])
+      (Ok [answer] (match answer (select/None [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (match (select/choose! model table [(: 0 u32)])
+      (Err [error]
+           (match error (select/InvalidCandidate [_] 0) (_ (assert false))))
+      (_ (assert false)))
+    (impl/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

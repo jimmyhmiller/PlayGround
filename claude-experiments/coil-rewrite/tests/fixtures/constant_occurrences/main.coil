@@ -1,0 +1,27 @@
+(module app)
+
+(defprimitive plus :iadd)
+
+(defprimitive cast :cast)
+
+(extern getenv [(ptr i8)] (-> (ptr i8)))
+
+(extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+
+(extern puts [(ptr i8)] (-> i32))
+
+; Each compiler process starts with this environment marker absent. The first
+; evaluation returns 21; subsequent evaluations return 22. Two source uses must
+; preserve distinct initializer values, independently of final optimization.
+(defn init [] (-> i64)
+  (if (cast u64 (getenv c"COIL_REWRITE_CONSTANT_OCCURRENCE"))
+      (do (puts c"SECOND") 22)
+      (do
+        (setenv c"COIL_REWRITE_CONSTANT_OCCURRENCE" c"1" 1)
+        (puts c"FIRST")
+        21)))
+
+(const value (init))
+
+(defn main [] (-> i64)
+  (plus value value))

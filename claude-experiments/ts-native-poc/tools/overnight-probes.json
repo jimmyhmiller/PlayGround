@@ -1,0 +1,24 @@
+{
+  "number-output": {
+    "source": "let x = 0.1;\nconsole.log(x + 0.2);\nconsole.log(1 / 3);\nconsole.log(1 / 10000000);\nconsole.log(1000000000 * 1000000000);\nconsole.log(1000000000000 * 1000000000);\nconsole.log(-0);\n",
+    "argv": [[]]
+  },
+  "call-arity": {
+    "source": "function last(a, b) { return b; }\nconst trace = [];\nconsole.log(last(1));\nconsole.log(last(1, 2, trace.push(11), trace.push(12)));\nconsole.log(trace[0]);\nconsole.log(trace[1]);\n",
+    "argv": [[]]
+  },
+  "array-writes": {
+    "source": "function total(a) { let s = 0; for (let i = 0; i < a.length; i++) { const x = a[i]; s += x*x; } return s; }\nconst v = [3, 4];\nconst alias = v;\nconsole.log(total(v));\nalias[1] = true;\nconsole.log(total(v));\nv[3] = 2;\nconsole.log(v.length);\nconsole.log(v[2]);\nconsole.log(total(alias));\n",
+    "argv": [[]]
+  },
+  "string-values": {
+    "source": "function label(x) { return 'count=' + x; }\nconsole.log(label(process.argv.length));\nconsole.log('2' + 3);\nconsole.log('2' * 3);\nconsole.log('' + true);\nconsole.log('💡'.length);\n",
+    "argv": [[], ["extra"]]
+  },
+  "esm-app": {
+    "name": "main.mjs",
+    "source": "import {stats} from './stats.mjs';\nconsole.log(stats([4, 5, 6]));\n",
+    "files": {"stats.mjs": "export function stats(values) { let total = 0; for (let i = 0; i < values.length; i++) { const x = values[i]; total += x * x; } return total; }\n"},
+    "argv": [[]]
+  }
+}

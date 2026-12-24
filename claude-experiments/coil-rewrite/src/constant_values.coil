@@ -1,0 +1,267 @@
+(module rewrite.constant_values)
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; Scalar records stay at 24 bytes. Representation is separate from source
+; literal category: byte values use pool offsets and sizes, never host addresses.
+(const LITERAL (: 1 u32))
+
+(const BYTES (: 2 u32))
+
+; An OBJECT value's low word names a static object. Aggregates are typed item
+; trees captured once from evaluator memory and lowered for each target; no
+; item holds a host address. A pointer names an object or a source function.
+(const OBJECT (: 4 u32))
+
+(defstruct Value [(low u64) (high u64) (type u32) (flags u32)])
+
+; SCALAR: low/high bits. BYTES-ITEM: data-pool offset/size of an i8/u8 run.
+; ARRAY: children are elements and type is the element type. STRUCT/VARIANT:
+; children are fields; VARIANT low is the tag. SLICE: low object, high extent.
+; POINTER: low object. FUNCTION: low function reference. NULL: a zero pointer.
+; ADDRESS: low is an absolute address a def wrote as an integer.
+(const SCALAR (: 1 u32))
+
+(const BYTES-ITEM (: 2 u32))
+
+(const ARRAY (: 3 u32))
+
+(const STRUCT (: 4 u32))
+
+(const VARIANT (: 5 u32))
+
+(const SLICE (: 6 u32))
+
+(const POINTER (: 7 u32))
+
+(const FUNCTION (: 8 u32))
+
+(const NULL (: 9 u32))
+
+(const ADDRESS (: 10 u32))
+
+(defstruct Item
+  [(kind u32) (type u32) (low u64) (high u64) (start u32) (count u32)])
+
+; A static object owns one root item. Writable objects back alloc-static cells.
+(defstruct Object [(root u32) (writable bool)])
+
+; A function instance by source identity; arguments live in the shared pool.
+(defstruct FunctionRef [(owner u32) (start u32) (count u32)])
+
+; Runtime definitions can be typed during expansion without executing their
+; initializers or manufacturing an unpublished value.
+(defstruct Table
+  [(entries (HashMap u32 Value))
+   (data (ArrayList u8))
+   (runtime-types (HashMap u32 u32))
+   (snapshots (ArrayList Value))
+   (items (ArrayList Item))
+   (children (ArrayList u32))
+   (objects (ArrayList Object))
+   (functions (ArrayList FunctionRef))
+   (arguments (ArrayList u32))])
+
+(defsum Error (Invalid) (Duplicate [(owner u32)]) (Limit))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :entries (HashMap::new-scalar [u32 Value] a)
+    :data (ArrayList::new [u8] a)
+    :runtime-types (HashMap::new-scalar [u32 u32] a)
+    :snapshots (ArrayList::new [Value] a)
+    :items (ArrayList::new [Item] a)
+    :children (ArrayList::new [u32] a)
+    :objects (ArrayList::new [Object] a)
+    :functions (ArrayList::new [FunctionRef] a)
+    :arguments (ArrayList::new [u32] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.entries table)))
+  (free! (mut (.data table)))
+  (free! (mut (.runtime-types table)))
+  (free! (mut (.snapshots table)))
+  (free! (mut (.items table)))
+  (free! (mut (.children table)))
+  (free! (mut (.objects table)))
+  (free! (mut (.functions table)))
+  (free! (mut (.arguments table))))
+
+(defn object-value? [(value Value)] (-> bool)
+  (!= (p/iand (.flags value) OBJECT) 0))
+
+(defn object [(table Table) (value Value)] (-> Object)
+  (get (.objects table) (cast i64 (.low value))))
+
+(defn item [(table Table) (id u32)] (-> Item)
+  (get (.items table) (cast i64 id)))
+
+(defn item-child [(table Table) (item Item) (i u32)] (-> u32)
+  (get (.children table) (+ (cast i64 (.start item)) (cast i64 i))))
+
+(defn function-arguments [(table Table) (function FunctionRef)] (-> (slice u32))
+  (subslice (slice (.arguments table))
+            (cast i64 (.start function))
+            (+ (cast i64 (.start function)) (cast i64 (.count function)))))
+
+; Children are reserved before they are captured; set-child! fills each slot.
+(defn add-item! [(table (mut Table)) (item Item)] (-> u32)
+  (push! (mut (.items table)) item)
+  (cast u32 (- (len (.items table)) 1)))
+
+(defn reserve-children! [(table (mut Table)) (count u32)] (-> u32)
+  (let [start (cast u32 (len (.children table)))]
+    (for _ (range 0 (cast i64 count)) (push! (mut (.children table)) 0))
+    start))
+
+(defn set-child! [(table (mut Table)) (start u32) (i u32) (child u32)] (-> void)
+  (set! (mut (.children table)) (+ (cast i64 start) (cast i64 i)) child))
+
+(defn add-object! [(table (mut Table)) (root u32) (writable bool)] (-> u32)
+  (push! (mut (.objects table)) (Object :root root :writable writable))
+  (cast u32 (- (len (.objects table)) 1)))
+
+(defn set-object-root! [(table (mut Table)) (id u32) (root u32)] (-> void)
+  (set! (.root (elem (mut (.objects table)) (cast i64 id))) root))
+
+(defn add-function! [(table (mut Table)) (owner u32) (arguments (slice u32))]
+  (-> u32)
+  (block :add
+    (for i (range 0 (len (.functions table)))
+      (let [known (get (.functions table) i)]
+        (when (and (= (.owner known) owner)
+                   (= (cast i64 (.count known)) (len arguments)))
+          (let [(mut same) true]
+            (for j (range 0 (len arguments))
+              (when (!= (get (.arguments table) (+ (cast i64 (.start known)) j))
+                        (get arguments j))
+                (set! same false)
+                (break)))
+            (when same (return-from :add (cast u32 i)))))))
+    (let [start (cast u32 (len (.arguments table)))]
+      (for argument arguments (push! (mut (.arguments table)) argument))
+      (push! (mut (.functions table))
+             (FunctionRef
+               :owner owner
+               :start start
+               :count (cast u32 (len arguments))))
+      (cast u32 (- (len (.functions table)) 1)))))
+
+(defn store-run! [(table (mut Table)) (text (slice u8))] (-> u64)
+  (let [offset (cast u64 (len (.data table)))]
+    (extend! (mut (.data table)) (data text) (len text))
+    offset))
+
+(defn run [(table Table) (item Item)] (-> (slice u8))
+  (subslice (slice (.data table))
+            (cast i64 (.low item))
+            (+ (cast i64 (.low item)) (cast i64 (.high item)))))
+
+;; The name a captured Keyword holds: (KeywordValue name) over a byte object.
+(defn keyword-text [(table Table) (value Value)] (-> (Option (slice u8)))
+  (block :text
+    (when (or (not (object-value? value))
+              (>= (cast i64 (.low value)) (len (.objects table))))
+      (break :text (None)))
+    (let [root (item table (.root (object table value)))]
+      (when (or (!= (.kind root) VARIANT) (!= (.count root) 1))
+        (break :text (None)))
+      (let [field (item table (item-child table root 0))]
+        (when (or (!= (.kind field) SLICE)
+                  (>= (cast i64 (.low field)) (len (.objects table))))
+          (break :text (None)))
+        (let [bytes
+                (item table
+                      (.root (get (.objects table) (cast i64 (.low field)))))]
+          (when (or (!= (.kind bytes) BYTES-ITEM)
+                    (> (.high field) (.high bytes)))
+            (break :text (None)))
+          (Some (subslice (run table bytes) 0 (cast i64 (.high field)))))))))
+
+(defn find [(table Table) (owner u32)] (-> u32)
+  (if (contains? (.entries table) owner) owner 0))
+
+(defn value [(table Table) (id u32)] (-> (Option Value))
+  (get (.entries table) id))
+
+(defn byte-value? [(value Value)] (-> bool)
+  (!= (p/iand (.flags value) BYTES) 0))
+
+(defn bytes [(table Table) (value Value)] (-> (Option (slice u8)))
+  (block :bytes
+    (when (or (not (byte-value? value))
+              (>= (.low value) (cast u64 (len (.data table)))))
+      (break :bytes (None)))
+    (when (>= (.high value) (- (cast u64 (len (.data table))) (.low value)))
+      (break :bytes (None)))
+    (let [start (cast i64 (.low value))
+          end (+ start (cast i64 (.high value)))]
+      (when (!= (get (.data table) end) 0) (break :bytes (None)))
+      (Some (subslice (slice (.data table)) start end)))))
+
+; Include a terminator in owned storage, while the size remains exact. Aliases
+; reuse their offset/extent; no separate object descriptor allocation is needed.
+(defn store-bytes! [(table (mut Table)) (type u32) (text (slice u8))]
+  (-> (Result Value Error))
+  (cond (= type 0) (Err (Invalid))
+        (>= (len text) (- 9223372036854775807 (len (.data table))))
+          (Err (Limit))
+        :else
+          (let [offset (len (.data table))
+                base (p/cast u64 (.data (.data table)))
+                pointer (p/cast u64 (data text))
+                local
+                  (and (>= pointer base)
+                       (<= (- pointer base) (cast u64 offset))
+                       (<= (cast u64 (len text))
+                           (- (cast u64 offset) (- pointer base))))
+                source-offset (if local (cast i64 (- pointer base)) 0)]
+            ; Reserve before resolving an aliased source pointer: arena growth
+            ; must not invalidate an input slice into this same pool.
+            (reserve! (mut (.data table)) (+ (+ offset (len text)) 1))
+            (extend! (mut (.data table))
+                     (if local
+                         (p/index (.data (.data table)) source-offset)
+                         (data text))
+                     (len text))
+            (push! (mut (.data table)) (: 0 u8))
+            (Ok (Value
+                  :low (cast u64 offset)
+                  :high (cast u64 (len text))
+                  :type type
+                  :flags BYTES)))))
+
+(defn valid? [(table Table) (value Value)] (-> bool)
+  (and (!= (.type value) 0)
+       (<= (.flags value) 7)
+       (cond (object-value? value)
+               (and (not (byte-value? value))
+                    (< (.low value) (cast u64 (len (.objects table)))))
+             (byte-value? value)
+               (match (bytes table value) (Some [_] true) (_ false))
+             :else true)))
+
+(defn publish! [(table (mut Table)) (owner u32) (value Value)]
+  (-> (Result u32 Error))
+  (cond (or (= owner 0) (not (valid? (load table) value))) (Err (Invalid))
+        (contains? (.entries table) owner) (Err (Duplicate owner))
+        (>= (len (.entries table)) 4294967295) (Err (Limit))
+        :else (do (set! (mut (.entries table)) owner value) (Ok owner))))
+
+; Checked occurrences retain immutable values independently of declaration
+; publications. Byte ranges borrow this table's owned pool, never native memory.
+(defn snapshot [(table Table) (id u32)] (-> (Option Value))
+  (if (or (= id 0) (> (cast i64 id) (len (.snapshots table))))
+      (None)
+      (Some (get (.snapshots table) (- (cast i64 id) 1)))))
+
+(defn capture! [(table (mut Table)) (value Value)] (-> (Result u32 Error))
+  (cond (not (valid? (load table) value)) (Err (Invalid))
+        (>= (len (.snapshots table)) 4294967295) (Err (Limit))
+        :else
+          (do
+            (push! (mut (.snapshots table)) value)
+            (Ok (cast u32 (len (.snapshots table)))))))

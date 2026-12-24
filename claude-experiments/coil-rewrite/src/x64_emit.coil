@@ -1,0 +1,1378 @@
+(module rewrite.x64_emit)
+(import "rewrite.x64_core" :use * :reexport)
+(import "rewrite.x64_call" :use * :reexport)
+(import "rewrite.x64_ir" :as ir-text)
+(import "rewrite.x64_vector" :as vectors)
+(import "rewrite.x64_object" :as object)
+(import "rewrite.native_x64" :as x64)
+(import "rewrite.native_elf" :as elf)
+(import "rewrite.native_bytes" :as bytes)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.machine_code" :as machine)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.native_dwarf" :as dwarf)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.io" :use [stderr])
+(import "rewrite.llvm_shim" :as shim)
+(import "rewrite.llvm_tail" :as tail)
+
+; Native x86-64 function emission: the structured walk over a checked body,
+; program functions (destructor glue, the process entry) and unit completion,
+; the sibling of rewrite.a64_emit.
+
+; ---------------------------------------------------------------- nodes
+(defn finish! [(f (mut Fn)) (position i64)] (-> void)
+  (let [current (top f position)
+        id (.id current)
+        n (node f id)
+        kind (.kind n)
+        type (.type n)]
+    (set! (.current f) id)
+    (cleanup! (mut f) id true)
+    (cond (or (= kind ir/INTEGER) (= kind ir/CONST-PARAMETER))
+            (integer-literal! (mut f)
+                              id
+                              type
+                              (.identity (tnode f (.payload n))))
+          (= kind ir/BOOLEAN)
+            (set-val! (mut f) id (loc IMM (cast i64 (.payload n))))
+          (= kind ir/FLOAT)
+            (set-val! (mut f)
+                      id
+                      (loc IMM
+                           (p/cast i64
+                                   (float-bits f
+                                               type
+                                               (.identity (tnode f (.payload n)))))))
+          (= kind ir/WIDE-INTEGER)
+            ; a literal past i64's range can still have a 64-bit type
+            (if (not (wide? f type))
+                (set-val! (mut f)
+                          id
+                          (integer-imm f
+                                       type
+                                       (.low (ir/wide-integer (.body f) n))))
+                (wide-unsupported! (mut f) type))
+          (= kind ir/PARAMETER)
+            (set-val! (mut f) id (get (.params f) (cast i64 (.payload n))))
+          (or (= kind ir/SEQUENCE) (= kind ir/LET))
+            (set-val! (mut f)
+                      id
+                      (if (= (.count n) 0)
+                          (none)
+                          (val f (child f n (- (.count n) 1)))))
+          (= kind ir/LOCAL) (set-val! (mut f) id (val f (.payload n)))
+          (= kind ir/ASCRIPTION) (set-val! (mut f) id (val f (child f n 0)))
+          (= kind ir/DISCARD) (set-val! (mut f) id (none))
+          (or (= kind ir/CAST) (= kind ir/C-PROMOTION)) (cast! (mut f) id n)
+          (= kind ir/BINARY) (binary! (mut f) id n)
+          (= kind ir/UNARY) (unary! (mut f) id n)
+          (or (= kind ir/LOAD) (ir/explicit-load? kind)) (load! (mut f) id n)
+          (or (= kind ir/STORE) (ir/explicit-store? kind))
+            (emit-store! (mut f) id n)
+          (= kind ir/ALLOC) (alloc! (mut f) id n)
+          (= kind ir/BORROW) (borrow! (mut f) id n)
+          (= kind ir/FIELD) (field! (mut f) id n)
+          (= kind ir/INDEX) (index! (mut f) id n)
+          (= kind ir/PAYLOAD) (payload! (mut f) id n)
+          (= kind ir/STRUCT) (struct! (mut f) id n)
+          (= kind ir/SUM) (sum! (mut f) id n)
+          (= kind ir/ARRAY) (array! (mut f) id n)
+          (= kind ir/ZEROED) (zeroed! (mut f) id type)
+          (= kind ir/EMPTY-SLICE) (zeroed! (mut f) id type)
+          (= kind ir/ARRAY-SLICE) (array-slice! (mut f) id n)
+          (= kind ir/CSTRING)
+            (text-value! (mut f) id (text f (.payload n)) true)
+          (= kind ir/STRING)
+            (text-value! (mut f) id (text f (.payload n)) false)
+          (= kind ir/KEYWORD) (keyword! (mut f) id n)
+          (ir/constant? kind) (constant! (mut f) id n)
+          (= kind ir/STATIC) (static! (mut f) id n)
+          ; malloc(size) and free(pointer): the argument in rdi under SysV
+          (= kind ir/HEAP)
+            (do
+              (mov-imm! (mut f) RDI (size-of (mut f) (pointee f type)))
+              (call-symbol! (mut f) (named! (mut f) "malloc"))
+              (x-result! (mut f) id RAX))
+          (= kind ir/FREE)
+            (do
+              (to-x! (mut f) RDI (val f (child f n 0)))
+              (call-symbol! (mut f) (named! (mut f) "free"))
+              (set-val! (mut f) id (loc IMM 0)))
+          (or (= kind ir/BIT-GET) (= kind ir/BIT-SET)) (bits! (mut f) id n)
+          (= kind ir/FENCE)
+            (do
+              (let [o (.object f)] (x64/mfence! (mut (.asm o))))
+              (set-val! (mut f) id (loc IMM 0)))
+          (= kind ir/MAKE-DYN) (make-dyn! (mut f) id n)
+          (= kind ir/DYNAMIC-METHOD) (dynamic-method! (mut f) id n)
+          (= kind ir/DYNAMIC-DATA) (dynamic-data! (mut f) id n)
+          (= kind ir/LINKER-ADDRESS)
+            (let [(mut name) (linker-name f n)]
+              (set-val! (mut f)
+                        id
+                        (loc SYMBOL (cast i64 (named! (mut f) (slice name)))))
+              (free! (mut name)))
+          (= kind ir/FUNCTION-ADDRESS)
+            (set-val! (mut f)
+                      id
+                      (loc SYMBOL
+                           (cast i64
+                                 (function-address-symbol! (mut f)
+                                                           (.payload n)
+                                                           type))))
+          (= kind ir/CALL)
+            (cond (tail/has? (.tails f) id) (tail-self-call! (mut f) id n)
+                  (inline? f (.payload n)) (inline-call! (mut f) id n)
+                  :else (direct-call! (mut f) id n))
+          (= kind ir/INDIRECT-CALL) (indirect-call! (mut f) id n)
+          (= kind ir/LLVM-IR) (ir-text/llvm-ir! (mut f) id n)
+          (= kind ir/VECTOR) (vectors/vector! (mut f) id n)
+          (= kind ir/LOOP) (loop-finish! (mut f) id n)
+          (= kind ir/BREAK) (break! (mut f) id n)
+          (= kind ir/CONTINUE)
+            (do
+              (jmp! (mut f) (.header (get (.loops f) (cast i64 (.payload n)))))
+              (set! (.terminated f) true)
+              (set-val! (mut f) id (none)))
+          (= kind ir/MACHINE-CODE)
+            (fail! (mut f)
+                   "codegen: machine-code outside a machine-code function (checker bug)")
+          :else
+            (internal! (mut f)
+                       "the x64 backend does not lower this IR node kind"))
+    (when (and (debug? f) (> position 0) (= (len (.inlining f)) 0))
+      (note-binding! (mut f) (top f (- position 1)) id))
+    (pop! (mut (.work f)))))
+
+; -g: a let's binder, once its initializer has a value. Binders are names or
+; (mut name), paired one to one with the let's initializers.
+(defn note-binding! [(f (mut Fn)) (parent Frame) (id u32)] (-> void)
+  (let [n (node f (.id parent))]
+    (when (and (= (.kind n) ir/LET)
+               (> (.progress parent) 0)
+               (< (.progress parent) (.count n))
+               (= (child f n (- (.progress parent) 1)) id))
+      (let [index (- (.progress parent) 1)
+            store (.store (load (.unit f)))
+            files (.files (load store))]
+        (when (< (cast i64 (.file f)) (len files))
+          (let [file (get files (cast i64 (.file f)))]
+            (match (.tree file)
+              (Some [tree]
+                    (when (and (!= (.site n) 0)
+                               (< (cast i64 (.site n)) (len (.nodes tree))))
+                      (let [vector (s/next tree (.first (s/at tree (.site n))))
+                            (mut pairs) (: 0 u32)
+                            (mut at)
+                              (if (= vector 0) 0 (.first (s/at tree vector)))
+                            (mut binder) (: 0 u32)]
+                        (while (!= at 0)
+                          (when (= pairs index) (set! binder at))
+                          (set! pairs (+ pairs 1))
+                          (set! at (s/next tree (s/next tree at))))
+                        (when (and (!= binder 0) (= (+ pairs 1) (.count n)))
+                          (let [name-site
+                                  (if (syntax/symbol? (s/at tree binder))
+                                      binder
+                                      (s/next tree (.first (s/at tree binder))))]
+                            (when (and (!= name-site 0)
+                                       (syntax/symbol? (s/at tree name-site)))
+                              (note-value! (mut f)
+                                           (s/symbol-name tree
+                                                          (slice (.bytes file))
+                                                          name-site)
+                                           (type-of f id)
+                                           (val f id)
+                                           false
+                                           name-site)))))))
+              (_ 0))))))))
+
+(defn walk! [(f (mut Fn))] (-> void)
+  (push-frame! (mut f) (.root (.body f)))
+  (loop (when (or (= (len (.work f)) 0) (failed? f)) (break))
+    (let [position (- (len (.work f)) 1)
+          current (top f position)
+          n (node f (.id current))
+          kind (.kind n)]
+      (if (and (.terminated f)
+               (not (and (= kind ir/LOOP) (.started current)))
+               (not (and (or (= kind ir/CONDITIONAL) (= kind ir/MATCH))
+                         (>= (.progress current) 2))))
+          (pop! (mut (.work f)))
+          (do
+            ; inlined code keeps the line of the call it replaces
+            (when (and (= (.progress current) 0)
+                       (not (.started current))
+                       (debug? f)
+                       (= (len (.inlining f)) 0))
+              (note-line! (mut f) (.site n)))
+            (when (and (= kind ir/LOOP) (not (.started current)))
+              (loop-start! (mut f) position))
+            (cond (= kind ir/MATCH) (match-step! (mut f) position)
+                  (= kind ir/CONDITIONAL) (conditional-step! (mut f) position)
+                  ; a static's initializer is data, never executed code
+                  (and (= kind ir/STATIC) (= (.progress current) 0))
+                    (finish! (mut f) position)
+                  (< (.progress (top f position)) (.count n))
+                    (let [(mut next) (top f position)]
+                      (set! (.progress next) (+ (.progress next) 1))
+                      (set-top! (mut f) position next)
+                      (push-frame! (mut f) (child f n (.progress current))))
+                  :else (finish! (mut f) position))
+            (when (and (<= (len (.work f)) position) (not (.terminated f)))
+              (cleanup! (mut f) (.id current) false)))))))
+
+; ---------------------------------------------------------------- functions
+(defn new-fn [(unit (ptr Unit))
+              (view View)
+              (body ir/Body)
+              (sig signatures/Signature)
+              (instance u32)
+              (plan (ptr flow/Plan))] (-> Fn)
+  (let [a (.alc (.nodes body))]
+    (Fn
+      :unit unit
+      :object (p/cast (ptr object/Object) (p/field unit object))
+      :view view
+      :body body
+      :sig sig
+      :instance instance
+      :vals (ArrayList::new [Loc] a)
+      :params (ArrayList::new [Loc] a)
+      :frame 0
+      :out 0
+      :outfixes (ArrayList::new [u64] a)
+      :patch 0
+      :loops (ArrayList::new [Loop] a)
+      :work (ArrayList::new [Frame] a)
+      :terminated false
+      :sret -1
+      :entry 0
+      :plan plan
+      :heads (HashMap::new-scalar [u64 u32] a)
+      :next (ArrayList::new [u32] a)
+      :tails (ArrayList::new [u64] a)
+      :failure (None [(slice u8)])
+      :current 0
+      :inlining (ArrayList::new [u32] a)
+      :shim-impl 0
+      :file 0
+      :debug-start 0
+      :debug-variables 0
+      :debug-home -1
+      :debug-at 0)))
+
+(defn free-fn! [(f (mut Fn))] (-> void)
+  (free! (mut (.vals f)))
+  (free! (mut (.params f)))
+  (free! (mut (.outfixes f)))
+  (free! (mut (.loops f)))
+  (free! (mut (.work f)))
+  (free! (mut (.heads f)))
+  (free! (mut (.next f)))
+  (free! (mut (.tails f)))
+  (free! (mut (.inlining f))))
+
+(defn index-cleanups! [(f (mut Fn))] (-> void)
+  (when (!= (p/cast u64 (.plan f)) 0)
+    (let [plan (.plan f)
+          cleanups (.cleanups (load plan))
+          count (len cleanups)]
+      (when (> count 0)
+        (push! (mut (.next f)) (: 0 u32))
+        (for _ (range 0 count) (push! (mut (.next f)) (: 0 u32)))
+        (for i (range 0 count)
+          (let [index (- (- count 1) i)
+                action (get cleanups index)
+                key
+                  (declarations/key (.node action)
+                                    (if (.before action) (: 1 u32) (: 0 u32)))
+                prior
+                  (match (get (.heads f) key)
+                    (Some [entry] entry)
+                    (_ (: 0 u32)))]
+            (set! (mut (.next f)) (+ index 1) prior)
+            (set! (mut (.heads f)) key (cast u32 (+ index 1)))))))))
+
+(defn asm-of [(f (ref Fn))] (-> (ptr x64/Asm))
+  (let [o (.object f)] (p/cast (ptr x64/Asm) (p/field o asm))))
+
+; push rbp; mov rbp, rsp; push rbx; then `sub rsp, total` and
+; `lea rbx, [rsp + out]` at their full widths, patched once the body is done.
+(defn prologue! [(f (mut Fn))] (-> void)
+  (push-reg! (mut f) RBP)
+  (mov! (mut f) RBP RSP)
+  (push-reg! (mut f) RBX)
+  (set! (.patch f) (here f))
+  (let [s (asm-of f)]
+    (x64/sub-ri32! (mut s) RSP 0)
+    (x64/lea32! (mut s) RBX RSP 0)))
+
+; restore rbx from just below rbp, then leave and return
+(defn epilogue! [(f (mut Fn))] (-> void)
+  (ldx! (mut f) RBX RBP -8)
+  (leave! (mut f))
+  (ret! (mut f)))
+
+(defn finish-frame! [(f (mut Fn))] (-> void)
+  ; two pushes precede the frame, so rsp is 8 (mod 16) there; the odd 8
+  ; brings it back to 0 for the callees
+  (let [slots (round-up (.frame f) 16)
+        out (round-up (.out f) 16)
+        total (+ slots out 8)
+        s (asm-of f)]
+    ; every slot is addressed as rbx + disp32
+    (if (> total 2147483647)
+        (user-fail! (mut f)
+                    "stack frame exceeds 2 GiB, the reach of x86-64's 32-bit displacements")
+        (do
+          (x64/patch-sub-ri32! (mut s) (.patch f) total)
+          (x64/patch-lea32! (mut s) (+ (.patch f) 7) out)
+          (for fix (.outfixes f) (x64/patch-lea32! (mut s) fix out))))))
+
+; Parameters per the internal convention, each spilled to its own slot.
+(defn intake! [(f (mut Fn))] (-> void)
+  (let [sig (.sig f)
+        sigs (.sigs (.view f))
+        (mut places) (ArrayList::new [Place] (.alc (.nodes (.body f))))
+        hidden (= (.kind (result-place (mut f) (.result sig) false)) AREF)]
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))]
+        (push! (mut places)
+               (place (internal-kind (mut f)
+                                     (.type parameter)
+                                     (signatures/copy-value? parameter))
+                      (.type parameter)))))
+    (assign! (mut f) (mut places) (if hidden (: 1 u32) 0))
+    (when hidden
+      (set! (.sret f) (slot! (mut f) 8 8))
+      (stx! (mut f) RDI RBX (.sret f)))
+    (for i (range 0 (len places))
+      (let [p (get places i)
+            kind (.kind p)
+            r (.r0 p)
+            type (.type p)
+            incoming (+ 16 (.stack p))
+            value
+              (cond (= kind AX)
+                      (cond (in-registers? p)
+                              (let [off (slot! (mut f) 8 8)]
+                                (canon! (mut f)
+                                        r
+                                        (bits-of f type)
+                                        (signed-type? f type))
+                                (stx! (mut f) r RBX off)
+                                (loc SLOT off))
+                            ; an aggregate parameter arrives as its address
+                            (ir/aggregate? (.model (.view f)) type)
+                              (let [off (slot! (mut f) 8 8)]
+                                (ldx! (mut f) RAX RBP incoming)
+                                (stx! (mut f) RAX RBX off)
+                                (loc SLOT off))
+                            :else (load-from! (mut f) type RBP incoming))
+                    (= kind AF)
+                      (if (in-registers? p)
+                          (let [off (slot! (mut f) 8 8)
+                                ty (float-type f type)]
+                            (store-fp! (mut f)
+                                       (- r SSE-BIT)
+                                       RBX
+                                       off
+                                       (float-bytes ty))
+                            (loc SLOT off))
+                          (load-from! (mut f) type RBP incoming))
+                    (= kind APAIR)
+                      (let [off (slot! (mut f) 16 16)]
+                        (if (in-registers? p)
+                            (do
+                              (stx! (mut f) r RBX off)
+                              (stx! (mut f) (.r1 p) RBX (+ off 8)))
+                            (do
+                              (ldx! (mut f) RAX RBP incoming)
+                              (stx! (mut f) RAX RBX off)
+                              (ldx! (mut f) RAX RBP (+ incoming 8))
+                              (stx! (mut f) RAX RBX (+ off 8))))
+                        (loc SLOT off))
+                    :else
+                      (let [off (slot! (mut f) 8 8)]
+                        (if (in-registers? p)
+                            (stx! (mut f) r RBX off)
+                            (do
+                              (ldx! (mut f) RAX RBP incoming)
+                              (stx! (mut f) RAX RBX off)))
+                        (loc INDIRECT off)))]
+        (push! (mut (.params f)) value)
+        (when (debug? f)
+          (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+                model (.model (.view f))]
+            (if (and (ir/aggregate? model type) (= (.kind value) SLOT))
+                (note-address! (mut f)
+                               (spelling f (.name parameter))
+                               type
+                               (.value value)
+                               true
+                               (.site parameter))
+                (note-value! (mut f)
+                             (spelling f (.name parameter))
+                             type
+                             value
+                             true
+                             (.site parameter)))))))
+    (free! (mut places))))
+
+(defn return! [(f (mut Fn)) (value Loc)] (-> void)
+  (let [type (.result (.sig f))
+        p (result-place (mut f) type false)]
+    (cond (never? f type) (trap! (mut f))
+          (= (class-of f type) VOID-CLASS) 0
+          (= (.kind p) AX) (to-x! (mut f) RAX value)
+          (= (.kind p) AF) (to-v! (mut f) 0 value (float-type f type))
+          (= (.kind p) APAIR)
+            (do
+              (to-addr! (mut f) R11 value)
+              (ldx! (mut f) RAX R11 0)
+              (ldx! (mut f) RDX R11 8))
+          ; the result through the hidden pointer, which also returns in rax
+          :else
+            (do
+              (to-addr! (mut f) R10 value)
+              (ldx! (mut f) R11 RBX (.sret f))
+              (copy! (mut f) R11 R10 (size-of (mut f) type))
+              (ldx! (mut f) RAX RBX (.sret f))))))
+
+(defn resolve! [(f (mut Fn))] (-> void)
+  (let [s (asm-of f)]
+    (match (x64/resolve-fixups! (mut s))
+      (Ok [_] 0)
+      (Err [error]
+           (let [(mut text) (StrBuf::new (.a (load (.unit f))))]
+             (match error
+               (x64/Unbound [label]
+                            (format! (mut text)
+                                     "a branch to label {} that was never bound"
+                                     label))
+               (x64/OutOfRange [label]
+                               (format! (mut text)
+                                        "a branch to label {} beyond its encoding's range"
+                                        label)))
+             (let [what (owned-message! (mut f) (mut text))]
+               (internal! (mut f) what)))))))
+
+; A whole-body (primitive/machine-code ...) function: its bytes, then a return
+; unless it never returns.
+(defn machine-function! [(f (mut Fn)) (id u32)] (-> void)
+  (let [n (node f id)
+        pool (.operands (.body f))
+        arch (get pool (cast i64 (.payload n)))
+        size (get pool (+ (cast i64 (.payload n)) 1))]
+    (if (!= arch 1)
+        (fail! (mut f)
+               "codegen: machine code for another architecture reached the x64 backend (checker bug)")
+        (do
+          (for i (range 0 (cast i64 size))
+            (byte! (mut f)
+                   (cast u32 (machine/byte pool (.payload n) (cast u32 i)))))
+          (when (not (never? f (.result (.sig f)))) (ret! (mut f)))))))
+
+; The message outlives the unit (and its owned names): the caller reports it
+; after the unit is freed.
+(defn unit-error [(unit (ptr Unit)) (message (slice u8))] (-> Error)
+  (let [(mut text) (StrBuf::new (.a (load unit)))]
+    (push-str! (mut text) message)
+    (Error :message (str text))))
+
+; Self calls in tail position become a jump back to the entry, as the original
+; x64 backend does, so self recursion runs in constant stack. A call is in
+; tail position through sequence/let/ascription results and conditional/match
+; arms, with no cleanup after it, and only when no frame address can reach the
+; arguments (llvm_tail's proof).
+(defstruct TailWalk [(id u32) (cursor u32)])
+
+(defn find-tails! [(f (mut Fn))] (-> void)
+  (let [body (.body f)
+        model (.model (.view f))
+        a (.alc (.nodes body))
+        (mut work) (ArrayList::new [TailWalk] a)
+        (mut safe) (ArrayList::new [u64] a)
+        (mut checked) false
+        (mut usable) true]
+    (push! (mut work) (TailWalk :id (.root body) :cursor 1))
+    (while (> (len work) 0)
+      (let [position (- (len work) 1)
+            frame (get work position)
+            n (node f (.id frame))
+            kind (.kind n)]
+        (cond (!= (cleanup-first f (.id frame) false) 0) (pop! (mut work))
+              (or (= kind ir/SEQUENCE) (= kind ir/LET) (= kind ir/ASCRIPTION))
+                (if (= (.count n) 0)
+                    (pop! (mut work))
+                    (set! (mut work)
+                          position
+                          (TailWalk :id (child f n (- (.count n) 1)) :cursor 1)))
+              (or (= kind ir/CONDITIONAL) (= kind ir/MATCH))
+                (if (>= (.cursor frame) (.count n))
+                    (pop! (mut work))
+                    (do
+                      (set! (mut work)
+                            position
+                            (TailWalk
+                              :id (.id frame)
+                              :cursor (+ (.cursor frame) 1)))
+                      (push! (mut work)
+                             (TailWalk
+                               :id (child f n (.cursor frame))
+                               :cursor 1))))
+              :else
+                (do
+                  (when (and (= kind ir/CALL)
+                             (= (.payload n) (.instance f))
+                             usable)
+                    (when (not checked)
+                      (set! checked true)
+                      (when (tail/escapes? model body (mut safe))
+                        (set! usable false)))
+                    (when usable
+                      (let [(mut allowed) true]
+                        (for i (range 0 (cast i64 (.count n)))
+                          (let [value (child f n (cast u32 i))
+                                type (type-of f value)]
+                            (when (not (tail/plain? model type))
+                              (when (= (len safe) 0)
+                                (tail/origins! model body (mut safe)))
+                              (when (not (tail/has? safe value))
+                                (set! allowed false)))))
+                        (when allowed
+                          (when (= (len (.tails f)) 0)
+                            (tail/allocate! (mut (.tails f))
+                                            (len (.nodes body))))
+                          (tail/put! (mut (.tails f)) (.id frame))))))
+                  (pop! (mut work))))))
+    (free! (mut work))
+    (free! (mut safe))))
+
+; Rebind the parameters to the call's arguments and jump to the entry. Values
+; are staged in temporaries first, since an argument may read a parameter.
+(defn tail-self-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [sig (.sig f)
+        sigs (.sigs (.view f))
+        a (.alc (.nodes (.body f)))
+        (mut staged) (ArrayList::new [i64] a)]
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+            type (.type parameter)
+            value (val f (child f n (cast u32 i)))
+            kind (internal-kind (mut f) type (signatures/copy-value? parameter))
+            stored
+              (if (or (= kind AREF) (= kind APAIR))
+                  type
+                  (type-of f (child f n (cast u32 i))))
+            off (slot-for! (mut f) stored)]
+        (move-to-slot! (mut f) stored value off)
+        (push! (mut staged) off)))
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+            type (.type parameter)
+            target (get (.params f) i)
+            kind (internal-kind (mut f) type (signatures/copy-value? parameter))
+            off (get staged i)]
+        (if (= (.kind target) INDIRECT)
+            ; the parameter now owns the staged copy
+            (do
+              (lea! (mut f) RAX RBX off)
+              (stx! (mut f) RAX RBX (.value target)))
+            (move-to-slot! (mut f)
+                           (if (= kind APAIR)
+                               type
+                               (type-of f (child f n (cast u32 i))))
+                           (loc SLOT off)
+                           (.value target)))))
+    (free! (mut staged))
+    (jmp! (mut f) (.entry f))
+    (set! (.terminated f) true)
+    (set-val! (mut f) id (none))))
+
+; :inline (Always) callees without cleanups are expanded in place, as LLVM
+; does: their body is walked in this frame with parameters bound to the
+; argument values. Recursion through an inlined chain is called normally.
+(defn inline? [(f (ref Fn)) (callee u32)] (-> bool)
+  (and (< (len (.inlining f)) 16)
+       (!= callee (.instance f))
+       (contains? (.inlines (load (.unit f))) callee)
+       (block :chain
+         (for i (.inlining f) (when (= i callee) (break :chain false)))
+         true)))
+
+(defn inline-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [callee (.payload n)
+        unit (.unit f)
+        body
+          (match (get (.inlines (load unit)) callee)
+            (Some [body] body)
+            (_ (zeroed ir/Body)))
+        sig
+          (match (get (.functions (.sigs (.view f))) callee)
+            (Some [sig] sig)
+            (_ (zeroed signatures/Signature)))
+        sigs (.sigs (.view f))
+        a (.alc (.nodes (.body f)))
+        (mut params) (ArrayList::new [Loc] a)]
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+            type (.type parameter)
+            value (val f (child f n (cast u32 i)))]
+        (push! (mut params)
+               (if (signatures/copy-value? parameter)
+                   ; a by-value aggregate is the callee's own copy
+                   (let [off (slot-for! (mut f) type)]
+                     (move-to-slot! (mut f) type value off)
+                     (loc SLOT off))
+                   value))))
+    (let [saved-body (.body f)
+          saved-sig (.sig f)
+          saved-instance (.instance f)
+          saved-vals (.vals f)
+          saved-params (.params f)
+          saved-loops (.loops f)
+          saved-work (.work f)
+          saved-tails (.tails f)
+          saved-plan (.plan f)
+          saved-heads (.heads f)
+          saved-next (.next f)
+          saved-current (.current f)
+          saved-file (.file f)]
+      (match (get (.decl-sites (load unit)) callee)
+        (Some [key] (set! (.file f) (cast u32 (p/udiv key 4294967296))))
+        (_ 0))
+      (push! (mut (.inlining f)) saved-instance)
+      (set! (.body f) body)
+      (set! (.sig f) sig)
+      (set! (.instance f) callee)
+      (set! (.vals f) (ArrayList::new [Loc] a))
+      (set! (.params f) params)
+      (set! (.loops f) (ArrayList::new [Loop] a))
+      (set! (.work f) (ArrayList::new [Frame] a))
+      (set! (.tails f) (ArrayList::new [u64] a))
+      (set! (.plan f) (p/cast (ptr flow/Plan) 0))
+      (set! (.heads f) (HashMap::new-scalar [u64 u32] a))
+      (set! (.next f) (ArrayList::new [u32] a))
+      (for _ (.nodes body) (push! (mut (.vals f)) (none)))
+      (for _ (.targets body) (push! (mut (.loops f)) (zeroed Loop)))
+      (when (!= (p/cast u64 (getenv c"COIL_X64_DUMP")) 0) (dump! (mut f)))
+      (walk! (mut f))
+      (let [result (if (.terminated f) (none) (val f (.root body)))]
+        (free! (mut (.vals f)))
+        (free! (mut (.params f)))
+        (free! (mut (.loops f)))
+        (free! (mut (.work f)))
+        (free! (mut (.tails f)))
+        (free! (mut (.heads f)))
+        (free! (mut (.next f)))
+        (pop! (mut (.inlining f)))
+        (set! (.body f) saved-body)
+        (set! (.sig f) saved-sig)
+        (set! (.instance f) saved-instance)
+        (set! (.vals f) saved-vals)
+        (set! (.params f) saved-params)
+        (set! (.loops f) saved-loops)
+        (set! (.work f) saved-work)
+        (set! (.tails f) saved-tails)
+        (set! (.plan f) saved-plan)
+        (set! (.heads f) saved-heads)
+        (set! (.next f) saved-next)
+        (set! (.current f) saved-current)
+        (set! (.file f) saved-file)
+        (set-val! (mut f) id result)))))
+
+; Debugging aid: the body's nodes, in postorder, with their operands.
+(defn dump! [(f (mut Fn))] (-> void)
+  (fmt (stderr)
+       "x64 dump: instance {} root {}\n"
+       (.instance f)
+       (.root (.body f)))
+  (for id (range 1 (len (.nodes (.body f))))
+    (let [n (node f (cast u32 id))]
+      (fmt (stderr)
+           "  {} kind {} type {} (kind {} identity {}) payload {} :"
+           id
+           (.kind n)
+           (.type n)
+           (kind-of f (.type n))
+           (.identity (tnode f (.type n)))
+           (.payload n))
+      (for i (range 0 (cast i64 (.count n)))
+        (fmt (stderr) " {}" (child f n (cast u32 i))))
+      (fmt (stderr) "\n"))))
+
+;; A :shim function's symbol: move the convention's argument registers into the
+;; C ones through the stack (moved one at a time, a convention taking (rsi rdi)
+;; would overwrite rdi before reading it), call __impl, and move rax into the
+;; convention's return register.
+(defn trampoline! [(f (mut Fn)) (entry shim/Shim) (symbol u32)] (-> void)
+  (let [o (.object f)
+        count (cast i64 (len (.params entry)))]
+    (when (> count 6)
+      (fail! (mut f)
+             "a shim convention passes more arguments than the six SysV argument registers"))
+    (object/define-function-here! (mut o) symbol false)
+    (push-reg! (mut f) RBP)
+    (mov! (mut f) RBP RSP)
+    (for j (range 0 count)
+      (push-reg! (mut f) (shim-register (mut f) (get (.params entry) j))))
+    (for k (range 0 count)
+      (pop-reg! (mut f) (argument-register (cast u32 (- (- count 1) k)))))
+    (call-symbol! (mut f) (.shim-impl f))
+    (when (> (len (.ret entry)) 0)
+      (let [ret (shim-register (mut f) (.ret entry))]
+        (when (!= ret RAX) (mov! (mut f) ret RAX))))
+    (leave! (mut f))
+    (ret! (mut f))
+    (object/close-function! (mut o) symbol)))
+
+(defn emit-function! [(unit (mut Unit))
+                      (view View)
+                      (body ir/Body)
+                      (instance u32)
+                      (plan (ptr flow/Plan))] (-> (Result bool Error))
+  (let [sig
+          (match (get (.functions (.sigs view)) instance)
+            (Some [sig] sig)
+            (_ (zeroed signatures/Signature)))
+        handle (p/cast (ptr Unit) (mut unit))
+        (mut f) (new-fn handle view body sig instance plan)
+        symbol (unit-function! (mut unit) instance)
+        machine-id (ir/machine-body body)]
+    (object/define-function-here! (mut (.object unit)) symbol false)
+    (when (!= (p/cast u64 (getenv c"COIL_X64_DUMP")) 0) (dump! (mut f)))
+    (let [site
+            (match (get (.decl-sites unit) instance)
+              (Some [key] key)
+              (_ (: 0 u64)))
+          start (object/text-offset (.object unit))
+          first-variable (len (.dw-variables unit))]
+      (set! (.file f) (cast u32 (p/udiv site 4294967296)))
+      (set! (.debug-start f) start)
+      (set! (.debug-variables f) (cast u64 first-variable))
+      (when (and (.debug unit) (!= site 0))
+        (match (declaration-at (mut unit) (.file f) (cast u32 site))
+          (Some [position]
+                (set! (.debug-home f) (cast i64 (.source position)))
+                (set! (.debug-at f) (.at position)))
+          (_ 0))
+        (note-declaration! (mut f) false)))
+    (for _ (.nodes body) (push! (mut (.vals f)) (none)))
+    (for _ (.targets body) (push! (mut (.loops f)) (zeroed Loop)))
+    (if (!= machine-id 0)
+        (machine-function! (mut f) machine-id)
+        (do
+          ; a :shim function's body is its C-convention __impl; its own symbol
+          ; is the trampoline emitted after it
+          (match (get (.shims view) instance)
+            (Some [entry]
+                  (let [(mut text) (StrBuf::new (.a unit))]
+                    (format! (mut text)
+                             "{}__impl"
+                             (object/symbol-name (.object unit) symbol))
+                    (let [impl
+                            (object/local-text-symbol! (mut (.object unit))
+                                                       "impl")]
+                      (object/rename! (mut (.object unit)) impl (str text))
+                      (object/define-function-here! (mut (.object unit))
+                                                    impl
+                                                    false)
+                      (set! (.shim-impl f) impl))
+                    (free! (mut text))))
+            (_ 0))
+          (index-cleanups! (mut f))
+          (find-tails! (mut f))
+          (prologue! (mut f))
+          (intake! (mut f))
+          (when (.debug unit) (note-declaration! (mut f) true))
+          ; a self tail call jumps here: the frame and parameter intake are done
+          (set! (.entry f) (new-label! (mut f)))
+          (bind! (mut f) (.entry f))
+          (walk! (mut f))
+          (when (and (not (.terminated f)) (not (failed? f)))
+            (return! (mut f) (val f (.root body))))
+          (epilogue! (mut f))
+          (resolve! (mut f))
+          (finish-frame! (mut f))))
+    (if (!= (.shim-impl f) 0)
+        (object/close-function! (mut (.object unit)) (.shim-impl f))
+        (object/close-function! (mut (.object unit)) symbol))
+    ; the function's debug range is its body: a :shim trampoline follows it
+    (when (and (.debug unit) (>= (.debug-home f) 0))
+      (push! (mut (.dw-functions unit))
+             (dwarf/Function
+               :name
+                 (match (get (.names unit) instance)
+                   (Some [name] name)
+                   (_ (object/symbol-name (.object unit) symbol)))
+               :source (cast u32 (.debug-home f))
+               :at (.debug-at f)
+               :text-offset (.debug-start f)
+               :length (- (object/text-offset (.object unit)) (.debug-start f))
+               :slot-bytes (round-up (.frame f) 16)
+               :first-variable (.debug-variables f)
+               :end-variable (cast u64 (len (.dw-variables unit))))))
+    (when (= machine-id 0)
+      (match (get (.shims view) instance)
+        (Some [entry] (trampoline! (mut f) entry symbol))
+        (_ 0)))
+    (let [result
+            (match (.failure f)
+              (Some [message] (Err [bool Error] (unit-error handle message)))
+              (_ (Ok [bool Error] true)))]
+      (free-fn! (mut f))
+      result)))
+
+; ---------------------------------------------------------------- program code
+; Compiler-generated functions (glue, adapters, the process entry) reuse the
+; emission helpers through a body-less function context.
+(defn scratch-fn [(unit (mut Unit)) (view View)] (-> Fn)
+  (let [a (.a unit)
+        body
+          (ir/Body
+            :owner 0
+            :root 0
+            :nodes (ArrayList::new [ir/Node] a)
+            :operands (ArrayList::new [u32] a)
+            :targets (ArrayList::new [u32] a)
+            :texts
+              (slice::new [syntax/TextRange]
+                          (p/cast (ptr syntax/TextRange) 0)
+                          0)
+            :bytes "")]
+    (let [(mut f)
+            (new-fn (p/cast (ptr Unit) (mut unit))
+                    view
+                    body
+                    (zeroed signatures/Signature)
+                    0
+                    (p/cast (ptr flow/Plan) 0))]
+      (push! (mut (.vals f)) (none))
+      f)))
+
+(defn free-scratch! [(f (mut Fn))] (-> void)
+  (let [(mut body) (.body f)] (ir/free-body! (mut body)))
+  (free-fn! (mut f)))
+
+(defn drops? [(f (ref Fn)) (type u32)] (-> bool)
+  (match (get (.known (.properties (.view f))) type)
+    (Some [facts] (.drop facts))
+    (_ false)))
+
+; Destructor glue for one type: its Drop implementation, then its fields in
+; reverse order (the active variant's, for a sum), or array elements in
+; reverse. rbx holds the place, r12 an element count; both are callee-saved,
+; and the three pushes leave the stack aligned for the calls.
+(defn glue! [(f (mut Fn)) (type u32) (symbol u32)] (-> void)
+  (let [o (.object f)
+        node (tnode f type)
+        model (.model (.view f))
+        facts
+          (match (get (.known (.properties (.view f))) type)
+            (Some [facts] facts)
+            (_ (zeroed own/Facts)))
+        done (new-label! (mut f))]
+    (object/define-function-here! (mut o) symbol false)
+    (push-reg! (mut f) RBP)
+    (mov! (mut f) RBP RSP)
+    (push-reg! (mut f) RBX)
+    (push-reg! (mut f) R12)
+    (mov! (mut f) RBX RDI)
+    (when (!= (.implementation facts) 0)
+      (let [unit (.unit f)]
+        (match (get (.drops (load unit)) type)
+          (Some [instance]
+                (mov! (mut f) RDI RBX)
+                (call-symbol! (mut f) (function-symbol! (mut f) instance)))
+          (_ (internal-type! (mut f)
+                             "no Drop implementation was instantiated for"
+                             type)))))
+    (cond (= (.kind node) k/ARRAY)
+            (let [element (get (targs f type) 0)
+                  extent (.identity (tnode f (get (targs f type) 1)))]
+              (when (and (!= extent 0) (drops? f element))
+                (let [top (new-label! (mut f))
+                      stride (size-of (mut f) element)]
+                  (mov-imm! (mut f) R12 extent)
+                  (bind! (mut f) top)
+                  (test! (mut f) R12 R12)
+                  (jcc! (mut f) x64/CC-E done)
+                  (sub-imm! (mut f) R12 1)
+                  (mov-imm! (mut f) RDI stride)
+                  (imul! (mut f) RDI R12)
+                  (add! (mut f) RDI RBX)
+                  (call-symbol! (mut f) (glue-symbol! (mut f) element))
+                  (jmp! (mut f) top))))
+          (ir/nominal? model type)
+            (let [source (.source (.view f))
+                  owner (cast u32 (.identity node))]
+              (match (get (.definitions source) owner)
+                (Some [definition]
+                      (let [sum
+                              (or (> (.count definition) 1)
+                                  (!= (.name (get (.variants source)
+                                                  (cast i64 (.start definition))))
+                                      0))]
+                        (for v (range 0 (cast i64 (.count definition)))
+                          (let [members (variant-types f type (cast u32 v))
+                                (mut any) false]
+                            (for t members (when (drops? f t) (set! any true)))
+                            (when any
+                              (let [next (new-label! (mut f))]
+                                (when sum
+                                  (load-int! (mut f) RAX RBX 0 4 false)
+                                  (cmp-imm! (mut f) RAX v)
+                                  (jcc! (mut f) x64/CC-NE next))
+                                (for i (range 0 (len members))
+                                  (let [index (- (- (len members) 1) i)
+                                        member (get members index)]
+                                    (when (drops? f member)
+                                      (lea! (mut f)
+                                            RDI
+                                            RBX
+                                            (field-offset (mut f)
+                                                          type
+                                                          (cast u32 v)
+                                                          (cast u32 index)))
+                                      (call-symbol! (mut f)
+                                                    (glue-symbol! (mut f)
+                                                                  member)))))
+                                (when sum (jmp! (mut f) done))
+                                (bind! (mut f) next)))))))
+                (_ (internal-type! (mut f)
+                                   "destructor glue for a type with no nominal definition:"
+                                   type))))
+          :else 0)
+    (bind! (mut f) done)
+    (pop-reg! (mut f) R12)
+    (pop-reg! (mut f) RBX)
+    (pop-reg! (mut f) RBP)
+    (ret! (mut f))
+    (resolve! (mut f))
+    (object/close-function! (mut o) symbol)))
+
+; The C process entry: int main(int argc, char **argv, char **envp). argc
+; reaches a 64-bit parameter zero-extended; the status returns in eax.
+(defn entry! [(f (mut Fn)) (instance u32)] (-> void)
+  (let [o (.object f)
+        sig
+          (match (get (.functions (.sigs (.view f))) instance)
+            (Some [sig] sig)
+            (_ (zeroed signatures/Signature)))
+        symbol (named! (mut f) "main")]
+    (object/define-function-here! (mut o) symbol true)
+    (push-reg! (mut f) RBP)
+    (mov! (mut f) RBP RSP)
+    (when (> (.count sig) 0)
+      (let [type
+              (.type (get (.parameters (.sigs (.view f)))
+                          (cast i64 (.start sig))))]
+        (when (= (bits-of f type) 64) (mov32! (mut f) RDI RDI))))
+    (call-symbol! (mut f) (function-symbol! (mut f) instance))
+    (if (never? f (.result sig))
+        (trap! (mut f))
+        (do (pop-reg! (mut f) RBP) (ret! (mut f))))
+    (object/close-function! (mut o) symbol)))
+
+(defn emit-entry! [(unit (mut Unit)) (view View) (instance u32)]
+  (-> (Result bool Error))
+  (let [(mut f) (scratch-fn (mut unit) view)]
+    (entry! (mut f) instance)
+    (let [result
+            (match (.failure f)
+              (Some [message]
+                    (Err [bool Error]
+                         (unit-error (p/cast (ptr Unit) (mut unit)) message)))
+              (_ (Ok [bool Error] true)))]
+      (free-scratch! (mut f))
+      result)))
+
+;; Emit queued glue and adapters; each may queue more.
+(defn finish-code! [(unit (mut Unit)) (view View)] (-> (Result bool Error))
+  (let [(mut f) (scratch-fn (mut unit) view)
+        (mut glue-at) 0
+        (mut adapter-at) 0]
+    (loop (when (failed? f) (break))
+      (cond (< glue-at (len (.glue-queue unit)))
+              (let [type (get (.glue-queue unit) glue-at)]
+                (set! glue-at (+ glue-at 1))
+                (match (get (.glue unit) type)
+                  (Some [symbol] (glue! (mut f) type symbol))
+                  (_ 0)))
+            (< adapter-at (len (.adapter-queue unit)))
+              (let [key (get (.adapter-queue unit) adapter-at)]
+                (set! adapter-at (+ adapter-at 1))
+                (match (get (.adapters unit) key)
+                  (Some [symbol] (adapter! (mut f) key symbol))
+                  (_ 0)))
+            :else (break)))
+    (let [result
+            (match (.failure f)
+              (Some [message]
+                    (Err [bool Error]
+                         (unit-error (p/cast (ptr Unit) (mut unit)) message)))
+              (_ (Ok [bool Error] true)))]
+      (free-scratch! (mut f))
+      result)))
+
+;; -g: the DWARF sections. Unlike Mach-O's debug map, ELF debug sections hold
+;; real relocations against .text: an absolute 64-bit address whose addend is
+;; the text offset the emitter left in the slot.
+(defn debug-sections! [(unit (mut Unit))] (-> (Result bool Error))
+  (let [a (.a unit)
+        (mut paths) (ArrayList::new [(slice u8)] a)
+        (mut texts) (ArrayList::new [(slice u8)] a)]
+    (for source (.sources unit)
+      (let [entry
+              (get (.files (load (.store source))) (cast i64 (.file source)))]
+        (push! (mut paths) (slice (.path entry)))
+        (push! (mut texts) (slice (.bytes entry)))))
+    (let [o
+            (p/cast (ptr object/Object)
+                    (p/field (p/cast (ptr Unit) (mut unit)) object))
+          text-length (object/text-offset (load o))
+          ; DWARF register 6 is rbp; a slot at rbx + k is rbp - 16 - slot bytes + k
+          built
+            (dwarf/build a
+                         (dwarf/Unit
+                           :main-path (.main-path unit)
+                           :comp-dir (.comp-dir unit)
+                           :paths (slice paths)
+                           :texts (slice texts)
+                           :types (slice (.dw-types unit))
+                           :functions (slice (.dw-functions unit))
+                           :variables (slice (.dw-variables unit))
+                           :lines (slice (.dw-lines unit))
+                           :text-length text-length
+                           :frame-register 6
+                           :frame-bias 16))
+          result
+            (match built
+              (Err [error]
+                   (let [(mut text) (StrBuf::new a)]
+                     (match error
+                       (dwarf/BadSource [index]
+                                        (format! (mut text)
+                                                 "error: x64 backend: internal: the debug information names source {} of {}"
+                                                 index
+                                                 (len (.sources unit))))
+                       (dwarf/BadType [index]
+                                      (format! (mut text)
+                                               "error: x64 backend: internal: the debug information names type entry {} of {}"
+                                               index
+                                               (len (.dw-types unit))))
+                       (dwarf/BadVariables [function]
+                                           (format! (mut text)
+                                                    "error: x64 backend: internal: the debug information gives function {} a variable range outside the {} variables"
+                                                    function
+                                                    (len (.dw-variables unit)))))
+                     (let [message (object/own! (mut (.object unit)) (str text))]
+                       (free! (mut text))
+                       (Err [bool Error]
+                            (unit-error (p/cast (ptr Unit) (mut unit)) message)))))
+              (Ok [output]
+                  (let [(mut dw) output
+                        ; debug sections are not SHF_ALLOC: in the file, never in the image
+                        line
+                          (elf/add-section! (mut (.obj o))
+                                            ".debug_line"
+                                            1
+                                            elf/SHT-PROGBITS
+                                            0)
+                        info
+                          (elf/add-section! (mut (.obj o))
+                                            ".debug_info"
+                                            1
+                                            elf/SHT-PROGBITS
+                                            0)
+                        abbrev
+                          (elf/add-section! (mut (.obj o))
+                                            ".debug_abbrev"
+                                            1
+                                            elf/SHT-PROGBITS
+                                            0)
+                        strs
+                          (elf/add-section! (mut (.obj o))
+                                            ".debug_str"
+                                            1
+                                            elf/SHT-PROGBITS
+                                            0)
+                        text0
+                          (elf/add-symbol! (mut (.obj o))
+                                           ".Ltext0"
+                                           (.text (load o))
+                                           0
+                                           false)]
+                    (bytes/bytes! (mut (elf/section-buf (mut (.obj o)) line))
+                                  (slice (.line dw)))
+                    (bytes/bytes! (mut (elf/section-buf (mut (.obj o)) info))
+                                  (slice (.info dw)))
+                    (bytes/bytes! (mut (elf/section-buf (mut (.obj o)) abbrev))
+                                  (slice (.abbrev dw)))
+                    (bytes/bytes! (mut (elf/section-buf (mut (.obj o)) strs))
+                                  (slice (.strs dw)))
+                    (for r (.relocs dw)
+                      (let [section
+                              (match (.section r)
+                                (dwarf/Info [] info)
+                                (dwarf/Line [] line))
+                            buf
+                              (match (.section r)
+                                (dwarf/Info [] (slice (.info dw)))
+                                (dwarf/Line [] (slice (.line dw))))
+                            addend
+                              (| (cast u64 (bytes/read-u32 buf (.offset r)))
+                                 (<< (cast u64
+                                           (bytes/read-u32 buf
+                                                           (+ (.offset r) 4)))
+                                     32))]
+                        (elf/add-reloc! (mut (.obj o))
+                                        section
+                                        (.offset r)
+                                        text0
+                                        elf/R-X86-64-64
+                                        (p/cast i64 addend))))
+                    (dwarf/free-output! (mut dw))
+                    (Ok [bool Error] true))))]
+      (free! (mut paths))
+      (free! (mut texts))
+      result)))
+
+;; Every function a body references was emitted: ELF links an undefined local
+;; symbol to address zero, so a missing body is refused here, by name.
+(defn undefined-function [(unit (mut Unit))] (-> (Option Error))
+  (block :missing
+    (for instance (.functions (.object unit))
+      (match (get (.functions (.object unit)) instance)
+        (Some [symbol]
+              (when (not (object/defined? (.object unit) symbol))
+                (let [(mut text) (StrBuf::new (.a unit))]
+                  (format! (mut text)
+                           "error: x64 backend: internal: a call reaches {}, whose body was never emitted"
+                           (match (get (.names unit) instance)
+                             (Some [name] name)
+                             (_ (object/symbol-name (.object unit) symbol))))
+                  (break :missing (Some (Error :message (str text)))))))
+        (_ 0)))
+    (None)))
+
+(defn object-bytes [(unit (mut Unit))] (-> (Result (ArrayList u8) Error))
+  (match (undefined-function (mut unit))
+    (Some [error] (Err error))
+    (None []
+          (match (if (.debug unit)
+                     (debug-sections! (mut unit))
+                     (Ok [bool Error] true))
+            (Err [error] (Err error))
+            (Ok [_] (Ok (object/write (mut (.object unit)))))))))
+
+(defn declare-foreign! [(unit (mut Unit)) (instance u32) (name (slice u8))]
+  (-> void)
+  (set! (mut (.foreign unit))
+        instance
+        (object/named-symbol! (mut (.object unit)) name)))
+
+(defn declare-drop! [(unit (mut Unit)) (type u32) (instance u32)] (-> void)
+  (set! (mut (.drops unit)) type instance))
+
+; A C-convention entry to a Coil function: receive SysV arguments, call the
+; function by the internal convention, and return its result the C way.
+(defn c-entry! [(f (mut Fn))
+                (symbol u32)
+                (external bool)
+                (instance u32)
+                (types (slice u32))
+                (result u32)] (-> void)
+  (let [o (.object f)
+        view (.view f)
+        sig
+          (match (get (.functions (.sigs view)) instance)
+            (Some [sig] sig)
+            (_ (zeroed signatures/Signature)))
+        a (.a (load (.unit f)))
+        (mut incoming) (ArrayList::new [Place] a)
+        (mut values) (ArrayList::new [Loc] a)]
+    (set! (.frame f) 0)
+    (set! (.out f) 0)
+    (clear! (mut (.outfixes f)))
+    (set! (.terminated f) false)
+    (object/define-function-here! (mut o) symbol external)
+    (prologue! (mut f))
+    (for type types (push! (mut incoming) (c-place (mut f) type)))
+    (let [rp (result-place (mut f) result true)
+          hidden (= (.kind rp) AREF)
+          (mut sret) (: -1 i64)]
+      (assign! (mut f) (mut incoming) (if hidden (: 1 u32) 0))
+      (when hidden (set! sret (slot! (mut f) 8 8)) (stx! (mut f) RDI RBX sret))
+      (for i (range 0 (len incoming))
+        (let [p (get incoming i)
+              kind (.kind p)
+              r (.r0 p)
+              type (.type p)
+              from (+ 16 (.stack p))]
+          (push! (mut values)
+                 (cond (= kind AEMPTY) (loc SLOT (slot! (mut f) 8 8))
+                       (= kind AX)
+                         (if (in-registers? p)
+                             (let [off (slot! (mut f) 8 8)]
+                               (canon! (mut f)
+                                       r
+                                       (bits-of f type)
+                                       (signed-type? f type))
+                               (stx! (mut f) r RBX off)
+                               (loc SLOT off))
+                             (load-from! (mut f) type RBP from))
+                       (= kind AF)
+                         (if (in-registers? p)
+                             (let [off (slot! (mut f) 8 8)]
+                               (store-fp! (mut f)
+                                          (- r SSE-BIT)
+                                          RBX
+                                          off
+                                          (float-bytes (float-type f type)))
+                               (loc SLOT off))
+                             (load-from! (mut f) type RBP from))
+                       :else
+                         ; ASMALL and ASTACK: the bytes in a slot of the frame
+                         (let [size (size-of (mut f) type)
+                               off (slot! (mut f) size (align-of (mut f) type))]
+                           (if (not (in-registers? p))
+                               (do
+                                 (lea! (mut f) R10 RBP from)
+                                 (lea! (mut f) R11 RBX off)
+                                 (copy! (mut f) R11 R10 size))
+                               (do
+                                 (store-eightbyte! (mut f) r RBX off)
+                                 (when (> (.count p) 1)
+                                   (store-eightbyte! (mut f)
+                                                     (.r1 p)
+                                                     RBX
+                                                     (+ off 8)))))
+                           (loc SLOT off))))))
+      ; the internal call
+      (let [sigs (.sigs view)
+            model (.model view)
+            (mut places) (ArrayList::new [Place] a)
+            (mut args) (ArrayList::new [Arg] a)]
+        (for i (range 0 (cast i64 (.count sig)))
+          (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+                type (.type parameter)
+                copy (signatures/copy-value? parameter)
+                value (get values i)]
+            (push! (mut places) (place (internal-kind (mut f) type copy) type))
+            (push! (mut args)
+                   (if (and (ir/aggregate? model type) (not copy))
+                       (Arg
+                         :value
+                           (cond (= (.kind value) SLOT)
+                                   (loc FRAME (.value value))
+                                 (= (.kind value) INDIRECT)
+                                   (loc SLOT (.value value))
+                                 :else value)
+                         :pointer false)
+                       (Arg :value value :pointer false)))))
+        (call! (mut f)
+               0
+               (mut places)
+               args
+               (result-place (mut f) (.result sig) false)
+               (Target
+                 :symbol (function-symbol! (mut f) instance)
+                 :pointer (none)
+                 :direct true)
+               false)
+        (free! (mut places))
+        (free! (mut args)))
+      (let [value (val f 0)
+            kind (.kind rp)]
+        (when (not (.terminated f))
+          (cond (or (= (class-of f result) VOID-CLASS) (= kind AEMPTY)) 0
+                (= kind AX) (to-x! (mut f) RAX value)
+                (= kind AF) (to-v! (mut f) 0 value (float-type f result))
+                (= kind AREF)
+                  (do
+                    (to-addr! (mut f) R10 value)
+                    (ldx! (mut f) R11 RBX sret)
+                    (copy! (mut f) R11 R10 (size-of (mut f) result))
+                    (ldx! (mut f) RAX RBX sret))
+                :else
+                  ; ASMALL: rax/rdx and xmm0/xmm1, each file numbered on its own
+                  (let [s0 (= (.eb0 rp) SSE)
+                        s1 (= (.eb1 rp) SSE)]
+                    (to-addr! (mut f) R11 value)
+                    (load-eightbyte! (mut f)
+                                     (if s0 SSE-BIT RAX)
+                                     R11
+                                     0
+                                     (.size rp))
+                    (when (> (.count rp) 1)
+                      (load-eightbyte! (mut f)
+                                       (if s1
+                                           (+ SSE-BIT (if s0 (: 1 u32) 0))
+                                           (if s0 RAX RDX))
+                                       R11
+                                       1
+                                       (.size rp))))))))
+    (epilogue! (mut f))
+    (resolve! (mut f))
+    (finish-frame! (mut f))
+    (object/close-function! (mut o) symbol)
+    (free! (mut incoming))
+    (free! (mut values))))
+
+(defn adapter! [(f (mut Fn)) (key u64) (symbol u32)] (-> void)
+  (let [instance (cast u32 (>> key 32))
+        type (cast u32 (& key 4294967295))
+        parts (targs f type)]
+    (c-entry! (mut f)
+              symbol
+              false
+              instance
+              (subslice parts 1 (- (len parts) 1))
+              (get parts (- (len parts) 1)))))
+
+; An export-c definition: the C-convention symbol of a monomorphic function.
+(defn emit-export! [(unit (mut Unit))
+                    (view View)
+                    (instance u32)
+                    (name (slice u8))] (-> (Result bool Error))
+  (let [(mut f) (scratch-fn (mut unit) view)
+        o (.object f)
+        symbol (object/named-symbol! (mut o) name)
+        sig
+          (match (get (.functions (.sigs view)) instance)
+            (Some [sig] sig)
+            (_ (zeroed signatures/Signature)))
+        (mut types) (ArrayList::new [u32] (.a unit))]
+    (if (object/defined? (load o) symbol)
+        (fail! (mut f) "duplicate C symbol definition")
+        (do
+          (for i (range 0 (cast i64 (.count sig)))
+            (push! (mut types)
+                   (.type (get (.parameters (.sigs view))
+                               (+ (cast i64 (.start sig)) i)))))
+          (c-entry! (mut f) symbol true instance (slice types) (.result sig))))
+    (free! (mut types))
+    (let [result
+            (match (.failure f)
+              (Some [message]
+                    (Err [bool Error]
+                         (unit-error (p/cast (ptr Unit) (mut unit)) message)))
+              (_ (Ok [bool Error] true)))]
+      (free-scratch! (mut f))
+      result)))

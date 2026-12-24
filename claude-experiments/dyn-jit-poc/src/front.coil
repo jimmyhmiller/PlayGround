@@ -1,0 +1,436 @@
+;;; The front end: source text to s-expressions to bytecode.
+;;;
+;;; A program is a list of forms. `(def (name params…) body…)` defines a
+;;; function; every other top-level form is run in order as the body of `main`.
+;;;
+;;;   literals   12  1.5  "text"  nil  true  false
+;;;   (let ((x e) …) body…)   (set x e)   (do e…)
+;;;   (if c then else?)   (while c body…)   (and a b)   (or a b)   (not a)
+;;;   (+ a b …)  (- a b …)  (- a)  (* a b …)  (/ a b)  (% a b)
+;;;   (< a b)  (<= a b)  (> a b)  (>= a b)  (= a b)  (!= a b)
+;;;   (obj)   (get o name)   (put o name v)
+;;;   (array n)   (aget a i)   (aset a i v)   (len a)
+;;;   (print e…)   (f args…)
+(module dyn.front)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.str" :as str)
+(import "coil.slice" :use [subslice])
+(import "dyn.rt" :as rt)
+
+(const N-INT 0)
+(const N-FLOAT 1)
+(const N-STRING 2)
+(const N-SYMBOL 3)
+(const N-LIST 4)
+
+;;; A node of the tree. A list's children are `count` entries of `kids`
+;;; from `first`.
+(defstruct Node [(kind i64) (int i64) (flo f64) (text (slice u8)) (first i64) (count i64) (line i64)])
+
+(defstruct Tree [(nodes (ArrayList Node)) (kids (ArrayList i64))])
+
+(defstruct Reader [(src (slice u8)) (at i64) (line i64) (tree Tree)])
+
+(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+
+(defn peek [(r (ptr Reader))] (-> i64)
+  (if (< (.at r) (len (.src r))) (cast i64 (get (.src r) (.at r))) -1))
+
+(defn skip-space! [(r (ptr Reader))] (-> void)
+  (loop
+    (let [c (peek r)]
+      (cond (= c 10) (do (set! (.line r) (+ (.line r) 1)) (set! (.at r) (+ (.at r) 1)))
+            (or (= c 32) (= c 9) (= c 13)) (set! (.at r) (+ (.at r) 1))
+            (= c 59) (while (and (>= (peek r) 0) (!= (peek r) 10)) (set! (.at r) (+ (.at r) 1)))
+            :else (break)))))
+
+(defn add-node! [(r (ptr Reader)) (n Node)] (-> i64)
+  (push! (mut (.nodes (.tree r))) n)
+  (- (len (.nodes (.tree r))) 1))
+
+(defn atom-char? [(c i64)] (-> bool)
+  (and (> c 32) (!= c 40) (!= c 41) (!= c 59) (!= c 34)))
+
+(defn read-form! [(r (ptr Reader))] (-> i64)
+  (skip-space! r)
+  (let [c (peek r)
+        line (.line r)
+        start (.at r)]
+    (cond
+      (< c 0) (panic "dyn: line {}: unexpected end of input" line)
+      (= c 41) (panic "dyn: line {}: unexpected )" line)
+      (= c 40)
+        (let [(mut items) (ArrayList::new [i64] (malloc-allocator))]
+          (set! (.at r) (+ (.at r) 1))
+          (loop
+            (skip-space! r)
+            (cond (< (peek r) 0) (panic "dyn: line {}: a list is not closed" line)
+                  (= (peek r) 41) (do (set! (.at r) (+ (.at r) 1)) (break))
+                  :else (push! (mut items) (read-form! r))))
+          (let [first (len (.kids (.tree r)))]
+            (for k items (push! (mut (.kids (.tree r))) k))
+            (free! (mut items))
+            (add-node! r (Node :kind N-LIST :int 0 :flo 0.0 :text "" :first first :count (- (len (.kids (.tree r))) first) :line line))))
+      (= c 34)
+        (do (set! (.at r) (+ (.at r) 1))
+            (while (and (>= (peek r) 0) (!= (peek r) 34)) (set! (.at r) (+ (.at r) 1)))
+            (when (< (peek r) 0) (panic "dyn: line {}: a string is not closed" line))
+            (set! (.at r) (+ (.at r) 1))
+            (add-node! r (Node :kind N-STRING :int 0 :flo 0.0 :text (subslice (.src r) (+ start 1) (- (.at r) 1))
+                               :first 0 :count 0 :line line)))
+      :else
+        (do (while (atom-char? (peek r)) (set! (.at r) (+ (.at r) 1)))
+            (let [text (subslice (.src r) start (.at r))]
+              (match (str/parse-int text)
+                (Some [n] (add-node! r (Node :kind N-INT :int n :flo 0.0 :text text :first 0 :count 0 :line line)))
+                (None []
+                  (if (numeric-start? text)
+                      (add-node! r (Node :kind N-FLOAT :int 0 :flo (parse-float text) :text text :first 0 :count 0 :line line))
+                      (add-node! r (Node :kind N-SYMBOL :int 0 :flo 0.0 :text text :first 0 :count 0 :line line))))))))))
+
+(defn numeric-start? [(text (slice u8))] (-> bool)
+  (let [c (get text 0)]
+    (or (and (>= c #\0) (<= c #\9))
+        (and (= c #\-) (> (len text) 1) (>= (get text 1) #\0) (<= (get text 1) #\9)))))
+
+(defn parse-float [(text (slice u8))] (-> f64)
+  (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
+    (for c text (push! (mut buf) c))
+    (push! (mut buf) 0)
+    (let [(mut end) (primitive/cast (ptr i8) 0)
+          start (primitive/cast (ptr i8) (.data buf))
+          x (strtod start (mut end))]
+      (unless (= (primitive/cast u64 end) (+ (primitive/cast u64 start) (cast u64 (len text))))
+        (panic "dyn: not a number: {}" text))
+      (free! (mut buf))
+      x)))
+
+;;; ---- the bytecode compiler ----
+
+(defstruct Local [(name (slice u8)) (reg i64)])
+
+(defstruct Compiler
+  [(ctx (ptr rt/Ctx))
+   (tree Tree)
+   (f (ptr rt/Fn))
+   (locals (ArrayList Local))
+   (top i64)
+   (names (ArrayList (slice u8)))])
+
+(defn node [(c (ptr Compiler)) (i i64)] (-> Node) (get (.nodes (.tree c)) i))
+(defn kid [(c (ptr Compiler)) (n Node) (i i64)] (-> i64) (get (.kids (.tree c)) (+ (.first n) i)))
+
+(defn emit! [(c (ptr Compiler)) (op i64) (a i64) (b i64) (d i64)] (-> i64)
+  (let [f (.f c)
+        pc (/ (len (.code f)) 4)]
+    (push! (mut (.code f)) (cast i32 op))
+    (push! (mut (.code f)) (cast i32 a))
+    (push! (mut (.code f)) (cast i32 b))
+    (push! (mut (.code f)) (cast i32 d))
+    (push! (mut (.feedback f)) 0)
+    (push! (mut (.feedback f)) 0)
+    pc))
+
+(defn here [(c (ptr Compiler))] (-> i64) (/ (len (.code (.f c))) 4))
+
+;;; Make the jump at `pc` go to `target`.
+(defn patch! [(c (ptr Compiler)) (pc i64) (target i64)] (-> void)
+  (let [f (.f c)
+        op (get (.code f) (* pc 4))
+        at (if (= op (cast i32 rt/OP-JUMP)) (+ (* pc 4) 1) (+ (* pc 4) 2))]
+    (set! (mut (.code f)) at (cast i32 target))))
+
+(defn temp! [(c (ptr Compiler))] (-> i64)
+  (let [r (.top c)]
+    (set! (.top c) (+ r 1))
+    (when (> (.top c) (.nregs (.f c))) (set! (.nregs (.f c)) (.top c)))
+    r))
+
+(defn constant! [(c (ptr Compiler)) (v u64)] (-> i64)
+  (let [f (.f c)]
+    (block :found
+      (for i (range 0 (len (.consts f)))
+        (when (= (get (.consts f) i) v) (return-from :found i)))
+      (push! (mut (.consts f)) v)
+      (- (len (.consts f)) 1))))
+
+(defn lookup [(c (ptr Compiler)) (name (slice u8))] (-> i64)
+  (block :found
+    (let [(mut i) (- (len (.locals c)) 1)]
+      (while (>= i 0)
+        (when (= (.name (get (.locals c) i)) name) (return-from :found (.reg (get (.locals c) i))))
+        (set! i (- i 1))))
+    -1))
+
+(defn function-index [(c (ptr Compiler)) (name (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (len (.names c)))
+      (when (= (get (.names c) i) name) (return-from :found i)))
+    -1))
+
+(defn fail [(n Node) (what (slice u8))] (-> never)
+  (panic "dyn: line {}: {}" (.line n) what))
+
+(defn head? [(c (ptr Compiler)) (n Node) (name (slice u8))] (-> bool)
+  (and (= (.kind n) N-LIST) (> (.count n) 0)
+       (let [h (node c (kid c n 0))] (and (= (.kind h) N-SYMBOL) (= (.text h) name)))))
+
+(defn arity! [(n Node) (count i64)] (-> void)
+  (unless (= (.count n) (+ count 1)) (fail n "wrong number of operands")))
+
+;;; The register holding `i`'s value: its own if it is a local, else a new
+;;; temporary it is computed into.
+(defn operand! [(c (ptr Compiler)) (i i64)] (-> i64)
+  (let [n (node c i)]
+    (if (= (.kind n) N-SYMBOL)
+        (let [r (lookup c (.text n))]
+          (if (>= r 0) r (let [t (temp! c)] (expr! c i t) t)))
+        (let [t (temp! c)] (expr! c i t) t))))
+
+(defn binary! [(c (ptr Compiler)) (op i64) (a i64) (b i64) (dst i64)] (-> void)
+  (let [saved (.top c)
+        ra (operand! c a)
+        rb (operand! c b)]
+    (emit! c op dst ra rb)
+    (set! (.top c) saved)))
+
+(defn arithmetic? [(name (slice u8))] (-> i64)
+  (cond (= name "+") rt/OP-ADD (= name "-") rt/OP-SUB (= name "*") rt/OP-MUL (= name "/") rt/OP-DIV
+        (= name "%") rt/OP-MOD :else 0))
+
+(defn body! [(c (ptr Compiler)) (n Node) (from i64) (dst i64)] (-> void)
+  (if (>= from (.count n))
+      (emit! c rt/OP-CONST dst (constant! c (.nil (.ctx c))) 0)
+      (for i (range from (.count n)) (expr! c (kid c n i) dst))))
+
+;;; Compiles the expression at node `i` so that its value ends up in `dst`.
+;;; `dst` is always a temporary or a fresh local, never a variable an
+;;; operand still reads.
+(defn expr! [(c (ptr Compiler)) (i i64) (dst i64)] (-> void)
+  (let [n (node c i)
+        ctx (.ctx c)
+        k (.kind n)]
+    (cond
+      (= k N-INT) (do (unless (rt/smi-fits? (.int n)) (fail n "integer literal too large"))
+                      (emit! c rt/OP-CONST dst (constant! c (rt/smi (.int n))) 0))
+      (= k N-FLOAT) (emit! c rt/OP-CONST dst (constant! c (rt/float-new ctx (.flo n))) 0)
+      (= k N-STRING) (emit! c rt/OP-CONST dst (constant! c (rt/string-new ctx (.text n))) 0)
+      (= k N-SYMBOL)
+        (let [name (.text n)]
+          (cond (= name "nil") (emit! c rt/OP-CONST dst (constant! c (.nil ctx)) 0)
+                (= name "true") (emit! c rt/OP-CONST dst (constant! c (.true ctx)) 0)
+                (= name "false") (emit! c rt/OP-CONST dst (constant! c (.false ctx)) 0)
+                :else (let [r (lookup c name)]
+                        (when (< r 0) (fail n "unknown variable"))
+                        (unless (= r dst) (emit! c rt/OP-MOVE dst r 0)))))
+      (= (.count n) 0) (fail n "an empty list is not an expression")
+      :else (form! c n dst))))
+
+(defn form! [(c (ptr Compiler)) (n Node) (dst i64)] (-> void)
+  (let [h (node c (kid c n 0))
+        ctx (.ctx c)]
+    (unless (= (.kind h) N-SYMBOL) (fail n "a form must start with a name"))
+    (let [name (.text h)
+          arith (arithmetic? name)]
+      (cond
+        (= name "do") (body! c n 1 dst)
+        (= name "let")
+          (let [saved (.top c)
+                nlocals (len (.locals c))
+                bindings (node c (kid c n 1))]
+            (unless (= (.kind bindings) N-LIST) (fail n "let needs a list of bindings"))
+            (for b (range 0 (.count bindings))
+              (let [pair (node c (kid c bindings b))]
+                (unless (and (= (.kind pair) N-LIST) (= (.count pair) 2)) (fail pair "a binding is (name value)"))
+                (let [r (temp! c)]
+                  (expr! c (kid c pair 1) r)
+                  (push! (mut (.locals c)) (Local :name (.text (node c (kid c pair 0))) :reg r)))))
+            (body! c n 2 dst)
+            (while (> (len (.locals c)) nlocals) (pop! (mut (.locals c))))
+            (set! (.top c) saved))
+        (= name "set")
+          (do (arity! n 2)
+              (let [r (lookup c (.text (node c (kid c n 1))))
+                    saved (.top c)
+                    t (temp! c)]
+                (when (< r 0) (fail n "set of an unknown variable"))
+                (expr! c (kid c n 2) t)
+                (emit! c rt/OP-MOVE r t 0)
+                (unless (= dst r) (emit! c rt/OP-MOVE dst t 0))
+                (set! (.top c) saved)))
+        (= name "if")
+          (let [saved (.top c)
+                t (temp! c)]
+            (unless (or (= (.count n) 3) (= (.count n) 4)) (fail n "if takes a test and one or two branches"))
+            (expr! c (kid c n 1) t)
+            (set! (.top c) saved)
+            (let [skip (emit! c rt/OP-JUMPIFNOT t 0 0)]
+              (expr! c (kid c n 2) dst)
+              (let [out (emit! c rt/OP-JUMP 0 0 0)]
+                (patch! c skip (here c))
+                (if (= (.count n) 4)
+                    (expr! c (kid c n 3) dst)
+                    (emit! c rt/OP-CONST dst (constant! c (.nil ctx)) 0))
+                (patch! c out (here c)))))
+        (= name "while")
+          (let [head (here c)
+                saved (.top c)
+                t (temp! c)]
+            (expr! c (kid c n 1) t)
+            (let [out (emit! c rt/OP-JUMPIFNOT t 0 0)]
+              (for i (range 2 (.count n)) (expr! c (kid c n i) t))
+              (emit! c rt/OP-JUMP head 0 0)
+              (patch! c out (here c)))
+            (set! (.top c) saved)
+            (emit! c rt/OP-CONST dst (constant! c (.nil ctx)) 0))
+        (or (= name "and") (= name "or"))
+          (do (arity! n 2)
+              (expr! c (kid c n 1) dst)
+              (let [jump (emit! c (if (= name "and") rt/OP-JUMPIFNOT rt/OP-JUMPIF) dst 0 0)]
+                (expr! c (kid c n 2) dst)
+                (patch! c jump (here c))))
+        (= name "not")
+          (do (arity! n 1)
+              (let [saved (.top c) r (operand! c (kid c n 1))]
+                (emit! c rt/OP-NOT dst r 0)
+                (set! (.top c) saved)))
+        (and (= name "-") (= (.count n) 2))
+          (let [saved (.top c)
+                zero (temp! c)]
+            (emit! c rt/OP-CONST zero (constant! c (rt/smi 0)) 0)
+            (let [r (operand! c (kid c n 1))]
+              (emit! c rt/OP-SUB dst zero r))
+            (set! (.top c) saved))
+        (!= arith 0)
+          (do (when (< (.count n) 3) (fail n "arithmetic takes two or more operands"))
+              (when (and (>= arith rt/OP-DIV) (!= (.count n) 3)) (fail n "/ and % take two operands"))
+              (binary! c arith (kid c n 1) (kid c n 2) dst)
+              (for i (range 3 (.count n))
+                (let [saved (.top c) r (operand! c (kid c n i))]
+                  (emit! c arith dst dst r)
+                  (set! (.top c) saved))))
+        (= name "<") (do (arity! n 2) (binary! c rt/OP-LT (kid c n 1) (kid c n 2) dst))
+        (= name "<=") (do (arity! n 2) (binary! c rt/OP-LE (kid c n 1) (kid c n 2) dst))
+        (= name ">") (do (arity! n 2) (binary! c rt/OP-LT (kid c n 2) (kid c n 1) dst))
+        (= name ">=") (do (arity! n 2) (binary! c rt/OP-LE (kid c n 2) (kid c n 1) dst))
+        (= name "=") (do (arity! n 2) (binary! c rt/OP-EQ (kid c n 1) (kid c n 2) dst))
+        (= name "!=") (do (arity! n 2) (binary! c rt/OP-NE (kid c n 1) (kid c n 2) dst))
+        (= name "obj") (do (arity! n 0) (emit! c rt/OP-NEWOBJ dst 0 0))
+        (= name "get")
+          (do (arity! n 2)
+              (let [saved (.top c) o (operand! c (kid c n 1))]
+                (emit! c rt/OP-GETPROP dst o (property! c (node c (kid c n 2))))
+                (set! (.top c) saved)))
+        (= name "put")
+          (do (arity! n 3)
+              (let [saved (.top c)
+                    o (operand! c (kid c n 1))
+                    v (operand! c (kid c n 3))]
+                (emit! c rt/OP-SETPROP o (property! c (node c (kid c n 2))) v)
+                (unless (= v dst) (emit! c rt/OP-MOVE dst v 0))
+                (set! (.top c) saved)))
+        (= name "array")
+          (do (arity! n 1)
+              (let [saved (.top c) r (operand! c (kid c n 1))]
+                (emit! c rt/OP-NEWARR dst r 0)
+                (set! (.top c) saved)))
+        (= name "aget") (do (arity! n 2) (binary! c rt/OP-AGET (kid c n 1) (kid c n 2) dst))
+        (= name "aset")
+          (do (arity! n 3)
+              (let [saved (.top c)
+                    a (operand! c (kid c n 1))
+                    ix (operand! c (kid c n 2))
+                    v (operand! c (kid c n 3))]
+                (emit! c rt/OP-ASET a ix v)
+                (unless (= v dst) (emit! c rt/OP-MOVE dst v 0))
+                (set! (.top c) saved)))
+        (= name "len")
+          (do (arity! n 1)
+              (let [saved (.top c) r (operand! c (kid c n 1))]
+                (emit! c rt/OP-ALEN dst r 0)
+                (set! (.top c) saved)))
+        (= name "print")
+          (let [saved (.top c)
+                base (.top c)]
+            (for i (range 1 (.count n))
+              (let [t (temp! c)] (expr! c (kid c n i) t)))
+            (emit! c rt/OP-PRINT base (- (.count n) 1) 0)
+            (set! (.top c) saved)
+            (emit! c rt/OP-CONST dst (constant! c (.nil ctx)) 0))
+        :else
+          (let [callee (function-index c name)]
+            (when (< callee 0) (fail n "unknown function"))
+            (let [target (get (.fns ctx) callee)]
+              (unless (= (.nparams target) (- (.count n) 1)) (fail n "wrong number of arguments"))
+              (let [saved (.top c)
+                    base (.top c)]
+                (for i (range 1 (.count n))
+                  (let [t (temp! c)] (expr! c (kid c n i) t)))
+                (emit! c rt/OP-CALL dst callee base)
+                (set! (.top c) saved))))))))
+
+(defn property! [(c (ptr Compiler)) (n Node)] (-> i64)
+  (unless (= (.kind n) N-SYMBOL) (fail n "a property name must be a name"))
+  (rt/intern! (.ctx c) (.text n)))
+
+(defn fn-new [(ctx (ptr rt/Ctx)) (name (slice u8)) (nparams i64)] (-> (ptr rt/Fn))
+  (let [a (malloc-allocator)
+        f (alloc/box! a rt/Fn
+                      (rt/Fn :entry (.interp-entry ctx) :name name :index (len (.fns ctx)) :nparams nparams
+                             :nregs nparams
+                             :code (ArrayList::new [i32] a) :consts (ArrayList::new [u64] a)
+                             :feedback (ArrayList::new [u64] a)
+                             :calls 0 :backedges 0 :deopts 0 :compiles 0
+                             :osr-pc (ArrayList::new [i64] a) :osr-code (ArrayList::new [(ptr i8)] a)))]
+    (push! (mut (.fns ctx)) f)
+    f))
+
+;;; Reads and compiles a whole program; returns `main`.
+(defn compile-program [(ctx (ptr rt/Ctx)) (src (slice u8))] (-> (ptr rt/Fn))
+  (let [a (malloc-allocator)
+        (mut r) (Reader :src src :at 0 :line 1 :tree (Tree :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [i64] a)))
+        (mut tops) (ArrayList::new [i64] a)]
+    (loop
+      (skip-space! (mut r))
+      (when (< (peek (mut r)) 0) (break))
+      (push! (mut tops) (read-form! (mut r))))
+    (let [(mut c) (Compiler :ctx ctx :tree (.tree r) :f (primitive/cast (ptr rt/Fn) 0)
+                            :locals (ArrayList::new [Local] a) :top 0 :names (ArrayList::new [(slice u8)] a))
+          (mut defs) (ArrayList::new [i64] a)]
+      ; Every function first, so that calls can name one defined later.
+      (for t tops
+        (let [n (node (mut c) t)]
+          (when (head? (mut c) n "def")
+            (let [sig (node (mut c) (kid (mut c) n 1))]
+              (unless (and (= (.kind sig) N-LIST) (> (.count sig) 0)) (fail n "def needs (name params…)"))
+              (let [name (.text (node (mut c) (kid (mut c) sig 0)))]
+                (when (>= (function-index (mut c) name) 0) (fail n "a function is defined twice"))
+                (push! (mut (.names c)) name)
+                (fn-new ctx name (- (.count sig) 1))
+                (push! (mut defs) t))))))
+      (let [main (fn-new ctx "main" 0)]
+        (push! (mut (.names c)) "main")
+        (for d (range 0 (len defs))
+          (let [n (node (mut c) (get defs d))
+                sig (node (mut c) (kid (mut c) n 1))
+                f (get (.fns ctx) d)]
+            (set! (.f c) f)
+            (clear! (mut (.locals c)))
+            (for p (range 1 (.count sig))
+              (push! (mut (.locals c)) (Local :name (.text (node (mut c) (kid (mut c) sig p))) :reg (- p 1))))
+            (set! (.top c) (.nparams f))
+            (let [dst (temp! (mut c))]
+              (body! (mut c) n 2 dst)
+              (emit! (mut c) rt/OP-RET dst 0 0))))
+        (set! (.f c) main)
+        (clear! (mut (.locals c)))
+        (set! (.top c) 0)
+        (let [dst (temp! (mut c))]
+          (emit! (mut c) rt/OP-CONST dst (constant! (mut c) (.nil ctx)) 0)
+          (for t tops
+            (unless (head? (mut c) (node (mut c) t) "def") (expr! (mut c) t dst)))
+          (emit! (mut c) rt/OP-RET dst 0 0))
+        main))))

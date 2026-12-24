@@ -1,0 +1,238 @@
+(module gui.math)
+(import "coil.primitive" :as primitive)
+
+; Math for the app side. Scalars are f32 (what the renderer consumes). The
+; transcendental functions are LLVM intrinsics, not libm externs: app code has
+; no externs (docs/architecture.md). atan2 has no intrinsic, so it is a
+; polynomial approximation (max error ~0.0015 rad).
+
+;;; 2D vector.
+(defstruct V2 [(x f32) (y f32)])
+
+;;; RGBA color or any 4-vector.
+(defstruct V4 [(x f32) (y f32) (z f32) (w f32)])
+
+(defn v2 [(x f32) (y f32)] (-> V2)
+  (V2 :x x :y y))
+
+(defn v4 [(x f32) (y f32) (z f32) (w f32)] (-> V4)
+  (V4
+    :x x
+    :y y
+    :z z
+    :w w))
+
+(impl Add V2
+  (+ [(a V2) (b V2)] (-> V2)
+    (v2 (+ (.x a) (.x b)) (+ (.y a) (.y b)))))
+
+(impl Sub V2
+  (- [(a V2) (b V2)] (-> V2)
+    (v2 (- (.x a) (.x b)) (- (.y a) (.y b)))))
+
+; ---------------------------------------------------------------- scalars
+(defn f32-of [(i i64)] (-> f32)
+  (primitive/cast f32 i))
+
+;;; Truncate toward zero.
+(defn i64-of [(x f32)] (-> i64)
+  (primitive/cast i64 x))
+
+(defn sqrtf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.sqrt.f32(float $0)\nret float %r"))
+
+(defn floorf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.floor.f32(float $0)\nret float %r"))
+
+(defn ceilf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.ceil.f32(float $0)\nret float %r"))
+
+(defn roundf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.round.f32(float $0)\nret float %r"))
+
+(defn absf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.fabs.f32(float $0)\nret float %r"))
+
+(defn sinf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.sin.f32(float $0)\nret float %r"))
+
+(defn cosf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.cos.f32(float $0)\nret float %r"))
+
+(defn expf [(x f32)] (-> f32)
+  (primitive/llvm-ir f32
+                     [x]
+                     "%r = call float @llvm.exp.f32(float $0)\nret float %r"))
+
+(defn floor-i64 [(x f32)] (-> i64)
+  (primitive/cast i64 (floorf x)))
+
+(defn minf [(a f32) (b f32)] (-> f32)
+  (if (< a b) a b))
+
+(defn maxf [(a f32) (b f32)] (-> f32)
+  (if (> a b) a b))
+
+(defn clampf [(x f32) (lo f32) (hi f32)] (-> f32)
+  (maxf lo (minf hi x)))
+
+(defn clamp01 [(x f32)] (-> f32)
+  (clampf x 0.0 1.0))
+
+(defn lerpf [(a f32) (b f32) (t f32)] (-> f32)
+  (+ a (* t (- b a))))
+
+(defn signf [(x f32)] (-> f32)
+  (if (< x 0.0) -1.0 (if (> x 0.0) 1.0 0.0)))
+
+(defn min-i64 [(a i64) (b i64)] (-> i64)
+  (if (< a b) a b))
+
+(defn max-i64 [(a i64) (b i64)] (-> i64)
+  (if (> a b) a b))
+
+(defn clamp-i64 [(x i64) (lo i64) (hi i64)] (-> i64)
+  (max-i64 lo (min-i64 hi x)))
+
+(defn pi [] (-> f32)
+  3.14159265)
+
+(defn tau [] (-> f32)
+  6.2831853)
+
+;;; atan2 with the usual quadrant rules; atan2(0, 0) = 0.
+(defn atan2f [(y f32) (x f32)] (-> f32)
+  (let [ax (absf x)
+        ay (absf y)]
+    (if (and (= (primitive/fcmp-eq ax 0.0) true)
+             (= (primitive/fcmp-eq ay 0.0) true))
+        0.0
+        (let [a (/ (minf ax ay) (maxf ax ay))
+              s (* a a)
+              ; minimax polynomial for atan on [0, 1], Horner form
+              p5 (: -0.01172120 f32)
+              p4 (+ (: 0.05265332 f32) (* s p5))
+              p3 (+ (: -0.11643287 f32) (* s p4))
+              p2 (+ (: 0.19354346 f32) (* s p3))
+              p1 (+ (: -0.33262347 f32) (* s p2))
+              r (* a (+ (: 0.99997726 f32) (* s p1)))
+              r1 (if (> ay ax) (- (: 1.57079637 f32) r) r)
+              r2 (if (< x 0.0) (- (pi) r1) r1)]
+          (if (< y 0.0) (- (: 0.0 f32) r2) r2)))))
+
+;;; Shortest signed difference b - a between two angles, in (-pi, pi].
+(defn angle-diff [(a f32) (b f32)] (-> f32)
+  (let [d (- b a)
+        wrapped (- d (* (tau) (floorf (/ (+ d (pi)) (tau)))))]
+    wrapped))
+
+;;; Exponential approach: move `current` toward `target` by fraction `rate*dt`,
+;;; frame-rate independent for small dt.
+(defn approachf [(current f32) (target f32) (step f32)] (-> f32)
+  (if (< current target)
+      (minf target (+ current step))
+      (maxf target (- current step))))
+
+; ---------------------------------------------------------------- vectors
+
+;;; Scale a vector.
+(defn scale [(s f32) (a V2)] (-> V2)
+  (v2 (* s (.x a)) (* s (.y a))))
+
+(defn dot [(a V2) (b V2)] (-> f32)
+  (+ (* (.x a) (.x b)) (* (.y a) (.y b))))
+
+(defn length-sq [(a V2)] (-> f32)
+  (dot a a))
+
+(defn length [(a V2)] (-> f32)
+  (sqrtf (length-sq a)))
+
+(defn distance [(a V2) (b V2)] (-> f32)
+  (length (- b a)))
+
+;;; Unit vector in the direction of `a`, or zero for a zero vector.
+(defn normalize-or-zero [(a V2)] (-> V2)
+  (let [len (length a)]
+    (if (> len 0.0001) (scale (/ (: 1.0 f32) len) a) (v2 0.0 0.0))))
+
+(defn lerp2 [(a V2) (b V2) (t f32)] (-> V2)
+  (v2 (lerpf (.x a) (.x b) t) (lerpf (.y a) (.y b) t)))
+
+(defn from-angle [(angle f32)] (-> V2)
+  (v2 (cosf angle) (sinf angle)))
+
+(defn angle-of [(a V2)] (-> f32)
+  (atan2f (.y a) (.x a)))
+
+(defn zero2 [] (-> V2)
+  (v2 0.0 0.0))
+
+; ---------------------------------------------------------------- color
+
+;;; Opaque color from 0xRRGGBB.
+(defn rgb [(hex i64)] (-> V4)
+  (v4 (/ (f32-of (primitive/iand (primitive/ishr hex 16) 255)) 255.0)
+      (/ (f32-of (primitive/iand (primitive/ishr hex 8) 255)) 255.0)
+      (/ (f32-of (primitive/iand hex 255)) 255.0)
+      1.0))
+
+(defn with-alpha [(c V4) (a f32)] (-> V4)
+  (v4 (.x c) (.y c) (.z c) a))
+
+(defn white [] (-> V4)
+  (v4 1.0 1.0 1.0 1.0))
+
+; ---------------------------------------------------------------- random
+
+;;; xorshift64* state. Lives in whatever state owns it (never global).
+(defstruct Rng [(state u64)])
+
+(defn rng-seed [(seed u64)] (-> Rng)
+  (Rng :state (if (= seed (: 0 u64)) (: 0x9E3779B97F4A7C15 u64) seed)))
+
+(defn next-u64 [(rng (mut Rng))] (-> u64)
+  (let [(mut x) (.state rng)]
+    (set! x (primitive/ixor (load x) (primitive/ishr (load x) (: 12 u64))))
+    (set! x (primitive/ixor (load x) (primitive/ishl (load x) (: 25 u64))))
+    (set! x (primitive/ixor (load x) (primitive/ishr (load x) (: 27 u64))))
+    (set! (.state rng) (load x))
+    (* (load x) (: 0x2545F4914F6CDD1D u64))))
+
+;;; Uniform in [0, 1).
+(defn random-unit [(rng (mut Rng))] (-> f32)
+  (/ (primitive/cast f32 (primitive/ishr (next-u64 (mut rng)) (: 40 u64)))
+     16777216.0))
+
+;;; Uniform in [lo, hi).
+(defn random-range [(rng (mut Rng)) (lo f32) (hi f32)] (-> f32)
+  (lerpf lo hi (random-unit (mut rng))))
+
+;;; Uniform integer in [0, n).
+(defn random-below [(rng (mut Rng)) (n i64)] (-> i64)
+  (primitive/cast i64
+                  (primitive/urem (next-u64 (mut rng)) (primitive/cast u64 n))))
+
+;;; Deterministic hash of two integers to [0, 1), for per-tile variation.
+(defn hash-unit [(a i64) (b i64)] (-> f32)
+  (let [(mut r)
+          (rng-seed (primitive/cast u64 (+ (* a 73856093) (+ (* b 19349663) 1))))]
+    (random-unit (mut r))))
+
+;;; A fresh copy of `a` (for branches that must yield a value, not a view).
+(defn copy2 [(a V2)] (-> V2)
+  (v2 (.x a) (.y a)))

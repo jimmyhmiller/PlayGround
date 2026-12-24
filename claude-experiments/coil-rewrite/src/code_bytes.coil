@@ -1,0 +1,103 @@
+(module rewrite.code_bytes)
+(import "rewrite.code" :as code)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :as alloc)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Allocate only final child/text storage. Reader lists are counted with a
+; cursor, without creating a persistent source-child index for this conversion.
+(defn from-string! [(context (mut code/Context)) (argument i64) (length i64)]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [text
+               (if (= length -1)
+                   (let [node (p/cast (ptr i8) argument)]
+                     (when (!= (try! (code/tag context node)) 2)
+                       (break
+                         :try
+                           (Err (code/Expected (try! (code/origin-of context
+                                                                     node))))))
+                     (try! (code/text context node)))
+                   (do
+                     (when (or (< length 0)
+                               (> length 4294967295)
+                               (and (> length 0) (= argument 0)))
+                       (break :try (Err (code/InvalidOperation))))
+                     (slice::new [u8] (p/cast (ptr u8) argument) length)))
+             arena
+               (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+             children
+               (match (alloc/alloc [(ptr i8)] (allocator arena) (len text))
+                 (Some [children] children)
+                 (_ (break :try (Err (code/Capacity)))))]
+         (for i (range 0 (len text))
+           (let [node
+                   (try! (code/publish! (mut context)
+                                        (None [sources/Site])
+                                        8
+                                        (cast u64 (get text i))
+                                        0))]
+             (store! (p/index (data children) i) node)))
+         (code/publish! (mut context)
+                        (None [sources/Site])
+                        5
+                        (p/cast u64 (data children))
+                        (cast u32 (len text))))))
+
+(defn to-string! [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (let [tag (try! (code/tag context node))]
+      (when (not (or (= tag 5) (= tag 6)))
+        (break :try (Err (code/Expected (try! (code/origin-of context node)))))))
+    (let [cursor (try! (code/cursor (mut context) node))
+          size (try! (copy/count context cursor))
+          arena (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+          text
+            (match (alloc/alloc [u8] (allocator arena) (cast i64 size))
+              (Some [text] text)
+              (_ (break :try (Err (code/Capacity)))))
+          (mut scan) cursor
+          (mut written) 0]
+      (loop (match (code/next! context (mut scan))
+              (Some [item]
+                    (store! (p/index (data text) written)
+                            (cast u8 (try! (code/integer context item))))
+                    (set! written (+ written 1)))
+              (_ (break))))
+      (code/publish! (mut context)
+                     (None [sources/Site])
+                     2
+                     (p/cast u64 (data text))
+                     size))))
+
+; `int->str`: the decimal spelling of VALUE, in the expansion's generated text.
+(defn decimal! [(context (mut code/Context)) (value i64)]
+  (-> (Result (slice u8) code/Error))
+  (try (let [(mut digits) (zeroed (array u8 20))
+             negative (< value 0)
+             (mut count) 0
+             ; The magnitude in u64 so the most negative value has one.
+             (mut rest)
+               (if negative
+                   (p/isub (: 0 u64) (p/cast u64 value))
+                   (p/cast u64 value))]
+         (loop (store! (p/index digits count)
+                       (cast u8 (+ (p/urem rest (: 10 u64)) 48)))
+           (set! count (+ count 1))
+           (set! rest (p/udiv rest (: 10 u64)))
+           (when (= rest 0) (break)))
+         (let [size (if negative (+ count 1) count)
+               arena
+                 (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+               text
+                 (match (alloc/alloc [u8] (allocator arena) size)
+                   (Some [text] text)
+                   (_ (break :try (Err (code/Capacity)))))]
+           (when negative (store! (p/index (data text) 0) (: 45 u8)))
+           (for i (range 0 count)
+             (store! (p/index (data text) (- size (+ i 1)))
+                     (load (p/index digits i))))
+           (Ok text)))))

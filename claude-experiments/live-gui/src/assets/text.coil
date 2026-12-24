@@ -1,0 +1,188 @@
+(module gui.assets.text)
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use [subslice])
+(import "gui.memory" :use [Arena push-array])
+(import "gui.assert" :use [invalid-code-path])
+
+; What every text asset shares: walking lines (`;` comments and blank lines
+; are skipped), splitting a line into words, reading numbers, and writing text
+; into a buffer the caller sized.
+
+;;; A cursor over the lines of `text`. `number` is the 1-based line number of
+;;; the line `next-line` returned last.
+(defstruct Lines [(text (slice u8)) (at i64) (number i64)])
+
+(defn lines [(text (slice u8))] (-> Lines)
+  (Lines
+    :text text
+    :at 0
+    :number 0))
+
+(defn byte [(s (slice u8)) (i i64)] (-> i64)
+  (primitive/cast i64 (get s i)))
+
+(defn space? [(c i64)] (-> bool)
+  (or (= c #\space) (= c #\tab)))
+
+;;; The line without a trailing carriage return.
+(defn strip-return [(line (slice u8))] (-> (slice u8))
+  (if (and (> (len line) 0) (= (byte line (- (len line) 1)) #\return))
+      (subslice line 0 (- (len line) 1))
+      line))
+
+;;; Is the line blank, or a comment (first non-space character `;`)?
+(defn skippable? [(line (slice u8))] (-> bool)
+  (let [(mut i) 0]
+    (while (and (< (load i) (len line)) (space? (byte line (load i))))
+      (set! i (+ (load i) 1)))
+    (or (= (load i) (len line)) (= (byte line (load i)) #\;))))
+
+;;; The next line that is not blank or a comment, or None at the end.
+(defn next-line [(ls (mut Lines))] (-> (Option (slice u8)))
+  (let [text (.text ls)
+        (mut found) (: (None) (Option (slice u8)))]
+    (while (and (< (.at ls) (len text))
+                (match (load found) (None [] true) (Some [_] false)))
+      (let [(mut end) (.at ls)]
+        (while (and (< (load end) (len text))
+                    (!= (byte text (load end)) #\newline))
+          (set! end (+ (load end) 1)))
+        (let [line (strip-return (subslice text (.at ls) (load end)))]
+          (set! (.number ls) (+ (.number ls) 1))
+          (set! (.at ls) (+ (load end) 1))
+          (if (skippable? line) 0 (do (set! found (Some line)) 0)))))
+    (load found)))
+
+;;; Does the line start with a space or tab?
+(defn indented? [(line (slice u8))] (-> bool)
+  (and (> (len line) 0) (space? (byte line 0))))
+
+;;; Split `line` at spaces into at most `max` words, written to `out`.
+;;; Returns how many there were, which may be more than `max` (the extra
+;;; words are not written).
+(defn split-words [(line (slice u8)) (out (ptr (slice u8))) (max i64)] (-> i64)
+  (let [(mut count) 0
+        (mut i) 0]
+    (while (< (load i) (len line))
+      (if (space? (byte line (load i)))
+          (set! i (+ (load i) 1))
+          (let [start (load i)]
+            (while (and (< (load i) (len line))
+                        (not (space? (byte line (load i)))))
+              (set! i (+ (load i) 1)))
+            (if (< (load count) max)
+                (set! (primitive/index out (load count))
+                      (subslice line start (load i)))
+                0)
+            (set! count (+ (load count) 1))
+            0)))
+    (load count)))
+
+(defn digit? [(c i64)] (-> bool)
+  (and (>= c #\0) (<= c #\9)))
+
+;;; A whole decimal number, optionally negative.
+(defn parse-int [(s (slice u8))] (-> (Option i64))
+  (let [negative (and (> (len s) 0) (= (byte s 0) #\-))
+        start (if negative 1 0)
+        (mut value) 0
+        (mut ok) (> (len s) start)]
+    (for [i start (len s)]
+      (let [c (byte s i)]
+        (if (digit? c)
+            (set! value (+ (* (load value) 10) (- c #\0)))
+            (set! ok false))))
+    (if (load ok) (Some (if negative (- 0 (load value)) (load value))) (None))))
+
+;;; A decimal number like `92`, `-3`, `0.62` or `.5`. The digits are read as
+;;; one integer and divided once, so `0.62` is the float nearest 0.62.
+(defn parse-number [(s (slice u8))] (-> (Option f32))
+  (let [negative (and (> (len s) 0) (= (byte s 0) #\-))
+        start (if negative 1 0)
+        (mut mantissa) 0
+        (mut scale) 1
+        (mut after-point) false
+        (mut digits) 0
+        (mut ok) true]
+    (for [i start (len s)]
+      (let [c (byte s i)]
+        (cond (digit? c)
+                (do
+                  (set! mantissa (+ (* (load mantissa) 10) (- c #\0)))
+                  (if (load after-point) (set! scale (* (load scale) 10)) 0)
+                  (set! digits (+ (load digits) 1))
+                  0)
+              (and (= c #\.) (not (load after-point)))
+                (do (set! after-point true) 0)
+              :else (do (set! ok false) 0))))
+    (if (and (load ok) (> (load digits) 0) (< (load digits) 16))
+        (let [magnitude
+                (/ (primitive/cast f64 (load mantissa))
+                   (primitive/cast f64 (load scale)))]
+          (Some (primitive/cast f32 (if negative (- 0.0 magnitude) magnitude))))
+        (None))))
+
+; ---------------------------------------------------------------- writing
+
+;;; Text being written into a buffer of fixed `capacity`. Writing past it is a
+;;; hard error: the caller sizes the buffer from what it will write.
+(defstruct Out [(bytes (ptr u8)) (length i64) (capacity i64)])
+
+(defn out-new [(arena (mut Arena)) (capacity i64)] (-> Out)
+  (Out
+    :bytes (push-array [u8] (mut arena) capacity)
+    :length 0
+    :capacity capacity))
+
+(defn out-byte [(out (mut Out)) (b i64)] (-> i64)
+  (if (>= (.length out) (.capacity out))
+      (invalid-code-path "text output larger than its buffer")
+      0)
+  (set! (primitive/index (.bytes out) (.length out)) (primitive/cast u8 b))
+  (set! (.length out) (+ (.length out) 1))
+  0)
+
+(defn out-str [(out (mut Out)) (s (slice u8))] (-> i64)
+  (for [i 0 (len s)] (out-byte (mut out) (byte s i)))
+  0)
+
+(defn out-int [(out (mut Out)) (value i64)] (-> i64)
+  (if (< value 0) (out-byte (mut out) #\-) 0)
+  (let [n (if (< value 0) (- 0 value) value)
+        (mut divisor) 1]
+    (while (>= (/ n (load divisor)) 10) (set! divisor (* (load divisor) 10)))
+    (while (> (load divisor) 0)
+      (out-byte (mut out) (+ #\0 (% (/ n (load divisor)) 10)))
+      (set! divisor (/ (load divisor) 10)))
+    0))
+
+;;; A number with at most four decimals, and no trailing zeros: `92`,
+;;; `0.62`, `-1.25`. parse-number reads it back as the same f32 whenever the
+;;; value has four decimals or fewer.
+(defn out-number [(out (mut Out)) (value f32)] (-> i64)
+  (let [negative (< value 0.0)
+        magnitude (primitive/cast f64 (if negative (- (: 0.0 f32) value) value))
+        scaled (primitive/cast i64 (+ (* magnitude 10000.0) 0.5))
+        whole (/ scaled 10000)
+        (mut fraction) (% scaled 10000)
+        (mut digits) 4]
+    (if (and negative (> scaled 0)) (out-byte (mut out) #\-) 0)
+    (out-int (mut out) whole)
+    (if (> (load fraction) 0)
+        (do
+          (while (= (% (load fraction) 10) 0)
+            (set! fraction (/ (load fraction) 10))
+            (set! digits (- (load digits) 1)))
+          (out-byte (mut out) #\.)
+          (let [(mut divisor) 1]
+            (for [i 1 (load digits)] (set! divisor (* (load divisor) 10)))
+            (while (> (load divisor) 0)
+              (out-byte (mut out)
+                        (+ #\0 (% (/ (load fraction) (load divisor)) 10)))
+              (set! divisor (/ (load divisor) 10))))
+          0)
+        0)
+    0))
+
+(defn out-text [(out Out)] (-> (slice u8))
+  (slice::new [u8] (.bytes out) (.length out)))

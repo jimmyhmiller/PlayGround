@@ -1,0 +1,8 @@
+; Two declarations of one C symbol may differ in integer widths, as two C
+; translation units may; each call is built against its own declaration.
+(extern abs32 :as "abs" [i32] (-> i32))
+
+(extern abs64 :as "abs" [i64] (-> i64))
+
+(defn main [] (-> i64)
+  (+ (cast i64 (abs32 -3)) (abs64 -4)))

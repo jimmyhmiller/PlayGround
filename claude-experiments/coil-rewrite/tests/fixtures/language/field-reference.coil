@@ -1,0 +1,7 @@
+;; A field cannot hold a reference: it has no representation.
+(module t.field-reference)
+
+(defstruct H [(r (ref i64))])
+
+(defn main [] (-> i64)
+  0)

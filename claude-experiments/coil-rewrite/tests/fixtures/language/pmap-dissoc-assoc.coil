@@ -1,0 +1,8 @@
+(import "coil.pmap" :use [PMap])
+(import "coil.alloc" :use [malloc-allocator-lease])
+
+(defn main [] (-> i64)
+  (let [(mut m) (PMap::new-scalar [i64 i64] (malloc-allocator-lease))]
+    (for i (range 0 50) (set! (mut m) i (* i 2)))
+    (let [m2 (dissoc (assoc (clone m) 100 1) 0)]
+      (+ (len m) (len m2)))))

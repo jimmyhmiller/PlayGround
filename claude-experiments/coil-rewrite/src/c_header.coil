@@ -1,0 +1,608 @@
+(module rewrite.c_header)
+(import "rewrite.c_exports" :as exports)
+(import "rewrite.artifact_names" :as keys)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Declarators are syntax trees, not a type spelling pasted before a name.
+; All IDs and field instances belong to the observed checked model.
+(defstruct Declarator [(kind u32) (child u32) (start u32) (count u32)])
+
+(defstruct Task [(kind u32) (left u32) (right u32)])
+
+(defstruct Visit [(type u32) (finish bool)])
+
+(defn identifier! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (for byte text (push! (mut out) (if (= byte 45) (: 95 u8) byte))))
+
+(defn tag! [(out (mut StrBuf))
+            (model types/Table)
+            (env resolver/Environment)
+            (type u32)]
+  (-> (Result bool (slice u8)))
+  (let [a (.alc (.bytes out))
+        (mut qualified) (StrBuf::new a)
+        (mut prefix) (StrBuf::new a)
+        owner (cast u32 (.identity (get (.nodes model) (cast i64 type))))
+        answer
+          (try
+            (match (keys/qualified! (mut prefix) env owner)
+              (Err [_]
+                   (break
+                     :try (Err [bool (slice u8)] "cheader: invalid struct name")))
+              (_ 0))
+            (match (keys/key! (mut qualified) model env type)
+              (Err [_]
+                   (break
+                     :try
+                       (Err [bool (slice u8)] "cheader: unresolved struct type")))
+              (_ 0))
+            (identifier! (mut out)
+                         (names/spelling (.symbols env)
+                                         (.name (get (.declarations (.index env))
+                                                     (cast i64 owner)))))
+            (for byte (subslice (str qualified)
+                                (len (str prefix))
+                                (len (str qualified)))
+              (push! (mut out) (if (or (= byte 45) (= byte 46)) (: 95 u8) byte)))
+            (Ok [bool (slice u8)] true))]
+    (free! (mut qualified))
+    (free! (mut prefix))
+    answer))
+
+(defn parameter-tasks! [(tasks (mut (ArrayList Task)))
+                        (parameters (ArrayList u32))
+                        (start u32)
+                        (count u32)] (-> void)
+  (if (= count 0)
+      (push! (mut tasks)
+             (Task
+               :kind 19
+               :left 0
+               :right 0))
+      (let [(mut i) (cast i64 count)]
+        (while (> i 0)
+          (set! i (- i 1))
+          (push! (mut tasks)
+                 (Task
+                   :kind 3
+                   :left (get parameters (+ (cast i64 start) i))
+                   :right 0))
+          (when (> i 0)
+            (push! (mut tasks)
+                   (Task
+                     :kind 18
+                     :left 0
+                     :right 0)))))))
+
+; Iterative type/declarator walks use storage proportional to the declaration.
+; Function-pointer parameters share the work stack, including nested callbacks.
+(defn declaration! [(out (mut StrBuf))
+                    (model types/Table)
+                    (env resolver/Environment)
+                    (type u32)
+                    (name (slice u8))
+                    (args (slice u32))
+                    (function bool)] (-> (Result bool (slice u8)))
+  (let [a (.alc (.bytes out))
+        (mut nodes) (ArrayList::new [Declarator] a)
+        (mut parameters) (ArrayList::new [u32] a)
+        (mut tasks) (ArrayList::new [Task] a)]
+    (push! (mut nodes) (zeroed Declarator))
+    (when (> (len name) 0)
+      (push! (mut nodes)
+             (Declarator
+               :kind 0
+               :child 0
+               :start 1
+               :count 0)))
+    (let [(mut root) (if (= (len name) 0) (: 0 u32) (: 1 u32))]
+      (when function
+        (for type args (push! (mut parameters) type))
+        (push! (mut nodes)
+               (Declarator
+                 :kind 3
+                 :child root
+                 :start 0
+                 :count (cast u32 (len args))))
+        (set! root (- (cast u32 (len nodes)) 1)))
+      (push! (mut tasks)
+             (Task
+               :kind 0
+               :left type
+               :right root)))
+    (let [answer
+            (try
+              (while (> (len tasks) 0)
+                (let [task (get tasks (- (len tasks) 1))
+                      _pop (pop! (mut tasks))]
+                  (cond (or (= (.kind task) 0) (= (.kind task) 3))
+                          (let [(mut current) (.left task)
+                                (mut decl) (.right task)
+                                (mut returns) (= (.kind task) 0)
+                                (mut allow-array)
+                                  (and (= (.kind task) 0) (not function))]
+                            (loop (when (or (= current 0)
+                                            (>= (cast i64 current)
+                                                (len (.nodes model))))
+                                    (break
+                                      :try
+                                        (Err [bool (slice u8)]
+                                             "cheader: invalid type")))
+                              (let [node (get (.nodes model) (cast i64 current))
+                                    kind (.kind node)
+                                    parts (types/arguments model current)]
+                                (cond (= kind k/POINTER)
+                                        (do
+                                          (push! (mut nodes)
+                                                 (Declarator
+                                                   :kind 1
+                                                   :child decl
+                                                   :start 0
+                                                   :count
+                                                     (if (= (.kind (get (.nodes model)
+                                                                        (cast i64
+                                                                              (get parts
+                                                                                   0))))
+                                                            k/ARRAY)
+                                                         1
+                                                         0)))
+                                          (set! decl
+                                                (- (cast u32 (len nodes)) 1))
+                                          (set! current (get parts 0))
+                                          (set! returns false)
+                                          (set! allow-array true))
+                                      (= kind k/ARRAY)
+                                        (do
+                                          ; C function parameters decay arrays to pointers, and
+                                          ; functions cannot return arrays. Only fields, array
+                                          ; elements and actual pointer targets keep array shape.
+                                          (when (not allow-array)
+                                            (break
+                                              :try
+                                                (Err [bool (slice u8)]
+                                                     "cheader: type has no C representation")))
+                                          (push! (mut nodes)
+                                                 (Declarator
+                                                   :kind 4
+                                                   :child decl
+                                                   :start (get parts 1)
+                                                   :count 0))
+                                          (set! decl
+                                                (- (cast u32 (len nodes)) 1))
+                                          (set! current (get parts 0))
+                                          (set! returns false)
+                                          (set! allow-array true))
+                                      (= kind k/FUNCTION)
+                                        (let [cc
+                                                (get (.nodes model)
+                                                     (cast i64 (get parts 0)))
+                                              start (cast u32 (len parameters))]
+                                          (when (or (!= (.kind cc)
+                                                        k/RESOLVED-CONVENTION)
+                                                    (!= (.identity cc) 0))
+                                            (break
+                                              :try
+                                                (Err [bool (slice u8)]
+                                                     "cheader: only `(fnptr (cc/C) …)` has a C function-pointer representation")))
+                                          (for i (range 1 (- (len parts) 1))
+                                            (push! (mut parameters)
+                                                   (get parts i)))
+                                          (push! (mut nodes)
+                                                 (Declarator
+                                                   :kind 2
+                                                   :child decl
+                                                   :start start
+                                                   :count
+                                                     (cast u32
+                                                           (- (len parts) 2))))
+                                          (set! decl
+                                                (- (cast u32 (len nodes)) 1))
+                                          (set! current
+                                                (get parts (- (len parts) 1)))
+                                          (set! returns true)
+                                          (set! allow-array false))
+                                      :else
+                                        (do
+                                          (cond (or (= kind k/SIGNED)
+                                                    (= kind k/UNSIGNED))
+                                                  (do
+                                                    (when (not (or (= (.identity node)
+                                                                      8)
+                                                                   (= (.identity node)
+                                                                      16)
+                                                                   (= (.identity node)
+                                                                      32)
+                                                                   (= (.identity node)
+                                                                      64)))
+                                                      ; The unpublished buffer owns this diagnostic
+                                                      ; until the caller prints it and frees output.
+                                                      (let [mark
+                                                              (len (str (load out)))]
+                                                        (format! (mut out)
+                                                                 "cheader: i{} has no standard C type (use 8/16/32/64-bit)"
+                                                                 (.identity node))
+                                                        (break
+                                                          :try
+                                                            (Err [bool
+                                                                  (slice u8)]
+                                                                 (subslice (str (load out))
+                                                                           mark
+                                                                           (len (str (load out))))))))
+                                                    (format! (mut out)
+                                                             "{}int{}_t"
+                                                             (if (= kind
+                                                                    k/UNSIGNED)
+                                                                 "u"
+                                                                 "")
+                                                             (.identity node)))
+                                                (= kind k/FLOAT)
+                                                  (push-str! (mut out)
+                                                             (if (= (.identity node)
+                                                                    32)
+                                                                 "float"
+                                                                 "double"))
+                                                (= kind k/BOOL)
+                                                  (push-str! (mut out) "bool")
+                                                (and (= kind k/VOID) returns)
+                                                  (push-str! (mut out) "void")
+                                                (or (= kind k/NOMINAL)
+                                                    (= kind k/APPLICATION))
+                                                  (try! (tag! (mut out)
+                                                              model
+                                                              env
+                                                              current))
+                                                :else
+                                                  (break
+                                                    :try
+                                                      (Err [bool (slice u8)]
+                                                           "cheader: type has no C representation")))
+                                          (when (!= decl 0)
+                                            (push-str! (mut out) " ")
+                                            (push! (mut tasks)
+                                                   (Task
+                                                     :kind 1
+                                                     :left decl
+                                                     :right 0)))
+                                          (break))))))
+                        (= (.kind task) 1)
+                          (let [node (get nodes (cast i64 (.left task)))]
+                            (cond (= (.kind node) 0)
+                                    (when (!= (.start node) 0)
+                                      (identifier! (mut out) name))
+                                  (= (.kind node) 1)
+                                    (do
+                                      (when (!= (.count node) 0)
+                                        (push! (mut tasks)
+                                               (Task
+                                                 :kind 14
+                                                 :left 0
+                                                 :right 0)))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 1
+                                               :left (.child node)
+                                               :right 0))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind
+                                                 (if (!= (.count node) 0)
+                                                     12
+                                                     (if (= (.child node) 0)
+                                                         10
+                                                         11))
+                                               :left 0
+                                               :right 0)))
+                                  (or (= (.kind node) 2) (= (.kind node) 3))
+                                    (do
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 14
+                                               :left 0
+                                               :right 0))
+                                      (parameter-tasks! (mut tasks)
+                                                        parameters
+                                                        (.start node)
+                                                        (.count node))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind
+                                                 (if (= (.kind node) 2) 13 15)
+                                               :left 0
+                                               :right 0))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 1
+                                               :left (.child node)
+                                               :right 0))
+                                      (when (= (.kind node) 2)
+                                        (push! (mut tasks)
+                                               (Task
+                                                 :kind 12
+                                                 :left 0
+                                                 :right 0))))
+                                  (= (.kind node) 4)
+                                    (do
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 17
+                                               :left 0
+                                               :right 0))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 2
+                                               :left (.start node)
+                                               :right 0))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 16
+                                               :left 0
+                                               :right 0))
+                                      (push! (mut tasks)
+                                             (Task
+                                               :kind 1
+                                               :left (.child node)
+                                               :right 0)))))
+                        (= (.kind task) 2)
+                          (format! (mut out)
+                                   "{}"
+                                   (.identity (get (.nodes model)
+                                                   (cast i64 (.left task)))))
+                        :else
+                          (push-str! (mut out)
+                                     (cond (= (.kind task) 10) "*"
+                                           (= (.kind task) 11) "* "
+                                           (= (.kind task) 12) "(*"
+                                           (= (.kind task) 13) ")("
+                                           (= (.kind task) 14) ")"
+                                           (= (.kind task) 15) "("
+                                           (= (.kind task) 16) "["
+                                           (= (.kind task) 17) "]"
+                                           (= (.kind task) 18) ", "
+                                           :else "void")))))
+              (Ok [bool (slice u8)] true))]
+      (free! (mut tasks))
+      (free! (mut parameters))
+      (free! (mut nodes))
+      answer)))
+
+(defn collect! [(order (mut (ArrayList u32)))
+                (seen (mut (HashMap u32 bool)))
+                (facts (mut semantic/Table))
+                (env resolver/Environment)
+                (root u32)] (-> (Result bool (slice u8)))
+  (let [a (.alc (.nodes (.model facts)))
+        (mut work) (ArrayList::new [Visit] a)
+        answer
+          (try
+            (push! (mut work) (Visit :type root :finish false))
+            (while (> (len work) 0)
+              (let [visit (get work (- (len work) 1))
+                    _pop (pop! (mut work))
+                    id (.type visit)
+                    node (get (.nodes (.model facts)) (cast i64 id))
+                    kind (.kind node)]
+                (when (.finish visit) (push! (mut order) id) (continue))
+                (when (contains? (load seen) id) (continue))
+                (set! (mut seen) id true)
+                (cond (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+                        (let [owner (cast u32 (.identity node))
+                              definition
+                                (match (get (.definitions (.fields facts))
+                                            owner)
+                                  (Some [definition] definition)
+                                  (_ (break
+                                       :try
+                                         (Err [bool (slice u8)]
+                                              "cheader: missing struct definition"))))]
+                          ; A sum behind a pointer has an opaque C tag. Its private
+                          ; representation is neither exposed nor fabricated as a C struct.
+                          (when (= (.kind (get (.declarations (.index env))
+                                               (cast i64 owner)))
+                                   5)
+                            (push! (mut order) id)
+                            (continue))
+                          (when (or (!= (.kind (get (.declarations (.index env))
+                                                    (cast i64 owner)))
+                                        4)
+                                    (not (fields/known-layout? (.fields facts)
+                                                               owner
+                                                               definition))
+                                    (contains? (.bits (.fields facts)) owner))
+                            (break
+                              :try
+                                (Err [bool (slice u8)]
+                                     "cheader: struct layout has no supported C declaration")))
+                          (let [span
+                                  (match (fields/bind! (mut (.bound facts))
+                                                       (.fields facts)
+                                                       (.model facts)
+                                                       (.parameters facts)
+                                                       id)
+                                    (Ok [(fields/Ready [span])] span)
+                                    (_ (break
+                                         :try
+                                           (Err [bool (slice u8)]
+                                                "cheader: unresolved struct fields"))))
+                                (mut i) (cast i64 (.count span))]
+                            (push! (mut work) (Visit :type id :finish true))
+                            (while (> i 0)
+                              (set! i (- i 1))
+                              (push! (mut work)
+                                     (Visit
+                                       :type
+                                         (get (.types (.bound facts))
+                                              (+ (cast i64 (.start span)) i))
+                                       :finish false)))))
+                      (or (= kind k/POINTER) (= kind k/ARRAY))
+                        (push! (mut work)
+                               (Visit
+                                 :type
+                                   (get (types/arguments (load (.model facts))
+                                                         id)
+                                        0)
+                                 :finish false))
+                      (= kind k/FUNCTION)
+                        (let [parts (types/arguments (load (.model facts)) id)
+                              (mut i) (len parts)]
+                          (while (> i 1)
+                            (set! i (- i 1))
+                            (push! (mut work)
+                                   (Visit :type (get parts i) :finish false)))))))
+            (Ok [bool (slice u8)] true))]
+    (free! (mut work))
+    answer))
+
+(defn render! [(out (mut StrBuf))
+               (facts (mut semantic/Table))
+               (env resolver/Environment)
+               (sigs signatures/Table)]
+  (-> (Result bool (slice u8)))
+  (block
+    :render
+      (let [a (.alc (.bytes out))
+            (mut order) (ArrayList::new [u32] a)
+            (mut seen) (HashMap::new-scalar [u32 bool] a)
+            (mut parameters) (ArrayList::new [u32] a)
+            (mut entries)
+              (match (exports/collect! env (load (.model facts)) sigs a)
+                (Ok [entries] entries)
+                (_ (free! (mut order))
+                   (free! (mut seen))
+                   (free! (mut parameters))
+                   (break
+                     :render
+                       (Err [bool (slice u8)] "cheader: invalid C exports"))))
+            answer
+              (try
+                (when (not (.complete facts))
+                  (break
+                    :try
+                      (Err [bool (slice u8)]
+                           "cheader: program has not been checked")))
+                (for entry entries
+                  (let [sig
+                          (match (get (.functions sigs) (.owner entry))
+                            (Some [sig] sig)
+                            (_ (break
+                                 :try
+                                   (Err [bool (slice u8)]
+                                        "cheader: missing export signature"))))]
+                    (try! (collect! (mut order)
+                                    (mut seen)
+                                    (mut facts)
+                                    env
+                                    (.result sig)))
+                    (for i (range 0 (cast i64 (.count sig)))
+                      (try! (collect! (mut order)
+                                      (mut seen)
+                                      (mut facts)
+                                      env
+                                      (.type (get (.parameters sigs)
+                                                  (+ (cast i64 (.start sig)) i))))))))
+                (push-str! (mut out)
+                           "/* Generated by `coil cheader`. */\n#pragma once\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+                (for id order
+                  (push-str! (mut out) "typedef struct ")
+                  (try! (tag! (mut out) (load (.model facts)) env id))
+                  (push-str! (mut out) " ")
+                  (try! (tag! (mut out) (load (.model facts)) env id))
+                  (push-str! (mut out) ";\n"))
+                (when (> (len order) 0) (push-str! (mut out) "\n"))
+                (for id order
+                  (when (= (.kind (get (.declarations (.index env))
+                                       (cast i64
+                                             (.identity (get (.nodes (.model facts))
+                                                             (cast i64 id))))))
+                           5)
+                    (continue))
+                  (let [owner
+                          (cast u32
+                                (.identity (get (.nodes (.model facts))
+                                                (cast i64 id))))
+                        definition
+                          (match (get (.definitions (.fields facts)) owner)
+                            (Some [definition] definition)
+                            (_ (zeroed fields/Definition)))
+                        variant
+                          (get (.variants (.fields facts))
+                               (cast i64 (.start definition)))
+                        span
+                          (match (get (.entries (.bound facts)) id)
+                            (Some [span] span)
+                            (_ (zeroed fields/Span)))]
+                    (push-str! (mut out) "struct")
+                    (match (get (.policies (.fields facts)) owner)
+                      (Some [policy]
+                            (cond (= (.kind policy) 1)
+                                    (push-str! (mut out)
+                                               " __attribute__((__packed__))")
+                                  (= (.kind policy) 2)
+                                    (format! (mut out)
+                                             " __attribute__((__aligned__({})))"
+                                             (.alignment policy))
+                                  :else 0))
+                      (_ 0))
+                    (push-str! (mut out) " ")
+                    (try! (tag! (mut out) (load (.model facts)) env id))
+                    (push-str! (mut out) " {\n")
+                    (for i (range 0 (cast i64 (.count variant)))
+                      (let [field
+                              (get (fields/fields (.fields facts) variant) i)
+                            type
+                              (get (.types (.bound facts))
+                                   (+ (cast i64 (.start span)) i))]
+                        (push-str! (mut out) "    ")
+                        (try! (declaration! (mut out)
+                                            (load (.model facts))
+                                            env
+                                            type
+                                            (names/spelling (.symbols env)
+                                                            (.name field))
+                                            []
+                                            false))
+                        (push-str! (mut out) ";\n")))
+                    (push-str! (mut out) "};\n\n")))
+                (for entry entries
+                  (let [sig
+                          (match (get (.functions sigs) (.owner entry))
+                            (Some [sig] sig)
+                            (_ (zeroed signatures/Signature)))
+                        (mut symbol) (StrBuf::new a)]
+                    (clear! (mut parameters))
+                    (for i (range 0 (cast i64 (.count sig)))
+                      (push! (mut parameters)
+                             (.type (get (.parameters sigs)
+                                         (+ (cast i64 (.start sig)) i)))))
+                    (for i (range 0 (len (.symbol entry)))
+                      (push! (mut symbol) (exports/symbol-byte entry i)))
+                    (let [result
+                            (declaration! (mut out)
+                                          (load (.model facts))
+                                          env
+                                          (.result sig)
+                                          (str symbol)
+                                          (slice parameters)
+                                          true)]
+                      (free! (mut symbol))
+                      (try! result))
+                    (push-str! (mut out) ";\n")))
+                (push-str! (mut out) "\n#ifdef __cplusplus\n}\n#endif\n")
+                (Ok [bool (slice u8)] true))]
+        (free! (mut entries))
+        (free! (mut order))
+        (free! (mut seen))
+        (free! (mut parameters))
+        answer)))

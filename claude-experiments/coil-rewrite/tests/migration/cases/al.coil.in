@@ -1,0 +1,11 @@
+(module extra.al)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [al-new al-push! al-len al-empty? al-cap])
+
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut xs) (al-new [i64] a)]
+    (al-push! [i64] (mut xs)
+              1)
+    (let [len 3]
+      (+ len (al-len xs) (al-cap xs) (if (al-empty? xs) 0 1)))))

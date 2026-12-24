@@ -1,0 +1,4 @@
+(extern exit [i32] (-> never))
+
+(defn main [] (-> never)
+  (exit 42))

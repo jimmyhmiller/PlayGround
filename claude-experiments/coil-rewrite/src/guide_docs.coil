@@ -1,0 +1,4036 @@
+(module rewrite.guide_docs)
+
+; The reference documents `coil guide` and `coil cheatsheet` print, embedded
+; verbatim (only \ and " escaped) from docs/reference at pinned c228dd539b4d:
+; LANGUAGE_GUIDE.md, PROJECTS.md, TESTING.md, DEBUGGING.md, STATEFUL_JIT.md,
+; WASM.md and CHEATSHEET.md. Topics are sliced from these by heading at run time
+; (rewrite.cli_guide), as the original generator slices them at build time.
+
+(defn language-guide [] (-> (slice u8))
+  "# The Coil Language
+
+Coil is a low-level, ahead-of-time compiled language with Lisp syntax. It has
+structs, sum types with exhaustive `match`, Rust-style traits, explicit
+allocators, and a macro system that is ordinary Coil run at compile time. The
+compiler is written in Coil.
+
+Each section opens with a program you can run with `coil run FILE.coil`, followed
+by the output it prints. `scripts/docs/check-guide-examples.py` compiles and runs
+every complete program here; run it after you change an example.
+
+⚠ marks a trap. [Gotchas](#gotchas) collects them all.
+
+Other references:
+
+| Topic | Where |
+|---|---|
+| Projects, `Coil.toml`, dependencies, workspaces | [PROJECTS.md](PROJECTS.md) · `coil guide project` |
+| `coil test`, property tests, fuzzing | [TESTING.md](TESTING.md) · `coil guide testing` |
+| Debug checks, sanitizers, debugging allocators | [DEBUGGING.md](DEBUGGING.md) · `coil guide debugging` |
+| The REPL and the in-process JIT | [STATEFUL_JIT.md](STATEFUL_JIT.md) · `coil guide jit` |
+| WebAssembly | [WASM.md](WASM.md) · `coil guide wasm` |
+| Metaprogram details | [METAPROGRAMS.md](METAPROGRAMS.md) |
+| One namespace's API | `coil namespace coil.arraylist` |
+
+## Tour
+
+```coil
+(module example.tour)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.arraylist\" :use [ArrayList])
+
+(defstruct Point [(x i64) (y i64)])
+(derive Debug Point)
+
+(impl Point
+  (manhattan [(p Point)] (-> i64) (+ (abs (.x p)) (abs (.y p)))))
+
+(defn abs [(n i64)] (-> i64) (if (< n 0) (- n) n))
+
+(defsum Shape
+  (Circle [(radius i64)])
+  (Rect [(width i64) (height i64)]))
+
+(defn area [(s Shape)] (-> i64)
+  (match s
+    (Circle [r] (* 3 (* r r)))
+    (Rect [w h] (* w h))))
+
+(defn main [] (-> i64)
+  (let [p (Point :x 3 :y -4)
+        (mut areas) (ArrayList::new [i64] (malloc-allocator))]
+    (push! (mut areas) (area (Circle 2)))
+    (push! (mut areas) (area (Rect :width 2 :height 5)))
+    (println \"{:?} is {} blocks away\" p (manhattan p))
+    (for a areas (println \"area {}\" a))
+    (free! (mut areas))
+    0))
+```
+
+```output
+(Point :x 3 :y -4) is 7 blocks away
+area 12
+area 10
+```
+
+- Every form is `(operation argument…)`. The last expression of a body is its value.
+- `main` returns an `i64`, which becomes the process exit status.
+- A type follows the name it describes: `(x i64)`, `(-> i64)`.
+- `len`, `get` and `push!` are trait methods, and `for` walks anything
+  `Iterable`, so they work on any collection that implements them.
+- Definitions may appear in any order within a file.
+
+## Values and types
+
+| Type | Examples |
+|---|---|
+| Signed and unsigned integers of any width: `i8`, `i32`, `i64`, `u8`, `u64`, `i7`… | `42`, `-1`, `0xFF`, `0b1010`, `0o17`, `1_000_000` |
+| Floats: `f32`, `f64` | `1.5`, `2e10` |
+| `bool` | `true`, `false` |
+| Characters (an integer byte value) | `#\\a`, `#\\space`, `#\\newline`, `#\\tab`, `#\\u41` |
+| Strings: `(slice u8)`, UTF-8, static storage | `\"hello\\n\"`, `\"\\x1f603;\"` |
+| C strings: `(ptr i8)`, NUL-terminated | `c\"hello\"` |
+| Keywords: `Keyword`; `{}` and `{:?}` print one as written | `:fast` |
+| `(ptr T)`, `(slice T)`, `(array T N)`, `(fnptr (cc/C) [Args…] R)` | |
+
+An integer literal takes its width from context. A literal that does not fit its
+type is a compile error. One too big for an `i64`, up to 128 bits, needs that
+context: `(: 18446744073709551615 u64)`. A hex, octal or binary literal is a bit
+pattern, so `0xFFFFFFFFFFFFFFFF` fills an `i64` as `-1`. The 128-bit integers,
+`i128` and `u128`, are supported by the LLVM and arm64 backends; the x64 and wasm
+backends and `coil interp` refuse a program that computes with them, with an error
+at the first place it does, and so does the interpreted metaprogram engine
+(`COIL_META_INTERP=1`) for a macro or `comptime` that computes with them.
+A string's escapes are `\\n \\t \\r \\0 \\\" \\\\` and `\\xHEX;`, hex digits closed by
+`;` naming a Unicode scalar (written as UTF-8; in a `c\"…\"` string at most one
+byte). Any other escape is an error.
+
+`(: EXPR TYPE)` states a type where context doesn't supply one:
+
+```coil
+(module example.values)
+(defn main [] (-> i64)
+  (let [small (: 200 u8)
+        big (cast i64 small)
+        ratio (/ (cast f64 big) 3.0)]
+    (println \"{} {} {}\" small big ratio)
+    0))
+```
+
+```output
+200 200 66.666667
+```
+
+`(cast T x)` converts between integers, floats and pointers. Between `f64` and an
+integer it converts the *number* (truncating); it never reinterprets bits.
+
+A literal needs no cast: write `(: 126 u32)`, not `(cast u32 126)`. The ascription
+refuses a literal its type cannot hold, where a cast would keep its low bits, and
+`coil lint --fix` rewrites the one to the other.
+
+Floats compare with IEEE `=`: NaN equals nothing, not even itself, and `-0.0`
+equals `0.0`. So `(= x x)` is false for a NaN `x`, and `!=` is true whenever either
+side is NaN.
+
+`coil.math` has the float functions, for `f32` and `f64` alike: `sqrt`, `abs`,
+`floor`, `ceil`, `trunc`, `round` (ties away from zero), `round-even`, `min`, `max`,
+`mul-add`, `copysign`, the trigonometric and hyperbolic functions with `atan2`, `exp`,
+`exp2`, `log`, `log2`, `log10` and `pow`, and the `f64` constants `pi`, `tau` and `e`:
+
+```coil
+(module example.math)
+(import \"coil.math\" :as math)
+
+(defn main [] (-> i64)
+  (let [angle (math/atan2 1.0 -1.0)
+        side (: 2.0 f32)]
+    (println \"{} {} {}\" (math/sqrt side) (math/floor -2.5) (/ angle math/pi))
+    (println \"{}\" (math/round (* (cast f32 math/tau) 10.0)))
+    0))
+```
+
+```output
+1.414214 -3.0 0.75
+63.0
+```
+
+`(- x)` negates (the `Neg` trait), and `+ - * /` and the bitwise operators take
+any number of operands, folding left: `(+ a b c)` is `(+ (+ a b) c)`.
+
+## Bindings and control flow
+
+```coil
+(module example.control)
+(defn classify [(n i64)] (-> (slice u8))
+  (cond (< n 0) \"negative\"
+        (= n 0) \"zero\"
+        :else \"positive\"))
+
+(defn main [] (-> i64)
+  (let [limit 5
+        (mut total) 0]
+    (for i (range 0 limit)
+      (set! total (+ total i)))
+    (println \"total={} sign={}\" total (classify total))
+    (println \"{}\" (case total 10 \"ten\" 11 \"eleven\" \"other\"))
+    (let [found (block :search
+                  (for i (range 1 100)
+                    (when (= (% i 7) 0) (return-from :search i)))
+                  -1)]
+      (println \"first multiple of 7: {}\" found))
+    0))
+```
+
+```output
+total=10 sign=positive
+ten
+first multiple of 7: 7
+```
+
+- `let` binds in sequence. A plain name is immutable; `(mut name)` is a mutable
+  cell, written with `(set! name value)`. For plain data (no `Drop`) the cell is a
+  copy, even of a parameter or another local: `(let [(mut c) r] …)` never changes
+  `r`. To alias a place instead, write it as `(mut place)`.
+- `(if test then else)` requires both branches, and they must have the same type.
+- `(do a b c)` runs forms in order and yields the last.
+- `cond` takes flat test/value pairs; `:else` is always true. `case` compares one
+  value against keys with `=`, and a lone final clause is the default.
+- `when` evaluates its body if the test holds; `unless` if it fails.
+- `for x coll` walks anything `Iterable`, and `(range lo hi)` is half-open. The
+  binding may be a pattern: `(for (Point :x x) points …)`.
+  `while`, `loop` with `(break value)` and `(continue)`, and labelled
+  `(block :name … (return-from :name value))` cover everything else.
+- There is no `return`; a function's value is its last expression.
+- `(comment …)` discards its body, which is read but never resolved or run: a
+  place to keep forms you send to the REPL one at a time. It is `(do)` wherever it
+  stands, at top level or in an expression.
+
+A form whose value nothing uses is a statement, so `when`, loops, and `if` or
+`match` arms of different types all work in a `void` function.
+
+`(defer cleanup)` guards the forms after it in the body it is written in: the body
+of a function, `let`, `do`, `loop`, `block` or match arm, or of anything that
+expands to one, such as `when`, `for` and `try`. Once control has reached the
+`defer`, `cleanup` runs whenever control leaves that body: by falling off the end,
+by `return-from`, by `break` or `continue` to a loop outside it, or through a macro
+such as `try!` that leaves it. `scope` is a `block` to hang defers on.
+
+```coil
+(module example.defer)
+(defsum Fault (Missing))
+
+(defn find [(key i64)] (-> (Result i64 Fault))
+  (if (= key 1) (Ok 10) (Err (Missing))))
+
+(defn lookup [(key i64)] (-> (Result i64 Fault))
+  (try
+    (println \"open {}\" key)
+    (defer (println \"close {}\" key))
+    (Ok (+ (try! (find key)) 1))))
+
+(defn main [] (-> i64)
+  (let [(mut log) 1]
+    (scope :work
+      (defer (set! log (* log 10)))
+      (defer (set! log (+ log 2)))
+      (return-from :work 0))
+    (println \"{}\" log))
+  (for key (range 1 3)
+    (match (lookup key)
+      (Ok [v] (println \"found {}\" v))
+      (Err [_] (println \"missing {}\" key))))
+  0)
+```
+
+```output
+30
+open 1
+close 1
+found 11
+open 2
+close 2
+missing 2
+```
+
+- Cleanups run last-registered first, and an inner body's before an outer one's.
+  They interleave with the drops of owners by where each began: an owner bound
+  before a `defer` is dropped after its cleanup runs.
+- A value leaving the body is computed before the cleanups run, so
+  `(return-from :s n)` delivers `n` as it was, whatever a cleanup then does to it.
+- A `defer` that control never reached registers nothing. One with no forms after
+  it is an error, as is one in a value position such as an `if` branch.
+- A cleanup cannot `break` or `continue` out of itself, and cannot move an owner;
+  it may read one, provided the body has not moved it first.
+
+### Panics and never
+
+`(panic \"fmt\" args…)` formats its message like `println`, writes it to stderr with
+where the panic was written and a stack trace, and aborts. `(unreachable)` is a
+panic saying control reached code the program's logic rules out, and takes an
+optional message the same way:
+
+```coil
+(module example.panic)
+(defsum Light (Red) (Green))
+
+(defn parse-digit [(c u8)] (-> i64)
+  (if (and (>= c #\\0) (<= c #\\9))
+      (- (cast i64 c) #\\0)
+      (panic \"not a digit: {}\" c)))
+
+(defn next [(l Light) (blocked bool)] (-> Light)
+  (match l
+    (Red [] (if blocked (unreachable \"red while blocked\") (Green)))
+    (Green [] (Red))))
+
+(defn main [] (-> i64)
+  (println \"{}\" (parse-digit #\\7))
+  (match (next (Red) false) (Green [] (println \"green\")) (Red [] (println \"red\")))
+  0)
+```
+
+```output
+7
+green
+```
+
+```text
+panic: not a digit: 120
+  at app.coil:6:7
+stack trace:
+…
+```
+
+Neither returns, so their type is `never`, which fits wherever a value of any type
+is wanted: the `if` above is an `i64`, and no dummy value is needed after a panic.
+A function that does not return declares `(-> never)`, and its body must end in
+something that does not return either: a panic, another `never` call, or a `loop`
+with no `break`. `never` is only a return type; a parameter, field or binding
+can't have it. A C function that does not return can be declared the same way,
+`(extern abort :cc (cc/C) [] (-> never))`.
+
+### Destructuring
+
+`let` bindings and function parameters accept patterns:
+
+```coil
+(module example.destructuring)
+(defstruct Point [(x i64) (y i64)])
+
+(defn sum-pair [([a b] (slice i64))] (-> i64) (+ a b))
+
+(defn main [] (-> i64)
+  (let [[first second & rest] [10 20 30 40]
+        (Point :x px) (Point :x 1 :y 2)]
+    (println \"{} {} {} {}\" first second (len rest) px)
+    (println \"{}\" (sum-pair [3 4]))
+    0))
+```
+
+```output
+10 20 2 1
+7
+```
+
+- `[a b & rest :as all]` matches a prefix of an array, slice or Code list. `&`
+  binds the remainder, `:as` binds the whole value, and `_` ignores an element.
+- `(Point :x px)` selects any subset of a struct's fields, and patterns nest.
+  `(as whole (Point :x x))` names the whole struct.
+
+## Functions
+
+```coil
+(module example.functions)
+(import \"coil.cc\" :as cc)
+(defn move [(x i64) (dx i64) (scale i64)] (-> i64)
+  (+ x (* dx scale)))
+
+(defn largest [(T Ord)] [(a T) (b T)] (-> T)
+  (if (> a b) a b))
+
+(defn apply-twice [(f (fnptr (cc/C) [i64] i64)) (x i64)] (-> i64)
+  (f (f x)))
+
+(defn main [] (-> i64)
+  (println \"{}\" (move 1 2 3))
+  (println \"{}\" (move :scale 3 :x 1 :dx 2))
+  (println \"{} {}\" (largest 3 9) (largest 2.5 1.0))
+  (println \"{}\" (apply-twice (fn [n] (* n n)) 3))
+  (println \"{}\" (fold (fn [acc n] (+ acc n)) 0 (map (fn [n] (* n 2)) (range 0 4))))
+  0)
+```
+
+```output
+7
+7
+9 2.5
+81
+12
+```
+
+- A generic function lists its type parameters before its parameters: `[T]`, or
+  `[(T Ord)]` to require a trait. Calls infer type arguments, or you can write
+  them: `(largest [i64] 3 9)`.
+- Any call may name its arguments, `(move :scale 3 :x 1 :dx 2)`. A call is either
+  all positional or all named, and Coil evaluates arguments left to right as
+  written.
+- `(fn [x] body)` is an anonymous function. Its parameter types come from the
+  expected function-pointer type or `Callable` bound. It cannot capture locals; use
+  `coil.closure/defclosure` when you need an environment.
+- `(fnptr-of name)` takes a named function's address. You call a value of `fnptr`
+  type like a function. For a generic function, write the type arguments as a call
+  does, `(fnptr-of largest [i64])`, or take it where a function pointer type is
+  expected and they are inferred from it. Inside a generic function the type
+  arguments may be its own type parameters, `(fnptr-of hash-key [K])`, and an
+  anonymous function there may use them too.
+- A C function pointer that takes a struct or sum by value, `(fnptr (cc/C) [Point]
+  i64)`, passes it by value as C does. A Coil function takes it by reference, so
+  `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
+  supplies the pointer type: `(sort xs (fnptr-of by-rank))` with `by-rank` over
+  `Point`s.
+
+### Compile-time value parameters
+
+A type parameter declared `(const N TYPE)` is a value known at compile time: an
+integer, `bool` or `Keyword`. It sizes arrays and makes types distinct:
+
+```coil
+(module example.quantities)
+(defstruct Quantity [(const Unit Keyword)] [(value f64)])
+
+(defn add [(const U Keyword)] [(a (Quantity U)) (b (Quantity U))] (-> (Quantity U))
+  (Quantity :value (+ (.value a) (.value b))))
+
+(defn length [T (const N i64)] [(xs (array T N))] (-> i64) N)
+
+(defn main [] (-> i64)
+  (let [a (: (Quantity :value 1.5) (Quantity :meters))
+        b (: (Quantity :value 2.0) (Quantity :meters))]
+    (println \"{} {}\" (.value (add a b)) (length [1 2 3]))
+    0))
+```
+
+```output
+3.5 3
+```
+
+`(Quantity :meters)` and `(Quantity :feet)` are different types, so passing one
+where the other is expected is a type error. Type positions don't compute:
+`(array T (+ N 1))` is not a type.
+
+An array length can name an integer constant instead, and the constant can be
+computed:
+
+```coil
+(module example.lengths)
+(defn fib [(n i64)] (-> i64) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+(const MAX-CODE-LEN 32)
+(const SLOTS (+ MAX-CODE-LEN 1))
+(const RING (fib 6))
+
+(defstruct Table [(counts (array u32 SLOTS)) (ring (array i64 RING))])
+
+(defn length [T (const N i64)] [(xs (array T N))] (-> i64) N)
+
+(defn main [] (-> i64)
+  (let [t (zeroed Table)]
+    (println \"{} {} {}\" (length (.counts t)) (length (.ring t)) (sizeof Table))
+    0))
+```
+
+```output
+33 8 200
+```
+
+Such a constant gets its value before the program's types are checked: folded
+from its initializer when that is integer arithmetic on literals and other
+constants, and otherwise by running the code it calls, as `RING` runs `fib`. Its
+value must be a non-negative integer. A constant computed from a type whose
+length is that same constant (`(const N (sizeof Big))` with `Big` holding an
+`(array u8 N)`) is a cycle, and an error that names the path.
+
+A generic argument can name a constant too: with `(const LANES 4)`,
+`(width [(const LANES)])` is `(width [(const 4)])` and `(Lanes (const LANES))` is
+`(Lanes 4)`. An integer constant may be computed, as for a length; a `bool` or
+keyword constant must be written as its value (or come from a macro that expands
+to one).
+
+### Annotations
+
+Declarations take typed `:key value` annotations between the name and the
+parameter list. `defannotation` declares a key and its value type; metaprograms
+read them.
+
+```coil
+(module example.annotations)
+(defsum Route (Get [(path (slice u8))]) (Post [(path (slice u8))]))
+(defannotation :http/route Route)
+
+(defn list-users :http/route (Get \"/users\") [] (-> i64) 0)
+
+(defn square :inline (Always) [(x i64)] (-> i64) (* x x))
+
+(defn main [] (-> i64) (square (list-users)))
+```
+
+`:inline` (`Always`, `Hint`, `Never`) is built in. So is `:params`, which names the
+parameters of a callable `def`.
+
+## Structs
+
+```coil
+(module example.structs)
+(defstruct Point [(x i64) (y i64)])
+(defstruct Rect [(origin Point) (size Point)])
+
+(defn area [(r Rect)] (-> i64)
+  (* (.x (.size r)) (.y (.size r))))
+
+(defn grow! [(r (mut Rect)) (by i64)] (-> void)
+  (set! (.x (.size r)) (+ (.x (.size r)) by))
+  (set! (.. r size y) (+ (.. r size y) by)))
+
+(defn main [] (-> i64)
+  (let [(mut r) (Rect :origin (Point :x 0 :y 0) :size (Point :x 2 :y 3))]
+    (grow! (mut r) 1)
+    (println \"{}\" (area r))
+    0))
+```
+
+```output
+12
+```
+
+- Construct with `:field value` pairs in any order, giving each field exactly
+  once.
+- `(.field v)` reads a field, `(.. v a b)` is shorthand for `(.b (.a v))`, and
+  `(set! (.field v) x)` writes one. Reading a field of a call result works too;
+  writing one is an error, since the temporary would be discarded.
+- A parameter's type decides how it passes. `(r Rect)` is an immutable
+  reference, so passing a big struct never copies it. `(r (mut Rect))` is a
+  mutable reference, and the caller passes `(mut place)`. `(r (ptr Rect))` is a
+  raw pointer.
+- `[1 2 3]` is an `(array i64 3)`. Where Coil expects a `(slice T)`, it borrows the
+  array as one.
+- `[]` is empty, so it takes its type from where it stands: a parameter, a return
+  type or an ascription that asks for a `(slice T)` (one of length 0) or an
+  `(array T 0)`. With nothing to say, write `(: [] (slice i64))`.
+- `(zeroed T)`, `(sizeof T)`, `(alignof T)` and `(offsetof T field)` are
+  compile-time.
+
+### Computed fields
+
+When a type has no field named `name`, `(.name x)` looks for an impl on the marker
+type `(Field X :name)`. You then read and write the computed field like a stored
+one:
+
+```coil
+(module example.fields)
+(defstruct Celsius [(degrees f64)])
+
+(impl FieldGet (Field Celsius :fahrenheit)
+  (get-field [(self (Field Celsius :fahrenheit)) (c Celsius)] (-> f64)
+    (+ 32.0 (* 1.8 (.degrees c)))))
+
+(impl FieldSet (Field Celsius :fahrenheit)
+  (set-field! [(self (Field Celsius :fahrenheit)) (c (mut Celsius)) (f f64)] (-> i64)
+    (set! (.degrees c) (/ (- f 32.0) 1.8))
+    0))
+
+(defn main [] (-> i64)
+  (let [(mut t) (Celsius :degrees 100.0)]
+    (println \"{}\" (.fahrenheit t))
+    (set! (.fahrenheit t) 32.0)
+    (println \"{}\" (.degrees t))
+    0))
+```
+
+```output
+212.0
+0.0
+```
+
+## Sum types and match
+
+```coil
+(module example.exprs)
+(import \"coil.alloc\" :as alloc :use [arena-allocator])
+
+(defsum Expr
+  (Num [(value i64)])
+  (Add [(left (ptr Expr)) (right (ptr Expr))])
+  (Negate [(inner (ptr Expr))]))
+
+(defn eval [(e (ptr Expr))] (-> i64)
+  (match (load e)
+    (Num [n] n)
+    (Add [l r] (+ (eval l) (eval r)))
+    (Negate [x] (- (eval x)))))
+
+(defn describe [(e Expr)] (-> (slice u8))
+  (match e
+    (Num [_] \"a number\")
+    (_ \"an operation\")))
+
+(defn main [] (-> i64)
+  (let [a (arena-allocator 1024)
+        two (alloc/box! a Expr (Num 2))
+        five (alloc/box! a Expr (Num 5))
+        sum (Add :left two :right (alloc/box! a Expr (Negate five)))]
+    (println \"{} is {}\" (eval (alloc/box! a Expr sum)) (describe sum))
+    0))
+```
+
+```output
+-3 is an operation
+```
+
+- `match` must be exhaustive; a missing variant is a compile error that names it.
+  A final `(_ body)` arm covers every variant not already listed.
+- Payload fields bind positionally, `(Add [l r] …)`, and each position accepts a
+  full pattern, such as `(Located [(Point :x x)] …)`.
+- Construct a variant positionally or by name: `(Num 2)`,
+  `(Add :left a :right b)`.
+- A recursive sum holds its children behind `(ptr …)`.
+
+Use `defsum` for a closed set of shapes: states, messages, syntax trees, errors.
+When you add a variant, the compiler flags each `match` that misses it. Use a
+struct with an integer `kind` field only when you need a fixed binary layout.
+
+### Patterns
+
+An arm can test more than the outer variant. A payload position may hold another
+variant pattern, `(Err [(NotFound [path])] …)`, or a literal, `(Open [1] …)`, and
+a whole arm may be a literal: an integer, a character, a string, `true` or
+`false`. An arm whose patterns fail passes the value on to the next arm.
+
+```coil
+(module example.patterns)
+(import \"coil.io\" :as io :use [IoError])
+
+(defsum Cell (Open [(cost i64)]) (Wall))
+
+(defn describe [(c (Option Cell))] (-> (slice u8))
+  (match c
+    (Some [(Open [1])] \"cheap\")
+    (Some [(Open [n])] (if (> n 5) \"dear\" \"fair\"))
+    (Some [(Wall)] \"blocked\")
+    (None [] \"off the map\")))
+
+(defn digit [(n i64)] (-> (slice u8))
+  (match n
+    (0 \"zero\")
+    (1 \"one\")
+    (_ \"many\")))
+
+(defn errno [(e IoError)] (-> i64)
+  (match e
+    (Errno [code] code)
+    (_ -1)))
+
+(defn main [] (-> i64)
+  (println \"{} {} {}\" (describe (Some (Open 1))) (describe (Some (Wall))) (describe (None)))
+  (println \"{} {}\" (digit 0) (digit 7))
+  (match (Some 41)
+    (Some [(mut n)] (set! n (+ n 1)) (println \"{}\" n))
+    (None []))
+  (println \"{}\" (errno (io/Errno 2)))
+  0)
+```
+
+```output
+cheap blocked off the map
+zero many
+42
+2
+```
+
+- Exhaustiveness looks inside: the three `Some` arms above cover `Some` between
+  them, so `describe` needs no `(_ …)` arm. A missing case is an error naming the
+  variant no arm reaches, and an arm that earlier arms already cover is an error
+  too.
+- Literals never cover their type, so integers and strings need a `(_ …)` arm;
+  `true` and `false` together cover a `bool`. Floats are not patterns.
+- `(Wall)` is the nullary variant pattern, the same as `(Wall [])`.
+- `(mut n)` binds a mutable copy of the field, as it does in `let`; `(as e (Err
+  [x]))` names the whole value while testing it.
+- A variant of the scrutinee's own sum needs no import in a pattern: `errno`
+  matches `Errno` having imported only `IoError` (building one still takes the
+  qualified `io/Errno`).
+- Payload names bind as in any arm: a payload of a named value is a reference to
+  it, so a nested pattern moves nothing out of the scrutinee.
+- An arm may have no body, `(None [])`. It yields no value, so it is allowed only
+  where the match is used as a statement.
+
+`if-let`, `when-let` and `while-let` test one pattern against one value:
+
+```coil
+(module example.iflet)
+
+(defn port [(o (Option i64))] (-> i64)
+  (if-let [(Some [p]) o] p 8080))
+
+(defn main [] (-> i64)
+  (println \"{} {}\" (port (Some 80)) (port (None)))
+  (when-let [(Ok [n]) (: (Ok 3) (Result i64 i64))] (println \"ok {}\" n))
+  (let [(mut it) (range 0 4)
+        (mut sum) 0]
+    (while-let [(Some [x]) (next (mut it))] (set! sum (+ sum x)))
+    (println \"{}\" sum))
+  0)
+```
+
+```output
+80 8080
+ok 3
+6
+```
+
+Each is a `match` with that arm and a catch-all, so the pattern's names are in
+scope only where it matched. `when-let` yields 0 when the value does not match,
+like `when`, and `while-let` stops at the first value that does not.
+
+### Option, Result and try
+
+`(Option T)` is `(Some v)` or `(None)`. `(Result T E)` is `(Ok v)` or `(Err e)`.
+Both are ambient, and so are `try` and its forms. Inside `(try …)`, `(try! r)`
+unwraps an `Ok` or returns the `Err`, and `(try? o)` does the same for `Option`:
+
+```coil
+(module example.parsing)
+
+(defsum ParseError (Empty) (NotADigit [(at i64)]))
+
+(defn parse [(s (slice u8))] (-> (Result i64 ParseError))
+  (if (empty? s)
+      (Err (Empty))
+      (let [(mut n) 0 (mut bad) -1]
+        (for i (range 0 (len s))
+          (let [c (get s i)]
+            (if (and (>= c #\\0) (<= c #\\9))
+                (set! n (+ (* n 10) (- (cast i64 c) #\\0)))
+                (when (< bad 0) (set! bad i)))))
+        (if (< bad 0) (Ok n) (Err (NotADigit bad))))))
+
+(defn add-strings [(a (slice u8)) (b (slice u8))] (-> (Result i64 ParseError))
+  (try (Ok (+ (try! (parse a)) (try! (parse b))))))
+
+(defn show [(r (Result i64 ParseError))] (-> void)
+  (match r
+    (Ok [v] (println \"ok {}\" v))
+    (Err [(NotADigit [at])] (println \"bad digit at {}\" at))
+    (Err [_] (println \"empty\"))))
+
+(defn main [] (-> i64)
+  (show (add-strings \"12\" \"30\"))
+  (show (add-strings \"12\" \"3x\"))
+  (show (add-strings \"\" \"1\"))
+  0)
+```
+
+```output
+ok 42
+bad digit at 1
+empty
+```
+
+A nested variant pattern such as `(Err [(NotADigit [at])] …)` matches only when
+the inner variant does; otherwise matching moves on to the next arm. The rest of
+`coil.try` is ambient as well: `(try-or! r fallback)` yields the `Ok` value or
+leaves the enclosing `try` with `fallback`, and `some-or!` and `ensure!` do the
+same for an `Option` and a condition. `coil.result`
+has the combinators: `unwrap-or`, `opt-map`, `res-map`, `map-err`,
+`and-then`, `ok-or`, `some?`, `ok?`. The predicates borrow their argument; the
+others consume it, so an owner passes through: `(map-err r (fn [e] (Wrapped e)))`
+moves `r`'s `Ok` value into the result. A `fn` given to one may leave the type
+it returns for its body to decide.
+
+## Traits
+
+```coil
+(module example.traits)
+
+(defstruct Vec2 [(x i64) (y i64)])
+
+(impl Add Vec2
+  (+ [(a Vec2) (b Vec2)] (-> Vec2)
+    (Vec2 :x (+ (.x a) (.x b)) :y (+ (.y a) (.y b)))))
+
+(impl Display Vec2
+  (display-fmt [(v Vec2) (f (ptr Formatter))] (-> i64)
+    (fmt (writer f) \"<{}, {}>\" (.x v) (.y v))
+    0))
+
+(deftrait Area [Self]
+  (area [(self Self)] (-> i64)))
+
+(impl Area Vec2
+  (area [(v Vec2)] (-> i64) (* (.x v) (.y v))))
+
+(defn total-area [(T Area)] [(a T) (b T)] (-> i64)
+  (+ (area a) (area b)))
+
+(defn main [] (-> i64)
+  (let [a (Vec2 :x 1 :y 2)
+        b (Vec2 :x 3 :y 4)]
+    (println \"{} + {} = {}\" a b (+ a b))
+    (println \"{}\" (total-area a b))
+    0))
+```
+
+```output
+<1, 2> + <3, 4> = <4, 6>
+14
+```
+
+- `(deftrait Name [Self] (method [(self Self) …] (-> R)) …)` declares a trait;
+  `(impl Trait Type (method …))` implements it.
+- Operators are trait methods. `+ - * / %` are `Add Sub Mul Div Rem`, `=`/`!=` are
+  `Eq`, `< <= > >=` are `Ord`, and `& | ^ << >>` are `BitAnd`…`Shr`. An `impl` gives
+  your type the operator.
+- Collection operations are traits too: `Len` (`len`), `Get` (`get`), `Set`
+  (three-argument `set!`), `Push` (`push!`), `Pop` (`pop!`), `Iterable` (`iter`) and
+  `Iterator` (`next`). `empty?` works on anything with `Len`.
+- `Display` (`{}`) and `Debug` (`{:?}`) are ambient; implement `display-fmt` or
+  `debug-fmt`, or `derive Debug`.
+- Any type can have an impl, including `(ptr T)`, `(slice T)`, `(array T N)`,
+  function pointers, and one specific instance like `(Pair i64 i64)`.
+
+### Methods without a trait
+
+An `impl` with no trait attaches methods to a type. When a method's first
+parameter is the type (or a `ptr`/`mut` to it), you pass that value first. Call a
+method with no such parameter as `Type::name`:
+
+```coil
+(module example.counter)
+(defstruct Counter [(count i64) (step i64)])
+
+(impl Counter
+  (new [(step i64)] (-> Counter) (Counter :count 0 :step step))
+  (tick! [(c (mut Counter))] (-> i64) (set! (.count c) (+ (.count c) (.step c))) (.count c))
+  (value [(c Counter)] (-> i64) (.count c)))
+
+(defn main [] (-> i64)
+  (let [(mut c) (Counter::new 5)]
+    (tick! (mut c))
+    (tick! (mut c))
+    (println \"{}\" (value c))
+    0))
+```
+
+```output
+10
+```
+
+A free function with the method's name keeps every call it accepts. A call it
+rejects (wrong argument count, an argument that does not convert, an unmet bound)
+goes to the method of that name on the first argument's type, so a `count` method
+works although `coil.iter.count` is always in scope. When neither fits, the error
+is the function's, with a note on why the method did not fit either:
+
+```coil
+(module example.bag)
+(defstruct Bag [(items i64)])
+(impl Bag (count [(b Bag)] (-> i64) (.items b)))
+
+(defn main [] (-> i64)
+  (println \"{} {}\" (count (Bag :items 3)) (count (range 0 5)))
+  0)
+```
+
+```output
+3 5
+```
+
+A method from a trait with the same name is still reachable as `Trait::method`.
+`Type` and `Trait` are looked up as a type position looks them up, so the name
+must be in scope where the call is written: declared in the module, imported, or
+written through an alias as `alias/Type::name`.
+
+### Generic impls, bounds and specialization
+
+```coil
+(module example.specialization)
+(defstruct Pair [A B] [(first A) (second B)])
+
+(deftrait Describe [Self] (describe [(x Self)] (-> (slice u8))))
+
+(impl [A B] Describe (Pair A B) (describe [(p (Pair A B))] (-> (slice u8)) \"a pair\"))
+(impl Describe (Pair i64 i64) (describe [(p (Pair i64 i64))] (-> (slice u8)) \"two integers\"))
+
+(impl [(T Eq)] Eq (Pair T T)
+  (= [(a (Pair T T)) (b (Pair T T))] (-> bool)
+    (and (= (.first a) (.first b)) (= (.second a) (.second b)))))
+
+(defn main [] (-> i64)
+  (println \"{}\" (describe (Pair :first 1 :second true)))
+  (println \"{}\" (describe (Pair :first 1 :second 2)))
+  (println \"{}\" (= (Pair :first 1 :second 2) (Pair :first 1 :second 2)))
+  0)
+```
+
+```output
+a pair
+two integers
+true
+```
+
+- Type parameters go first, `(impl [A B] …)`, and take bounds the same way `defn`
+  does: `[(T Eq)]`. Coil checks a bound where code uses the impl.
+- When several impls match, the most specific one wins. Coil reports two
+  overlapping impls, neither more specific, at the first use of the overlap.
+- Bounds can constrain associated types: `[(I (Iterator i64))]` means \"an iterator
+  whose item is `i64`\".
+- A trait can require others: `(deftrait Pet [Self] :requires [Animal] …)`. Every
+  impl of `Pet` must be accompanied by one of `Animal`, so a type parameter bounded
+  by `Pet` can call `Animal`'s methods and be passed where `Animal` is required.
+- A blanket impl implements a trait for every type that satisfies its bounds:
+  `(impl [(T Hash Eq)] Key T …)`. Any other impl that accepts a type is more
+  specific, so it wins. A trait can have one blanket impl, whose bounds can't
+  include the trait itself. A type parameter bounded by `Hash` and `Eq` has `Key`
+  through it, so `(defn f [(K Hash Eq)] [(k K)] …)` can call Key's methods on `k`.
+
+```coil
+(module example.blanket)
+(deftrait Shape [Self] (area [(s Self)] (-> i64)))
+(defstruct Square [(side i64)])
+(impl Shape Square (area [(s Square)] (-> i64) (* (.side s) (.side s))))
+
+; every Shape displays as its area; integers keep their own Display
+(impl [(T Shape)] Display T
+  (display-fmt [(s T) (f (ptr Formatter))] (-> i64)
+    (fmt (writer f) \"area {}\" (area s))
+    0))
+
+(defn main [] (-> i64)
+  (println \"{} {}\" (Square :side 3) 12)
+  0)
+```
+
+```output
+area 9 12
+```
+- Method calls see through `ptr` and `mut`, so `(len p)` on a `(ptr (ArrayList T))`
+  finds the list's `len`.
+
+⚠ You can't implement a trait for a reference type `(mut T)`. Implement it for `T`.
+
+### Deriving
+
+```coil
+(module example.deriving)
+
+(defstruct Point [(x i64) (y i64)])
+(derive Debug Eq Hash Clone Point)
+
+(defsum Event
+  (Login [(user (slice u8)) (token (slice u8))])
+  (Logout [(user (slice u8))]))
+(derive (Debug (variant Login (field token (skip)))) Event)
+
+(defn main [] (-> i64)
+  (println \"{:?} {}\" (Point :x 1 :y 2) (= (Point :x 1 :y 2) (Point :x 1 :y 2)))
+  (println \"{:?}\" (Login :user \"ada\" :token \"secret\"))
+  (println \"{:#?}\" (Point :x 1 :y 2))
+  0)
+```
+
+```output
+(Point :x 1 :y 2) true
+(Login :user \"ada\")
+(Point
+  :x 1
+  :y 2
+)
+```
+
+`derive` is a library macro. Each derivable trait registers its own generator, and
+you can register one for your own trait; see [Custom derives](#custom-derives).
+Derivers ship with `Eq`, `Hash`, `Clone`, `Copy`, `Debug`,
+`Arbitrary` (from `coil.prop`) and `Serialize`/`Deserialize` (from `coil.serde`).
+
+### Trait objects
+
+`(dyn Trait)` pairs a pointer with a generated vtable, so one function can accept
+values of different types at run time. The trait's methods take `(self (ptr Self))`,
+and a `(mut local)` or a `(ptr T)` converts to `(dyn Trait)` wherever one is
+expected:
+
+```coil
+(module example.speak)
+
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> (slice u8))))
+
+(defstruct Dog [(age i64)])
+(defstruct Cat [(lives i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> (slice u8)) \"woof\"))
+(impl Speak Cat (speak [(self (ptr Cat))] (-> (slice u8)) \"meow\"))
+
+(defn introduce [(animal (dyn Speak))] (-> i64)
+  (println \"{}\" (speak animal))
+  0)
+
+(defn main [] (-> i64)
+  (let [(mut dog) (Dog :age 3)
+        (mut cat) (Cat :lives 9)]
+    (introduce (mut dog))
+    (introduce (mut cat))
+    0))
+```
+
+```output
+woof
+meow
+```
+
+An immutable borrow does not convert, because a trait method may write through
+its `(ptr Self)`.
+
+### Callable values
+
+A type that implements `Callable` can be called like a function. Dispatch is
+static, and the call inlines:
+
+```coil
+(module example.callable)
+(defstruct Scale [(factor i64)])
+
+(impl Callable Scale
+  (call [(self Scale) (x i64)] (-> i64) (* (.factor self) x)))
+
+(defn main [] (-> i64)
+  (let [triple (Scale :factor 3)]
+    (println \"{}\" (triple 14))
+    0))
+```
+
+```output
+42
+```
+
+A value whose type is a parameter bounded by `Callable` is called the same way:
+`(defn apply [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64) (f x))`.
+
+`coil.var/Var` is a shared, updatable cell. A `Var` holding a function pointer is
+callable; the REPL builds hot reload on it. `coil.closure/defclosure`
+generates a callable closure type with a captured environment.
+
+## Memory and ownership
+
+Coil has no garbage collector and no ambient heap. Storage is one of three kinds:
+
+- **Locals.** `(let [(mut x) value] …)` is initialized frame storage.
+- **Allocator-owned.** Every allocating API takes a `(dyn Allocator)` argument, so
+  the caller chooses the strategy.
+- **Static.** `(def name value)` is a module-level global.
+
+```coil
+(module example.memory)
+(import \"coil.alloc\" :as alloc :use [malloc-allocator arena-allocator])
+(import \"coil.arraylist\" :use [ArrayList])
+
+(defstruct Node [(value i64) (next (ptr Node))])
+
+(defn main [] (-> i64)
+  (let [heap (malloc-allocator)
+        node (alloc/box! heap Node (Node :value 7 :next (cast (ptr Node) 0)))]
+    (println \"boxed {}\" (.value node))
+    (alloc/destroy heap node))
+
+  ; An arena frees everything at once when it is released.
+  (let [scratch (arena-allocator 4096)
+        (mut xs) (ArrayList::new [i64] scratch)]
+    (push! (mut xs) 1)
+    (push! (mut xs) 2)
+    (println \"{} items\" (len xs)))
+
+  (let [(mut ys) (ArrayList::new [i64] (malloc-allocator))]
+    (push! (mut ys) 3)
+    (println \"{:?}\" (pop! (mut ys)))
+    (free! (mut ys)))
+  0)
+```
+
+```output
+boxed 7
+2 items
+(Some 3)
+```
+
+| Allocator | Use |
+|---|---|
+| `(malloc-allocator)` | general purpose, process lifetime |
+| `(arena-allocator cap)` | bump allocation, freed together |
+| `coil.scratch` | segmented arena with marks and reset, for temporaries |
+| `coil.region` | tracks each allocation; closing frees what's left |
+| `coil.debug-allocator`, `coil.guardalloc` | leak, double-free and overflow detection ([DEBUGGING.md](DEBUGGING.md)) |
+
+`alloc/box!` allocates one initialized value (it aborts on exhaustion; `alloc/box`
+returns an `Option`). The typed APIs are `alloc/alloc`, `alloc/free`,
+`alloc/reallocate` and `alloc/destroy`.
+
+⚠ `(ptr T)` is a raw pointer: nothing checks its lifetime. Don't return a pointer
+to a local.
+
+### Ownership: Drop and Clone
+
+Most types are plain data. A type that implements `Drop` becomes an **owner**.
+Coil destroys an owner exactly once, when it goes out of scope, and assigning or
+passing it moves it:
+
+```coil
+(module example.files)
+(defstruct File [(name (slice u8))])
+
+(impl Drop File
+  (drop [(self (mut File))] (-> void)
+    (println \"closing {}\" (.name self))))
+
+(defn consume [(f File)] (-> i64)
+  (println \"using {}\" (.name f))
+  0)
+
+(defn main [] (-> i64)
+  (let [a (File :name \"a.txt\")
+        b (File :name \"b.txt\")]
+    (consume b)
+    (println \"end of scope\"))
+  0)
+```
+
+```output
+using b.txt
+closing b.txt
+end of scope
+closing a.txt
+```
+
+- Using a moved value is a compile error. `(clone x)` duplicates through `Clone`,
+  which `derive` can generate.
+- `(mut x)` and `(ref x)` lend x without giving it up, so they can't fill a
+  parameter that takes an owner by value. Pass `x` to move it, or `(clone x)`.
+- A generic parameter is an owner exactly when its instance is: `(o (Option T))`
+  consumes an `(Option File)` and copies an `(Option i64)`, as `(x T)` does.
+- An owner may move out of a `block` or `try` when every way out of it moves the
+  owner: its end, each `return-from`, each `try!` that fails.
+- A trait that takes `Self` by value lets an implementation consume an owner. An
+  implementation that only reads it may borrow instead, by spelling that struct,
+  sum or array parameter `(ref T)`: with `(impl Len Bag (len [(b (ref Bag))] (-> i64)
+  …))`, `(len bag)` leaves `bag` alive, called directly or through a `Len` bound.
+- Formatting with `{}` or `{:?}`, and comparing with `!=`, lend their operands, so an
+  owner whose `Display`, `Debug` or `Eq` impl borrows is still alive afterwards.
+  Derived `Eq`, `Hash` and `Debug` borrow.
+- Structs, sums and arrays that contain owners get generated drop code, run in
+  reverse field order. Drops run on every exit path: fall-through, `break`,
+  `return-from`, and reassignment.
+- Coil drops a call result that nothing receives at the end of its statement.
+- Stores through a raw `(ptr T)` never drop the old value.
+- Escape hatches: `(forget x)`, `(manually-drop x)`, `(take! (mut x))`.
+
+`coil.rc` (`Rc`, `WeakRc`) and `coil.arc` (atomic `Arc`, `Weak`) are reference-counted
+owners. `coil.pmap` and `coil.pvec` are persistent collections whose `clone` is O(1).
+Owners that outlive a lexical allocator take an `AllocatorLease` instead of a
+`(dyn Allocator)`, for example `(malloc-allocator-lease)`.
+
+### Globals
+
+```coil
+(module example.globals)
+(import \"coil.var\" :use [var-static])
+
+(const TABLE-SIZE 16)
+(def greeting \"hello\")
+(def counter (var-static i64 0))
+
+(defn bump! [] (-> i64)
+  (set counter (+ (get counter) 1))
+  (get counter))
+
+(defn main [] (-> i64)
+  (bump!)
+  (bump!)
+  (println \"{} {} {}\" greeting TABLE-SIZE (bump!))
+  0)
+```
+
+```output
+hello 16 3
+```
+
+`const` is evaluated at compile time and may call any function. `def` is a
+module-level binding with static storage; it can't be assigned. For a mutable
+global, `def` a `Var` made by `var-static`, then read it with `get` and write it
+with `set`.
+
+A `def`'s initializer is also computed at compile time, so a table can be built
+with calls, and a struct or array `def` is read in place: indexing it, reading a
+field or borrowing it as a slice addresses the static itself, never a copy.
+That static is read-only, so the optimizer folds loads from it (an MMIO
+descriptor's address becomes an immediate), and writing it through a slice or
+pointer is undefined behavior. Function pointers and C strings in a `def` are
+filled in by the linker. A `def` can't read another `def`; make the value it
+needs a `const`.
+
+```coil
+(module example.tables)
+(defsum Op (Push [(n i64)]) (Pop))
+
+(defn twice [(x i64)] (-> i64) (* 2 x))
+
+(def PROGRAM [(Push :n 1) (Push :n 2) (Pop)])
+(def SQUARES [(twice 1) (twice 2) (twice 3)])
+
+(defn program [] (-> (slice Op)) PROGRAM)
+
+(defn main [] (-> i64)
+  (for op (program)
+    (match op (Push [n] (println \"push {}\" n)) (Pop [] (println \"pop\"))))
+  (println \"{}\" (get SQUARES 2))
+  0)
+```
+
+```output
+push 1
+push 2
+pop
+6
+```
+
+## Collections and iteration
+
+| Namespace and type | Traits |
+|---|---|
+| `(slice T)`, `(array T N)` | `Len` `Get` `Set` `Iterable` |
+| `coil.arraylist`: `(ArrayList T)` | `Len` `Get` `Set` `Push` `Pop` `Iterable` |
+| `coil.hashmap`: `(HashMap K V)` | `Len` `Get` (returns `Option`) `Set` `Iterable` (keys) |
+| `coil.fixedlist`: `(FixedList T)`, `(InlineList T N)` | `Len` `Get` `Set` `Push` `Pop` `Iterable` |
+| `coil.pvec`: `(PVec T)` | persistent; `Len` `Get` (returns `Option`) `Set` `Push` `Pop` `Iterable` `Clone` `Drop` |
+| `coil.pmap`: `(PMap K V)` | persistent; `Len` `Get` (returns `Option`) `Set` `Iterable` (pairs) `Clone` `Drop` |
+
+```coil
+(module example.collections)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.arraylist\" :use [ArrayList])
+(import \"coil.hashmap\" :use [HashMap])
+(import \"coil.collect\" :use [collect])
+(import \"coil.iter\" :use [Indexed])
+
+(defn even? [(n i64)] (-> bool) (= (% n 2) 0))
+
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut xs) (collect [(ArrayList i64)] a [5 2 8 1])
+        (mut ages) (HashMap::new-scalar [i64 i64] a)]
+    (set! (mut xs) 0 50)
+    (println \"len={} first={} last={}\" (len xs) (get xs 0) (get xs 3))
+
+    (let [evens (count (filter (fn [n] (even? n)) xs))
+          total (fold (fn [acc n] (+ acc n)) 0 (take 2 (skip 1 xs)))]
+      (println \"evens={} total={}\" evens total))
+
+    (for (Indexed :index i :value n) (enumerate [10 20])
+      (println \"{}: {}\" i n))
+
+    (set! (mut ages) 7 42)
+    (match (get ages 7)
+      (Some [age] (println \"7 -> {}\" age))
+      (None [] (println \"missing\")))
+
+    (free! (mut xs))
+    (free! (mut ages))
+    0))
+```
+
+```output
+len=4 first=50 last=1
+evens=3 total=10
+0: 10
+1: 20
+7 -> 42
+```
+
+- Iterator adapters are lazy and never allocate: `map`, `filter`, `take`, `skip`,
+  `enumerate` (yielding `.index`/`.value` pairs), `chain`, `zip`, `range`. The
+  consumers are `fold`, `count`, `find`, `any?` and `all?`. The function or count
+  comes first, as in Clojure.
+- `collect` builds an owned collection from an array or slice, with the allocator
+  explicit.
+- A fixed list never allocates or grows. `(FixedList::new storage)` uses a slice
+  you provide (from an arena, say); `(InlineList::new [T N])` holds `N` elements
+  itself, so it can be a struct field. `push!` onto a full one aborts in every
+  build, `(full? xs)` says whether it would, and `(used xs)` is the filled prefix.
+- `HashMap` keys that are strings need key operations: coil.str's `(keyops)` copies
+  keys into the map, while `(keyops-borrowed)` borrows them.
+- A collection's own operations are methods. A list has `(cap xs)`,
+  `(elem xs i)` (a pointer to the live element), `(reserve! (mut xs) n)`,
+  `(extend! (mut xs) p n)`, `(slice xs)`, `(into-slice (mut xs))`, `(clear! (mut xs))`
+  and `(free! (mut xs))`, which releases one from a general-purpose allocator. A map
+  has `(contains? m k)`, `(remove! (mut m) k)`, `(clear! (mut m))` and `(free! (mut m))`.
+- A persistent collection is edited two ways. `(assoc m k v)` and `(dissoc m k)`
+  return a new map that shares storage with `m`, which stays as it was, and
+  `(conj v x)`, `(assoc v i x)` and `(pop v)` do the same for a vector; the `!`
+  forms, `(set! (mut m) k v)`, `(dissoc! (mut m) k)`, `(push! (mut v) x)` and
+  `(pop! (mut v))`, edit the collection itself, in place where nothing else shares it.
+
+## Text and output
+
+```coil
+(module example.text)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.str\" :use [sv String])
+
+(defn main [] (-> i64)
+  (println \"{} {:?} {:x} {}\" 42 \"quoted\" 255 1.5)
+  (println \"[{:>6}] [{:<6}] [{:06.2}]\" \"ab\" \"cd\" 3.14159)
+  (let [(mut s) (String::from-view (malloc-allocator) (sv \"hello\"))]
+    (write-view! (mut s) (sv \", world\"))
+    (println \"{}\" (bytes (as-string-view s)))
+    (free! (mut s)))
+  (println \"{}\" (= \"abc\" \"abc\"))
+  0)
+```
+
+```output
+42 \"quoted\" ff 1.5
+[    ab] [cd    ] [003.14]
+hello, world
+true
+```
+
+- `println`/`print` take a format string. `{}` uses `Display`, `{:?}` compact
+  `Debug`, `{:#?}` pretty `Debug`, and `{:x}` hex (any integer, at its own
+  width: `(: -1 i8)` is `ff`; `{:#x}` adds `0x`). A spec can add
+  `[[fill]align][+][0][width][.precision]`: `{:>8}`, `{:.2}`, `{:08.3}`,
+  `{:─^20}`. The fill is any one character; width counts characters.
+- A float's `{}` rounds to at most six decimals (`1.5e-7` prints `0.0`); its `{:?}` is
+  the shortest text that reads back as the same value (`0.1`, `1.5e-7`,
+  `0.30000000000000004`), unless the spec gives a precision.
+- `(fmt w \"…\" args…)` formats to any `(ptr Writer)`, such as `(stdout)`, `(stderr)`,
+  a buffer or a file (from `coil.io`).
+- Formatting evaluates each argument that is a form, in order, before anything is
+  written, so a call that prints doesn't land mid-line. A name is read where it
+  prints, and an owner is lent to its `Display` or `Debug` impl, not moved.
+- A string literal is `(slice u8)`, and byte strings compare with `=`.
+- `coil.str` adds validated UTF-8 types. `StringView` is a borrowed view (`(sv \"…\")`
+  for literals, `StringView::from-utf8` for untrusted bytes). `String` is an owned,
+  growable buffer. Iterating either yields `Rune`s; `coil.unicode.grapheme` gives
+  grapheme clusters.
+- `coil.unicode` classifies a `Rune` by the Unicode 17 tables: `general-category`,
+  `letter?`, `alphabetic?`, `numeric?`, `decimal-digit?`, `whitespace?`,
+  `uppercase?`, `lowercase?` and more. `to-lower`, `to-upper`, `to-title` and
+  `case-fold` apply a rune's simple (one-to-one) case mapping, and
+  `string-to-lower`, `string-to-upper` and `string-case-fold` map any text into a
+  new `String`. Compare case-folded text to ignore case.
+- `coil.temp` names temporary files: `(temp/path \"name\")` in a private per-process
+  directory, `(temp/sibling dest)` beside `dest` for writing and then renaming into
+  place. Both are removed when the process exits, and ones a killed process left are
+  removed by the next process that makes a temporary.
+
+`println` returns a `Result` carrying any I/O error. As a statement its value is
+discarded.
+
+```coil
+(module example.unicode)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.str\" :use [sv])
+(import \"coil.unicode\" :as u)
+
+(defn main [] (-> i64)
+  (let [text (sv \"Ἀθῆναι, Москва & Zürich\")
+        (mut letters) 0]
+    (for r text
+      (when (u/letter? r) (set! letters (+ letters 1))))
+    (let [(mut folded) (u/string-case-fold (malloc-allocator) text)]
+      (println \"{} letters: {}\" letters (bytes (as-string-view folded)))
+      (free! (mut folded)))
+    0))
+```
+
+```output
+18 letters: ἀθῆναι, москва & zürich
+```
+
+## Modules
+
+```
+; src/geometry/shapes.coil
+(module myapp.geometry.shapes)
+(export Circle area)                          ; optional: default exports everything
+
+(defstruct Circle [(radius f64)])
+(defn area [(c Circle)] (-> f64) (* 3.14159 (* (.radius c) (.radius c))))
+```
+
+```
+; src/main.coil
+(module myapp.main)
+(import \"myapp.geometry.shapes\" :as shapes)    ; qualified: shapes/area
+(import \"coil.arraylist\" :use [ArrayList])         ; selected names
+(import \"coil.hashmap\" :use *)                 ; everything
+(import \"coil.io\" :use * :exclude [print])     ; all but these
+(import \"coil.fmt\" :use * :rename [[fmt fmt-to]])
+(import \"myapp.geometry.units\" :use [Meters] :reexport) ; importers see Meters too
+```
+
+- An import names a **namespace**, never a file. Coil indexes every `.coil` file
+  under the project's source roots, its dependencies and the standard library.
+  The file that declares `(module myapp.geometry.shapes)` is that module wherever it
+  lives.
+- Prefix every module with your project's name. The standard library is `coil.*`.
+- A file that other modules import must start with `(module NAME)`. A single-file
+  program can omit it.
+- Every module implicitly imports `coil.core` (`Option`, the traits, `println`,
+  `when`, `for`…). An explicit `(import \"coil.core\" …)` replaces that implicit
+  import, so you can exclude or shadow core names.
+- `:reexport` passes an import on to the module's own importers, as if the module
+  defined those names. It passes on exactly what the import refers: the `:use`
+  list, less `:exclude`, under each `:rename`'s new name. A `:reexport` with no
+  `:use` passes on every name of its module, although it refers none of them in the
+  module itself. A module's `(export …)` list limits re-exported names too.
+- Every name an `(export …)` list gives must be one the module defines (a
+  definition its macros generate counts) or re-exports. A name it only imports
+  is an error there: an import passes a name on only with `:reexport`.
+- An unknown name that a module you could import defines and exports gets a
+  hint naming that module and the import to add, such as
+  `(import \"coil.prop.stateful\" :use [sm-new])`, or the alias to write it
+  through when the module is imported without `:use` naming it.
+
+Two modules may declare the same C `extern`. A C symbol is global to the linker,
+but a declaration belongs to the module that wrote it: each module's calls are
+built against its own prototype, so declarations may differ in integer width
+(`mode_t` as `u16` in one module and `i64` in another), as separate C files may. It
+is an error only when no single callee could satisfy both: a different register
+class (integer vs float vs struct vs pointer), arity, varargs, or calling
+convention. On wasm, where an import is typed per symbol, every declaration of a
+symbol must agree exactly.
+
+`coil namespaces` lists the standard library, and `coil namespace NAME` prints one
+namespace's definitions and docs.
+
+## Compile time
+
+Coil runs ordinary Coil at compile time: the full language, including allocation,
+collections and FFI.
+
+```coil
+(module example.consteval)
+(defn fib [(n i64)] (-> i64) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+(const FIB-20 (fib 20))
+
+(defn main [] (-> i64)
+  (println \"{} {}\" FIB-20 (comptime (* 6 7)))
+  0)
+```
+
+```output
+6765 42
+```
+
+`const` and `(comptime E)` evaluate once during compilation and embed the result.
+The result must be a literal-shaped value: a scalar, string, array, or non-generic
+struct or sum. It can't be a pointer.
+
+### Macros
+
+A macro is a function from `Code` to `Code`. Quasiquote builds code: `` `form ``
+quotes it, `~x` inserts a value, and `~@xs` splices a list.
+
+```coil
+(module example.macros)
+(defn swap! [(a Code) (b Code)] (-> Code)
+  `(let [tmp ~a]
+     (set! ~a ~b)
+     (set! ~b tmp)))
+
+(defn repeat [(n Code) & (body Code)] (-> Code)
+  `(for _ (range 0 ~n) ~@body))
+
+(defn main [] (-> i64)
+  (let [(mut tmp) 1 (mut other) 2]
+    (swap! tmp other)
+    (println \"tmp={} other={}\" tmp other)
+    (repeat 2 (println \"again\"))
+    0))
+```
+
+```output
+tmp=2 other=1
+again
+again
+```
+
+- Macros are hygienic. The template's `tmp` is not the caller's `tmp`: names
+  resolve where they were written.
+- `& (body Code)` collects the remaining arguments as one Code list.
+- `Code` is an immutable collection: `(len form)`, `(get form i)` and
+  `(for child form …)` walk it, and iterator consumers such as `any?` and `fold`
+  accept it. To build a list, push onto a `CodeBuilder` from
+  `primitive/code-list-new` and splice it with `~@`.
+- `coil dump-hygiene FILE` prints the expanded program with scope information, and
+  `--trace-macros` logs each expansion.
+- `(meta (generator))` runs a generator and splices the top-level forms it returns.
+
+### Reflection
+
+Inside a macro, `primitive/code-field-count`, `code-field-name`, `code-field-type`,
+`code-variant-count`, `code-variant-name` and `code-trait-method-*` describe a type
+named by a Code symbol. `derive` is built from them. The symbol names what it names
+where it was written: `p/Shape` through that module's import, a bare `Shape` its own
+type or one it imports with `:use`. A type of a module it does not import is not in
+scope, whatever it is called.
+
+### Custom derives
+
+```coil
+(module example.derive)
+(import \"coil.primitive\" :as primitive)
+
+(deftrait FieldNames [Self] (field-name [(x Self) (i i64)] (-> (slice u8))))
+
+(defderive FieldNames
+  (struct [T]
+    (let [(mut arms) (primitive/code-list-new)]
+      (for i (range 0 (primitive/code-field-count T))
+        (push! (mut arms) `~i)
+        (push! (mut arms) `~(primitive/code-str (primitive/code-field-name T i))))
+      `(impl FieldNames ~T
+         (field-name [(x ~T) (i i64)] (-> (slice u8))
+           (case i ~@arms \"?\"))))))
+
+(defstruct Point [(x i64) (y i64) (z i64)])
+(derive FieldNames Point)
+
+(defn main [] (-> i64)
+  (let [p (Point :x 1 :y 2 :z 3)]
+    (for i (range 0 3) (println \"{}\" (field-name p i))))
+  0)
+```
+
+```output
+x
+y
+z
+```
+
+Unquoting an ordinary value, as in `` `~i `` or a string, makes it a literal in the
+generated code. A `defderive` has a `struct` arm, a `sum` arm, or both, and
+deriving for a shape it lacks is an error at the `derive`. A `defderive` registers
+the trait its name means in its own module, and a `derive` asks for the trait its
+name means where the `derive` is written, so a module's own trait named `Eq` is its
+own and not core's.
+
+## Metaprograms: lints and transforms
+
+A **checker** is a function over the whole program that reports problems. A
+**transform** rewrites the whole program. Both are ordinary Coil functions of type
+`[(modules Code)] (-> Code)`, registered at top level. They run whenever a build
+loads their module: through an import, through `--use NAME` on the command line,
+or through `[metaprograms] use = [...]` in `Coil.toml`.
+
+The program arrives as a list of modules, `((module-name form…) …)`, and includes
+the standard library. `coil.meta/user-forms` returns just the forms the user
+wrote, and `user-module?` tells a transform which modules to leave alone.
+
+### A lint with an automatic fix
+
+This checker finds three or more nested `if`s and proposes an equivalent `cond`.
+`primitive/suggest` reports a warning together with a replacement built from the
+author's own nodes. Plain `coil lint` then prints the fix, and `coil lint --fix`
+applies it, keeping the original text and comments of every reused node.
+
+```
+(module myapp.lint.cond)
+(import \"coil.primitive\" :as primitive)
+(import \"coil.meta\" :use [user-forms])
+
+(defn hand-written-if? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (len f) 4)
+       (= (get f 0) `if)
+       (not (primitive/code-macro? f))))    ; not produced by when/cond/case
+
+(defn chain-length [(f Code)] (-> i64)
+  (if (hand-written-if? f) (+ 1 (chain-length (get f 3))) 0))
+
+(defn as-cond [(f Code)] (-> Code)
+  (let [(mut clauses) (primitive/code-list-new)
+        (mut at) f]
+    (while (hand-written-if? at)
+      (push! (mut clauses) (get at 1))
+      (push! (mut clauses) (get at 2))
+      (set! at (get at 3)))
+    (push! (mut clauses) `:else)
+    (push! (mut clauses) at)
+    `(cond ~@clauses)))
+
+(defn walk [(f Code)] (-> void)
+  (when (>= (chain-length f) 3)
+    (primitive/suggest f \"three or more nested ifs read better as a cond\" (as-cond f)))
+  (for child f (walk child)))
+
+(defn nested-ifs [(modules Code)] (-> Code)
+  (for form (user-forms modules) (walk form))
+  `0)
+
+(checker nested-ifs)
+```
+
+```
+$ coil lint src/main.coil --use myapp.lint.cond
+warning: three or more nested ifs read better as a cond
+  --> src/main.coil:3:3
+help: try: (cond (= n 1) \"one\"
+                 (= n 2) \"two\"
+                 :else \"many\")
+$ coil lint src/main.coil --use myapp.lint.cond --fix
+```
+
+`lint --fix` applies each checker run's suggestions as one transaction: all of
+them or none. That keeps coordinated edits together, such as a signature and the
+rewrites of its calls. When a checker's suggestions are independent of each other,
+call `(primitive/suggest-transaction)` before each one. Then a fix that does not
+compile is dropped alone and reported, and the rest still land.
+
+`--fix` repeats until nothing changes. Each round is one full analysis of the
+program, which costs about what `coil check` does, and a round whose fixes do not
+compile is split until the part that does is found, one analysis per try. A run
+spends at most 64 analyses, or N with `--max-analyses N`. When they run out it
+stops with an error, every file holds a state that compiled, and running `--fix`
+again continues from there. With `--verbose`, lint prints a line as each analysis
+finishes, with what it was for and how long it took.
+
+To report without a fix, use `(primitive/warn node msg)`, or
+`(primitive/report node msg)` for an error that fails the build. Coil collects
+diagnostics, so one run reports all of them.
+`(primitive/lint-param \"myapp.lint.depth\" \"3\")` reads a
+`--lint-param myapp.lint.depth=5` option.
+
+Checkers run after type checking, so they can ask what the compiler decided:
+
+- `(primitive/type-of node)` is the inferred type, a `primitive/TypeAnswer`:
+  `(TypeIs t)`, or `(TypeUnknown)` for a node the checker gave none.
+- `(primitive/code-decl call)` is exactly which definition or impl method a call
+  resolved to, even among same-named functions in several modules, a
+  `primitive/DeclAnswer`: `(Declared MODULE KIND NAME SIGNATURE)` with a
+  `primitive/DeclKind` such as `(FunctionDecl)` or `(MethodDecl)`, or
+  `(DeclUnresolved)` or `(DeclAmbiguous)`. Pass the whole call node, not its head
+  symbol.
+- `(primitive/binding-of ref)` identifies a local binding, which distinguishes
+  shadowed names.
+- `(primitive/resolve-at node name)` is what the symbol `name` would denote if it
+  were written as a call head at `node`, a `primitive/Resolution`:
+  `(ResolvesLocal)` under a local of that name, `(ResolvesTo q)` with the
+  qualified declaration a call there reaches (`coil.core.len` for the `Len`
+  method), `(ResolvesNothing)` when nothing has that name, or
+  `(ResolutionUnknown)` for a node the compiler did not resolve (a macro call; ask
+  at an argument instead). Ask it before a fix inserts a name: a local `len`, or a
+  module's own `len`, would otherwise capture the call.
+- `(primitive/code-alias-of ref)` is the `defalias` a reference went through, a
+  `primitive/AliasUse`: `(ThroughAlias q)` with the alias's qualified name, or
+  `(NoAlias)` when it names its declaration directly or a local (`code-decl` gives
+  the declaration the alias leads to). Pass a symbol or a whole call;
+  `(AliasUnknown)` means the compiler did not resolve that node.
+- `(primitive/code-macro-of node)` is where the node came from, a
+  `primitive/Provenance`: `(ExpandedBy q)` with the qualified name of the macro
+  whose expansion produced it, or `(Handwritten)` (`code-macro?` is false). A
+  macro's own quasiquoted template is hand-written; the forms its expansion
+  produces at a call site are not.
+
+These answers are sums declared in `coil.primitive`, so a checker matches on them:
+
+```
+(match (primitive/resolve-at call `len)
+  (primitive/ResolvesTo [q] (primitive/code-eq q `coil.core.len))
+  (_ false))
+```
+- `(primitive/code-doc node)` is a definition's `;;;` documentation.
+
+Dependency queries in `coil.meta` read the same checked model, including earlier
+accepted definitions in a JIT session. `(meta/dependencies NAME)` and
+`(meta/dependents NAME)` return direct edges; `(meta/dependency-closure NAME)` and
+`(meta/dependent-closure NAME)` follow all reachable edges. Pass a fully qualified
+Code symbol (for example, `` `myapp.math.add ``) or a checked reference node. The
+result is a `primitive/ProgramAnswer`: `(Answer NAMES)` with a sorted Code list of
+fully qualified declaration names, `(NotInProgram)` for a declaration the model
+does not have, or `(NoProgram)` without one; `(meta/answered ANSWER)` takes NAMES
+where an answer is required. Cycles terminate and
+closure results exclude the queried declaration itself. In a partial model,
+answers describe the dependencies the compiler could establish.
+
+Edges describe declaration use: calls, function pointers, generic templates,
+nominal types (including nested fields), traits, aliases, constants, globals,
+calling conventions and macro expansion. They report dependencies, not whether a
+particular edit requires recompilation. The queries never compile, replace, or
+retire code.
+
+Some uses belong to no declaration. `(meta/module-uses MODULE)` answers, the same
+way, the declarations a module uses outside all of its own: what its `export`
+list and `export-c`s name, its impls' methods, what its `static-assert`s and
+`meta` forms read, the functions its `checker` and `transform` registrations
+name, and the macros it calls at top level. With `main` and the tests, these are
+where a program's uses begin, so a reachability analysis starts from them —
+`coil.lint.unused` does.
+
+### A transform
+
+This transform defines a tiny dialect: `(inc e)` means `(+ e 1)`. It rebuilds only
+the nodes that contain an `inc`. `code-list-like` keeps each rebuilt node's shape,
+source location and hygiene. A transform returns the list of modules.
+
+```
+(module myapp.inc)
+(import \"coil.primitive\" :as primitive)
+
+(defn inc-call? [(f Code)] (-> bool)
+  (and (primitive/code-list? f) (= (len f) 2) (= (get f 0) `inc)))
+
+(defn mentions-inc? [(f Code)] (-> bool)
+  (or (inc-call? f) (any? (fn [child] (mentions-inc? child)) f)))
+
+(defn rewrite [(f Code)] (-> Code)
+  (cond (inc-call? f) `(+ ~(rewrite (get f 1)) 1)
+        (mentions-inc? f)
+          (let [(mut kids) (primitive/code-list-new)]
+            (for child f (push! (mut kids) (rewrite child)))
+            (primitive/code-list-like f `(~@kids)))
+        :else f))
+
+(defn desugar-inc [(modules Code)] (-> Code)
+  (let [(mut out) (primitive/code-list-new)]
+    (for m modules (push! (mut out) (rewrite m)))
+    `(~@out)))
+
+(transform desugar-inc)
+```
+
+A module that does `(import \"myapp.inc\")` can now write `(inc (inc 40))`.
+
+Transforms run until the program stops changing, and Coil type-checks the program
+again after each round. A transform may receive code that doesn't type-check yet;
+that is how `inc` becomes valid. Checkers run afterwards, once.
+`:phase (phase/BeforeExpand)`, a `coil.phase.Phase` value under `(import
+\"coil.phase\" :as phase)`, runs a checker or transform on the source before macro
+expansion; see [METAPROGRAMS.md](METAPROGRAMS.md) for phases, `transform-once`, and
+the full reflection API.
+
+The bundled lints are in `coil.lint.*`. Plain `coil lint` applies the default
+profile (`coil.lint.default`). Add opt-in lints with `--use`, for example
+`coil.lint.no-star-imports`, `coil.lint.unused` and `coil.lint.allocator`.
+
+`coil lint --fix` also migrates code written against standard-library names that
+have since been removed, before it analyses anything, since such code no longer
+loads. Where a namespace's prefixed functions became methods and traits, it
+rewrites each call, `(hm-put! (mut m) k v)` to `(set! (mut m) k v)` and
+`(hm-new [K V] a ops)` to `(HashMap::new [K V] a ops)`, and fixes the imports to
+match. `coil build` in a project that still uses a removed name says to run it.
+A use it cannot rewrite, such as a removed function passed as a value, is reported
+and its file is left as it was.
+
+## FFI
+
+```coil
+(module example.ffi)
+(import \"coil.cc\" :as cc)
+
+(extern strlen :cc (cc/C) [(ptr i8)] (-> u64))
+(extern qsort :cc (cc/C) [(ptr i8) u64 u64 (fnptr (cc/C) [(ptr i64) (ptr i64)] i32)] (-> void))
+
+(defn compare [(a (ptr i64)) (b (ptr i64))] (-> i32)
+  (cond (< (load a) (load b)) -1
+        (> (load a) (load b)) 1
+        :else 0))
+
+(defn main [] (-> i64)
+  (let [(mut xs) [5 3 9 1]]
+    (qsort (cast (ptr i8) (mut xs)) 4 8 (fnptr-of compare))
+    (println \"{} {} {} {} / {}\" (get xs 0) (get xs 1) (get xs 2) (get xs 3) (strlen c\"four\"))
+    0))
+```
+
+```output
+1 3 5 9 / 4
+```
+
+- `(extern name :cc (cc/C) [ArgTypes…] (-> R))` declares a C function; `...` marks
+  varargs. `:as \"symbol\"` binds a different linker name.
+- A calling convention is a value of `coil.cc.NativeCc`, `(cc/C)`, `(cc/Fast)`,
+  `(cc/Cold)`, `(cc/Tail)` or `(cc/SwiftTail)`, under `(import \"coil.cc\" :as cc)`,
+  or the name of a `defcc` that pins arguments to registers with `:lower (cc/Shim)`.
+  A function or extern that names none uses `(cc/C)`.
+- Structs and floats cross the C ABI by value in both directions.
+- `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
+- A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
+  a struct by value, also list the function in `(export-c f)`.
+- `(export-c [f :as \"name\"])` makes a Coil function callable from C.
+  It defines that C symbol for the whole program, so every `extern` of the same
+  symbol, the standard library's included, binds to your function instead of
+  libc's, as when C objects are linked and one defines what another declares. The
+  function must be something those externs could have called: the same register
+  classes and arity (integer widths may differ), and no struct by value.
+- `(cimport \"header.h\" :use [names…])` generates declarations for the listed names
+  from a real header, and `coil cimport header.h` prints bindings for a whole
+  header.
+- `(declare f [(x T)] (-> R))` declares a Coil function compiled in another unit,
+  as prebuilt units use. `(declare g T)` declares a `def` of type `T` another unit
+  holds the storage of; reading `g` reads that unit's value.
+- Link libraries with `-lNAME`, or in `Coil.toml` ([PROJECTS.md](PROJECTS.md)).
+
+## Documentation comments
+
+```
+;;; Parse a decimal integer. Returns `(Err (Empty))` for an empty slice.
+(defn parse [(s (slice u8))] (-> (Result i64 ParseError)) …)
+
+;; An ordinary comment; not documentation.
+```
+
+A run of `;;;` lines directly above a definition is its documentation, and one
+directly above `(module …)` documents the module. `coil doc FILE` prints a
+module's documented API as Markdown, and checkers can read it with
+`primitive/code-doc`.
+
+## Tests
+
+```coil
+(module example.tests)
+(defn clamp [(x i64) (lo i64) (hi i64)] (-> i64)
+  (cond (< x lo) lo (> x hi) hi :else x))
+
+(deftest clamp-keeps-values-in-range
+  (assert-eq (clamp 5 0 10) 5)
+  (assert-eq (clamp -3 0 10) 0)
+  (assert (<= (clamp 99 0 10) 10)))
+```
+
+`coil test FILE` runs each `deftest` in its own process, so a crash in one test
+leaves the others running. In a project, `coil test` with no file finds the test
+files from `Coil.toml`.
+
+`defprop` states a property over generated inputs and shrinks any failure to a
+minimal counterexample:
+
+```
+(import \"coil.prop\" :use *)
+
+(defprop clamp-stays-in-range [(x i64) (lo i64) (hi i64)]
+  (assume (<= lo hi))
+  (let [y (clamp x lo hi)] (and (>= y lo) (<= y hi))))
+```
+
+[TESTING.md](TESTING.md) covers filters, suites, generators and `coil fuzz`.
+
+## The metal tier
+
+The rest of the language sits on primitive operations in `coil.primitive`. You
+rarely need them directly:
+
+```coil
+(module example.metal)
+(import \"coil.primitive\" :as primitive)
+
+(defn main [] (-> i64)
+  (let [x (: 0b1011_0000 u8)]
+    (println \"{} {} {}\" (primitive/popcount x) (primitive/ctz x) (primitive/udiv (: 200 u8) 3))
+    (println \"{}\" (primitive/imul-overflow? (: 9223372036854775807 i64) 2))
+    0))
+```
+
+```output
+3 4 66
+true
+```
+
+| Operation | Primitives |
+|---|---|
+| Integer arithmetic, any width | `iadd isub imul idiv irem`, unsigned `udiv urem`, `iand ior ixor ishl ishr` |
+| Comparison | `icmp-eq`… (integers only); `fcmp-eq`… for floats |
+| Bits | `clz ctz popcount bswap rotl rotr mulhi` |
+| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `coil.integer` has `overflowing-add` and friends |
+| Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
+| Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as \"symbol\"`, or sparse `:elements`) |
+| Aliasing | `alias-load`/`alias-store!` promise type-based non-aliasing (TBAA) |
+| Inline IR | `llvm-ir` |
+| Machine code | `machine-code`, a function's whole body (see below) |
+| SIMD | `(vec T N)`, `(mask N)`, and `coil.simd`; see [SIMD.md](SIMD.md) |
+
+`load`, `store!`, `field`, `index`, `cast`, `sizeof`, `alignof`, `offsetof`, `zeroed`,
+`fnptr-of` and `call-ptr` are also available without the prefix. `(index p k)` steps
+a pointer by `k` elements; on a `(mut p)` local or parameter holding a pointer it
+steps the pointer the cell holds. `coil lint --fix`
+rewrites a `primitive/…` call that has an everyday spelling, such as those names or
+an operator (`iadd` on an `i64` is `+`), and then deletes the import if nothing else
+needs it. Null is
+`(cast (ptr T) 0)`, and pointers compare by address with the ordinary operators.
+
+⚠ `alloc-stack` storage lasts until the *function* returns, so calling it in a loop
+grows the stack on every iteration. Prefer an initialized `(mut x)` local: a
+`(mut x)` is frame storage with an address, and `(mut x)` passed to a function taking
+`(ptr T)` is that address. `coil lint --fix` turns a stack cell into such a local when
+every use allows it and its type owns nothing (a cell never runs `Drop`).
+
+### Target-specific code
+
+`(target-arch)` is the architecture being compiled for, a `coil.core.Arch`:
+`X86_64`, `Aarch64`, `Riscv32`, `Wasm32` or `Wasm64`. It is a compile-time
+question, asked in a macro, and the macro chooses what to expand to with a
+`match`. A `match` that leaves an architecture out is an error, so every target
+is a choice someone made. `(target-os)` is the operating system, a
+`coil.core.Os`: `Linux`, `Darwin` (macOS, and iOS, tvOS, watchOS and visionOS,
+which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
+`*-none` triple).
+
+```coil
+(module example.target)
+(import \"coil.cc\" :as cc)
+(import \"coil.primitive\" :as primitive)
+
+(defn pointer-bits [] (-> Code)
+  (match (target-arch)
+    (X86_64 [] `64)
+    (Aarch64 [] `64)
+    (Wasm64 [] `64)
+    (Riscv32 [] `32)
+    (Wasm32 [] `32)))
+
+(const POINTER-BITS (pointer-bits))
+
+; Darwin numbers O_CREAT 512; Linux, 64
+(defn o-creat [] (-> Code)
+  (match (target-os)
+    (Darwin [] `512)
+    (Linux [] `64)
+    (Wasm [] `512)
+    (BareMetal [] (primitive/error \"bare metal has no files\"))))
+
+(const O-CREAT (o-creat))
+
+; add x0, x0, x1 on AArch64; lea rax, [rdi+rsi] on x86-64
+(defn define-add [(name Code)] (-> Code)
+  (match (target-arch)
+    (Aarch64 []
+             `(defn ~name :cc (cc/C) [(a i64) (b i64)] (-> i64)
+                (primitive/machine-code (Aarch64) 0x00 0x00 0x01 0x8b)))
+    (X86_64 []
+            `(defn ~name :cc (cc/C) [(a i64) (b i64)] (-> i64)
+               (primitive/machine-code (X86_64) 0x48 0x8d 0x04 0x37)))
+    (_ (primitive/error \"add has machine code for aarch64 and x86_64\"))))
+
+(define-add add)
+
+(defn main [] (-> i64)
+  (println \"{} {} {}\" POINTER-BITS (add 40 2) (> O-CREAT 0))
+  0)
+```
+
+```output
+64 42 true
+```
+
+- `(primitive/machine-code ARCH BYTE…)` is the whole body of a `defn`: the
+  function is those bytes, then the target's return instruction unless it
+  returns `never`. Its `:cc` is the contract. Arguments arrive where the
+  convention puts them and the result leaves there; a `:lower (cc/Shim)`
+  convention (`coil.cc` imported `:as cc`) pins them to registers of your
+  choosing, and one with no `:ret` carries only functions that return `void` or
+  `never`. Machine code may change only the registers its convention's
+  `:clobber` names. An ordinary body under a `(cc/Shim)` convention is compiled
+  for C and reached through a trampoline, so that
+  convention's `:clobber` must name every register a C function may change; the
+  checker lists any it leaves out.
+- Under a `(cc/Shim)` convention, `:inline (Always)` or `:inline (Hint)` puts
+  the bytes in each caller instead of a call. The convention is still the
+  contract: the caller puts the arguments in `:params`, reads the result from
+  `:ret`, and expects every register in `:clobber`, and `:ret`, to have changed.
+  The bytes must not depend on being called: no return of their own, no use of
+  the return address, and the stack pointer left as they found it. Under any
+  other convention, `:inline` on machine code is an error, because nothing
+  says which registers the bytes touch.
+- ARCH is checked against the target, so bytes for another architecture are an
+  error where they are written. A module of one architecture's machine code, such
+  as `coil.arch.riscv` (control and status registers, read, written, and with
+  bits set or cleared in one instruction, a named mask of up to 5 bits as the
+  instruction's own operand; `wfi!`, `mret!`, `enter!`),
+  compiles only for that architecture: import it from code a `match` chose for it.
+- The bytes must be whole instructions (4 bytes each on AArch64, 2 or 4 on
+  RISC-V). A call is assumed to read and write any memory. WebAssembly and the
+  bytecode interpreter run no machine code.
+- `(arch-name arch)` spells an architecture as a target triple does, and
+  `(os-name os)` an operating system (`none` for bare metal). `coil.os`'s
+  `os-pick` takes a form each for Linux, Darwin and wasm, and refuses bare metal.
+
+## Gotchas
+
+- Float `=` is IEEE equality, so a NaN is not `=` to itself.
+- `if` needs both branches, of the same type, when its value is used.
+- `cast` between floats and integers converts the value, not the bits.
+- `primitive/…` names require `(import \"coil.primitive\" :as primitive)`.
+- `primitive/iadd`/`isub`/`imul` wrap and `primitive/cast` keeps the low bits; under
+  `coil.safety` (DEBUGGING.md) `+ - *` and `cast` are checked instead. Use the
+  primitive when wrapping or truncating is the point.
+- You can't implement a trait for `(mut T)`; implement it for `T`.
+- `(dyn Trait)` accepts a `(mut local)` or a `(ptr T)`, not an immutable borrow.
+- Don't call `alloc-stack` in a loop, and never return a pointer to a local.
+- `call` is a built-in form, so no function can be named `call` (except the
+  method of a `Callable` impl).
+- A built-in type's name (`i64`, `bool`, `void`, `never`, `Code`, …) can't name a
+  struct, sum or trait. `Option` and `Result` are ordinary definitions, and a
+  module's own definition of one shadows them there.
+")
+
+(defn projects [] (-> (slice u8))
+  "# Coil projects
+
+A single file needs no setup: `coil run hello.coil`. Once a program has more
+than one file, dependencies, native libraries or tests, give it a `Coil.toml`.
+
+## Your first project
+
+```sh
+coil new hello        # hello/Coil.toml and hello/src/main.coil
+cd hello
+coil run              # build and run the package
+```
+
+`coil new` writes the minimal manifest:
+
+```toml
+[package]
+name  = \"hello\"
+entry = \"src/main.coil\"
+```
+
+`entry` is a file path, relative to `Coil.toml`, and defaults to `src/main.coil`;
+every command refuses one that names no file, a module name included. `main`
+returns an `i64`, which becomes the process exit code. `coil new` also writes a
+`.gitignore` covering `/build` (outputs) and `/.coil` (caches).
+
+## Commands
+
+Every project command reads the same `Coil.toml`. `coil run`, `build` and `check`
+also accept a project directory, `coil run .` or `coil run ../other`. The command
+runs in DIR, but it is still the command you typed where you stand: a relative path
+in any other argument is read from your directory, and `run` starts the program
+there. A directory with no `Coil.toml` is an error, not a project.
+
+```sh
+coil run                    # build and run the package; args after -- go to the program
+coil build                  # build/release/<package-name>
+coil build --debug          # DWARF symbols, build/debug/<package-name>
+coil build --profile safe   # a [profile.safe] build, build/safe/<package-name>
+coil check                  # typecheck the entry graph and every test file; no codegen
+coil test                   # run the test suites (see TESTING.md)
+coil fmt --write            # format the project's sources
+coil lint                   # run the project's lint rules
+coil verify                 # fmt check + lint + check + link + test, in one go
+coil install                # build, then install as ~/.local/bin/<package-name>
+coil install --root DIR     # install as DIR/bin/<package-name>
+```
+
+`coil check` never links, so it cannot catch a missing library; `coil verify`
+links, so it validates `[link]` and `[cc]`. The install root is
+`--root`, then `COIL_INSTALL_ROOT`, then `~/.local`.
+
+Naming a file inside a project changes only the entry point. `coil build src/tool.coil` uses the same dependencies, native
+inputs and metaprograms as a bare `coil build`, and writes
+`build/release/tool`. Outside a project, a file is compiled on its own.
+
+## Manifest reference
+
+| Section | Keys | Purpose |
+|---|---|---|
+| `[package]` | `name`, `entry`, `source-roots`, `exclude`, `casefold` | What the package is and where its source lives |
+| `[workspace]` | `name`, `members` | A root that groups several packages (replaces `[package]`) |
+| `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
+| `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
+| `[build]` | `out`, `optimization`, `target`, `debug` | Defaults for the package executable |
+| `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `use` | A named build configuration (`--profile NAME`) |
+| `[run]` | `args` | Arguments `coil run` passes to the program |
+| `[artifacts.NAME]` | `kind`, `entry`, `out`, `optimization`, link keys | Extra objects and executables |
+| `[link]` | `libs`, `frameworks`, `search-paths`, `objects`, `flags` | Native link inputs |
+| `[cc]` | `sources`, `include-dirs`, `flags` | C sources compiled and linked in |
+| `[native-dependencies]` | `NAME = { pkg-config … }` or `{ flags-command … }` | Discovered native libraries |
+| `[test]`, `[test.suites.NAME]` | `roots`, `suffixes`, `default` | Test discovery (see TESTING.md) |
+| `[lint]` | `rules` | Extra lint rule files |
+| `[metaprograms]` | `use` | Metaprogram namespaces applied to every compile |
+| `[readers]` | `\".ext\" = \"namespace\"` | Reader metaprogram for a file suffix |
+| `[modules]` | `\"namespace\" = \"path\"` | Map a non-Coil file to a module name |
+| `[manifest.providers]` | `section = \"namespace\"` | Let a library own a manifest section |
+| `[language]` | `stdlib`, `prelude`, `core-providers` | Choose the standard-library profile |
+
+Coil rejects unknown sections and keys, so a typo fails the build.
+
+### Package keys
+
+```toml
+[package]
+name = \"app\"
+entry = \"src/main.coil\"
+source-roots = [\"src\", \"tests\"]      # default: src/ and tests/, or the package dir
+exclude = [\"src/generated/*\", \"tests/fixtures\"]
+```
+
+Imports name modules, not files. Coil indexes every `.coil` file under the
+source roots, and `(import \"app.db.user\")` finds the file that begins with
+`(module app.db.user)`, wherever it sits. Put fixtures and standalone repro
+programs under `exclude` so they are neither indexed nor linted.
+
+### Build keys
+
+```toml
+[build]
+out = \"build/app\"          # the executable's path from Coil.toml, in every profile
+optimization = 2           # default -O level; an explicit -O flag wins
+target = \"wasm32-unknown-unknown\"
+debug = true               # same as passing --debug
+
+[run]
+args = [\"--verbose\"]
+```
+
+## Dependencies
+
+```toml
+[dependencies]
+local_math  = { path = \"../local-math\" }
+local_math2 = \"../local-math\"                   # shorthand for { path = … }
+remote_math = { git = \"https://example.com/math.git\", tag = \"v1.2.0\" }
+pinned      = { git = \"https://example.com/math.git\", sha = \"0123456789abcdef0123456789abcdef01234567\" }
+mono_pkg    = { git = \"https://example.com/mono.git\", branch = \"main\", subdir = \"packages/math\" }
+```
+
+- The dependency name is a local handle. You import the modules the
+  dependency declares, e.g. `(import \"local_math.numeric\")`.
+- A git dependency takes exactly one of `sha` (a full 40- or 64-digit commit),
+  `tag`, or `branch`. Coil resolves a tag or branch to a commit on every
+  invocation, so it tracks the repository.
+- `subdir` selects a package inside the checkout. It must be a
+  repository-relative directory containing a `Coil.toml`.
+- A dependency with a `Coil.toml` brings along its own source roots,
+  exclusions, dependencies and native inputs. Coil composes a package once, even
+  when a diamond or a cycle reaches it twice.
+
+### Prebuilt dependencies
+
+```toml
+[dependencies]
+engine = { path = \"../engine\", prebuilt = true }
+```
+
+Coil compiles a prebuilt dependency once into `.coil/units/<backend>/<name>`
+and links it from then on, recompiling only when its sources, the compiler or
+the build options change. Consumers compile against a small interface instead
+of the dependency's whole source. The dependency's manifest needs an `entry`
+naming the module to prebuild; without one, Coil prints a note and compiles it
+from source. Only the names the module makes public go into the interface: the
+ones its `(export …)` lists, or with no export list every name it declares, one
+its metaprograms generate included. Its traits, impls and annotation keys go in
+too. A concrete impl, whether written, derived or generated by the module's
+metaprograms, forwards to the unit's own compiled methods, so carrying it never
+pulls the module's imports into the interface. A generic impl or derive the
+module writes is copied as source, and so is a constant: it is computed again
+where the interface is compiled, calling the unit's own compiled functions. A
+runtime `def` stays in the unit's object and the interface declares it, so the
+unit and its consumers share its one copy: a `Var` the consumer sets is the one
+the unit's functions read. A `:reexport` import is carried as written, so a consumer sees exactly the names
+it passes on from source; the re-exported module is compiled by the consumer
+(from source, or as its own unit), like any module the interface names. A unit
+has no process entry: the module's `main` is an ordinary function, public as
+`engine/main` exactly as when the module is imported from source, and the
+consumer's own `main` stays its entry.
+`build-unit` refuses a module whose metaprograms generate a public generic
+function, macro, computed constant or generic impl, one with a `def` that
+carries annotations (`:params`), and one that registers a checker or transform,
+rather than ship an interface that silently lacks them.
+
+To build and use a unit by hand:
+
+```sh
+coil build-unit engine/src/engine.coil -o build/engine-unit
+coil build app.coil --unit build/engine-unit
+```
+
+A unit links only into a build that uses the same backend (`--backend`); a
+mismatch is an error that names both. The installed toolchain ships `coil.jit`
+as a prebuilt unit, which is why importing it builds quickly.
+
+## A project in a subdirectory
+
+When the package lives in a subdirectory, say `app/`, a `Coil.toml` beside it
+that holds only a `[project]` section points there:
+
+```toml
+[project]
+path = \"app\"
+```
+
+Every project command run in that directory (`run`, `build`, `check`, `test`,
+`fmt`, `lint`, `verify`, `install`) works on the package in `app/`, exactly as
+`coil run app` does. The command is still the one you typed: a relative path in
+it is read from where you typed it, `run` starts the program there, and an output
+is reported by its absolute path. `coil test` selectors that are not `.coil`
+files still match paths inside the package.
+
+`path` names a directory with its own `Coil.toml`, a package or a workspace. The
+pointing file can have no other section, and nothing beside it is part of the
+project. A pointer may not point at another pointer, be a dependency, or be a
+workspace member; name the package it points at instead.
+
+## Workspaces
+
+A repository with several packages declares a workspace root instead of a
+package:
+
+```toml
+[workspace]
+name    = \"tools\"
+members = [\"packages/*\", \"apps/*\"]
+```
+
+```text
+Coil.toml                         [workspace] name = \"tools\"
+packages/parser/Coil.toml         [package] name = \"parser\"          (library: no entry)
+packages/parser/src/syntax.coil   (module tools.parser.syntax)
+apps/cli/Coil.toml                [package] name = \"cli\", entry = \"src/main.coil\"
+apps/cli/src/main.coil            (module tools.cli.main) (import \"tools.parser.syntax\")
+```
+
+- `members` lists member directories relative to the root. An entry with `*`
+  is a pattern: it takes every matching directory that holds a `Coil.toml` and
+  skips any other (a `docs/` beside the packages). An entry without `*` names
+  one member, and it is an error if that directory has no `Coil.toml`.
+- Each member's modules are named `<workspace>.<package>.<more>`. Package
+  `parser` owns `tools.parser.syntax`, and a module named exactly
+  `tools.parser` is an error, reported at its path.
+- Members import each other with no dependency declarations.
+- `[dependencies]` at the workspace root are every member's, with their native
+  code; a member's own `[dependencies]` are added to them. A dependency a member
+  names itself is the member's.
+- `check`, `lint`, `fmt` and `test` at the root fan out over every member,
+  each run in the member's directory; `test` runs each member's own tests and
+  fails if any member's tests fail or do not compile. `build` and `run` fan out
+  over the members that declare an `entry`. A member without one is a library,
+  compiled through whoever imports it. Each member gets the command line as you
+  typed it at the root: its paths are read from the root, and `run` passes the
+  program arguments after `--` and starts each program in the root.
+- A `tests/` directory at the workspace root is indexed too, without being a
+  package.
+
+## Linking native code
+
+### Add a system library
+
+```toml
+[link]
+libs = [\"m\", \"curl\"]            # -lm -lcurl
+search-paths = [\"/opt/local/lib\"]
+frameworks = [\"Cocoa\"]          # macOS
+objects = [\"vendor/fast.o\"]
+flags = [\"-Wl,-dead_strip\"]
+```
+
+For a one-off build, `coil build app.coil -lm --link-flag -Wl,-dead_strip`
+does the same from the command line.
+
+### Discover a library with pkg-config or a config tool
+
+```toml
+[native-dependencies]
+libcurl = { pkg-config = \"libcurl\" }
+llvm    = { flags-command = \"llvm-config --ldflags --libs --system-libs\" }
+```
+
+A `flags-command`'s whitespace-separated stdout is passed to the linker. A
+failing provider stops the build that needed it.
+
+### Compile C sources into the program
+
+```toml
+[cc]
+sources = [\"native/app.c\"]
+include-dirs = [\"native\"]
+flags = [\"-std=c11\", \"-Wall\"]
+```
+
+Objects are cached under `.coil/build/native/` and rebuilt only when a source,
+header or flag changes. Declare the C functions with `extern` or generate the
+declarations with `cimport`.
+
+### Which programs link what
+
+A dependency's `[link]`, `[cc]` and `[native-dependencies]` apply only to
+programs that import one of its modules. Two programs in one package
+can therefore link different libraries. Your own package's native inputs
+always apply to its own executable. If you declare `extern`s for a
+dependency's C symbols without importing any of its modules, the link fails
+and names the dependency; import something from it, or add the library to your
+own `[link]`.
+
+## Extra artifacts
+
+A package can build more than its main executable:
+
+```toml
+[artifacts.runtime]
+kind  = \"object\"                  # a relocatable object, like `coil emit-obj`
+entry = \"src/runtime.coil\"
+out   = \"build/runtime.o\"
+
+[artifacts.helper]
+kind  = \"executable\"              # a second, separately linked program
+entry = \"src/helper/main.coil\"
+out   = \"build/helper\"
+optimization = 2
+libs = [\"m\"]                      # link keys, same meaning as in [link]
+native-dependencies = [\"zlib\"]    # names from [native-dependencies]
+```
+
+A bare `coil build` or `coil run` builds every artifact, in manifest order,
+before the package executable. `coil build FILE`, `coil install` and
+`coil test` build none. Artifacts share the package's source roots,
+dependencies, target and metaprograms, but not its link inputs. An executable
+artifact links only what it lists, plus what its own imports need. A native
+dependency named by an artifact belongs to that artifact alone, which keeps
+apart two libraries that define the same symbols. Object artifacts are not
+linked, so link keys on them are errors. Output paths are relative to the
+manifest and must all differ.
+
+## Build profiles
+
+A profile is a named build configuration. `release` is the default and `debug`
+is what `--debug` selects; a `[profile.NAME]` section defines another, or adds to
+one of those two.
+
+```toml
+[profile.safe]
+inherits = \"release\"          # start from release (the default) or debug
+use = [\"coil.safety\"]         # metaprograms added to [metaprograms] use
+
+[profile.checked]
+inherits = \"debug\"            # DWARF symbols
+debug-checks = true           # the library's invariant checks
+optimization = 1
+```
+
+```sh
+coil build --profile safe   # build/safe/<package-name>
+coil test --profile safe    # the tests, built under coil.safety
+```
+
+- `--profile NAME` selects one for `build`, `run`, `check`, `test`, `lint` and
+  `install`; `--debug` is `--profile debug`. With neither, `[build] debug = true`
+  selects `debug`, and otherwise `release`.
+- The output goes to `build/<NAME>/`.
+- `[build] optimization` is where every profile starts; a profile's own
+  `optimization` replaces it. A flag on the command line (`-O2`) still wins.
+- A profile inherits everything its `inherits` names, and its own keys take
+  precedence. A profile with no `inherits` starts from `release`.
+- Only the package's own profiles apply; a dependency's are ignored. Outside a
+  project `--profile` is an error.
+
+## Metaprograms for the whole project
+
+```toml
+[metaprograms]
+use = [\"myproj.gcauto\", \"httptap\"]
+```
+
+Each namespace is imported into every compile the project runs: `build`,
+`run`, `check`, `test` and `lint`. A library can ship a checker or a transform,
+and a consumer turns it on with one line. The command-line form is
+`--use NAME`, and a profile's `use` adds to the list for the builds that select
+it. See the language guide's metaprogram section for writing one.
+
+## Reading other file formats as modules
+
+A reader metaprogram turns a non-Coil file into Coil forms, so it can be
+imported like any module.
+
+```toml
+[readers]
+\".json\" = \"myproj.readers.json\"
+
+[modules]
+\"myproj.data.people\" = \"src/data/people.json\"
+```
+
+```text
+(module myproj.readers.json)
+(import \"coil.primitive\" :as primitive)
+
+(reader-provider \"myproj.readers.json\" read-json)
+
+;;; `context` is (read-context PATH SOURCE ROLE INPUTS ARGS (read-package MANIFEST)).
+(defn read-json [(context Code)] (-> Code)
+  (let [source (primitive/code-nth context 2)]
+    ...))   ; return one form, or (do FORM...)
+```
+
+- A file becomes a module only through a `[modules]` entry, or through a
+  `coil-module: NAME` marker on its first line (anything before the marker is
+  treated as the guest language's comment leader). Configuring a suffix does
+  not turn every matching file into a module. A dependency's `entry` may also
+  be named by its reader: when a namespace is found nowhere else, Coil reads
+  each dependency's reader-served entry once and uses the one whose output
+  declares `(module NAME)`.
+- Reader modules are read by Coil's ordinary reader. Their output may omit
+  `(module …)`; the loader supplies the indexed name.
+- A reader that reads files of its own (a C reader's sources and headers)
+  lists them in its output as `(depends-on \"path\" ...)`, absolute or relative
+  to the file being read. They key a prebuilt unit like its sources do, so
+  editing one rebuilds the unit; a missing file is a load error. `include-str`
+  files key units the same way.
+- Different suffixes can use different readers, each compiled in isolation,
+  and one program may import several guest languages.
+- A provider can hand text to the built-in configurable s-expression reader:
+  ``(primitive/code-read source `(reader-config :unquote #\\, :splice #\\@))``.
+- `--use NAME` on the command line can install a reader for the entry file
+  itself.
+- Repeating a suffix, mapping one file to two names, or naming a module with no
+  `reader-provider` is an error.
+
+`[package] casefold = \"<module>\"` marks one module whose import ASCII-folds
+the importing file's identifiers, for case-insensitive guest languages.
+
+## Custom manifest sections
+
+```toml
+[manifest.providers]
+c = \"myproj.readers.c\"
+
+[c.raylib]
+sources = [\"vendor/raylib/src/raylib.c\"]
+include-paths = [\"vendor/raylib/src\"]
+```
+
+A provider claims a section and every `[section.*]` below it. Coil does not
+check the keys inside a claimed section; they belong to the provider. A reader
+finds its manifest with `(read-context-manifest context)` from `coil.meta`: the
+`Coil.toml` of the package that owns the file being read, so a dependency's
+reader gets the dependency's sections whether the dependency is prebuilt or
+compiled from inside its consumer. Resolve relative paths in a section against
+that manifest's directory. (`COIL_MANIFEST_PATH` still names the consumer's
+manifest for older providers.) An unclaimed unknown section is still an error.
+
+## Choosing the standard library
+
+By default every module sees the full standard library, and `coil.core` is
+implicitly imported. `[language]` narrows that for embedded or sandboxed code.
+
+### Hermetic: the language foundation without the host
+
+```toml
+[language]
+stdlib = \"hermetic\"
+```
+
+Only the environment-free namespaces are admitted: `coil.primitive`,
+`coil.control`, `coil.try`, `coil.result`, `coil.match`, `coil.iter`,
+`coil.derive`, `coil.dyn`, `coil.var`, `coil.async`, `coil.atomic`,
+`coil.simd`, `coil.cc`, `coil.fail` and `coil.assert.hermetic`. Importing anything else
+is an error, anywhere in the program. So are native dependencies and `[link]`
+inputs. A failed assertion prints nothing: it calls the handler the program
+installed with `coil.fail/set-handler!`, if any, and traps. `stdlib = \"full\"`
+is the default, spelled out.
+
+### Supplying your own ambient names
+
+A module offers names to the implicit `coil.core` with `provide-core`:
+
+```text
+(module platform.core)
+(defn platform-answer [] (-> i64) 42)
+(provide-core [platform-answer])
+```
+
+```toml
+[language]
+stdlib = \"hermetic\"
+core-providers = [\"platform.core\"]
+
+[dependencies]
+platform = { path = \"../platform\" }
+```
+
+Only the root manifest's `core-providers` list activates a provider;
+dependencies cannot add ambient names. The list is ordered, and a later entry
+overrides an earlier one. Root providers outrank the profile's own, so a board
+can replace `println`, or supply its own `assert-eq` fault handler under the
+hermetic profile. An overridden definition stays reachable by its qualified
+name.
+
+### No bundled library at all
+
+```toml
+[language]
+stdlib = false
+prelude = \"platform.prelude\"
+
+[dependencies]
+platform = { path = \"../platform\" }
+```
+
+`stdlib = false` removes the bundled prelude and every bundled namespace.
+`prelude` is then required: its public names become every module's implicit
+import. Language syntax, the built-in types and the compiler primitives remain.
+The choice covers the whole program, so a dependency cannot bring back
+`coil.io` or anything else.
+
+## Updating the toolchain
+
+`coil update` downloads a complete compiler-and-library toolchain, verifies it,
+and atomically switches `~/.local/bin/coil` to it.
+
+```sh
+export COIL_UPDATE_URL=https://example.com/coil/v1/channels/nightly.json
+coil update
+coil update --rollback      # switch back to the previous toolchain
+```
+
+| Variable | Meaning |
+|---|---|
+| `COIL_UPDATE_URL` | Absolute HTTPS URL of the channel manifest (schema v1) |
+| `COIL_UPDATE_HEADERS` | Extra request headers, one `Name: value` per line |
+| `COIL_UPDATE_HEADERS_FILE` | The same, read from a file (use one or the other) |
+| `COIL_UPDATE_CA_FILE` | CA bundle for a private endpoint |
+
+Toolchains are unpacked under `~/.local/lib/coil/toolchains/nightly/<commit>`.
+Coil checks the download's size and SHA-256 before extraction, and runs the new
+compiler's `--version` before switching. Headers go only to the
+manifest's own origin; redirects and cross-origin artifacts are refused.
+")
+
+(defn testing [] (-> (slice u8))
+  "# Testing Coil code
+
+Coil has three kinds of test:
+
+- **Example tests** (`deftest`): hand-picked inputs and assertions.
+- **Property tests** (`defprop`): a law checked against generated inputs. A
+  failure is shrunk to its smallest counterexample.
+- **Fuzz campaigns** (`coil fuzz`): the same properties, driven by coverage
+  feedback for as long as you let them run.
+
+## Writing tests
+
+```coil
+(module example.math-test)
+
+(defn clamp [(x i64) (lo i64) (hi i64)] (-> i64)
+  (cond (< x lo) lo
+        (> x hi) hi
+        :else x))
+
+(deftest clamp-inside
+  (assert-eq (clamp 5 0 10) 5))
+
+(deftest clamp-edges
+  (assert-eq (clamp -3 0 10) 0)
+  (assert-eq (clamp 42 0 10) 10)
+  (assert-ne (clamp 42 0 10) 42)
+  (assert (<= (clamp 7 0 10) 10)))
+```
+
+`deftest`, `assert`, `assert-eq` and `assert-ne` need no import. A failing
+assertion prints the expression and its `file:line`, then aborts. Each test
+runs in its own process, so a failure or crash in one test doesn't stop the
+others.
+
+## Testing compile errors
+
+A macro that rejects bad input, or an API that should not type-check when
+misused, is tested by compiling the bad code and checking the diagnostic.
+`assert-compile-error` from `coil.test.compile` takes the text the diagnostics
+must contain (a string, or a vector of strings that must all appear) and the
+forms that must not compile:
+
+```coil
+(module example.compile-error-test)
+(import \"coil.test.compile\" :use [assert-compile-error compile-errors])
+(import \"coil.result\" :use [none?])
+
+(deftest adding-a-string-is-rejected
+  (assert-compile-error [\"argument 2 to '+'\" \"has type (slice u8)\"]
+    (defn total [] (-> i64)
+      (+ 1 \"two\"))))
+
+(deftest a-macro-error-is-the-diagnostic
+  (assert-compile-error \"error: give it a positive count\"
+    (import \"coil.primitive\" :as primitive)
+    (defn repeat-count [(n Code)] (-> Code)
+      (if (> (primitive/code-int n) 0)
+          n
+          (do (primitive/report n \"give it a positive count\") `0)))
+    (defn bad [] (-> i64)
+      (repeat-count -1))))
+
+(deftest good-code-has-no-errors
+  (assert (none? (compile-errors (defn fine [] (-> i64)
+                                   1)))))
+```
+
+The forms are not part of the test program. They are compiled while the test
+runs by the in-process compiler (`coil.jit`, so a test file that imports
+`coil.test.compile` links the compiler), as a submission of their own. They see
+the standard library and, inside a project, the project's modules, but nothing
+of the test file around them, so they carry their own imports. A test can be a
+whole module's worth of definitions, such as a macro and its misuse. The forms
+are still part of the test file's text, so they must read: an unbalanced
+bracket or an unterminated string is an error in the test file itself.
+
+Each form keeps the line and column it has in the test file, and diagnostics
+name the test file, so `--> tests/macro_test.coil:14:31` is the place in the
+test where the error was found. An expectation is any part of the diagnostic
+text: the message, or `\"macro_test.coil:14:31\"` to pin the location too. Every
+located diagnostic of the compile is there, a macro's `primitive/report` as well
+as each type error.
+
+A failure prints the expectation and what the compiler said, or that the forms
+compiled. `(compile-errors FORM…)` is the same compile as a value:
+`(Some text)` with the diagnostics (malloc'd, the caller's to free) when the
+forms do not compile, `(None)` when they do.
+
+## Running tests
+
+```sh
+coil test math_test.coil                     # every test in the file
+coil test math_test.coil --filter clamp      # names containing \"clamp\"
+coil test math_test.coil --filter a --filter b   # repeatable; either matches
+coil test math_test.coil --list              # print the selection, run nothing
+```
+
+The exit status is 0 only if every selected test passed. A filter that
+matches nothing fails with `0 tests matched`.
+
+Inside a project, a bare `coil test` discovers test files instead:
+
+```sh
+coil test                  # every file in the default suites
+coil test parser           # only files whose path contains \"parser\"
+coil test parser lexer     # files whose path contains either
+coil test --list           # what would run, grouped by suite
+coil test --jobs 4         # run up to four tests at once
+coil test --no-run         # compile and link, run nothing
+```
+
+By default, `coil test` looks for `*_test.coil` under `tests/`. All selected
+files compile into one test harness, so shared imports build once. A project
+with no test files says so (`no test files found`) rather than reporting a
+pass, and a path selector that matches no file is an error. Runner options
+such as `--filter` and `--cases` work here too and reach every test file. At a
+workspace root, `coil test` runs each member's tests in turn and fails if any
+member fails. `--suite NAME` there runs in the members that declare `NAME` and
+skips the rest; a name no member declares is an error. Suites belong to the
+members: a workspace's own `Coil.toml` cannot declare `[test]` or
+`[test.suites.…]`.
+Tests inherit the project's configuration: dependencies, `[cc]`, `[link]`,
+target and metaprograms. `coil check` typechecks the test files as well as the
+entry.
+
+## Test suites
+
+Some tests should not run on every `coil test`, because they are slow, cost
+money, or need a live service. Put them in a suite marked `default = false`:
+
+```toml
+[test.suites.unit]
+roots = [\"tests\"]
+suffixes = [\"_test.coil\"]
+
+[test.suites.integration]
+roots = [\"tests/integration\"]
+suffixes = [\"_integration.coil\"]
+default = false
+```
+
+```sh
+coil test                          # default suites only
+coil test --suite integration      # that suite (repeatable)
+coil test --suite all              # every suite
+coil test --list --suite all       # opt-in suites are marked [opt-in]
+```
+
+- A suite runs by default unless it says `default = false`.
+- A plain `[test]` section is the suite named `default`. `all` and `default`
+  are reserved names.
+- Naming a file always runs it, whichever suite claims it. A path selector
+  narrows the chosen suites.
+- `coil verify` and `coil check` use the default suites only.
+- An unknown `--suite`, a duplicate suite, or a missing root is an error.
+
+## Property tests
+
+A property states something that must hold for every input. Coil generates
+the inputs, and when the property fails it shrinks the input to the smallest
+one that still fails.
+
+```coil
+(module example.list-props)
+(import \"coil.prop\" :use *)
+(import \"coil.arraylist\" :use *)
+
+(defn sum [(xs (ArrayList i64))] (-> i64)
+  (fold (fn [total x] (+ total x)) 0 xs))
+
+(defprop sum-is-order-independent [(a (ArrayList i64)) (b (ArrayList i64))]
+  (= (+ (sum a) (sum b)) (+ (sum b) (sum a))))
+
+(defprop halving-then-doubling [(n i64)]
+  (assume (= (% n 2) 0))
+  (= (* (/ n 2) 2) n))
+```
+
+The body yields a `bool`. `coil test` discovers a `defprop` the same way as a
+`deftest`. A failure prints the counterexample and the command that
+reproduces it:
+
+```text
+FAILED after 27 cases (2 shrinks, 8 shrink calls)
+
+  counterexample:
+    xs = (0 0 0)
+
+  reproduce:  coil test tests/list_test.coil --seed 1903151487994059799 --cases 200
+```
+
+`coil test` saves counterexamples under `.coil/pbt/` and replays them first on
+every later run.
+
+### Where inputs come from
+
+Each argument is generated by its type's `Arbitrary` implementation. Scalars,
+`(slice u8)`, `(ArrayList T)` and `(Option T)` have one already. Derive one for
+your own structs and sums:
+
+```text
+(derive Arbitrary Debug Shape)
+```
+
+The runner prints counterexamples with `Debug`. A size budget bounds recursive
+sums, and they shrink toward the first-declared variant, so declare the base
+case first.
+
+To change how one type is generated, write an impl. The most specific impl
+wins, so an impl for `(ArrayList u8)` can produce realistic payloads while
+every other list keeps the generic one:
+
+```text
+(impl Arbitrary Email
+  (arbitrary [(out (mut Email)) (s (ptr Source))] (-> i64) ...))
+```
+
+There is no shrinker to write. The runner records every random choice a
+generator makes, shrinks by editing that record and regenerating, and so keeps
+the generator's invariants in every shrunk value.
+
+### Inside a property body
+
+| Form | Meaning |
+|---|---|
+| `(assume COND)` | Discard this case if the precondition fails. The runner warns when most cases are discarded; generate valid inputs instead where you can |
+| `(classify \"label\" COND)` | Count how often a condition holds; warns when one label covers nearly every case |
+| `(collect \"label\" EXPR)` | Record a number's min, mean and max over the run; yields EXPR |
+| `(target! EXPR)` | Steer generation toward inputs that maximize EXPR |
+| `(source)` | The `Source` to draw from by hand: `draw-int!`, `draw-len!`, `bytes`, `string`, …. It works in any function the property calls, too |
+| `(note \"label\" EXPR)` | Show EXPR as `label = …` in a counterexample; yields EXPR |
+| `(draw-noted T \"label\")` | Draw any `Arbitrary` type and note it, in one step |
+
+`(import \"coil.prop\" :use *)` brings in what writing properties takes: these
+forms, `defprop`, `defprop-stateful`, `Arbitrary` and its helpers (`arb`,
+`bytes`, `string`, `int-range`, `list-n`, …), `Source` with the `draw-…` and
+`span-…` operations and the `SPAN-…` kinds, and the `src-…` size and fuel
+accessors a recursive generator needs. Generator values are in `coil.prop.gen`,
+whose constructors are plain words (`int`, `map`, `filter`): import it `:as gen`,
+build with `(gen/int s 1 100)` or `(gen/list-of s g 1 8)`, and draw with
+`(draw g s)`. The engine itself is not re-exported: the rest of
+`coil.prop.source` (tapes, replay, `source-new`), `coil.prop.runner`, and
+`coil.prop.stateful`'s machinery (`sm-new`, `sm-search`, …). Import those modules
+directly to work on it. `defprop` itself needs nothing else in scope, so
+`(import \"coil.prop\" :use [defprop])` is enough for a property that draws only its
+arguments.
+
+Values drawn by hand are not arguments, so a report shows them only if you
+note them:
+
+```coil
+(module example.draw-props)
+(import \"coil.prop\" :use *)
+
+(defprop percentages-stay-in-range [(scale i64)]
+  (let [p (note \"p\" (draw-int! (source) 0 100))]
+    (and (>= p 0) (<= p 100))))
+```
+
+### Runner options
+
+Pass these with the file name, as `--cases 5000` or `--cases=5000`. Everything
+else goes to the build.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--cases N` | 200 | Cases per property |
+| `--seed N` | derived from the name | Makes a run reproducible |
+| `--size N` | 60 | Size budget for generated values |
+| `--shrink N` | 20000 | Limit on shrink attempts |
+| `--max-rejects N` | 10 × cases | Discarded cases allowed before giving up |
+| `--timeout N` | 60 | Seconds per case before it counts as a hang |
+| `--arena BYTES` | 8 MiB | Per-case arena for generated values |
+| `--verbose[=N]` | off | More output; `--verbose=1` prints the `classify`/`collect` distribution |
+| `--no-fork` | off | Run cases in-process (faster, but a crash ends the run) |
+
+Each case runs in a worker process that records its choices as it makes them,
+so the runner can shrink a property that crashes or hangs as well as one that
+returns false.
+
+## Fuzz campaigns
+
+`coil fuzz` runs a campaign against each property in a file, for as long as
+you allow, instead of a fixed number of cases:
+
+```sh
+coil fuzz tests/fuzz/json_fuzz.coil --time 300 --jobs 4 --sanitize=address
+```
+
+The program is built with coverage instrumentation. Workers mutate a shared
+corpus of inputs, keep each input that reaches new code (or reaches it a new
+number of times), and reuse values that failed comparisons were looking for.
+Inputs are the generators' recorded choices, so every mutant is still a valid
+value of the argument types.
+
+| Option | Meaning |
+|---|---|
+| `--time SECS` | Length per property (default 60; `0` runs until Ctrl-C, which still prints the report) |
+| `-n N` | Stop each worker after N mutated inputs instead |
+| `--jobs N` | Workers per property, sharing one corpus |
+| `--filter SUBSTR` | Only properties whose name contains SUBSTR |
+| `--sanitize=address` | Build with AddressSanitizer; each generated value gets its own allocation, so overruns are caught |
+| `--debug-checks` | Build with Coil's runtime checks |
+| `--input-timeout SECS` | An input running longer counts as a hang (default 10) |
+| `--minimize-corpus` | Keep only corpus entries that add coverage, then stop |
+| `--corpus DIR`, `--fuzz-dir DIR` | Use a different corpus or campaign directory |
+| `--no-run`, `--keep` | Build the instrumented binary and stop / keep the build directory |
+
+Everything a campaign writes lives under `.coil/fuzz/<property>/`:
+
+- `corpus/`: the inputs; the next campaign resumes from them.
+- `coverage.txt`: functions never entered, then reached/total edges for the
+  rest. Check it: a target that never gets past its first check passes every
+  campaign while testing nothing.
+- `worker-<n>.log`: each worker's output.
+
+A finding (false, a crash, a sanitizer report or a hang) is shrunk and saved to
+`.coil/pbt/` like any counterexample, so a plain `coil test` replays it from
+then on. Fuzzing needs the LLVM toolchain named by `llvm-config --bindir`. The
+standard library's own targets are in `tests/fuzz/`.
+")
+
+(defn debugging [] (-> (slice u8))
+  "# Debugging Coil programs
+
+Coil compiles in no checks unless you ask for them. This guide covers the
+build flags that turn them on, the debugging allocators, and what to do when
+the sanitizer runtime won't link.
+
+| You suspect | Reach for |
+|---|---|
+| Overflow, a bad cast, division by zero, or an index out of bounds, anywhere | `--use coil.safety` |
+| An index, slice or collection going out of bounds | `--debug-checks` |
+| A leak, double free or bad free | `coil.debug-allocator` (or `--debug-checks` plus `(debug-allocator …)`) |
+| Use-after-free or overrun that faults late | `--sanitize=address`, or `coil.guardalloc` |
+| A data race | `--sanitize=thread` |
+| A read of uninitialized memory (Linux) | `--sanitize=memory` |
+| Integer overflow, division by zero, bad shifts | `--sanitize=undefined` |
+| A crash with no clue where | `--debug-runtime` |
+| A C function writing outside its out-parameter | `coil.checked-ffi` |
+
+All of these flags work on `build`, `run`, `check` and `test`.
+
+## Safety checks: `coil.safety`
+
+`coil.safety` is a metaprogram that checks the operations of the whole program,
+the standard library included, as Zig's safe build modes do. Turn it on with
+`--use coil.safety`, a `[metaprograms]` or `[profile.NAME]` `use` list in
+Coil.toml, or an import. A failed check names the check and where it happened,
+prints the stack trace, innermost first and starting in the report itself, then
+aborts:
+
+```text
+$ coil run app.coil --use coil.safety
+panic: index out of bounds: index 5, len 3
+  at app.coil:12:9
+stack trace:
+0   app   0x0000000104f2ca3c coil.panic.finish! + 124
+1   app   0x0000000104f2c9d0 coil.safety.runtime.fail-index! + 372
+2   app   0x0000000104f2c7b4 app.lookup + 80
+3   app   0x0000000104f2c80c app.handle + 44
+4   app   0x0000000104f2c598 main + 80
+```
+
+The report is the one `(panic …)` writes ([the language guide](LANGUAGE_GUIDE.md#panics-and-never)),
+and a check that fails while a panic is being reported aborts at once.
+
+On Linux the trace names frames only for symbols the executable exports, and a
+wasm target, which cannot walk its own stack, prints none.
+
+It checks:
+
+- integer `+ - *` and negation for overflow (signed and unsigned), `/` and `%` for a
+  zero divisor and for the minimum signed value divided by -1, and shifts by a
+  negative amount or by the width or more;
+- `get`/`set!`/`subslice` on a slice or array outside its bounds;
+- an integer or float-to-integer `cast` whose value does not fit;
+- a `cast` to a pointer type whose address is not a multiple of the pointee's
+  alignment. A zero address, the null pointer, passes, and so does a cast to a byte
+  pointer;
+- a `load`, `store!`, `volatile-load`, `alias-load` or `.field` read through a null
+  pointer, including a pointer stored in a field;
+- a `load` of a `bool` whose byte is not 0 or 1, and of a sum whose tag names no
+  variant, which only memory reinterpreted through a pointer cast can produce;
+- pointer arithmetic, `(index p k)`, that overflows the address space;
+- `memcpy` ranges that overlap, and `memcpy`, `memmove`, `memset` and `memcmp` given a
+  null pointer or a negative count;
+- `(unreachable)` (below);
+- the heap and unwritten storage (below).
+
+`(unreachable)` marks a branch the program's own logic rules out. It is a hard
+failure, never an optimizer hint: a panic (`coil.panic`) that reports
+`entered unreachable code`, its location and a stack trace, with or without
+`coil.safety`. Its type is `never`, so it stands in any position;
+`(unreachable \"fmt\" args…)` adds a formatted message.
+
+`malloc-allocator` is the process-wide `coil.debug-allocator`, so a double free, an
+invalid or interior free, a buffer overrun and a size or type mismatch are reported
+with the stack of the allocation (and, for a double free, of the first free), a leak
+is reported when the program exits, and a freed block of a page or more is made
+inaccessible so a stale access faults. Fresh heap and frame storage is filled with
+0xAA, so a read of memory nothing wrote is plainly wrong.
+
+A segmentation fault or bus error, a stack overflow in particular, is reported with
+its address, the diagnosis, and a stack trace instead of dying silently.
+
+The `coil.primitive` operations are the raw machine operations and are never
+checked: `primitive/iadd`, `isub` and `imul` wrap, and `primitive/cast` keeps the
+low bits. Spell an intended wrap or truncation with them. (Division and shift
+primitives are checked: their bad operands have no defined result.) To turn the
+checks off in one function, give it `:safety/checked false`, from
+`coil.safety.checked`:
+
+```text
+(import \"coil.safety.checked\")
+(defn hash-step :safety/checked false [(h u64) (b u64)] (-> u64) (* (^ h b) 1099511628211))
+```
+
+Arithmetic on a type parameter is checked inside the integer impls, where its call
+site is not known, so that report says \"in generic code\" instead of a location;
+the report names the generic operation's own location when it can, and the stack
+trace shows its caller. Naming `coil.safety` in `--use`, a `[metaprograms]`
+list or a `[profile.NAME]` list also turns on `--debug-checks`, so a library
+collection such as `ArrayList` checks its own invariants too. Importing
+`coil.safety` from source does not: that needs `--debug-checks` or a profile with
+`debug-checks = true`.
+
+## Runtime checks: `--debug-checks`
+
+```text
+(defn main [] (-> i64)
+  (let [xs (: [1 2 3] (slice i64))]
+    (get xs 5)))
+```
+
+```sh
+$ coil run oob.coil --debug-checks
+coil: invalid slice header or slice index out of bounds in get (--debug-checks)
+```
+
+With the flag, the standard library checks its own invariants:
+
+- slice reads, writes and `subslice` bounds, and `subslice` with `lo > hi`;
+- slice and string headers with a negative length or a null data pointer;
+- `ArrayList` length/capacity and indexed `get`/`set!`;
+- `HashMap` capacity, counts, storage, allocator and key operations;
+- every allocator call's allocator and function slots.
+
+It also loads a checker that warns when a function returns a pointer to one of
+its own stack locals. Without the flag, Coil emits the same code as if the
+checks had never been written.
+
+## Sanitizers
+
+```sh
+coil run app.coil --sanitize=address     # invalid addresses, use-after-free, overruns
+coil run app.coil --sanitize=thread      # data races, with both threads' stacks
+coil run app.coil --sanitize=memory      # uninitialized reads (Linux only)
+coil run app.coil --sanitize=undefined   # overflow, division by zero, bad shifts
+```
+
+Pick one mode per build; they use incompatible runtimes and Coil rejects
+combinations. `undefined` covers signed add/subtract/multiply overflow,
+division or remainder by zero, signed division overflow, and negative or
+oversized shift amounts:
+
+```text
+coil: undefined behavior: integer division or remainder by zero (--sanitize=undefined)
+```
+
+Trust MemorySanitizer reports only when every native library the program
+calls is also instrumented. Coil does not sanitize metaprograms, because they
+run inside the compiler.
+
+## When a program crashes: `--debug-runtime`
+
+`--debug-runtime` is the development profile. It turns on `--debug-checks`,
+AddressSanitizer, stack canaries and validation of indirect calls and dynamic
+dispatch, and installs a crash handler. On a fatal signal the handler prints
+the signal, fault address, thread, recent events and a stack trace, then
+re-raises the signal:
+
+```text
+coil crash: signal=0x000000000000000b fault-address=0x0000000000000000 thread=0x00000001f80e1d80 ...
+recent events:
+  about to read a bad pointer
+stack trace:
+0   app        0x0000000100e7cb68 coil.crash.handler + 952
+1   libsystem_platform.dylib  0x000000018bee3744 _sigtramp + 56
+2   app        0x0000000100e7d1d0 main + 760
+```
+
+Record your own breadcrumbs with `coil.debug-runtime`; the most recent ones
+appear under `recent events` in the report:
+
+```text
+(import \"coil.debug-runtime\" :as debug-runtime)
+(debug-runtime/event! \"loaded config\")
+(debug-runtime/set-event-capacity! 64)     ; how many recent events to keep
+```
+
+Set `COIL_CRASH_REPORT=/path/to/report` to also write the report to a file,
+along with the compiler, profile, backend and target that built the program.
+
+## Debugging allocators
+
+Every allocator in Coil is a `(dyn Allocator)`, so you can pass a checking
+allocator anywhere an ordinary one goes.
+
+### Leaks and bad frees: `coil.debug-allocator`
+
+```coil
+(module example.leak-check)
+(import \"coil.alloc\" :as alloc :use [malloc-allocator])
+(import \"coil.debug-allocator\" :use [DebugAllocator])
+
+(defn main [] (-> i64)
+  (let [debug (DebugAllocator::new (malloc-allocator))
+        a (view debug)
+        kept (alloc/box! a i64 1)
+        freed (alloc/box! a i64 2)]
+    (alloc/destroy a freed)
+    (let [leaks (deinit! debug)]
+      (println \"live allocations at exit: {}\" leaks)
+      0)))
+```
+
+```output
+live allocations at exit: 1
+```
+
+The debug allocator wraps any backing allocator, in the manner of Zig's
+`DebugAllocator`. It tracks every allocation and records its stack, checks red
+zones before and after each block, and rejects frees of unknown or interior
+pointers without touching them. It also catches double frees, naming where the
+block was allocated and where it was first freed, and size, type or alignment
+mismatches. A freed block is poisoned and held in a quarantine of at most 64 MiB
+(`set-quarantine-limit!`; 0 holds every block), and a freed block of a page or
+more is made inaccessible, so a stale access to it faults. `(view debug)` is the
+`(dyn Allocator)` to allocate through. `report-leaks!` prints every live
+allocation with its stack and returns how many there were; `deinit!` does that,
+releases everything, and returns the count. Call it only after every thread has
+stopped using the allocator. `(DebugAllocator::global)` is the process-wide
+instance over the C heap, whose leaks are reported at exit.
+
+To check only in debug builds, use the macro form. `(debug-allocator inner)`
+is the wrapped allocator under `--debug-checks`, and exactly `inner`
+otherwise.
+
+### Faults at the bad access: `coil.guardalloc`
+
+`(guard-allocator inner)` places each allocation next to an inaccessible page
+and protects freed pages while they sit in quarantine, so an overrun or stale
+read faults at the instruction that made it. It is active only under
+`--debug-checks`; otherwise it is `inner`.
+
+### Counting allocations: `coil.tracealloc`
+
+```coil
+(module example.trace-alloc)
+(import \"coil.alloc\" :as alloc :use [malloc-allocator])
+(import \"coil.tracealloc\" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut state) (zeroed TracingAllocator)
+        a (view (TracingAllocator::init (mut state) \"demo\" (malloc-allocator)))
+        first (alloc/box! a i64 1)
+        second (alloc/box! a i64 2)]
+    (alloc/destroy a first)
+    (let [counts (stats (mut state))]
+      (println \"calls={} live={} peak={}\"
+               (.allocation-calls counts) (.current-live-bytes counts) (.peak-live-bytes counts))
+      0)))
+```
+
+```output
+calls=2 live=8 peak=16
+```
+
+`TracingAllocator::init` fills the caller's storage, `view` is the allocator to
+hand out, and `stats` returns an `AllocatorStats`, which holds
+`allocation-calls`, `requested-bytes`, `cumulative-bytes`, `current-live-bytes`
+and `peak-live-bytes`. `backing-bytes` is `-1`, because a generic wrapper cannot
+see how much memory the inner allocator has reserved.
+
+## Checking foreign out-parameters
+
+When a C function fills a buffer you provide, `with-checked-out` from
+`coil.checked-ffi` surrounds that buffer with canaries and checks them as soon
+as the call returns:
+
+```text
+(import \"coil.checked-ffi\" :use [with-checked-out])
+(with-checked-out allocator (sizeof Winsize) (alignof Winsize) out
+  (ioctl fd TIOCGWINSZ out))
+```
+
+A write before or past the buffer aborts the program with a message naming
+which boundary it crossed.
+
+## Where does compile time go?
+
+`coil build file.coil --timings` prints a table of every compiler phase at exit:
+inclusive milliseconds, share of wall time, call count, nested by phase. Spans under
+1 ms are summarized, not listed. Times are inclusive of the phases nested under them,
+and the parallel backend's worker rows run concurrently, so they can exceed the wall
+total. The flag works on any command that compiles. `COIL_TRACE=1` remains the raw
+begin/end event stream.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `COIL_CRASH_REPORT=PATH` | Also write `--debug-runtime` crash reports to PATH |
+| `COIL_CC=PATH` | C driver used to link (and to link sanitized builds) |
+| `LLVM_CONFIG=PATH` | Which `llvm-config` names the clang used for sanitizer builds |
+| `COIL_TRACE=1` | Compiler phase timings and memory events |
+| `COIL_TRACE_PHASES=1` | In a cross build, list each module and function left to the build machine and why every other module is in the program |
+| `COIL_MTRACE=rounds\\|forms\\|diff\\|mem` | Trace metaprogram transform rounds; `mem` prints per-metaprogram allocation |
+| `COIL_META_ARENA=0\\|poison` | Disable per-expansion metaprogram arenas, or fill released arena memory with `0xDD` |
+| `COIL_WORKER_STACK_SIZE`, `COIL_WORKER_GUARD_SIZE` | Compiler worker-thread stack and guard size, in bytes |
+| `COIL_LLVM_WORKER_STACK_SIZE` | Stack size of parallel LLVM code-generation workers, in bytes |
+| `COIL_PERF_MAP=1` | Append `START SIZE NAME` for every JIT-compiled function (metaprograms, `coil.jit` sessions) to `/tmp/perf-<pid>.map`, the map Linux `perf` reads |
+| `COIL_META_JIT=0` | Run metaprograms from symbolized dylibs instead of in-memory code, so macOS `sample` and Instruments can name their frames |
+
+A program that needs its own thread stack size uses
+`coil.thread/Thread::spawn-configured`, which takes explicit stack and guard
+sizes in a `ThreadConfig::new`.
+
+## Troubleshooting sanitizer links
+
+**`cannot find …/libclang_rt.asan.a`** (or `tsan`, `msan`). Sanitized builds
+link with the clang beside `llvm-config --bindir`, not the `cc` on `PATH`, so
+`CC=` has no effect. Run `llvm-config --bindir`:
+
+- If it names an LLVM you did not intend, a different `llvm-config` is
+  shadowing the one you want (a hand-built `/usr/local/bin/llvm-config`, for
+  example). Fix which one wins, or set `LLVM_CONFIG` to the right one.
+- If it names the right LLVM, that clang was built without compiler-rt. Point
+  `LLVM_CONFIG` (or `COIL_CC`) at an LLVM that has the sanitizer runtimes, or
+  install compiler-rt for it.
+
+If the driver cannot be run at all, the error names the missing binary instead.
+")
+
+(defn jit [] (-> (slice u8))
+  "# The REPL and the stateful JIT
+
+Coil can keep a compiler running inside a process. The terminal REPL is one
+client of it; `coil.jit` lets your own program be another. Both use one
+model: a **session** holds an accepted environment (types, functions, traits,
+impls, macros, generic specializations) plus the native code compiled so far.
+Each submission compiles only its new forms against that environment, and is
+either accepted as a whole or rejected as a whole.
+
+## The terminal REPL
+
+```text
+$ coil repl
+coil> (defn double [(x i64)] (-> i64) (* x 2))
+coil> (defn quad [(x i64)] (-> i64) (double (double x)))
+coil> (quad 3)
+12
+coil> (defn double [(x i64)] (-> i64) (* x 10))
+coil> (quad 3)
+300
+coil> (double :x 3)
+30
+```
+
+Forms may span lines; the prompt changes until the brackets balance. A result
+prints through `Debug` if its type implements it, otherwise `Display`. A type
+with neither prints from its structure, the way `(derive Debug T)` would print
+it, with each part that has its own `Debug` or `Display` printed through that:
+
+```text
+coil> (defstruct Point [(x i64) (y i64) (next (ptr Point))])
+coil> (Point :x 1 :y 2 :next (cast (ptr Point) 0))
+(Point :x 1 :y 2 :next #<(ptr Point) 0x0>)
+```
+
+A pointer prints its address and is not followed, and a type with no visible
+structure prints as `#<T>`. Nothing is derived: the program gains no impl, so
+you can still write `(derive Debug Point)` later. `coil.repl`, the REPL's
+metaprogram, does this printing.
+
+| Command | Does |
+|---|---|
+| `:type EXPR` | Show an expression's type without running it |
+| `:load NAMESPACE` | Import a module (from the project, when run in one) |
+| `:compile FORMS` | Submit arbitrary top-level forms, including metaprogram registrations |
+| `:defs` | List current definitions |
+| `:reset` | Throw away the environment and start fresh |
+| `:cancel` | Abandon a half-typed multi-line form |
+| `:help`, `:quit` | |
+
+### What redefinition does
+
+Ordinary non-generic `defn`s are live. Redefining one with the same signature
+updates it everywhere, including in functions compiled earlier, like `quad`
+above. Each REPL function is published through a `Var`: a stable, typed
+function-pointer cell. Callers go through the cell, and a redefinition swaps
+what it holds.
+
+- A redefinition with a different signature, including different parameter
+  names, is rejected, and the working definition stays.
+- A failed submission changes nothing. `alloc-static` storage from accepted
+  submissions survives later ones.
+- Each implementation is its `Var`'s metadata root (`:jit/root`, versioned by
+  `primitive/code-session-submission`), so `jit-reclaim-retired!` frees the
+  implementations a `Var` no longer holds and keeps the one it does.
+- A generic function can be redefined too. It has no single function pointer
+  to swap, so new uses specialize the new template, while code compiled earlier
+  keeps the specialization it already bound.
+- An impl submitted again replaces the accepted one: a trait impl, an inherent
+  impl or a generic impl with the same header. Code compiled earlier keeps the
+  impl it bound.
+- Types, macros, `def` bindings and `defn*` functions are static: you can't
+  redefine them.
+- A `(module NAME)` form switches the namespace for later input. It does not
+  move existing definitions.
+
+### A project's REPL
+
+Run inside a project, `coil repl` reads its `Coil.toml`, so `:load app.module`
+imports project sources and dependencies.
+
+A native GUI usually has to own the main thread. For that, run
+`coil repl --app package.module` and type `:run`. The module must define three
+functions, each taking no arguments and returning `i64`:
+
+| Function | Called |
+|---|---|
+| `repl-launch` | Once, on `:run`, on the main thread |
+| `redraw` | On the UI thread after each accepted edit |
+| `repl-stop` | On `:quit`, before the session is released |
+
+You type edits on a terminal thread; the REPL compiles and publishes them on
+the UI thread. It loads the frameworks the manifest lists into its own
+process.
+
+### Making an existing module live
+
+Functions compiled in the initial build are normally bound statically, so
+redefining one in the REPL does not reach callers compiled before it. To make
+a module's functions live from the start, add this marker to it:
+
+```text
+(import \"coil.repl\")
+(defn __repl_vars [] (-> Code) (coil.repl/var-module))
+```
+
+Its runtime functions then use the same `Var` publication as REPL
+definitions. An ordinary ahead-of-time build leaves them at their initial
+values.
+
+## Embedding the compiler: `coil.jit`
+
+```coil
+(module example.jit-basics)
+(import \"coil.cc\" :as cc)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.jit\" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (jit-compile! (mut session)
+      \"(defn base [] (-> i64) 40)
+       (defn answer [] (-> i64) (+ (base) 2))
+       (export-c [answer :as \\\"demo_answer\\\"])\")
+    (let [address (jit-symbol-address (mut session) \"demo_answer\")
+          answer (cast (fnptr (cc/C) [] i64) address)]
+      (println \"answer = {}\" (call-ptr answer)))
+    (jit-reset! (mut session))
+    0))
+```
+
+```output
+answer = 42
+```
+
+Importing `coil.jit` links the compiler into your program; a program that
+doesn't import it links none of it. The installed toolchain ships it as a
+prebuilt unit, so building against it is quick after the first time per
+backend. `jit-session-new` finds the matching toolchain through `coil` on
+`PATH`; `jit-session-new-with-toolchain` takes an explicit compiler command.
+
+### Session API
+
+| Call | Returns | Does |
+|---|---|---|
+| `(jit-compile! s SOURCE)` | 0 or nonzero | Compile top-level forms into the session |
+| `(jit-compile-with-entry! s SOURCE ENTRY)` | 0 or nonzero | Compile, then run the `i64` expression ENTRY: 0 accepts, anything else rejects |
+| `(jit-evaluate! s EXPR)` | 0 or nonzero | Evaluate an expression of any type and discard its value |
+| `(jit-prepare! s SOURCE)`, `(jit-prepare-with-entry! s SOURCE ENTRY)` | 0 or nonzero | Compile without publishing |
+| `(jit-commit-prepared! s)`, `(jit-abort-prepared! s)` | | Publish or discard the prepared candidate |
+| `(jit-symbol-address s NAME)` | `(ptr i8)` | Address of an `export-c` symbol; null if absent |
+| `(jit-diagnostic s)`, `(jit-pending s)`, `(jit-status s)` | | Why the last submission failed (every located diagnostic of its compile); the pending candidate |
+| `(jit-session-set-quiet! s true)` | 0 | Stop also writing diagnostics to stderr; `jit-diagnostic` still has them |
+| `(jit-session-set-source-name! s NAME)` | 0 | Name submitted source `NAME` in diagnostics instead of `<jit>` |
+| `(jit-reset! s)` | 0, or -1 | Release everything and start empty; -1 while leases are held |
+| `(jit-session-free! s)` | 0, or -1 | Reset, then free the session itself and null the handle; -1 while leases are held |
+| `(jit-session-new-with-options a OPTIONS)` | `(Result JitSession JitOptionsError)` | Create a session with a chosen backend and optimization level (below) |
+
+An exit handler that loaded code registers with `atexit` or `__cxa_atexit` runs
+when the session releases that code (a reclaim, `jit-reset!` or
+`jit-session-free!`), on either backend, as `dlclose` runs a library's.
+
+A submission sees everything accepted before it. Never resubmit accepted
+source, because definitions are not overwritten (see below). A `(module NAME)`
+form selects the namespace for later submissions; it starts as `jit.session`.
+A module accepted earlier, or declared earlier in the same source, can be
+imported by name like one on disk.
+
+- Compilation and publication are transactional. A rejected candidate,
+  including one rejected by its entry expression, leaves the accepted
+  environment and native code as they were. Coil does not roll back the
+  entry's own runtime effects; undoing them is the caller's job.
+- Preparing a second candidate aborts the first. There is no API to replace
+  the whole source or replay it.
+- Serialize compiler calls across the process: sessions share compiler state,
+  including the checked prelude. You may nest calls synchronously, but never
+  run two at once, even on different sessions. The calls may all come from one worker
+  thread, and other threads may run code published by any session meanwhile.
+  `jit-evaluate!` and entry expressions run on the calling thread.
+- `COIL_META_MAIN=1` asks for metaprograms on the process main thread. An
+  embedding host honors it only when it compiles on its main thread; a
+  submission from any other thread fails with a diagnostic saying so.
+- The session does not keep the source it was given. If you need a journal,
+  keep one yourself.
+
+### Backends and optimization
+
+A session publishes runtime code through one of two backends:
+
+| Backend | Hosts | Compiles | Generated code |
+|---|---|---|---|
+| `(Native)` | macOS arm64 (the default there) | fast, about 5 ms for a small submission | unoptimized; roughly `-O0` or slower |
+| `(Llvm)` | macOS arm64, Linux x86-64 (the default there) | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
+
+`jit-session-new` uses the host's default at level 0. To choose, pass a
+`JitOptions` to `jit-session-new-with-options`, which returns a `Result`:
+
+```coil
+(module example.jit-optimized)
+(import \"coil.cc\" :as cc)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.jit\" :use *)
+
+(defn main [] (-> i64)
+  (let [defaults (jit-default-options)
+        options (JitOptions :toolchain (.toolchain defaults) :backend (Llvm) :opt-level 2)]
+    (match (jit-session-new-with-options (malloc-allocator) options)
+      (Ok [session]
+        (let [(mut s) session]
+          (jit-compile! (mut s)
+            \"(defn sum-to [(n i64)] (-> i64)
+               (let [(mut total) 0]
+                 (for i (range 0 n) (set! total (+ total i)))
+                 total))
+             (export-c [sum-to :as \\\"sum_to\\\"])\")
+          (let [sum-to (cast (fnptr (cc/C) [i64] i64) (jit-symbol-address (mut s) \"sum_to\"))]
+            (println \"{}\" (sum-to 1000000)))
+          (jit-session-free! (mut s))
+          0))
+      (Err [problem] (println \"refused: {:?}\" problem) 1))))
+```
+
+```output
+499999500000
+```
+
+Metaprograms run on the host's in-memory engine whichever backend publishes the
+runtime code, and the level applies only to runtime code. The session keeps its
+backend and level across `jit-reset!`; `(jit-session-backend s)` reports the
+backend, and `JitBackend` implements `Eq` and `Debug`. The options are refused with `(Err …)`, before anything is created,
+when the host lacks the backend (`UnsupportedBackend`) or `opt-level` is
+outside 0–3 or nonzero for `Native` (`InvalidOptLevel`);
+`jit-options-error-message` describes either.
+
+On an Apple M-series machine, a benchmark that generates, parses and hashes
+24 MB of JSON-like text, plus an integer and a floating-point loop, gave:
+
+| | JSON | integer | float | first compile |
+|---|---|---|---|---|
+| `Native` | 956 ms | 4801 ms | 2015 ms | 362 ms |
+| `Llvm`, level 0 | 522 ms | 2945 ms | 1344 ms | 564 ms |
+| `Llvm`, level 2 | 42 ms | 599 ms | 296 ms | 651 ms |
+| AOT `coil build -O3` | 46 ms | 600 ms | 296 ms | |
+
+Later small submissions cost about 15 ms with either backend. Pick `Llvm` at
+level 2 for code whose run time matters more than its compile time.
+
+### Calling compiled code
+
+To call a function directly, give it a C name with `export-c`, look up its
+address with `jit-symbol-address`, and cast the address only to its exact C
+function-pointer type. An address stays valid while the generation that
+published it is alive. To hold one beyond the current operation, take a lease:
+`jit-generation-retain-current!` returns a token and
+`jit-generation-release-token!` gives it back. `jit-reset!` refuses (returns
+-1) while any lease is outstanding.
+
+To lease without allocating at publication time, reserve capacity first with
+`jit-generation-reserve-tokens!`, then call `jit-generation-retain-reserved!`
+after acceptance. Reserving returns -1 for a bad count and -2 on allocation
+failure. The reserved retain returns -1 if capacity is exhausted or there is
+no current generation.
+
+## Opting into redefinition
+
+Plain SDK sessions are static: redefining an accepted function is an error,
+and existing callers keep what they were compiled against. A metaprogram
+decides whether to hot reload, and the REPL uses `coil.repl`'s policy. Opt in
+by importing it and using its `publish` entry:
+
+```coil
+(module example.jit-reload)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.jit\" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (println \"first: {}\"
+             (jit-compile-with-entry! (mut session)
+               \"(import \\\"coil.repl\\\") (defn f [] (-> i64) 15)\"
+               \"(coil.repl/publish)\"))
+    (println \"replacement: {}\"
+             (jit-compile-with-entry! (mut session)
+               \"(defn f [] (-> i64) 27)\"
+               \"(coil.repl/publish)\"))
+    (jit-reset! (mut session))
+    0))
+```
+
+```output
+first: 0
+replacement: 0
+```
+
+Under this policy an impl submitted again replaces the accepted impl with the
+same header, as if the submission began with the matching `retire-impl` or
+`retire-inherent` (below). A plain session keeps the strict rule, and a duplicate
+impl is an error there unless the submission retires the old one itself.
+
+A `const` initializer or a `(comptime …)` form is evaluated by the compiler from
+source, and a `Var` is a runtime cell that holds nothing until the program runs.
+So each published function of the submission that such an expression reaches,
+directly or through other published functions, also gets a plain twin with the
+same body, and the expression calls the twin. The constant is folded from the
+source of its own submission: redefining a function later changes what the
+program runs and leaves the constant as it was. A later submission can use the
+constant.
+
+Under this policy each function gets a fresh implementation identity per
+version, published through a `Var`. Compatible replacements reach existing
+callers. The policy records the identities in transactional session state, so
+it never resubmits earlier bodies. Because such functions are `Var`s,
+`export-c` cannot name them.
+
+A metaprogram implementing its own policy can keep state across submissions
+with `primitive/code-session-state` and `primitive/code-session-stage!`. A
+later stage of the same transaction reads what an earlier stage staged with
+`primitive/code-session-staged-state`.
+
+### Renaming and retiring declarations
+
+`(defalias Name Target)` gives a declaration a second name. It works for types,
+constructors, functions, variants, consts and macros, used bare, through
+imports, or fully qualified. A later submission may point the alias somewhere
+else. New code then binds the new target, while code accepted earlier keeps
+the target it bound:
+
+```coil
+(module example.jit-alias)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.jit\" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (jit-compile! (mut session)
+      \"(defn area-v1 [(w i64) (h i64)] (-> i64) (* w h))
+       (defalias area area-v1)
+       (defn old-caller [] (-> i64) (area 2 3))\")
+    (jit-compile! (mut session)
+      \"(defn area-v2 [(w i64) (h i64)] (-> i64) (+ (* w h) 1))
+       (defalias area area-v2)
+       (defn new-caller [] (-> i64) (area 2 3))\")
+    (println \"old and new callers agree with their own versions: {}\"
+             (jit-compile-with-entry! (mut session) \"\"
+               \"(if (and (= (old-caller) 6) (= (new-caller) 7)) 0 1)\"))
+    (jit-reset! (mut session))
+    0))
+```
+
+```output
+old and new callers agree with their own versions: 0
+```
+
+A definition is never written twice: defining an accepted function, struct,
+sum, constant, `def` or macro again is an error (\"already exists\"). A
+submission can retire accepted declarations instead. A retired declaration is
+gone: nothing new resolves to it, and its name may be defined again, in the
+same submission or any later one:
+
+```text
+(retire-defn Name)              ; a function or macro
+(retire-struct Name)            ; a struct
+(retire-sum Name)               ; a sum and its variants
+(retire-const Name)             ; a constant
+(retire-def Name)               ; a `def`
+(retire-alias Name)             ; an alias
+(retire-trait Name)             ; the trait and every impl of it
+(retire-impl [T…] Trait Type)   ; the trait impl with exactly this pattern
+(retire-inherent [T…] Type)     ; inherent impls with exactly this pattern
+```
+
+```coil
+(module example.jit-retire)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.jit\" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (jit-compile! (mut session)
+      \"(defn area [(w i64) (h i64)] (-> i64) (* w h))
+       (defn old-caller [] (-> i64) (area 2 3))\")
+    (println \"written again: {}\"
+             (jit-compile! (mut session) \"(defn area [(w i64)] (-> i64) (* w w))\"))
+    (jit-compile! (mut session)
+      \"(retire-defn area)
+       (defn area [(w i64)] (-> i64) (* w w))
+       (defn new-caller [] (-> i64) (area 4))\")
+    (println \"each caller runs what it bound: {}\"
+             (jit-compile-with-entry! (mut session) \"\"
+               \"(if (and (= (old-caller) 6) (= (new-caller) 16)) 0 1)\"))
+    (jit-reset! (mut session))
+    0))
+```
+
+```output
+written again: 1
+each caller runs what it bound: 0
+```
+
+The new definition may have another signature or layout. Native code already
+accepted keeps what it bound, and the retired definition's code stays alive
+while something accepted still calls it (`jit-reclaim-retired!` frees it once
+nothing does). Retiring something that is not there has no effect. One
+submission may bind a given name only once.
+
+## Letting generated code go
+
+Metaprograms that generate a new implementation per edit would otherwise keep
+every old version's compiler metadata alive. Mark generated concrete
+definitions so they stop being metadata roots once published:
+
+```text
+(import \"coil.jit.lifetime\")
+(defn implementation :jit/retain false [] (-> i64) 27)
+```
+
+The native code stays callable through any pointer you hold. The compiler
+metadata survives only while something retained still depends on it: a
+caller, an initializer, a generic, a function that names a type anywhere in
+its body, or a type that holds it in a field. That holds however long ago the
+reader was accepted. A retired declaration depends on nothing. The annotation is
+rejected on generic and `Code`-returning functions.
+
+Records and sums accept `:jit/retain false` too, before their field or
+variant list. Their impls do not keep them alive by themselves: an impl
+selected by a retired type is dropped along with it, so a migration impl from
+`Old` to `New` does not keep `Old` alive.
+
+### Versioned roots
+
+A generated schema that must stay constructible until its next revision can be
+kept alive through a versioned root:
+
+```text
+(defstruct Physical1 :jit/retain false [(value i64)])
+(defn descriptor1 :jit/retain false :jit/root 1 :jit/root-version 1
+  [] (-> Physical1) (Physical1 :value 7))
+```
+
+A later submission defines `Physical2` and `descriptor2` with the same root ID
+and a larger version. Only the newest descriptor is a root, and its
+dependencies stay alive; the older version's are released unless something
+else needs them. IDs are scoped to the module. Duplicate updates of one root
+in a submission, stale versions, non-positive values, and root annotations
+without `:jit/retain false` are errors. A rejected candidate does not advance
+a root.
+
+## Checked states as values
+
+A session can hand out compiler states as values. A checked-only session
+(`jit-checked-session-new`) serves tools like a live type checker that never run
+code. A session that runs code does too: `jit-env-current` is the running
+program's state, and a check against it is never compiled to native code or
+published. So a client can ask what an edit depends on before submitting it.
+
+| Call | Does |
+|---|---|
+| `(jit-env-empty)` | The state to build the first one on |
+| `(jit-env-check s BASE SOURCE)` | Check SOURCE against BASE; returns a new state. BASE is unchanged |
+| `(jit-env-valid? E)` | False for the empty state and for a failed check (see `jit-diagnostic`) |
+| `(jit-env-defines? s E NAME)`, `(jit-env-live-function allocator s E …)` | Query a state |
+| `(jit-env-stale-count s E)`, `(jit-env-stale-name s E I)` | Earlier definitions that depend on something this check changed |
+| `(jit-env-definition-source s E NAME)` | A definition's own source text |
+| `(jit-env-release! s E)` | Release a state; any order |
+
+Hold as many states as you like, such as before and after an edit, or two
+edits of the same base. A definition is never written twice: a check that
+redefines a function, struct, sum, constant, `def` or macro is refused with
+\"already exists\". A client that wants a name to mean something new gives the new
+definition its own name and points the name at it with `defalias`, or retires
+what the name meant (`retire-defn`, `retire-struct`, `retire-alias`, and the
+other retire forms above) and defines the name again. How it names its
+definitions over time is up to the client.
+
+A check reports the earlier functions and constants that depend on what it
+changed. It does not recheck them, refuse the edit, or replace anything. A
+definition depends on a change when it reaches, directly or through an accepted
+definition that holds it by value:
+
+- a name that now points at a different definition (`defalias`), whatever kind
+  of definition: function, struct, sum, constant, `def`, macro or generic;
+- a declaration that was retired (whether or not the same check defines the
+  name again);
+- a name its module did not define, which a new definition in that module now
+  captures (it had been reached through an import, `coil.core`, or a trait
+  method).
+
+A definition marked `:jit/retain false` is released once nothing uses it, so it
+stops being reported. `tests/jit/env_stale_complete.coil`
+lists the expected set for each kind of edit.
+
+`jit-reset!` refuses while any state is held. Source that stages session state
+cannot be checked as a value. `tests/jit/live_checker.coil` is
+a complete client that names its own versions; `jit_env_native.coil` checks
+against a running session.
+
+## The program a session runs in
+
+A session inside a program can be given that program as its environment, so the
+code it compiles calls the program's own functions, reads and writes its own
+`def`s, and uses its types, generics and macros. The compiler never does this on
+its own and nothing marks a definition for it. `coil.meta` offers queries about the
+checked program (see [METAPROGRAMS.md](METAPROGRAMS.md)) and a helper that builds an
+environment from them, and a metaprogram you write calls them and decides what to
+hand over. The program gives the session the result before its first submission:
+
+```text
+(jit-session-set-environment! (mut session) text)
+```
+
+`text` is ordinary Coil source that begins with a `(toolchain :compiler … :target …)`
+header (`(meta/toolchain)` is the form). The session checks that header against
+its own toolchain, and compiles the rest as its first submission. It returns 0, or:
+-1 once the session has started; -2 when the header is missing or another
+toolchain or target made it; -4 when the text does not compile. `jit-diagnostic`
+says which.
+
+`meta/embed-environment` is the helper. Called from a transform, it adds to a host
+module a function that returns the environment of some modules as text:
+
+```text
+;; app/tooling.coil -- build time
+(defn embed [(modules Code)] (-> Code)
+  (meta/transform-result
+    (meta/embed-environment modules `app.main \"environment\"
+      `(app.core)                                   ; the modules to describe
+      (meta/answered (meta/definitions `app.core))))) ; the functions and defs to hand over
+
+;; app/main.coil
+(import \"app.core\" :as core)
+(import \"app.tooling\" :use [embed])
+(import \"coil.jit.environment\" :as env)
+(transform embed)
+…
+(let [text (environment)]
+  (jit-session-set-environment! (mut session) text)
+  (env/free! text))
+```
+
+The last argument is a list of qualified names, so everything in a module is
+`(meta/answered (meta/definitions M))`, and a smaller set is a list you build, or an
+empty list for types only. (`meta/definitions` answers a `primitive/ProgramAnswer`,
+`(Answer NAMES)` or why there is none; `meta/answered` takes NAMES or stops the
+build.) What the text holds:
+
+- A record, sum, trait, generic, macro, alias, constant and impl of a described
+  module is copied as written, and the session compiles it itself.
+- A function in the list becomes a `defn` with the function's own signature whose
+  body calls the program's function through its address. The address is only known
+  when the program runs, so the generated function builds the text then
+  (`coil.jit.environment` holds the builder it calls). Naming the function in that
+  generated code also keeps it in the binary at every optimization level, and the
+  host module must import the modules it hands over so it can name them. A call
+  goes through a pointer, so it is not inlined, and a function that takes or returns
+  a record works.
+- A `def` of type `Var` in the list becomes a `Var` over the program's own cell, so
+  `(get counter)` and `(set counter v)` in the session reach the program's storage.
+  A plain `def` is not a place and cannot change, so a copy of it is the same value.
+- A function or `def` not in the list is left out, and a generic or macro that calls
+  one must find it handed over where the session uses it.
+
+The program owns the text the function returns and releases it with
+`coil.jit.environment/free!`. None of this is required: a metaprogram can
+build the text itself from `meta/declaration`, `meta/definition-source`,
+`meta/module-header`, `meta/module-impls` and `meta/source`, and `meta/source`
+renders any form as text, so what it learns can be written to a file with `coil.fs`
+and read in a later build, or handed on in any form it likes.
+`tests/jit/host_environment.coil` is a complete host, and
+`src/examples/jit_expose/` is a small demo you can run
+(`COIL_NAMESPACE_ROOTS=src/examples coil run src/examples/jit_expose/demo.coil`): a
+metaprogram hands an application to a session, which type checks new code against
+it, calls the program's own functions, and shares one of its globals.
+
+The handed-over definitions belong to the program: a session never reclaims or
+redefines them. It may `retire-` one and define the name again, and code the program
+compiled ahead of time keeps calling the original.
+
+## Discovering a program's sources
+
+`(jit-read-source-graph allocator ENTRY)` finds an entry's source modules using
+the same namespace roots and configuration as a build, without compiling
+anything. Check `jit-source-graph-ok?`, then read `jit-source-graph-entry`,
+`jit-source-graph-count`, and, by index, `jit-source-graph-module`,
+`jit-source-graph-path` and `jit-source-graph-text`. On failure,
+`jit-source-graph-diagnostic`, `jit-source-graph-error-path` and
+`jit-source-graph-error-line` describe the error. The result belongs to the
+allocator you passed. Prebuilt units appear as opaque dependencies, not as
+sources.
+
+## Platforms
+
+On macOS arm64 a session uses Coil's own arm64 backend unless you choose
+`Llvm`; Coil links the toolchain's libLLVM into a program that imports
+`coil.jit` automatically. On Linux x86-64 every session lowers through LLVM's
+ORC JIT (`jit-backend` reports `\"llvm-orc\"`), and a program embedding `coil.jit`
+there must link LLVM:
+
+```sh
+coil build app.coil --link-flag \"-L$(llvm-config --libdir)\" --link-flag -lLLVM
+```
+
+The stock `coil repl` is already linked against LLVM. On both platforms, old
+code stays mapped for function pointers that captured it. Each new
+generation's `alloc-static` storage keeps the addresses the previous
+generation gave it.
+
+## Memory and tracing
+
+Each accepted submission replaces one compact graph of live compiler metadata
+and frees the compiler's scratch memory, so accepted compilations do not
+accumulate. Scratch segments of 1 MiB and more are page mappings returned to
+the system when freed, so a host does not stay large after a compile. The
+process checks the implicit prelude once, the first time a session of a given
+configuration compiles (about 350 ms), and every later session and every reset
+session builds on that shared, read-only state: its first compile takes about
+30 ms, a later one a few milliseconds. Sessions still get their own native code
+and their own prelude statics. A session that loaded a project or is
+checked-only checks the prelude itself. A source provider's session shares the
+prelude too; the provider is compiled once, beside it, when it is set. Native code is owned separately: retiring metadata does not unmap
+code that a published pointer may still call, and `jit-reset!` releases both.
+Source text is kept only while live metadata refers to it.
+
+| Variable | Shows |
+|---|---|
+| `COIL_JIT_TRACE=1` | Per-submission events on stderr: parsed declarations, checked and emitted function bodies (including nested units), the retained catalog, and retained byte counts |
+| `COIL_JIT_TRACE_MEMORY=1` | With the above, a census of retained record types |
+| `COIL_JIT_PROTECT=1` | Make accepted metadata read-only. A stray store faults at the store (SIGBUS on macOS, SIGSEGV on Linux) instead of corrupting a later edit. A checking mode: it costs a mapping per block |
+| `COIL_TRACE=1` | Compiler phase timings, including the snapshot's scratch arenas |
+
+To find the writer behind a `COIL_JIT_PROTECT` fault, run the program under
+`lldb --batch -o run -o bt`.
+")
+
+(defn wasm [] (-> (slice u8))
+  "# WebAssembly
+
+Coil writes browser-ready WebAssembly modules itself, with no separate linker
+and no generated JavaScript glue. You declare the host functions you call,
+export the Coil functions JavaScript calls, and load the `.wasm` file.
+
+```sh
+coil build page.coil --target wasm32-unknown-unknown -o page.wasm
+```
+
+Or set it once for a project:
+
+```toml
+[build]
+target = \"wasm32-unknown-unknown\"
+```
+
+## A complete page
+
+The Coil side:
+
+```text
+(module page)
+
+;;; Host functions: declared but never defined, so each becomes an `env.*` import.
+(extern js_log :cc (cc/C) [(ptr u8) i32] (-> void))
+(extern js_document :cc (cc/C) [] (-> externref))
+(extern js_set_title :cc (cc/C) [externref (ptr u8) i32] (-> void))
+
+(defn text-len [(s (slice u8))] (-> i32) (cast i32 (len s)))
+
+(defn log [(s (slice u8))] (-> void)
+  (js_log (data s) (text-len s)))
+
+(defn add [(a i32) (b i32)] (-> i32) (+ a b))
+(export-c [add :as \"add\"])
+
+(defn main [] (-> i64)
+  (log \"hello from coil\")
+  (let [title \"Coil page\"]
+    (js_set_title (js_document) (data title) (text-len title)))
+  0)
+```
+
+The JavaScript side:
+
+```js
+const memory = () => instance.exports.memory;
+const text = (ptr, len) =>
+  new TextDecoder().decode(new Uint8Array(memory().buffer, ptr, len));
+
+const { instance } = await WebAssembly.instantiateStreaming(fetch(\"page.wasm\"), {
+  env: {
+    js_log: (ptr, len) => console.log(text(ptr, len)),
+    js_document: () => document,
+    js_set_title: (doc, ptr, len) => { doc.title = text(ptr, len); },
+  },
+});
+
+instance.exports.main();                 // returns 0n: an i64 arrives as a BigInt
+console.log(instance.exports.add(2, 3)); // 5
+```
+
+In Node, read the file with `fs.readFile` and call `WebAssembly.instantiate`
+instead of `instantiateStreaming`.
+
+## Exports
+
+`main` and the module's linear `memory` are always exported. Each function
+listed in `(export-c [name :as \"js_name\"])` is exported under that name.
+Arguments and results are WebAssembly scalars: `i32`, `i64`, `f32`, `f64`
+and `externref`. An `i64` appears in JavaScript as a `BigInt`.
+
+`main` is required, even for a module JavaScript only calls into.
+
+## Calling JavaScript
+
+An `extern … :cc (cc/C)` that is declared but never defined becomes an import
+named `env.<name>`. The module imports only the host functions it calls, so
+unused declarations cost nothing.
+
+Strings and byte buffers cross as a pointer and a length into linear memory.
+Pass `(data s)` and `(len s)`, and decode on the JavaScript side
+with `TextDecoder`, as above. String literals and `alloc-static` storage live
+at fixed addresses in the module's memory and need no setup from JavaScript.
+
+## Holding JavaScript values: `externref`
+
+`externref` is an opaque reference to any JavaScript value: a DOM node, a
+promise, a callback. Use it in `extern` signatures, as a parameter or result,
+and in `let` bindings (including `(mut …)` locals). The engine's garbage
+collector manages it, so you never free one.
+
+You can't store an `externref` in linear memory, which rules out struct
+fields, arrays, and anything behind a pointer. To keep one across calls, give it to a
+host-side table and store the `i32` index the host returns:
+
+```js
+const handles = [];
+const env = {
+  js_retain: (ref) => handles.push(ref) - 1,   // Coil keeps the i32
+  js_handle: (i) => handles[i],                // and turns it back into a ref
+};
+```
+
+## The host interface's numbers
+
+A few imports take numbers that differ between operating systems. Coil's wasm
+modules use one fixed numbering for them, Darwin's, whatever machine runs the
+module, so a host on another OS translates:
+
+| Import | Values |
+|---|---|
+| `open` flags | `O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2, `O_APPEND` 0x8, `O_NOFOLLOW` 0x100, `O_CREAT` 0x200, `O_TRUNC` 0x400, `O_EXCL` 0x800, `O_DIRECTORY` 0x100000, `O_CLOEXEC` 0x1000000 |
+| `clock_gettime` clock id | 0 = wall clock, 6 = monotonic |
+| `readdir` entry | `d_type` at byte 20, the name at byte 21 |
+
+A host should fail a call with a flag or clock id outside the table (the
+bootstrap's `src/bootstrap/runtime.c` sets `EINVAL`) rather than pass it on.
+
+A variadic C function (`open`, `printf`, `dprintf`, `snprintf`) is imported
+with one more parameter after its fixed ones: the address of a buffer holding
+the variadic arguments, as LLVM's wasm backend passes them. Each argument sits
+at its natural size and alignment: an `int` or narrower integer in 4 bytes, a
+`long`, `long long`, `size_t`, pointer or `double` in 8. `open`'s mode is the
+first of them, present when the flags include `O_CREAT`.
+`src/bootstrap/guest_varargs.h` and `web/hostlib.js` read them.
+`errno` values are the host's; the ones the library tests (`ENOENT`, `EEXIST`,
+`EINTR`, `EINVAL`) are the same on Linux and Darwin.
+
+## Limits
+
+- You can't link native libraries into a wasm module. Everything comes from
+  Coil source or from host imports.
+- There is no libc. Library code that calls a C function turns that call into
+  a host import too: `println` imports `env.write` (and `env.dlsym`), and
+  `malloc-allocator` imports `env.malloc`. Check what a module needs with
+  `wasm-objdump -x -j Import page.wasm`, and supply each one from JavaScript,
+  or keep such code out of the module.
+")
+
+(defn cheatsheet [] (-> (slice u8))
+  "# Coil cheatsheet
+
+Coil is a typed, ahead-of-time compiled language with Lisp syntax. Forms are
+`(operation argument…)`, and the last expression of a body is its value.
+`coil guide TOPIC` prints one section of the language guide; `coil guide` lists
+the topics.
+
+## Commands
+
+```text
+coil run app.coil                  # build and run
+coil build app.coil -o app         # native executable
+coil check app.coil                # typecheck only
+coil test tests.coil               # run deftest / defprop
+coil lint app.coil --fix           # apply the standard fixes
+coil fmt app.coil --write
+coil repl
+coil namespace coil.arraylist      # a library module's API
+```
+
+## A program
+
+```coil
+(module example.cheatsheet)
+(import \"coil.alloc\" :use [malloc-allocator])
+(import \"coil.arraylist\" :use [ArrayList])
+
+(defstruct Point [(x i64) (y i64)])
+
+(impl Point
+  (norm2 [(p Point)] (-> i64) (+ (* (.x p) (.x p)) (* (.y p) (.y p))))
+  (shift! [(p (mut Point)) (dx i64)] (-> void) (set! (.x p) (+ (.x p) dx))))
+
+(defsum Shape (Circle [(r i64)]) (Square [(side i64)]))
+
+(defn area [(s Shape)] (-> i64)
+  (match s
+    (Circle [r] (* 3 (* r r)))
+    (Square [side] (* side side))))
+
+(defn main [] (-> i64)
+  (let [(mut p) (Point :x 3 :y 4)
+        (mut xs) (ArrayList::new [i64] (malloc-allocator))]
+    (shift! (mut p) 1)
+    (push! (mut xs) (area (Circle 1)))
+    (push! (mut xs) (area (Square 2)))
+    (for a xs (println \"area {}\" a))
+    (println \"norm2 {}\" (norm2 p))
+    (free! (mut xs))
+    0))
+```
+
+```output
+area 3
+area 4
+norm2 32
+```
+
+## Definitions
+
+```text
+(defn add [(a i64) (b i64)] (-> i64) (+ a b))
+(defn id [T] [(x T)] (-> T) x)                 ; generic
+(defn biggest [(T Ord)] [(a T) (b T)] (-> T) …) ; bounded generic
+(defstruct Pair [T] [(left T) (right T)])
+(defsum Option [T] (None) (Some [(value T)]))
+(deftrait Area [Self] (area [(x Self)] (-> i64)))
+(impl Area Point (area [(p Point)] (-> i64) …))
+(derive Debug Eq Clone Point)
+(const LIMIT 64)                               ; compile-time
+(defn twice [(x Code)] (-> Code) `(+ ~x ~x))    ; a macro: Code -> Code
+```
+
+Types: `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `bool`, `(ptr T)`, `(slice T)`,
+`(array T N)`, `(fnptr (cc/C) [Args…] R)`. Strings are UTF-8 `(slice u8)`; `c\"text\"`
+is a C `(ptr i8)`.
+
+## Expressions
+
+```text
+(let [x 10 (mut total) 0] … (set! total (+ total x)))
+(if test then else)                  ; both branches, same type
+(cond a 1 b 2 :else 3)   (case n 1 \"one\" 2 \"two\" \"many\")
+(when test body…)   (unless test body…)
+(for x xs …)   (for i (range 0 n) …)   (while test …)
+(block :done … (return-from :done v))
+(match v (Some [x] x) (None [] 0))   ; exhaustive; (_ …) catches the rest
+(Point :x 1 :y 2)   (.x p)   (set! (.x p) 5)   (Circle 3)
+(len xs) (get xs i) (set! (mut xs) i v) (push! (mut xs) v) (pop! (mut xs))
+(println \"{} {:?} {:.2}\" a b f)
+(cast i64 f)   (: 200 u8)
+```
+
+Parameters: `(p Point)` is an immutable reference, `(p (mut Point))` a mutable
+one (pass `(mut place)`), and `(p (ptr Point))` a raw pointer.
+
+## Remember
+
+- A file that is imported starts with `(module name)`. Imports name modules, not
+  paths.
+- `main` returns an `i64` exit status.
+- Float `=` is IEEE equality, so a NaN is not `=` to itself.
+- `if` needs both branches, of the same type, when its value is used.
+- `primitive/…` needs `(import \"coil.primitive\" :as primitive)`.
+- `call` and `block` are reserved names.
+- `;;;` directly above a definition is its documentation; `;` and `;;` are
+  comments.
+")

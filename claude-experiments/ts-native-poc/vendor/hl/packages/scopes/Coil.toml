@@ -1,0 +1,9 @@
+# Which nodes open scopes and where names bind: a .scopes file read as a name resolver (hl.scopes), into hl.symtab's tables.
+[package]
+name = "hl-scopes"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }
+hl-syntax = { path = "../syntax" }
+hl-pipeline = { path = "../pipeline" }

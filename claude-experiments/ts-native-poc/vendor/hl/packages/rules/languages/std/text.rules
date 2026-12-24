@@ -1,0 +1,83 @@
+# The rules language's standard library: text, beyond what the runtime gives (`split`, `trim`,
+# `index-of`, ... in the prelude). Ends, cases, padding, lines, and UTF-8 and UTF-16. Every
+# `.rules` and `.attrs` file calls these by name; a module's own function by the same name comes
+# first.
+rules hl.text
+
+# A count and a noun, the noun plural unless the count is 1: "1 file", "3 files".
+fn plural(n: Int, noun: Text) -> Text = int-text(n) ++ " " ++ noun ++ (if n == 1 then "" else "s")
+
+# `s`, or `otherwise` when `s` is empty.
+fn or-if-empty(s: Text, otherwise: Text) -> Text = if s == "" then otherwise else s
+
+# `s` without `prefix` (`suffix`) where it starts (ends) with it, else `s`.
+fn without-prefix(s: Text, prefix: Text) -> Text = if starts-with(s, prefix) then s[len(prefix)..len(s)] else s
+fn without-suffix(s: Text, suffix: Text) -> Text = if ends-with(s, suffix) then s[0..len(s) - len(suffix)] else s
+
+# `s` with its first `what` replaced by `by`, or `s` when it has none.
+fn replace-first(s: Text, what: Text, by: Text) -> Text = match index-of(s, what) {
+  some(i) => s[0..i] ++ by ++ s[i + len(what)..len(s)]
+  none => s
+}
+
+# `s` without the bytes of `chars` it starts (ends) with.
+fn trim-start-of(s: Text, chars: Text) -> Text = s[span-of(s, 0, chars)..len(s)]
+fn trim-end-of(s: Text, chars: Text) -> Text = s[0..len(s) - span-back-of(s, chars)]
+
+# `s` made `width` bytes long by copies of `fill` before (after) it; `s` when it is that long.
+fn pad-start(s: Text, width: Int, fill: Text) -> Text = repeated(fill, max(0, width - len(s))) ++ s
+fn pad-end(s: Text, width: Int, fill: Text) -> Text = s ++ repeated(fill, max(0, width - len(s)))
+
+# A name `text` does not contain, from `base`: `base` itself, else `base`, `sep` and the first
+# count from 1 that makes one it does not (`x`, `x_1`, `x_2`, ...), for a name a program adds to
+# code it did not write.
+fn unused-name(base: Text, text: Text, sep: Text) -> Text = match contains-text?(text, base) {
+  false => base
+  true => first n in 1.. if not contains-text?(text, base ++ sep ++ int-text(n)): base ++ sep ++ int-text(n)
+}
+
+# The pieces between each `sep`, without the empty ones.
+fn split-nonempty(s: Text, sep: Text) -> [Text] = [x for x in split(s, sep) if x != ""]
+
+# The text's bytes, and the text with its ASCII letters (its first byte) upper case.
+fn bytes-of(s: Text) -> [Int] = [s[i] for i in 0..len(s)]
+fn ascii-upper(s: Text) -> Text = text-of-bytes([upper-byte(s[i]) for i in 0..len(s)])
+fn capitalized(s: Text) -> Text = match s {
+  "" => ""
+  _ => byte-text(upper-byte(s[0])) ++ s[1..len(s)]
+}
+
+# Where the line that `i` is in ends: at its "\n", or the end of the text. Where the line after it
+# starts: after that "\n", or the end of the text.
+fn line-end(s: Text, i: Int) -> Int = match index-of(s[i..len(s)], "\n") {
+  some(k) => i + k
+  none => len(s)
+}
+fn line-after(s: Text, i: Int) -> Int = match index-of(s[i..len(s)], "\n") {
+  some(k) => i + k + 1
+  none => len(s)
+}
+# The text's lines, as a file has them: split at each "\n", each without a "\r" at its end, and no
+# empty line after a last "\n".
+fn text-lines(t: Text) -> [Text] = [without-suffix(line, "\r") for line in split(without-suffix(t, "\n"), "\n") if t != ""]
+
+# How long the UTF-8 sequence that starts at `i` is, from its first byte alone; how many bytes
+# UTF-8 takes for code point `cp`.
+fn utf8-length-at(s: Text, i: Int) -> Int = match s[i] {
+  c if c < 192 => 1
+  c if c < 224 => 2
+  c if c < 240 => 3
+  _ => 4
+}
+fn utf8-size(cp: Int) -> Int = match cp {
+  _ if cp < 128 => 1
+  _ if cp < 2048 => 2
+  _ if cp < 65536 => 3
+  _ => 4
+}
+# The text's UTF-16 code units, as JavaScript's strings are made of them: a code point past
+# U+FFFF as its two surrogates.
+fn utf16-units(s: Text) -> [Int] = [u for cp in code-points-of(s) for u in (match cp {
+  _ if cp >= 65536 => [55296 + (cp - 65536) / 1024, 56320 + (cp - 65536) % 1024]
+  _ => [cp]
+})]

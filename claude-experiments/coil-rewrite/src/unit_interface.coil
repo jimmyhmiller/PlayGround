@@ -1,0 +1,1901 @@
+(module rewrite.unit_interface)
+
+;;; The interface of a prebuilt unit (the reference's coil.compiler.unit).
+;;;
+;;; A unit is a module compiled ahead of time by `coil build-unit`. Consumers do
+;;; not read its source; they read an INTERFACE that stands in for it. The
+;;; interface promises exactly the module's PUBLIC surface -- what its `(export
+;;; …)` names, or every definition when it has no export list -- and nothing
+;;; else, so a consumer never compiles the module's private helpers nor its
+;;; import closure.
+;;;
+;;; The public names are read from the declarations after expansion, so a
+;;; definition the module's `meta` or macros produced is public exactly as it
+;;; is from source.
+;;;
+;;; A public concrete function becomes a `declare`, whose definition the unit's
+;;; object supplies under the same Coil ABI (a non-affine aggregate stays
+;;; `ref`), its parameters keeping their names. A public runtime `def` becomes a
+;;; `(declare NAME TYPE)`: the object holds its one storage and exposes it. A C
+;;; function and a calling convention are printed from the checked program as an
+;;; `extern` and a `defcc`. A constant is copied as its own source and computed
+;;; again by the consumer; a function its value calls is declared, and
+;;; compile-time evaluation calls the unit's definition. One a metaprogram
+;;; generated is printed when its value is written as a literal.
+;;;
+;;; A public generic or macro is copied as its own source, because it is
+;;; instantiated or expanded at each use site; a private concrete helper such a
+;;; copied form calls is declared too. A public record or sum is printed from
+;;; the checked program with every type fully qualified, so the interface
+;;; imports exactly the modules its declarations mention.
+;;;
+;;; Traits and impls travel too. A concrete impl -- written, derived, or
+;;; produced by the module's own metaprograms -- is carried by a forwarding impl
+;;; whose methods call wrappers of the unit's compiled methods. A generic impl
+;;; or derive the module wrote is copied as source; a trait is copied when
+;;; written and printed from its checked signature when generated.
+;;;
+;;; A re-export travels as the import that makes it, so the consumer's resolver
+;;; passes on exactly the names it would from source. The interface's export
+;;; list names the re-exported names too.
+;;;
+;;; A module the interface cannot express is refused by name, never shipped
+;;; narrower than its source.
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.constant_values" :as values)
+(import "rewrite.conventions" :as conventions)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :use [Sexp KSym KKw KList KVec])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format! starts-with])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+;;; Everything the interface is read from: the expanded, checked program of
+;;; one build of the entry, and the entry's raw forms and their text.
+(defstruct View
+  [(a (dyn Allocator))
+   (env resolver/Environment)
+   (model (ptr types/Table))
+   (sigs (ptr signatures/Table))
+   (fields (ptr fields/Table))
+   (traits (ptr traits/Context))
+   (ownership (ptr own/Table))
+   (bound (ptr fields/Instances))
+   (parameters (ptr kinds/Table))
+   (pool (ptr values/Table))
+   (module u32)
+   (ns (slice u8))
+   (forms (ptr (ArrayList Sexp)))
+   (text (slice u8))])
+
+;;; One method of an impl, carried through a wrapper named `wrapper`.
+(defstruct Forward
+  [(trait (slice u8))  ; qualified trait name, or "" for an inherent impl
+   (self-type u32)
+   (method (slice u8))
+   (params (ArrayList u32))
+   (ret u32)
+   (wrapper (slice u8))
+   (call-head (slice u8))  ; what the wrapper calls: `T::m`, or `m` for a receiver
+   (source-lo i64)])  ; the literal `impl`/`derive` form it replaces, or -1
+
+;; ---- small helpers ----------------------------------------------------------
+
+;; Does NAME end with SUFFIX?
+(defn ends-with [(name (slice u8)) (suffix (slice u8))] (-> bool)
+  (and (>= (len name) (len suffix))
+       (= (subslice name (- (len name) (len suffix)) (len name)) suffix)))
+
+(defn sconcat [(a (dyn Allocator)) (x (slice u8)) (y (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) x)
+    (push-str! (mut out) y)
+    (str out)))
+
+(defn sconcat3 [(a (dyn Allocator))
+                (x (slice u8))
+                (y (slice u8))
+                (z (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) x)
+    (push-str! (mut out) y)
+    (push-str! (mut out) z)
+    (str out)))
+
+(defn has? [(names (ArrayList (slice u8))) (name (slice u8))] (-> bool)
+  (block :found (for n names (when (= n name) (break :found true))) false))
+
+(defn add! [(names (mut (ArrayList (slice u8)))) (name (slice u8))] (-> void)
+  (unless (has? (load names) name) (push! (mut names) name)))
+
+(defn i64-has? [(xs (ArrayList i64)) (x i64)] (-> bool)
+  (block :found (for v xs (when (= v x) (break :found true))) false))
+
+;; The module a qualified name belongs to: everything before its last `.`.
+(defn module-of-name [(name (slice u8))] (-> (slice u8))
+  (let [(mut cut) -1]
+    (for i (range 0 (len name)) (when (= (get name i) (: 46 u8)) (set! cut i)))
+    (if (< cut 0) "" (subslice name 0 cut))))
+
+(defn last-component [(name (slice u8))] (-> (slice u8))
+  (let [(mut cut) -1]
+    (for i (range 0 (len name)) (when (= (get name i) (: 46 u8)) (set! cut i)))
+    (if (< cut 0) name (subslice name (+ cut 1) (len name)))))
+
+(defn spelling [(view View) (name u32)] (-> (slice u8))
+  (names/spelling (.symbols (.env view)) name))
+
+(defn declaration [(view View) (id u32)] (-> declarations/Declaration)
+  (get (.declarations (.index (.env view))) (cast i64 id)))
+
+(defn module-name [(view View) (decl declarations/Declaration)] (-> (slice u8))
+  (modules/definition-name (.graph (.env view))
+                           (.symbols (.env view))
+                           (.store (.env view))
+                           (.module decl)
+                           (.file decl)))
+
+(defn qualified [(view View) (id u32)] (-> (slice u8))
+  (sconcat3 (.a view)
+            (module-name view (declaration view id))
+            "."
+            (spelling view (.name (declaration view id)))))
+
+;; A binder a macro introduced has a scoped identity; within one printed
+;; declaration its plain spelling names the same parameter.
+(defn hygienic? [(view View) (name u32)] (-> bool)
+  (match (names/identity (.symbols (.env view)) name) (Some [_] true) (_ false)))
+
+;; The declaration of module `ns` named LEAF whose kind is in KINDS, or 0.
+(defn find [(view View) (leaf (slice u8)) (kinds (slice u32))] (-> u32)
+  (let [name (names/find (.symbols (.env view)) leaf)]
+    (if (= name 0)
+        0
+        (let [(mut id)
+                (declarations/lookup (.index (.env view)) (.module view) name)]
+          (loop (when (= id 0) (break))
+            (let [decl (declaration view id)]
+              (when (and (block :kind
+                           (for kind kinds
+                             (when (= kind (.kind decl)) (break :kind true)))
+                           false)
+                         (= (module-name view decl) (.ns view)))
+                (break))
+              (set! id (.next decl))))
+          id))))
+
+(defn tree-of [(view View) (file u32)] (-> (Option syntax/Tree))
+  (.tree (get (.files (.store (.env view))) (cast i64 file))))
+
+(defn bytes-of [(view View) (file u32)] (-> (slice u8))
+  (slice (.bytes (get (.files (.store (.env view))) (cast i64 file)))))
+
+;; ---- types ----------------------------------------------------------------
+
+;; A type as source writes it, every nominal fully qualified; a type parameter
+;; by its binder's plain spelling.
+(defn type! [(out (mut StrBuf)) (view View) (type u32)] (-> void)
+  (let [model (load (.model view))
+        node (get (.nodes model) (cast i64 type))
+        kind (.kind node)
+        args (types/arguments model type)
+        env (.env view)]
+    (cond (= kind k/SIGNED) (format! (mut out) "i{}" (.identity node))
+          (= kind k/UNSIGNED) (format! (mut out) "u{}" (.identity node))
+          (= kind k/FLOAT) (format! (mut out) "f{}" (.identity node))
+          (= kind k/BOOL) (push-str! (mut out) "bool")
+          (= kind k/VOID) (push-str! (mut out) "void")
+          (= kind k/NEVER) (push-str! (mut out) "never")
+          (= kind k/CODE) (push-str! (mut out) "Code")
+          (= kind k/CODE-BUILDER) (push-str! (mut out) "CodeBuilder")
+          (= kind k/EXTERNREF) (push-str! (mut out) "externref")
+          (= kind k/INTEGER-CONSTANT)
+            (format! (mut out) "{}" (p/cast i64 (.identity node)))
+          (= kind k/BOOLEAN-CONSTANT)
+            (push-str! (mut out) (if (= (.identity node) 0) "false" "true"))
+          (= kind k/KEYWORD-CONSTANT)
+            (format! (mut out)
+                     ":{}"
+                     (names/spelling (.symbols env) (cast u32 (.identity node))))
+          (or (= kind k/POINTER)
+              (= kind k/REFERENCE)
+              (= kind k/MUTABLE-REFERENCE)
+              (= kind k/SLICE))
+            (do
+              (push-str! (mut out)
+                         (cond (= kind k/POINTER) "(ptr "
+                               (= kind k/REFERENCE) "(ref "
+                               (= kind k/MUTABLE-REFERENCE) "(mut "
+                               :else "(slice "))
+              (type! (mut out) view (get args 0))
+              (push-str! (mut out) ")"))
+          (or (= kind k/ARRAY) (= kind k/VECTOR))
+            (do
+              (push-str! (mut out) (if (= kind k/ARRAY) "(array " "(vec "))
+              (type! (mut out) view (get args 0))
+              (push-str! (mut out) " ")
+              (type! (mut out) view (get args 1))
+              (push-str! (mut out) ")"))
+          (= kind k/FUNCTION)
+            (do
+              (push-str! (mut out) "(fnptr (")
+              (match (artifact-names/convention! (mut out)
+                                                 model
+                                                 env
+                                                 (get args 0))
+                (Err [_]
+                     (panic "unit interface: a function type's convention has no name"))
+                (_ 0))
+              (push-str! (mut out) ") [")
+              (for i (range 1 (- (len args) 1))
+                (when (> i 1) (push-str! (mut out) " "))
+                (type! (mut out) view (get args i)))
+              (push-str! (mut out) "] ")
+              (type! (mut out) view (get args (- (len args) 1)))
+              (push-str! (mut out) ")"))
+          (= kind k/DYNAMIC-TRAIT)
+            (do
+              (push-str! (mut out) "(dyn ")
+              (push-str! (mut out) (qualified view (cast u32 (.identity node))))
+              (push-str! (mut out) ")"))
+          (= kind k/NOMINAL)
+            (push-str! (mut out) (qualified view (cast u32 (.identity node))))
+          (= kind k/APPLICATION)
+            (do
+              (push-str! (mut out) "(")
+              (push-str! (mut out) (qualified view (cast u32 (.identity node))))
+              (for arg args
+                (push-str! (mut out) " ")
+                (type! (mut out) view arg))
+              (push-str! (mut out) ")"))
+          (= kind k/PARAMETER)
+            (match (artifact-names/parameter! (mut out) env (.identity node))
+              (Err [_] (panic "unit interface: a type parameter has no binder"))
+              (_ 0))
+          (= kind k/PARAMETER-APPLICATION)
+            (do
+              (push-str! (mut out) "(")
+              (match (artifact-names/parameter! (mut out) env (.identity node))
+                (Err [_]
+                     (panic "unit interface: a type parameter has no binder"))
+                (_ 0))
+              (for arg args
+                (push-str! (mut out) " ")
+                (type! (mut out) view arg))
+              (push-str! (mut out) ")"))
+          :else
+            (panic "unit interface: type {} of kind {} has no source spelling"
+                   type
+                   kind))))
+
+(defn type-text [(view View) (type u32)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a view))]
+    (type! (mut out) view type)
+    (str out)))
+
+;; Modules a type mentions (for the interface's imports), and, for a type of
+;; the unit's own module, the name whose record/sum the interface must also emit.
+(defn type-refs! [(view View)
+                  (type u32)
+                  (mods (mut (ArrayList (slice u8))))
+                  (work (mut (ArrayList (slice u8))))] (-> void)
+  (let [model (load (.model view))
+        node (get (.nodes model) (cast i64 type))
+        kind (.kind node)]
+    (when (or (= kind k/NOMINAL)
+              (= kind k/APPLICATION)
+              (= kind k/DYNAMIC-TRAIT))
+      (let [decl (declaration view (cast u32 (.identity node)))
+            m (module-name view decl)]
+        (if (= m (.ns view))
+            (add! (mut work) (spelling view (.name decl)))
+            (unless (= m "") (add! (mut mods) m)))))
+    (when (= kind k/FUNCTION)
+      (let [native
+              (match (signatures/native-cc model
+                                           (signatures/Signature
+                                             :start 0
+                                             :count 0
+                                             :generics 0
+                                             :result 0
+                                             :return-site 0
+                                             :body 0
+                                             :convention
+                                               (get (types/arguments model type)
+                                                    0)
+                                             :flags 0))
+                (Some [_] true)
+                (_ false))]
+        (when native (add! (mut mods) "coil.cc"))))
+    (for arg (types/arguments model type)
+      (when (not (and (= kind k/FUNCTION)
+                      (= arg (get (types/arguments model type) 0))))
+        (type-refs! view arg (mut mods) (mut work))))))
+
+;; A by-value parameter's Coil ABI: an aggregate that owns nothing is passed as
+;; an immutable reference; an affine one keeps its by-value ownership boundary.
+(defn aggregate? [(view View) (type u32)] (-> bool)
+  (let [node (get (.nodes (load (.model view))) (cast i64 type))
+        kind (.kind node)]
+    (or (= kind k/ARRAY)
+        (and (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+             (let [decl (declaration view (cast u32 (.identity node)))]
+               (or (= (.kind decl) 4) (= (.kind decl) 5)))))))
+
+(defn abi-type [(view View) (type u32)] (-> (Result u32 (slice u8)))
+  (if (not (aggregate? view type))
+      (Ok type)
+      (match (own/get! (.ownership view)
+                       (.model view)
+                       (load (.traits view))
+                       (load (.fields view))
+                       (.bound view)
+                       (load (.parameters view))
+                       type)
+        (Err [_]
+             (Err (sconcat3 (.a view)
+                            "cannot prebuild '"
+                            (.ns view)
+                            (sconcat (.a view)
+                                     "': the ownership of parameter type "
+                                     (sconcat (.a view)
+                                              (type-text view type)
+                                              " is not known")))))
+        (Ok [facts]
+            (if (.affine facts)
+                (Ok type)
+                (match (types/intern! (.model view) k/REFERENCE 0 [type])
+                  (Ok [id] (Ok id))
+                  (Err [_] (Err "type storage exhausted"))))))))
+
+;; ---- forms ------------------------------------------------------------------
+
+(defn form-items [(f Sexp)] (-> (Option (ptr (ArrayList Sexp))))
+  (match (.kind f) (KList [items] (Some items)) (_ (None))))
+
+(defn form-head [(f Sexp)] (-> (slice u8))
+  (match (form-items f)
+    (Some [items]
+          (if (> (len (load items)) 0)
+              (match (.kind (get (load items) 0)) (KSym [h] h) (_ ""))
+              ""))
+    (_ "")))
+
+;; The name a top-level definition form declares.
+(defn form-name [(f Sexp)] (-> (Option (slice u8)))
+  (match (form-items f)
+    (Some [items]
+          (if (> (len (load items)) 1)
+              (match (.kind (get (load items) 1))
+                (KSym [n] (Some n))
+                (_ (None)))
+              (None)))
+    (_ (None))))
+
+(defn copy-form! [(out (mut StrBuf)) (text (slice u8)) (f Sexp)] (-> void)
+  (push-str! (mut out) (subslice text (.lo f) (.hi f)))
+  (push-str! (mut out) "\n"))
+
+;; Every symbol token in a form, so the interface knows which private helpers a
+;; copied generic or macro reaches and must declare.
+(defn collect-syms! [(f Sexp) (out (mut (ArrayList (slice u8))))] (-> void)
+  (match (.kind f)
+    (KSym [name] (add! (mut out) name))
+    (KList [items] (for item (load items) (collect-syms! item (mut out))))
+    (KVec [items] (for item (load items) (collect-syms! item (mut out))))
+    (_ 0)))
+
+;; The last dotted or `/`-qualified component of a symbol, or "" for a non-symbol.
+(defn sym-leaf [(f Sexp)] (-> (slice u8))
+  (match (.kind f)
+    (KSym [text]
+          (let [name (last-component text)
+                (mut at) -1]
+            (for i (range 0 (len name))
+              (when (= (get name i) (: 47 u8)) (set! at i)))
+            (if (< at 0) name (subslice name (+ at 1) (len name)))))
+    (_ "")))
+
+;; The nominal head of a written type: `Point` for `Point` or `(Box T)`.
+(defn type-leaf [(f Sexp)] (-> (slice u8))
+  (match (.kind f)
+    (KSym [_] (sym-leaf f))
+    (KList [items]
+           (if (= (len (load items)) 0) "" (sym-leaf (get (load items) 0))))
+    (_ "")))
+
+(defn method-form? [(f Sexp)] (-> bool)
+  (match (form-items f)
+    (Some [items]
+          (block :found
+            (for item (load items)
+              (match (.kind item) (KVec [_] (break :found true)) (_ 0)))
+            false))
+    (_ false)))
+
+(defn prefixed? [(name (slice u8)) (prefix (slice u8)) (rest (slice u8))]
+  (-> bool)
+  (and (= (len name) (+ (len prefix) (len rest)))
+       (starts-with name prefix)
+       (= (subslice name (len prefix) (len name)) rest)))
+
+(defn definition-head? [(head (slice u8))] (-> bool)
+  (or (= head "defn")
+      (= head "defn*")
+      (= head "declare")
+      (= head "defstruct")
+      (= head "defsum")
+      (= head "deftrait")
+      (= head "defalias")
+      (= head "const")))
+
+;; The definition form among the module's raw entry forms that declares LEAF,
+;; or -1 when the module did not write one (its metaprograms produced it).
+(defn find-form [(view View) (leaf (slice u8))] (-> i64)
+  (let [(mut found) -1]
+    (for i (range 0 (len (load (.forms view))))
+      (let [f (get (load (.forms view)) i)
+            head (form-head f)]
+        (cond (definition-head? head)
+                (match (form-name f)
+                  (Some [name]
+                        (when (and (< found 0) (= name leaf)) (set! found i)))
+                  (_ 0))
+              ; `(defderive Trait …)` declares the generators `derive` looks up by name.
+              (= head "defderive")
+                (match (form-name f)
+                  (Some [trait]
+                        (when (and (< found 0)
+                                   (or (prefixed? leaf "__derive_struct_" trait)
+                                       (prefixed? leaf "__derive_sum_" trait)))
+                          (set! found i)))
+                  (_ 0))
+              :else 0)))
+    found))
+
+;; `(derive T1 (T2 opts) … Type)`: does it produce an impl of TRAIT for TYPE?
+(defn derive-covers? [(f Sexp) (trait (slice u8)) (type (slice u8))] (-> bool)
+  (match (form-items f)
+    (Some [items]
+          (let [n (len (load items))]
+            (and (> n 2)
+                 (= (type-leaf (get (load items) (- n 1))) type)
+                 (block :covers
+                   (for i (range 1 (- n 1))
+                     (when (= (type-leaf (get (load items) i)) trait)
+                       (break :covers true)))
+                   false))))
+    (_ false)))
+
+;; The shape of a written `(impl …)`: whether it has type parameters, its trait
+;; leaf ("" for inherent), its type leaf, and its method names.
+(defstruct Shape
+  [(generic bool)
+   (trait (slice u8))
+   (type (slice u8))
+   (methods (ArrayList (slice u8)))])
+
+(defn form-shape [(a (dyn Allocator)) (f Sexp)] (-> Shape)
+  (let [items
+          (match (form-items f)
+            (Some [items] items)
+            (_ (panic "unit interface: an impl form is not a list")))
+        n (len (load items))
+        (mut i) 1
+        (mut generic) false
+        (mut methods) (ArrayList::new [(slice u8)] a)]
+    (when (and (< i n)
+               (match (.kind (get (load items) i)) (KVec [_] true) (_ false)))
+      (set! generic true)
+      (set! i (+ i 1)))
+    (let [first i
+          trait-impl
+            (and (< (+ first 1) n)
+                 (not (method-form? (get (load items) (+ first 1)))))
+          type-at (if trait-impl (+ first 1) first)]
+      (for j (range (+ type-at 1) n)
+        (match (form-items (get (load items) j))
+          (Some [mi]
+                (when (> (len (load mi)) 0)
+                  (push! (mut methods) (sym-leaf (get (load mi) 0)))))
+          (_ 0)))
+      (Shape
+        :generic generic
+        :trait (if trait-impl (sym-leaf (get (load items) first)) "")
+        :type (if (< type-at n) (type-leaf (get (load items) type-at)) "")
+        :methods methods))))
+
+(defn same-names? [(xs (ArrayList (slice u8))) (ys (ArrayList (slice u8)))]
+  (-> bool)
+  (and (= (len xs) (len ys))
+       (block :same (for x xs (unless (has? ys x) (break :same false))) true)))
+
+;; The same shape, read from an impl declaration's syntax (which a macro or
+;; metaprogram may have produced).
+(defn syntax-leaf [(tree syntax/Tree) (src (slice u8)) (node u32)]
+  (-> (slice u8))
+  (let [at (if (= (.tag (s/at tree node)) 5) (.first (s/at tree node)) node)]
+    (if (or (= at 0) (not (syntax/symbol? (s/at tree at))))
+        ""
+        (let [name (last-component (s/symbol-name tree src at))
+              (mut cut) -1]
+          (for i (range 0 (len name))
+            (when (= (get name i) (: 47 u8)) (set! cut i)))
+          (if (< cut 0) name (subslice name (+ cut 1) (len name)))))))
+
+(defn declaration-shape [(view View) (owner u32)] (-> Shape)
+  (let [decl (declaration view owner)
+        tree
+          (match (tree-of view (.file decl))
+            (Some [tree] tree)
+            (_ (panic "unit interface: impl {} has no syntax" owner)))
+        src (bytes-of view (.file decl))
+        header (declarations/implementation-header tree src (.node decl))
+        (mut methods) (ArrayList::new [(slice u8)] (.a view))
+        (mut at) (.body header)]
+    (loop (when (= at 0) (break))
+      (let [node (s/at tree at)
+            first (if (= (.tag node) 5) (.first node) 0)]
+        (when (and (!= first 0) (syntax/symbol? (s/at tree first)))
+          (push! (mut methods) (syntax-leaf tree src first))))
+      (set! at (s/next tree at)))
+    (Shape
+      :generic (!= (.parameters header) 0)
+      :trait
+        (if (= (.trait header) 0) "" (syntax-leaf tree src (.trait header)))
+      :type (syntax-leaf tree src (.target header))
+      :methods methods)))
+
+;; ---- impls a unit forwards --------------------------------------------------
+;;
+;; Every concrete impl of the module -- written, derived, or produced by its own
+;; metaprograms -- is carried by identity: the unit compiles one small wrapper
+;; function per method, which calls the method it already compiled, and the
+;; interface declares the wrapper and carries a forwarding impl whose methods
+;; call it. Copying its source instead would make the interface import
+;; everything the module imports. A literal generic impl or derive, or a literal
+;; impl a forward cannot express, stays source; a generated generic impl has no
+;; single compiled method to forward to, and is refused by name.
+
+(defn forwarded? [(forwards (ArrayList Forward)) (lo i64)] (-> bool)
+  (block :found
+    (for fw forwards (when (= (.source-lo fw) lo) (break :found true)))
+    false))
+
+;; The impl's methods in source order, as method declaration IDs.
+(defn impl-methods [(view View) (owner u32)] (-> (ArrayList u32))
+  (let [(mut slots) (ArrayList::new [u32] (.a view))
+        (mut out) (ArrayList::new [u32] (.a view))]
+    (for id (range 1 (len (.declarations (.index (.env view)))))
+      (when (= (.kind (declaration view (cast u32 id))) 17)
+        (match (get (.members (.index (.env view))) (cast u32 id))
+          (Some [key]
+                (when (= (cast u32 (p/udiv key 4294967296)) owner)
+                  (let [ordinal (cast i64 (cast u32 key))]
+                    (while (<= (len slots) ordinal)
+                      (push! (mut slots) (: 0 u32)))
+                    (set! (elem (mut slots) ordinal) (cast u32 id)))))
+          (_ 0))))
+    (for id slots (when (!= id 0) (push! (mut out) id)))
+    (free! (mut slots))
+    out))
+
+(defn impl-definition [(view View) (owner u32)] (-> (Option impl/Definition))
+  (artifact-names/definition (.impls (load (.traits view))) owner))
+
+;; Find the checked impl of OWNER and add its methods as forwards.
+(defn forward-impl! [(view View)
+                     (owner u32)
+                     (base i64)
+                     (source-lo i64)
+                     (out (mut (ArrayList Forward)))] (-> (Option (slice u8)))
+  (match (impl-definition view owner)
+    (None []
+          (Some (sconcat3 (.a view)
+                          "cannot prebuild '"
+                          (.ns view)
+                          (sconcat (.a view)
+                                   "': a generated impl for '"
+                                   (sconcat (.a view)
+                                            (.type (declaration-shape view
+                                                                      owner))
+                                            "' has no checked counterpart (compiler bug)")))))
+    (Some [definition]
+          (let [self-type (.target definition)
+                self-str (type-text view self-type)
+                trait
+                  (if (= (.trait definition) 0)
+                      ""
+                      (qualified view (.trait definition)))
+                (mut problem) (None [(slice u8)])]
+            (for method (impl-methods view owner)
+              (let [sig
+                      (match (get (.functions (load (.sigs view))) method)
+                        (Some [sig] sig)
+                        (_ (panic "unit interface: impl method {} has no signature"
+                                  method)))
+                    name (spelling view (.name (declaration view method)))
+                    (mut params) (ArrayList::new [u32] (.a view))]
+                (for k (range 0 (cast i64 (.count sig)))
+                  (push! (mut params)
+                         (.type (get (.parameters (load (.sigs view)))
+                                     (+ (cast i64 (.start sig)) k)))))
+                (let [receiver
+                        (and (> (len params) 0)
+                             (let [first (get params 0)
+                                   node
+                                     (get (.nodes (load (.model view)))
+                                          (cast i64 first))
+                                   inner
+                                     (if (or (= (.kind node) k/REFERENCE)
+                                             (= (.kind node)
+                                                k/MUTABLE-REFERENCE)
+                                             (= (.kind node) k/POINTER))
+                                         (get (types/arguments (load (.model view))
+                                                               first)
+                                              0)
+                                         first)]
+                               (= (type-text view inner) self-str)))
+                      head
+                        (cond (!= trait "") (sconcat3 (.a view) trait "::" name)
+                              receiver name
+                              :else (sconcat3 (.a view) self-str "::" name))]
+                  (when (and (= trait "")
+                             (not receiver)
+                             (block :space
+                               (for byte self-str
+                                 (when (= byte (: 32 u8)) (break :space true)))
+                               false))
+                    (set! problem
+                          (Some (sconcat3 (.a view)
+                                          "cannot prebuild '"
+                                          (.ns view)
+                                          (sconcat3 (.a view)
+                                                    "': a generated associated function '"
+                                                    name
+                                                    "' of an applied type cannot be forwarded")))))
+                  (let [(mut wrapper) (StrBuf::new (.a view))]
+                    (format! (mut wrapper)
+                             "__unit-impl-{}"
+                             (+ base (len (load out))))
+                    (push! (mut out)
+                           (Forward
+                             :trait trait
+                             :self-type self-type
+                             :method name
+                             :params params
+                             :ret (.result sig)
+                             :wrapper (str wrapper)
+                             :call-head head
+                             :source-lo source-lo))))))
+            problem))))
+
+;;; The concrete impls of the module, as one Forward per method. Err names a
+;;; generated impl a unit cannot carry.
+(defn forwards [(view View)] (-> (Result (ArrayList Forward) (slice u8)))
+  (let [(mut out) (ArrayList::new [Forward] (.a view))
+        (mut err) (None [(slice u8)])]
+    (for owner (range 1 (len (.declarations (.index (.env view)))))
+      (let [decl (declaration view (cast u32 owner))]
+        (when (and (= (.kind decl) 16)
+                   (= (module-name view decl) (.ns view))
+                   (match err (None [] true) (_ false)))
+          (let [shape (declaration-shape view (cast u32 owner))
+                (mut literal-lo) -1]
+            (for f (load (.forms view))
+              (let [head (form-head f)]
+                (when (and (= head "impl")
+                           (let [written (form-shape (.a view) f)]
+                             (and (= (.generic written) (.generic shape))
+                                  (= (.trait written) (.trait shape))
+                                  (= (.type written) (.type shape))
+                                  (same-names? (.methods written)
+                                               (.methods shape)))))
+                  (set! literal-lo (.lo f)))
+                (when (and (= head "derive")
+                           (derive-covers? f (.trait shape) (.type shape)))
+                  (set! literal-lo (.lo f)))))
+            (if (.generic shape)
+                (when (< literal-lo 0)
+                  (set! err
+                        (Some (sconcat3 (.a view)
+                                        (sconcat3 (.a view)
+                                                  "cannot prebuild '"
+                                                  (.ns view)
+                                                  "': a metaprogram generates a generic impl for '")
+                                        (.type shape)
+                                        "', which a unit cannot carry -- it has no compiled method to forward to; write it as source or make it concrete"))))
+                (let [(mut these) (ArrayList::new [Forward] (.a view))]
+                  (match (forward-impl! view
+                                        (cast u32 owner)
+                                        (len out)
+                                        literal-lo
+                                        (mut these))
+                    ; A literal impl a forward cannot express is copied as source.
+                    (Some [e] (when (< literal-lo 0) (set! err (Some e))))
+                    (None [] (for fw these (push! (mut out) fw))))))))))
+    (match err (Some [e] (Err e)) (None [] (Ok out)))))
+
+(defn push-params! [(out (mut StrBuf)) (view View) (params (ArrayList u32))]
+  (-> void)
+  (push-str! (mut out) "[")
+  (for k (range 0 (len params))
+    (when (> k 0) (push-str! (mut out) " "))
+    (format! (mut out) "(p{} " k)
+    (type! (mut out) view (get params k))
+    (push-str! (mut out) ")"))
+  (push-str! (mut out) "]"))
+
+(defn push-args! [(out (mut StrBuf)) (view View) (params (ArrayList u32))]
+  (-> void)
+  (for k (range 0 (len params))
+    (if (= (.kind (get (.nodes (load (.model view))) (cast i64 (get params k))))
+           k/MUTABLE-REFERENCE)
+        (format! (mut out) " (mut p{})" k)
+        (format! (mut out) " p{}" k))))
+
+;;; The wrapper functions a unit with forwarded impls compiles in its module.
+(defn wrapper-source [(view View) (forwards (ArrayList Forward))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a view))]
+    (push-str! (mut out)
+               "\n; Wrappers `coil build-unit` added for impls a metaprogram generated.\n")
+    (for fw forwards
+      (format! (mut out) "(defn {} " (.wrapper fw))
+      (push-params! (mut out) view (.params fw))
+      (push-str! (mut out) " (-> ")
+      (type! (mut out) view (.ret fw))
+      (push-str! (mut out) ") (")
+      (push-str! (mut out) (.call-head fw))
+      (push-args! (mut out) view (.params fw))
+      (push-str! (mut out) "))\n"))
+    (str out)))
+
+;; The forwarding impls into OUT; every type they name and every wrapper they
+;; call enters the worklist.
+(defn write-forwards! [(out (mut StrBuf))
+                       (view View)
+                       (forwards (ArrayList Forward))
+                       (mods (mut (ArrayList (slice u8))))
+                       (work (mut (ArrayList (slice u8))))] (-> void)
+  (let [n (len forwards)
+        (mut i) 0]
+    (while (< i n)
+      (let [first (get forwards i)
+            key-trait (.trait first)
+            key-type (type-text view (.self-type first))]
+        (push-str! (mut out) "(impl ")
+        (unless (= key-trait "")
+          (push-str! (mut out) key-trait)
+          (push-str! (mut out) " ")
+          (let [m (module-of-name key-trait)]
+            (if (= m (.ns view))
+                (add! (mut work) (last-component key-trait))
+                (unless (= m "") (add! (mut mods) m)))))
+        (push-str! (mut out) key-type)
+        (type-refs! view (.self-type first) (mut mods) (mut work))
+        (while (and (< i n)
+                    (= (.trait (get forwards i)) key-trait)
+                    (= (type-text view (.self-type (get forwards i))) key-type))
+          (let [fw (get forwards i)]
+            (format! (mut out) "\n  ({} " (.method fw))
+            (push-params! (mut out) view (.params fw))
+            (for t (.params fw) (type-refs! view t (mut mods) (mut work)))
+            (push-str! (mut out) " (-> ")
+            (type! (mut out) view (.ret fw))
+            (push-str! (mut out) ") (")
+            (type-refs! view (.ret fw) (mut mods) (mut work))
+            (push-str! (mut out) (.wrapper fw))
+            (push-args! (mut out) view (.params fw))
+            (push-str! (mut out) "))")
+            (add! (mut work) (.wrapper fw))
+            (set! i (+ i 1))))
+        (push-str! (mut out) ")\n")))))
+
+;; ---- printed declarations ---------------------------------------------------
+
+;; Can NAMES name the parameters: one each, every one distinct and nonempty?
+(defn param-names [(view View) (sig signatures/Signature)]
+  (-> (Option (ArrayList (slice u8))))
+  (let [(mut names) (ArrayList::new [(slice u8)] (.a view))
+        (mut ok) true]
+    (for k (range 0 (cast i64 (.count sig)))
+      (let [parameter
+              (get (.parameters (load (.sigs view)))
+                   (+ (cast i64 (.start sig)) k))
+            name
+              (if (or (!= (p/iand (.flags parameter) (: 1 u32)) 0)
+                      (= (.name parameter) 0))
+                  ""
+                  (spelling view (.name parameter)))]
+        (when (or (= (len name) 0) (has? names name)) (set! ok false))
+        (push! (mut names) name)))
+    (if ok (Some names) (None))))
+
+(defn write-cc! [(out (mut StrBuf))
+                 (view View)
+                 (sig signatures/Signature)
+                 (mods (mut (ArrayList (slice u8))))
+                 (work (mut (ArrayList (slice u8))))] (-> void)
+  (let [model (load (.model view))]
+    (unless (match (signatures/native-cc model sig)
+              (Some [cc] (= cc 0))
+              (_ false))
+      (push-str! (mut out) " :cc ")
+      (match (signatures/native-cc model sig)
+        (Some [_]
+              (push-str! (mut out) "(")
+              (match (artifact-names/convention! (mut out)
+                                                 model
+                                                 (.env view)
+                                                 (.convention sig))
+                (Err [_]
+                     (panic "unit interface: a native convention has no name"))
+                (_ 0))
+              (push-str! (mut out) ")")
+              (add! (mut mods) "coil.cc"))
+        (None []
+              (let [owner (signatures/defined-convention model sig)]
+                (push-str! (mut out) (qualified view owner))
+                (when (= (module-name view (declaration view owner)) (.ns view))
+                  (add! (mut work)
+                        (spelling view (.name (declaration view owner)))))))))))
+
+;; A declaration of a concrete function from its checked surface; its
+;; parameters keep their names, so a consumer may call it with named arguments.
+(defn write-declare! [(out (mut StrBuf))
+                      (view View)
+                      (owner u32)
+                      (leaf (slice u8))
+                      (mods (mut (ArrayList (slice u8))))
+                      (work (mut (ArrayList (slice u8))))]
+  (-> (Option (slice u8)))
+  (let [sig
+          (match (get (.functions (load (.sigs view))) owner)
+            (Some [sig] sig)
+            (_ (panic "unit interface: function {} has no signature" owner)))
+        names (param-names view sig)
+        (mut problem) (None [(slice u8)])]
+    (push-str! (mut out) "(declare ")
+    (push-str! (mut out) leaf)
+    (write-cc! (mut out) view sig (mut mods) (mut work))
+    (push-str! (mut out) " [")
+    (for j (range 0 (cast i64 (.count sig)))
+      (let [written
+              (.type (get (.parameters (load (.sigs view)))
+                          (+ (cast i64 (.start sig)) j)))
+            type
+              (match (abi-type view written)
+                (Ok [t] t)
+                (Err [e] (set! problem (Some e)) written))]
+        (when (> j 0) (push-str! (mut out) " "))
+        (push-str! (mut out) "(")
+        (match names
+          (Some [list] (push-str! (mut out) (get list j)))
+          (None [] (format! (mut out) "p{}" j)))
+        (push-str! (mut out) " ")
+        (type! (mut out) view type)
+        (type-refs! view type (mut mods) (mut work))
+        (push-str! (mut out) ")")))
+    (push-str! (mut out) "] (-> ")
+    (type! (mut out) view (.result sig))
+    (type-refs! view (.result sig) (mut mods) (mut work))
+    (push-str! (mut out) "))\n")
+    problem))
+
+;; A C function the module declares, written or generated, from its checked signature.
+(defn write-extern! [(out (mut StrBuf))
+                     (view View)
+                     (owner u32)
+                     (leaf (slice u8))
+                     (mods (mut (ArrayList (slice u8))))
+                     (work (mut (ArrayList (slice u8))))] (-> void)
+  (let [sigs (load (.sigs view))
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (_ (panic "unit interface: extern {} has no signature" owner)))]
+    (push-str! (mut out) "(extern ")
+    (push-str! (mut out) leaf)
+    (write-cc! (mut out) view sig (mut mods) (mut work))
+    (match (get (.linkers sigs) owner)
+      (Some [_]
+            (format! (mut out)
+                     " :as \"{}\""
+                     (signatures/extern-link-text sigs (.env view) owner)))
+      (_ 0))
+    (push-str! (mut out) " [")
+    (for j (range 0 (cast i64 (.count sig)))
+      (let [type (.type (get (.parameters sigs) (+ (cast i64 (.start sig)) j)))]
+        (when (> j 0) (push-str! (mut out) " "))
+        (type! (mut out) view type)
+        (type-refs! view type (mut mods) (mut work))))
+    (when (signatures/c-variadic? sig) (push-str! (mut out) " ..."))
+    (push-str! (mut out) "] (-> ")
+    (type! (mut out) view (.result sig))
+    (type-refs! view (.result sig) (mut mods) (mut work))
+    (push-str! (mut out) "))\n")))
+
+(defn write-fields! [(out (mut StrBuf))
+                     (view View)
+                     (variant fields/Variant)
+                     (mods (mut (ArrayList (slice u8))))
+                     (work (mut (ArrayList (slice u8))))] (-> void)
+  (push-str! (mut out) "[")
+  (let [(mut first) true]
+    (for field (fields/fields (load (.fields view)) variant)
+      (unless first (push-str! (mut out) " "))
+      (set! first false)
+      (push-str! (mut out) "(")
+      (push-str! (mut out) (spelling view (.name field)))
+      (push-str! (mut out) " ")
+      (type! (mut out) view (.type field))
+      (type-refs! view (.type field) (mut mods) (mut work))
+      (push-str! (mut out) ")")))
+  (push-str! (mut out) "]"))
+
+(defn write-struct! [(out (mut StrBuf))
+                     (view View)
+                     (definition fields/Definition)
+                     (leaf (slice u8))
+                     (mods (mut (ArrayList (slice u8))))
+                     (work (mut (ArrayList (slice u8))))] (-> void)
+  (push-str! (mut out) "(defstruct ")
+  (push-str! (mut out) leaf)
+  (push-str! (mut out) " ")
+  (write-fields! (mut out)
+                 view
+                 (get (.variants (load (.fields view)))
+                      (cast i64 (.start definition)))
+                 (mut mods)
+                 (mut work))
+  (push-str! (mut out) ")\n"))
+
+(defn write-sum! [(out (mut StrBuf))
+                  (view View)
+                  (definition fields/Definition)
+                  (leaf (slice u8))
+                  (mods (mut (ArrayList (slice u8))))
+                  (work (mut (ArrayList (slice u8))))] (-> void)
+  (push-str! (mut out) "(defsum ")
+  (push-str! (mut out) leaf)
+  (for v (range 0 (cast i64 (.count definition)))
+    (let [variant
+            (get (.variants (load (.fields view)))
+                 (+ (cast i64 (.start definition)) v))]
+      (push-str! (mut out) " (")
+      (push-str! (mut out) (spelling view (.name variant)))
+      (when (> (.count variant) 0)
+        (push-str! (mut out) " ")
+        (write-fields! (mut out) view variant (mut mods) (mut work)))
+      (push-str! (mut out) ")")))
+  (push-str! (mut out) ")\n"))
+
+;; A record whose layout is the default C one.
+(defn c-layout? [(view View) (owner u32) (definition fields/Definition)]
+  (-> bool)
+  (or (= (.options definition) 0)
+      (match (get (.policies (load (.fields view))) owner)
+        (Some [policy] (= (.kind policy) 0))
+        (_ false))))
+
+;; A calling convention the module declares, written or generated, as a `defcc`.
+(defn write-convention! [(out (mut StrBuf))
+                         (view View)
+                         (owner u32)
+                         (leaf (slice u8))
+                         (mods (mut (ArrayList (slice u8))))]
+  (-> (Option (slice u8)))
+  (match (conventions/read (.env view) owner)
+    (Err [diag] (Some (.msg diag)))
+    (Ok [convention]
+        (let [(mut c) convention]
+          (push-str! (mut out) "(defcc ")
+          (push-str! (mut out) leaf)
+          (push-str! (mut out) " :params [")
+          (for i (range 0 (len (.params c)))
+            (when (> i 0) (push-str! (mut out) " "))
+            (push-str! (mut out)
+                       (conventions/register (.env view) c (get (.params c) i))))
+          (push-str! (mut out) "]")
+          (when (!= (.ret c) 0)
+            (push-str! (mut out) " :ret ")
+            (push-str! (mut out) (conventions/register (.env view) c (.ret c))))
+          (push-str! (mut out) " :clobber [")
+          (for i (range 0 (len (.clobber c)))
+            (when (> i 0) (push-str! (mut out) " "))
+            (push-str! (mut out)
+                       (conventions/register (.env view) c (get (.clobber c) i))))
+          (push-str! (mut out) "] :preserve [")
+          (for i (range 0 (len (.preserve c)))
+            (when (> i 0) (push-str! (mut out) " "))
+            (push-str! (mut out)
+                       (conventions/register (.env view)
+                                             c
+                                             (get (.preserve c) i))))
+          (push-str! (mut out) "]")
+          (add! (mut mods) "coil.cc")
+          (push-str! (mut out)
+                     (if (= (.lowering c) conventions/SHIM)
+                         " :lower (coil.cc.Shim)"
+                         " :lower (coil.cc.Reset)"))
+          (push-str! (mut out) ")\n")
+          (conventions/free! (mut c))
+          (None)))))
+
+;; A trait the module's metaprograms produced, printed from its checked
+;; signature: its binders, :requires, and methods with their checked types.
+;; `:inline` is the only method annotation it carries; another is refused.
+(defn write-trait! [(out (mut StrBuf))
+                    (view View)
+                    (owner u32)
+                    (mods (mut (ArrayList (slice u8))))
+                    (work (mut (ArrayList (slice u8))))]
+  (-> (Option (slice u8)))
+  (let [decl (declaration view owner)
+        tree
+          (match (tree-of view (.file decl))
+            (Some [tree] tree)
+            (_ (panic "unit interface: trait {} has no syntax" owner)))
+        src (bytes-of view (.file decl))
+        name-site (s/next tree (.first (s/at tree (.node decl))))
+        vector (s/next tree name-site)
+        (mut problem) (None [(slice u8)])
+        (mut at) (s/next tree vector)]
+    (push-str! (mut out) "(deftrait ")
+    (push-str! (mut out) (spelling view (.name decl)))
+    (push-str! (mut out) " [")
+    (let [(mut binder)
+            (if (= (.tag (s/at tree vector)) 6) (.first (s/at tree vector)) 0)
+          (mut first) true]
+      (loop (when (= binder 0) (break))
+        (unless first (push-str! (mut out) " "))
+        (set! first false)
+        (let [node (s/at tree binder)
+              name (if (= (.tag node) 5) (.first node) binder)]
+          (push-str! (mut out) (syntax-leaf tree src name)))
+        (set! binder (s/next tree binder))))
+    (push-str! (mut out) "]")
+    ; :requires [Base …]: each base trait by its qualified name.
+    (when (and (!= at 0)
+               (= (.tag (s/at tree at)) 10)
+               (= (syntax/text tree src (s/at tree at)) "requires"))
+      (let [bases (s/next tree at)
+            (mut base)
+              (if (= (.tag (s/at tree bases)) 6) (.first (s/at tree bases)) 0)
+            (mut first) true]
+        (push-str! (mut out) " :requires [")
+        (loop (when (= base 0) (break))
+          (let [found
+                  (resolver/lookup-site (.env view)
+                                        (.module decl)
+                                        tree
+                                        src
+                                        base
+                                        (: 64 u32))]
+            (when (or (= (.first found) 0) (!= (.second found) 0))
+              (panic "unit interface: a :requires base of trait {} does not resolve"
+                     owner))
+            (let [q (qualified view (.first found))
+                  m (module-of-name q)]
+              (unless first (push-str! (mut out) " "))
+              (set! first false)
+              (push-str! (mut out) q)
+              (if (= m (.ns view))
+                  (add! (mut work) (last-component q))
+                  (unless (= m "") (add! (mut mods) m)))))
+          (set! base (s/next tree base)))
+        (push-str! (mut out) "]")
+        (set! at (s/next tree bases))))
+    (for id (range 1 (len (.declarations (.index (.env view)))))
+      (when (= (.kind (declaration view (cast u32 id))) 15)
+        (match (get (.members (.index (.env view))) (cast u32 id))
+          (Some [key]
+                (when (= (cast u32 (p/udiv key 4294967296)) owner)
+                  (let [method (declaration view (cast u32 id))
+                        sig
+                          (match (get (.functions (load (.sigs view)))
+                                      (cast u32 id))
+                            (Some [sig] sig)
+                            (_ (panic "unit interface: trait method {} has no signature"
+                                      id)))
+                        mtree
+                          (match (tree-of view (.file method))
+                            (Some [tree] tree)
+                            (_ (panic "unit interface: trait method {} has no syntax"
+                                      id)))
+                        msrc (bytes-of view (.file method))
+                        (mut option)
+                          (s/next mtree (.first (s/at mtree (.node method))))]
+                    (format! (mut out) "\n  ({}" (spelling view (.name method)))
+                    ; annotations between the method name and its parameters
+                    (loop (when (or (= option 0)
+                                    (!= (.tag (s/at mtree option)) 10))
+                            (break))
+                      (let [value (s/next mtree option)
+                            key (syntax/text mtree msrc (s/at mtree option))]
+                        (if (= key "inline")
+                            (let [head
+                                    (if (= (.tag (s/at mtree value)) 5)
+                                        (.first (s/at mtree value))
+                                        value)]
+                              (if (and (!= head 0)
+                                       (syntax/symbol? (s/at mtree head)))
+                                  (format! (mut out)
+                                           " :inline ({})"
+                                           (syntax-leaf mtree msrc head))
+                                  (set! problem
+                                        (Some (sconcat3 (.a view)
+                                                        "cannot prebuild '"
+                                                        (.ns view)
+                                                        "': a generated trait method's :inline value is not a policy constructor")))))
+                            (set! problem
+                                  (Some (sconcat3 (.a view)
+                                                  "cannot prebuild '"
+                                                  (.ns view)
+                                                  (sconcat3 (.a view)
+                                                            "': generated trait method '"
+                                                            (qualified view
+                                                                       (cast u32
+                                                                             id))
+                                                            "' carries an annotation a unit cannot print")))))
+                        (set! option (s/next mtree value))))
+                    (push-str! (mut out) " [")
+                    (for j (range 0 (cast i64 (.count sig)))
+                      (let [parameter
+                              (get (.parameters (load (.sigs view)))
+                                   (+ (cast i64 (.start sig)) j))]
+                        (when (> j 0) (push-str! (mut out) " "))
+                        (format! (mut out)
+                                 "({} "
+                                 (spelling view (.name parameter)))
+                        (type! (mut out) view (.type parameter))
+                        (type-refs! view
+                                    (.type parameter)
+                                    (mut mods)
+                                    (mut work))
+                        (push-str! (mut out) ")")))
+                    (push-str! (mut out) "] (-> ")
+                    (type! (mut out) view (.result sig))
+                    (push-str! (mut out) "))")
+                    (type-refs! view (.result sig) (mut mods) (mut work)))))
+          (_ 0))))
+    (push-str! (mut out) ")\n")
+    problem))
+
+;; A runtime `def` as `(declare LEAF TYPE)`: storage the unit's object defines.
+;; A `declare` of storage carries no annotations, so a def with any is refused.
+(defn def-annotation [(view View) (owner u32)] (-> (Option (slice u8)))
+  (let [decl (declaration view owner)]
+    (match (tree-of view (.file decl))
+      (Some [tree]
+            (let [at
+                    (s/next tree
+                            (s/next tree (.first (s/at tree (.node decl)))))]
+              (if (and (!= at 0)
+                       (= (.tag (s/at tree at)) 10)
+                       (!= (s/next tree at) 0)
+                       (!= (s/next tree (s/next tree at)) 0))
+                  (Some (syntax/text tree
+                                     (bytes-of view (.file decl))
+                                     (s/at tree at)))
+                  (None))))
+      (_ (None)))))
+
+(defn def-type [(view View) (owner u32)] (-> u32)
+  (let [pool (load (.pool view))]
+    (match (get (.runtime-types pool) owner)
+      (Some [type] type)
+      (_ (match (values/value pool owner)
+           (Some [value] (.type value))
+           (_ (panic "unit interface: the checked def {} has no type" owner)))))))
+
+(defn write-def-declare! [(out (mut StrBuf))
+                          (view View)
+                          (owner u32)
+                          (leaf (slice u8))
+                          (mods (mut (ArrayList (slice u8))))
+                          (work (mut (ArrayList (slice u8))))]
+  (-> (Option (slice u8)))
+  (match (def-annotation view owner)
+    (Some [key]
+          (Some (sconcat3 (.a view)
+                          (sconcat3 (.a view)
+                                    "cannot prebuild '"
+                                    (.ns view)
+                                    "': its `def` '")
+                          (sconcat3 (.a view)
+                                    leaf
+                                    "' carries the annotation :"
+                                    key)
+                          ", which the `declare` a unit's interface makes of a def cannot carry yet")))
+    (None []
+          (let [type (def-type view owner)]
+            (push-str! (mut out) "(declare ")
+            (push-str! (mut out) leaf)
+            (push-str! (mut out) " ")
+            (type! (mut out) view type)
+            (type-refs! view type (mut mods) (mut work))
+            (push-str! (mut out) ")\n")
+            (None)))))
+
+;; A constant the program holds as an integer or bool literal, perhaps
+;; ascribed, as `(const LEAF [TYPE] VALUE)`; false, writing nothing, otherwise.
+(defn literal-text [(tree syntax/Tree)
+                    (src (slice u8))
+                    (node u32)
+                    (out (mut StrBuf))] (-> bool)
+  (let [n (s/at tree node)]
+    (cond (= (.tag n) 8)
+            (do (format! (mut out) "{}" (syntax/number tree n)) true)
+          (and (= (.tag n) 1)
+               (or (= (s/symbol-name tree src node) "true")
+                   (= (s/symbol-name tree src node) "false")))
+            (do (push-str! (mut out) (s/symbol-name tree src node)) true)
+          :else false)))
+
+(defn write-literal-const! [(out (mut StrBuf))
+                            (view View)
+                            (owner u32)
+                            (leaf (slice u8))] (-> bool)
+  (let [decl (declaration view owner)]
+    (match (tree-of view (.file decl))
+      (None [] false)
+      (Some [tree]
+            (let [src (bytes-of view (.file decl))
+                  first
+                    (s/next tree
+                            (s/next tree (.first (s/at tree (.node decl)))))
+                  second (if (= first 0) 0 (s/next tree first))
+                  typed (!= second 0)
+                  value-site (if typed second first)
+                  value-node (s/at tree value-site)
+                  (mut text) (StrBuf::new (.a view))
+                  literal
+                    (if (literal-text tree src value-site (mut text))
+                        true
+                        ; (: LITERAL TYPE)
+                        (and (= (.tag value-node) 5)
+                             (!= (.first value-node) 0)
+                             (= (s/symbol-name tree src (.first value-node))
+                                ":")
+                             (let [inner (s/next tree (.first value-node))
+                                   (mut literal) (StrBuf::new (.a view))]
+                               (and (!= inner 0)
+                                    (literal-text tree src inner (mut literal))
+                                    (match (values/value (load (.pool view))
+                                                         owner)
+                                      (Some [value]
+                                            (push-str! (mut text) "(: ")
+                                            (push-str! (mut text) (str literal))
+                                            (push-str! (mut text) " ")
+                                            (type! (mut text)
+                                                   view
+                                                   (.type value))
+                                            (push-str! (mut text) ")")
+                                            true)
+                                      (_ false))))))]
+              (if (or (= first 0) (not literal))
+                  false
+                  (do
+                    (format! (mut out) "(const {} " leaf)
+                    (when typed
+                      (match (values/value (load (.pool view)) owner)
+                        (Some [value]
+                              (type! (mut out) view (.type value))
+                              (push-str! (mut out) " "))
+                        (_ (panic "unit interface: the literal constant {} has no value"
+                                  owner))))
+                    (push-str! (mut out) (str text))
+                    (push-str! (mut out) ")\n")
+                    true)))))))
+
+;; The leaf of the trait in `ns` whose object layout LEAF is (`T-dyn` or `T-vtable`), or "".
+(defn dyn-trait-leaf [(view View) (leaf (slice u8))] (-> (slice u8))
+  (let [n (len leaf)
+        trait
+          (cond (and (> n 4) (ends-with leaf "-dyn")) (subslice leaf 0 (- n 4))
+                (and (> n 7) (ends-with leaf "-vtable"))
+                  (subslice leaf 0 (- n 7))
+                :else "")]
+    (if (and (> (len trait) 0) (!= (find view trait [(: 6 u32)]) 0)) trait "")))
+
+;; The sum owning variant LEAF, or "".
+(defn variant-sum-leaf [(view View) (leaf (slice u8))] (-> (slice u8))
+  (let [variant (find view leaf [(: 14 u32)])]
+    (if (= variant 0)
+        ""
+        (match (get (.members (.index (.env view))) variant)
+          (Some [key]
+                (spelling view
+                          (.name (declaration view
+                                              (cast u32 (p/udiv key 4294967296))))))
+          (_ "")))))
+
+;; The trait declaring method LEAF, or "".
+(defn method-trait-leaf [(view View) (leaf (slice u8))] (-> (slice u8))
+  (let [method (find view leaf [(: 15 u32)])]
+    (if (= method 0)
+        ""
+        (match (get (.members (.index (.env view))) method)
+          (Some [key]
+                (spelling view
+                          (.name (declaration view
+                                              (cast u32 (p/udiv key 4294967296))))))
+          (_ "")))))
+
+;; A metaprogram's syntax type.
+(defn code-type? [(model types/Table) (t u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 t)))]
+    (or (= kind k/CODE) (= kind k/CODE-BUILDER))))
+
+;; A function the unit's object defines under its own name: a monomorphic
+;; function with a runtime signature (a macro runs only in the compiler).
+(defn concrete-function? [(view View) (owner u32)] (-> bool)
+  (and (or (= (.kind (declaration view owner)) 1)
+           (= (.kind (declaration view owner)) 2))
+       (match (get (.functions (load (.sigs view))) owner)
+         (Some [sig]
+               (and (= (p/iand (.flags sig) (: 2 u32)) 0)
+                    (let [model (load (.model view))]
+                      (and (not (code-type? model (.result sig)))
+                           (block :params
+                             (for j (range 0 (cast i64 (.count sig)))
+                               (when (code-type? model
+                                                 (.type (get (.parameters (load (.sigs view)))
+                                                             (+ (cast i64
+                                                                      (.start sig))
+                                                                j))))
+                                 (break :params false)))
+                             true)))))
+         (_ false))))
+
+;; Does the import form F carry `:reexport`?
+(defn reexport-import? [(f Sexp)] (-> bool)
+  (match (form-items f)
+    (Some [items]
+          (block :found
+            (for i (range 2 (len (load items)))
+              (match (.kind (get (load items) i))
+                (KKw [k] (when (= k "reexport") (break :found true)))
+                (_ 0)))
+            false))
+    (_ false)))
+
+(defn annotation-key [(f Sexp)] (-> (slice u8))
+  (match (form-items f)
+    (Some [items]
+          (if (> (len (load items)) 1)
+              (match (.kind (get (load items) 1)) (KKw [k] k) (_ ""))
+              ""))
+    (_ "")))
+
+;; Record E unless an earlier error already is.
+(defn first-error! [(err (mut (Option (slice u8)))) (e (slice u8))] (-> void)
+  (match (load err) (None [] (store! err (Some e))) (_ 0)))
+
+;;; Render module `ns`'s interface. PUBLIC are its own public names (its export
+;;; list, or with none every name it declares after expansion); REEXPORTED the
+;;; names its `:reexport` imports pass on; LISTED whether it writes an export
+;;; list. EXTERNALS receives the declarations the object must expose; every
+;;; other function stays local. Err names the first exported thing a unit
+;;; cannot express.
+(defn render [(view View)
+              (forwards (ArrayList Forward))
+              (reexported (ArrayList (slice u8)))
+              (public (ArrayList (slice u8)))
+              (listed bool)
+              (externals (mut (ArrayList u32)))]
+  (-> (Result (slice u8) (slice u8)))
+  (let [a (.a view)
+        ns (.ns view)
+        text (.text view)
+        (mut decls) (StrBuf::new a)
+        (mut forward-out) (StrBuf::new a)
+        (mut types-out) (StrBuf::new a)
+        (mut copied) (StrBuf::new a)
+        (mut import-forms) (StrBuf::new a)
+        (mut reexport-forms) (StrBuf::new a)
+        (mut mods) (ArrayList::new [(slice u8)] a)
+        (mut work) (ArrayList::new [(slice u8)] a)
+        (mut processed) (ArrayList::new [(slice u8)] a)
+        (mut copies-source) false
+        (mut copied-at) (ArrayList::new [i64] a)
+        (mut err) (None [(slice u8)])
+        (mut head-i) 0]
+    ; The module's own imports, kept only if a copied source form needs their
+    ; aliases; its re-export imports are kept whatever else is.
+    (for f (load (.forms view))
+      (when (= (form-head f) "import")
+        (copy-form! (mut import-forms) text f)
+        (when (reexport-import? f) (copy-form! (mut reexport-forms) text f))))
+    ; Every impl the module writes that is not forwarded, its annotation keys and
+    ; primitive bindings are copied as source; a registration that acts on every
+    ; importer is refused rather than shipped less.
+    (for f (load (.forms view))
+      (let [head (form-head f)]
+        (cond (or (and (or (= head "impl") (= head "derive"))
+                       (not (forwarded? forwards (.lo f))))
+                  (= head "defannotation")
+                  (= head "defprimitive"))
+                (do
+                  (copy-form! (mut copied) text f)
+                  (collect-syms! f (mut work))
+                  (set! copies-source true))
+              (or (= head "checker")
+                  (= head "transform")
+                  (= head "transform-once")
+                  (= head "provide-core")
+                  (= head "reader-provider"))
+                (first-error! (mut err)
+                              (sconcat a
+                                       (sconcat3 a
+                                                 "cannot prebuild '"
+                                                 ns
+                                                 "': its `")
+                                       (sconcat a
+                                                head
+                                                "` form acts on every importer, and a unit's interface cannot carry it yet; a consumer would silently lose it")))
+              :else 0)))
+    ; An annotation key its metaprograms declared has no source to copy.
+    (for id (range 1 (len (.declarations (.index (.env view)))))
+      (let [decl (declaration view (cast u32 id))]
+        (when (and (= (.kind decl) 10) (= (module-name view decl) ns))
+          (let [key (spelling view (.name decl))
+                written
+                  (block :written
+                    (for f (load (.forms view))
+                      (when (and (= (form-head f) "defannotation")
+                                 (= (annotation-key f) key))
+                        (break :written true)))
+                    false)]
+            (unless written
+              (first-error! (mut err)
+                            (sconcat3 a
+                                      "cannot prebuild '"
+                                      ns
+                                      "': a metaprogram declares an annotation key, which a unit's interface cannot carry yet; a consumer would silently lose it; write the `defannotation` as source")))))))
+    (write-forwards! (mut forward-out) view forwards (mut mods) (mut work))
+    (for name public (push! (mut work) name))
+    (loop (when (>= head-i (len work)) (break))
+      (let [leaf (get work head-i)]
+        (set! head-i (+ head-i 1))
+        (unless (has? processed leaf)
+          (push! (mut processed) leaf)
+          (let [function (find view leaf [(: 1 u32) (: 2 u32)])
+                concrete
+                  (and (!= function 0) (concrete-function? view function))
+                form (find-form view leaf)
+                fhead
+                  (if (>= form 0)
+                      (form-head (get (load (.forms view)) form))
+                      "")
+                extern (find view leaf [(: 3 u32)])
+                def
+                  (let [id (find view leaf [(: 9 u32)])]
+                    (if (and (!= id 0)
+                             (declarations/runtime-value? (.index (.env view))
+                                                          (declaration view id)))
+                        id
+                        0))
+                convention (find view leaf [(: 11 u32)])
+                nominal (find view leaf [(: 4 u32) (: 5 u32)])
+                definition
+                  (if (= nominal 0)
+                      (None [fields/Definition])
+                      (get (.definitions (load (.fields view))) nominal))
+                trait (find view leaf [(: 6 u32)])
+                constant (find view leaf [(: 8 u32)])
+                is-root (has? public leaf)]
+            (cond ; A C function, written or generated: its checked signature.
+                  (!= extern 0)
+                    (write-extern! (mut decls)
+                                   view
+                                   extern
+                                   leaf
+                                   (mut mods)
+                                   (mut work))
+                  ; An exported or reached concrete function: declare it and mark it
+                  ; external in the object; its body is in the object.
+                  concrete
+                    (do
+                      (match (write-declare! (mut decls)
+                                             view
+                                             function
+                                             leaf
+                                             (mut mods)
+                                             (mut work))
+                        (Some [e] (first-error! (mut err) e))
+                        (_ 0))
+                      (push! (mut externals) function))
+                  ; A runtime `def`: the object holds its storage and exposes it.
+                  (!= def 0)
+                    (match (write-def-declare! (mut decls)
+                                               view
+                                               def
+                                               leaf
+                                               (mut mods)
+                                               (mut work))
+                      (Some [e] (first-error! (mut err) e))
+                      (None [] (push! (mut externals) def)))
+                  ; A generic or macro the module wrote: its own source and the names it reaches.
+                  (and (>= form 0) (or (= fhead "defn") (= fhead "defn*")))
+                    (let [f (get (load (.forms view)) form)]
+                      (copy-form! (mut copied) text f)
+                      (collect-syms! f (mut work))
+                      (set! copies-source true))
+                  ; A calling convention, written or generated: its checked form.
+                  (!= convention 0)
+                    (match (write-convention! (mut types-out)
+                                              view
+                                              convention
+                                              leaf
+                                              (mut mods))
+                      (Some [e] (first-error! (mut err) e))
+                      (_ 0))
+                  ; An alias, derive generator, constant or declaration the module
+                  ; wrote: its own source, once, and the names it reaches.
+                  (and (>= form 0)
+                       (or (= fhead "defalias")
+                           (= fhead "defderive")
+                           (= fhead "const")
+                           (= fhead "declare")))
+                    (let [f (get (load (.forms view)) form)]
+                      (unless (i64-has? copied-at (.lo f))
+                        (push! (mut copied-at) (.lo f))
+                        (copy-form! (mut copied) text f)
+                        (collect-syms! f (mut work))
+                        (set! copies-source true)))
+                  ; An object-safe trait's layouts: the trait declares them.
+                  (> (len (dyn-trait-leaf view leaf)) 0)
+                    (push! (mut work) (dyn-trait-leaf view leaf))
+                  ; A concrete record with the C layout.
+                  (and (match definition
+                         (Some [d]
+                               (and (= (.kind (declaration view nominal)) 4)
+                                    (= (.arity (.header d)) 0)
+                                    (c-layout? view nominal d)))
+                         (_ false)))
+                    (match definition
+                      (Some [d]
+                            (write-struct! (mut types-out)
+                                           view
+                                           d
+                                           leaf
+                                           (mut mods)
+                                           (mut work)))
+                      (_ 0))
+                  ; A concrete sum.
+                  (and (match definition
+                         (Some [d]
+                               (and (= (.kind (declaration view nominal)) 5)
+                                    (= (.arity (.header d)) 0)))
+                         (_ false)))
+                    (match definition
+                      (Some [d]
+                            (write-sum! (mut types-out)
+                                        view
+                                        d
+                                        leaf
+                                        (mut mods)
+                                        (mut work)))
+                      (_ 0))
+                  ; A generic record or sum, or one with another layout: its source.
+                  (and (>= form 0)
+                       (or (= fhead "defstruct") (= fhead "defsum")))
+                    (let [f (get (load (.forms view)) form)]
+                      (copy-form! (mut copied) text f)
+                      (collect-syms! f (mut work))
+                      (set! copies-source true))
+                  ; A variant: its sum declares it.
+                  (> (len (variant-sum-leaf view leaf)) 0)
+                    (push! (mut work) (variant-sum-leaf view leaf))
+                  ; A trait the module wrote: its source; one its metaprograms produced: its signature.
+                  (!= trait 0)
+                    (if (and (>= form 0) (= fhead "deftrait"))
+                        (let [f (get (load (.forms view)) form)]
+                          (copy-form! (mut copied) text f)
+                          (collect-syms! f (mut work))
+                          (set! copies-source true))
+                        (match (write-trait! (mut types-out)
+                                             view
+                                             trait
+                                             (mut mods)
+                                             (mut work))
+                          (Some [e] (first-error! (mut err) e))
+                          (_ 0)))
+                  ; A trait's method: its trait declares it.
+                  (> (len (method-trait-leaf view leaf)) 0)
+                    (push! (mut work) (method-trait-leaf view leaf))
+                  ; A name the module re-exports: the re-export import passes it on.
+                  (and is-root (has? reexported leaf)) 0
+                  ; A constant its metaprograms generated: its value, when written as a literal.
+                  (and (!= constant 0)
+                       (write-literal-const! (mut types-out) view constant leaf))
+                    0
+                  ; A public name a unit cannot express. A non-root name that names
+                  ; nothing here is another module's symbol a copied form references.
+                  is-root
+                    (first-error! (mut err)
+                                  (sconcat3 a
+                                            (sconcat3 a
+                                                      "cannot prebuild '"
+                                                      ns
+                                                      "': it makes public '")
+                                            leaf
+                                            "', which its metaprograms generated as a generic function, macro, generic type or computed constant; a unit carries a generated definition only when it compiles to a declaration (a concrete function, record, sum, trait, C function, convention or literal constant), and copies as source only what the module wrote"))
+                  :else 0)))))
+    (match err
+      (Some [e] (Err e))
+      (None []
+            (let [(mut out) (StrBuf::new a)]
+              (push-str! (mut out) ";; Interface of the prebuilt unit `")
+              (push-str! (mut out) ns)
+              (push-str! (mut out)
+                         "`, written by `coil build-unit`. Do not edit: the\n;; object beside it defines what is declared here, and a consumer reads this\n;; file in place of the module's source.\n(module ")
+              (push-str! (mut out) ns)
+              (push-str! (mut out) ")\n")
+              ; Copied source needs the module's own imports; printed declarations
+              ; name their types' modules in full. Import each such module the
+              ; copied imports do not already name.
+              (let [copied-imports
+                      (if copies-source (str import-forms) (str reexport-forms))]
+                (push-str! (mut out) copied-imports)
+                (for m mods
+                  ; coil.core is every module's implicit import; naming it would
+                  ; REPLACE that import and hide its traits.
+                  (unless (or (= m "coil.core")
+                              (block :named
+                                (let [quoted (sconcat3 a "\"" m "\"")
+                                      n (len quoted)]
+                                  (for i (range 0
+                                                (+ (- (len copied-imports) n) 1))
+                                    (when (= (subslice copied-imports i (+ i n))
+                                             quoted)
+                                      (break :named true))))
+                                false))
+                    (push-str! (mut out) "(import \"")
+                    (push-str! (mut out) m)
+                    (push-str! (mut out) "\")\n"))))
+              ; The export list keeps what the interface declares only for its own
+              ; use private, and names re-exported names too.
+              (let [(mut exported) (ArrayList::new [(slice u8)] a)]
+                (for name public (add! (mut exported) name))
+                (unless listed (for name reexported (add! (mut exported) name)))
+                (when (> (len exported) 0)
+                  (push-str! (mut out) "(export")
+                  (for name exported
+                    (push-str! (mut out) " ")
+                    (push-str! (mut out) name))
+                  (push-str! (mut out) ")\n")))
+              (push-str! (mut out) (str types-out))
+              (push-str! (mut out) (str decls))
+              (push-str! (mut out) (str copied))
+              (push-str! (mut out) (str forward-out))
+              (Ok (str out)))))))
+
+;; ---- public and re-exported names -------------------------------------------
+
+;; The export forms of MODULE, in order: the names each lists.
+(defn export-names [(view View) (module u32)]
+  (-> (Option (ArrayList (slice u8))))
+  (let [(mut out) (ArrayList::new [(slice u8)] (.a view))
+        (mut listed) false]
+    (for form (.forms (.graph (.env view)))
+      (when (= (.module form) module)
+        (match (tree-of view (.file form))
+          (Some [tree]
+                (let [src (bytes-of view (.file form))
+                      node (s/at tree (.node form))
+                      head (if (= (.tag node) 5) (.first node) 0)]
+                  (when (and (!= head 0)
+                             (syntax/symbol? (s/at tree head))
+                             (= (s/symbol-name tree src head) "export"))
+                    (set! listed true)
+                    (let [(mut at) (s/next tree head)]
+                      (loop (when (= at 0) (break))
+                        (when (syntax/symbol? (s/at tree at))
+                          (add! (mut out) (s/symbol-name tree src at)))
+                        (set! at (s/next tree at)))))))
+          (_ 0))))
+    (if listed (Some out) (None))))
+
+;; The declaration set a name of kind KIND belongs to, in the reference's
+;; declaration-table order: callables (functions, runtime values, variants),
+;; types, traits, conventions, externs, constants, methods.
+(defn kind-set [(kind u32)] (-> i64)
+  (cond (or (= kind 1) (= kind 2) (= kind 3) (= kind 9) (= kind 12) (= kind 14))
+          0
+        (or (= kind 4) (= kind 5)) 1
+        (= kind 6) 2
+        (= kind 11) 3
+        (= kind 8) 5
+        (= kind 15) 6
+        :else -1))
+
+;;; The names MODULE itself makes public, its re-exports aside: its export
+;;; lists' names, or with none every name it declares, a definition a `meta` or
+;;; macro produced as much as one it wrote. A hygienic declaration is not one:
+;;; no importer can write it.
+(defn own-public-names [(view View) (module u32)] (-> (ArrayList (slice u8)))
+  (match (export-names view module)
+    (Some [names] names)
+    (None []
+          (let [(mut out) (ArrayList::new [(slice u8)] (.a view))
+                ordered (declaration-order view module)]
+            (for set (range 0 7)
+              (for id ordered
+                (let [decl (declaration view id)]
+                  (when (and (!= (.name decl) 0)
+                             (not (hygienic? view (.name decl)))
+                             (or (= (kind-set (.kind decl)) set)
+                                 (and (= set 4) (= (.kind decl) 3))))
+                    (add! (mut out) (spelling view (.name decl)))))))
+            ; aliases follow every other declaration
+            (for id ordered
+              (let [decl (declaration view id)]
+                (when (and (= (.kind decl) 7)
+                           (!= (.name decl) 0)
+                           (not (hygienic? view (.name decl))))
+                  (add! (mut out) (spelling view (.name decl))))))
+            out))))
+
+;; MODULE's declarations in program order: the order of the expanded program's
+;; forms, where a macro's output takes its call's place and a `meta`'s follows
+;; every other form. A member (a variant, a trait method) follows its owner.
+(defn declaration-order [(view View) (module u32)] (-> (ArrayList u32))
+  (let [a (.a view)
+        index (.index (.env view))
+        (mut ranks) (HashMap::new-scalar [u64 i64] a)
+        (mut keyed) (ArrayList::new [i64] a)
+        (mut ids) (ArrayList::new [u32] a)]
+    (for i (range 0 (len (.forms (.graph (.env view)))))
+      (let [form (get (.forms (.graph (.env view))) i)]
+        (set! (mut ranks) (declarations/key (.file form) (.node form)) i)))
+    (for id (range 1 (len (.declarations index)))
+      (let [decl (declaration view (cast u32 id))]
+        (when (= (.module decl) module)
+          (let [top
+                  (if (or (= (.kind decl) 14) (= (.kind decl) 15))
+                      (match (get (.members index) (cast u32 id))
+                        (Some [key]
+                              (declaration view
+                                           (cast u32 (p/udiv key 4294967296))))
+                        (_ decl))
+                      decl)
+                rank
+                  (match (get ranks (declarations/key (.file top) (.node top)))
+                    (Some [r] r)
+                    (_ (len (.forms (.graph (.env view))))))
+                (mut at) (len keyed)]
+            ; a stable insertion by rank
+            (loop (when (or (= at 0) (<= (get keyed (- at 1)) rank)) (break))
+              (set! at (- at 1)))
+            (push! (mut keyed) rank)
+            (push! (mut ids) (cast u32 id))
+            (let [(mut j) (- (len keyed) 1)]
+              (while (> j at)
+                (set! (elem (mut keyed) j) (get keyed (- j 1)))
+                (set! (elem (mut ids) j) (get ids (- j 1)))
+                (set! j (- j 1)))
+              (set! (elem (mut keyed) at) rank)
+              (set! (elem (mut ids) at) (cast u32 id)))))))
+    (free! (mut ranks))
+    (free! (mut keyed))
+    ids))
+
+;; The local name an all-names import passes on for its target's export
+;; EXPORTED: a rename's new name, nothing for an excluded one, else the same.
+(defn local-of [(tree syntax/Tree)
+                (src (slice u8))
+                (import s/Import)
+                (exported (slice u8))] (-> (Option (slice u8)))
+  (block :local
+    (let [(mut pair)
+            (if (= (.rename import) 0) 0 (.first (s/at tree (.rename import))))]
+      (loop (when (= pair 0) (break))
+        (let [(mut member) (.first (s/at tree pair))
+              (mut from) (: 0 u32)
+              (mut to) (: 0 u32)]
+          (loop (when (= member 0) (break))
+            (when (syntax/symbol? (s/at tree member))
+              (if (= from 0) (set! from member) (set! to member)))
+            (set! member (s/next tree member)))
+          (when (and (!= from 0)
+                     (!= to 0)
+                     (= (s/symbol-name tree src from) exported))
+            (break :local (Some (s/symbol-name tree src to)))))
+        (set! pair (s/next tree pair))))
+    (if (s/contains? tree src (.exclude import) exported)
+        (None)
+        (Some exported))))
+
+(defn edge-names! [(view View)
+                   (edge modules/Edge)
+                   (depth i64)
+                   (out (mut (ArrayList (slice u8))))] (-> void)
+  (when (< depth 64)
+    (let [import (.import edge)]
+      (match (tree-of view (.file import))
+        (Some [tree]
+              (let [src (bytes-of view (.file import))
+                    all
+                      (or (= (.use import) 0)
+                          (= (.tag (s/at tree (.use import))) 1))]
+                (if all
+                    (let [target
+                            (modules/import-target (.graph (.env view))
+                                                   (.target import))
+                          (mut inner) (ArrayList::new [(slice u8)] (.a view))]
+                      (public-names! view target (+ depth 1) (mut inner))
+                      (for name inner
+                        (match (local-of tree src import name)
+                          (Some [local] (add! (mut out) local))
+                          (_ 0))))
+                    (let [(mut at) (.first (s/at tree (.use import)))]
+                      (loop (when (= at 0) (break))
+                        (when (syntax/symbol? (s/at tree at))
+                          (let [name (s/symbol-name tree src at)]
+                            (match (s/refers import tree src name true)
+                              (Some [_] (add! (mut out) name))
+                              (_ 0))))
+                        (set! at (s/next tree at)))))
+                ; a rename refers its new name whatever the spec says
+                (let [(mut pair)
+                        (if (= (.rename import) 0)
+                            0
+                            (.first (s/at tree (.rename import))))]
+                  (loop (when (= pair 0) (break))
+                    (let [(mut member) (.first (s/at tree pair))
+                          (mut seen) 0]
+                      (loop (when (= member 0) (break))
+                        (when (syntax/symbol? (s/at tree member))
+                          (set! seen (+ seen 1))
+                          (when (= seen 2)
+                            (add! (mut out) (s/symbol-name tree src member))))
+                        (set! member (s/next tree member))))
+                    (set! pair (s/next tree pair))))))
+        (_ 0)))))
+
+;;; Every name MODULE makes public: its export list, or everything it declares
+;;; and everything it re-exports.
+(defn public-names! [(view View)
+                     (module u32)
+                     (depth i64)
+                     (out (mut (ArrayList (slice u8))))] (-> void)
+  (match (export-names view module)
+    (Some [names] (for name names (add! (mut out) name)))
+    (None []
+          (for name (own-public-names view module) (add! (mut out) name))
+          (for edge (.edges (.graph (.env view)))
+            (when (and (= (.module edge) module) (.reexport (.import edge)))
+              (edge-names! view edge depth (mut out)))))))
+
+;;; The names MODULE's `:reexport` imports pass on, each under the name an
+;;; importer writes.
+(defn reexported-names [(view View) (module u32)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (.a view))]
+    (for edge (.edges (.graph (.env view)))
+      (when (and (= (.module edge) module) (.reexport (.import edge)))
+        (edge-names! view edge 0 (mut out))))
+    out))

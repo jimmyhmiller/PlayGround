@@ -1,0 +1,569 @@
+(module rewrite.native_dwarf)
+(import "rewrite.native_bytes" :as bytes)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [keyops-borrowed])
+(import "coil.primitive" :as p)
+
+; DWARF v4 debug_abbrev/info/str/line for the native backends: one C compile
+; unit, a subprogram per function, params and locals as DW_OP_fbreg over the
+; frame-base register the backend names, and types for scalars, pointers,
+; structs, arrays, enumerations and unions (a sum is a struct of its tag
+; enumeration and a union of its variants' payloads).
+; Every address (CU and subprogram low_pc, lexical blocks, the line program's
+; set_address) is written as an offset within the text section and returned as
+; a relocation for the object writer to turn into a text-section relocation.
+(defsum TypeKind (Base) (Pointer) (Struct) (Array) (Enumeration) (Union))
+
+(defstruct Field [(name (slice u8)) (type u32) (offset u64)])
+
+; Base uses name/encoding/size, Pointer to (negative for void*), Struct
+; name/size/fields, Array to (the element) and count, Enumeration name/size and
+; fields as its enumerators (each value in offset), Union name/size/fields.
+(defstruct Type
+  [(kind TypeKind)
+   (name (slice u8))
+   (size u64)
+   (encoding u64)
+   (to i64)
+   (fields (ArrayList Field))
+   (count u64)])
+
+; Variables [first-variable, end-variable) belong to the function. Source
+; positions are byte offsets into texts[source].
+(defstruct Function
+  [(name (slice u8))
+   (source u32)
+   (at u64)
+   (text-offset u64)
+   (length u64)
+   (slot-bytes i64)
+   (first-variable u64)
+   (end-variable u64)])
+
+; start/end bound where a local holds its value in the text section; start < 0
+; (or a parameter) means the whole function, end < 0 the end of the function.
+(defstruct Variable
+  [(name (slice u8))
+   (type u32)
+   (slot i64)
+   (indirect bool)
+   (param bool)
+   (source u32)
+   (at u64)
+   (start i64)
+   (end i64)])
+
+(defstruct LineEvent
+  [(text-offset u64) (source u32) (at u64) (prologue-end bool)])
+
+(defsum DebugSection (Info) (Line))
+
+(defstruct Reloc [(section DebugSection) (offset u64)])
+
+; frame-register is the DWARF register DW_AT_frame_base names (29 = x29 on
+; arm64, 6 = rbp on x86-64); frame-bias is subtracted from slot offsets for it.
+(defstruct Unit
+  [(main-path (slice u8))
+   (comp-dir (slice u8))
+   (paths (slice (slice u8)))
+   (texts (slice (slice u8)))
+   (types (slice Type))
+   (functions (slice Function))
+   (variables (slice Variable))
+   (lines (slice LineEvent))
+   (text-length u64)
+   (frame-register u32)
+   (frame-bias i64)])
+
+(defstruct Output
+  [(abbrev (ArrayList u8))
+   (info (ArrayList u8))
+   (line (ArrayList u8))
+   (strs (ArrayList u8))
+   (relocs (ArrayList Reloc))])
+
+(defsum Error
+  (BadSource [(index u32)])
+  (BadType [(index u32)])
+  (BadVariables [(function u32)]))
+
+(defn free-output! [(o (mut Output))] (-> void)
+  (free! (mut (.abbrev o)))
+  (free! (mut (.info o)))
+  (free! (mut (.line o)))
+  (free! (mut (.strs o)))
+  (free! (mut (.relocs o))))
+
+; code, tag, children, then (attribute form) pairs and 0 0; every value is one ULEB byte
+(def ABBREV [1
+             17
+             1
+             37
+             14
+             19
+             5
+             3
+             14
+             27
+             14
+             16
+             23
+             17
+             1
+             18
+             7
+             0
+             0  ; compile_unit
+             2
+             46
+             1
+             3
+             14
+             58
+             15
+             59
+             6
+             17
+             1
+             18
+             7
+             64
+             24
+             63
+             25
+             0
+             0  ; subprogram
+             3
+             36
+             0
+             3
+             14
+             62
+             11
+             11
+             11
+             0
+             0  ; base_type
+             4
+             15
+             0
+             73
+             19
+             0
+             0  ; pointer_type
+             5
+             15
+             0
+             0
+             0  ; pointer_type void*
+             6
+             5
+             0
+             3
+             14
+             58
+             15
+             59
+             6
+             73
+             19
+             2
+             24
+             0
+             0  ; formal_parameter
+             7
+             52
+             0
+             3
+             14
+             58
+             15
+             59
+             6
+             73
+             19
+             2
+             24
+             0
+             0  ; variable
+             8
+             19
+             1
+             3
+             14
+             11
+             5
+             0
+             0  ; structure_type
+             9
+             13
+             0
+             3
+             14
+             73
+             19
+             56
+             5
+             0
+             0  ; member
+             10
+             1
+             1
+             73
+             19
+             0
+             0  ; array_type
+             11
+             33
+             0
+             55
+             7
+             0
+             0  ; subrange_type
+             12
+             11
+             1
+             17
+             1
+             18
+             7
+             0
+             0])  ; lexical_block
+
+; The forms a sum's description adds, listed only by a unit that has one, so
+; an object without sums is the original's byte for byte.
+(def SUM-ABBREV [13
+                 4
+                 1
+                 3
+                 14
+                 11
+                 11
+                 0
+                 0  ; enumeration_type
+                 14
+                 40
+                 0
+                 3
+                 14
+                 28
+                 6
+                 0
+                 0  ; enumerator
+                 15
+                 23
+                 1
+                 3
+                 14
+                 11
+                 5
+                 0
+                 0])  ; union_type
+
+; min_inst_length 1, max_ops 1, default_is_stmt 1, line_base -5, line_range 14,
+; opcode_base 13, the standard opcode lengths, no include directories
+(def LINE-HEADER [1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0])
+
+(defstruct Strings [(offsets (HashMap (slice u8) u64)) (buf (ArrayList u8))])
+
+(defn string! [(t (mut Strings)) (s (slice u8))] (-> u64)
+  (match (get (.offsets t) s)
+    (Some [at] at)
+    (None []
+          (let [at (cast u64 (len (.buf t)))]
+            (bytes/bytes! (mut (.buf t)) s)
+            (push! (mut (.buf t)) 0)
+            (set! (mut (.offsets t)) s at)
+            at))))
+
+; 1-based line and column of a byte offset, by binary search over line starts.
+(defstruct LineCol [(line u64) (column u64)])
+
+(defn line-starts! [(starts (mut (ArrayList u64))) (text (slice u8))] (-> void)
+  (clear! (mut starts))
+  (push! (mut starts) 0)
+  (for i (range 0 (len text))
+    (when (= (get text i) 10) (push! (mut starts) (cast u64 (+ i 1))))))
+
+(defn line-col [(starts (slice u64)) (at u64)] (-> LineCol)
+  (let [(mut lo) 0
+        (mut hi) (- (len starts) 1)]
+    (while (< lo hi)
+      (let [mid (/ (+ lo hi 1) 2)]
+        (if (<= (get starts mid) at) (set! lo mid) (set! hi (- mid 1)))))
+    ; packed as line << 20 | column, as the original encoder did, so a column
+    ; past 20 bits spills into the line exactly as it always has
+    (let [packed (| (<< (cast u64 (+ lo 1)) 20) (+ (- at (get starts lo)) 1))]
+      (LineCol :line (>> packed 20) :column (& packed 0xFFFFF)))))
+
+; DIE sizes, fixed per kind (strp and ref4 are 4 bytes)
+(defn type-size [(t Type)] (-> u64)
+  (match (.kind t)
+    (Base [] 7)
+    (Pointer [] (if (< (.to t) 0) 1 5))
+    (Struct [] (+ 8 (* 11 (cast u64 (len (.fields t))))))
+    (Array [] 15)
+    (Enumeration [] (+ 7 (* 9 (cast u64 (len (.fields t))))))
+    (Union [] (+ 8 (* 11 (cast u64 (len (.fields t))))))))
+
+(defn check [(u Unit)] (-> (Result bool Error))
+  (block
+    :check
+      (let [nty (len (.types u))
+            nsrc (len (.paths u))]
+        (when (!= (len (.texts u)) nsrc)
+          (return-from :check (Err (BadSource (cast u32 (len (.texts u)))))))
+        (for t (.types u)
+          (match (.kind t)
+            (Pointer []
+                     (when (>= (.to t) (cast i64 nty))
+                       (return-from :check (Err (BadType (cast u32 (.to t)))))))
+            (Array []
+                   (when (or (< (.to t) 0) (>= (.to t) (cast i64 nty)))
+                     (return-from :check (Err (BadType (cast u32 (.to t)))))))
+            (Struct []
+                    (for f (.fields t)
+                      (when (>= (cast i64 (.type f)) nty)
+                        (return-from :check (Err (BadType (.type f)))))))
+            (Union []
+                   (for f (.fields t)
+                     (when (>= (cast i64 (.type f)) nty)
+                       (return-from :check (Err (BadType (.type f)))))))
+            (Enumeration [] 0)
+            (Base [] 0)))
+        (for i (range 0 (len (.functions u)))
+          (let [f (get (.functions u) i)]
+            (when (>= (cast i64 (.source f)) nsrc)
+              (return-from :check (Err (BadSource (.source f)))))
+            (when (or (> (.first-variable f) (.end-variable f))
+                      (> (.end-variable f) (cast u64 (len (.variables u)))))
+              (return-from :check (Err (BadVariables (cast u32 i)))))))
+        (for v (.variables u)
+          (when (>= (cast i64 (.source v)) nsrc)
+            (return-from :check (Err (BadSource (.source v)))))
+          (when (>= (cast i64 (.type v)) nty)
+            (return-from :check (Err (BadType (.type v))))))
+        (for e (.lines u)
+          (when (>= (cast i64 (.source e)) nsrc)
+            (return-from :check (Err (BadSource (.source e))))))
+        (Ok true))))
+
+(defn build [(a (dyn Allocator)) (u Unit)] (-> (Result Output Error))
+  (try
+    (try! (check u))
+    (let [(mut strs)
+            (Strings
+              :offsets (HashMap::new [(slice u8) u64] a (keyops-borrowed))
+              :buf (ArrayList::new [u8] a))
+          (mut info) (ArrayList::new [u8] a)
+          (mut line) (ArrayList::new [u8] a)
+          (mut relocs) (ArrayList::new [Reloc] a)
+          (mut abbrev) (ArrayList::new [u8] a)
+          (mut offsets) (ArrayList::new [u64] a)
+          (mut starts) (ArrayList::new [(ArrayList u64)] a)
+          (mut ends) (ArrayList::new [u64] a)
+          (mut opens) (ArrayList::new [u64] a)
+          (mut ex) (ArrayList::new [u8] a)
+          (mut off) (: 46 u64)]
+      (for v ABBREV (push! (mut abbrev) (cast u8 v)))
+      (when (block :sums
+              (for t (.types u)
+                (match (.kind t)
+                  (Enumeration [] (break :sums true))
+                  (Union [] (break :sums true))
+                  (_ 0)))
+              false)
+        (for v SUM-ABBREV (push! (mut abbrev) (cast u8 v))))
+      (push! (mut abbrev) 0)
+      (for text (.texts u)
+        (let [(mut ls) (ArrayList::new [u64] a)]
+          (line-starts! (mut ls) text)
+          (push! (mut starts) ls)))
+      ; type DIEs follow the 11-byte CU header and the 35-byte CU DIE
+      (for t (.types u)
+        (push! (mut offsets) off)
+        (set! off (+ off (type-size t))))
+      ; ---- debug_info: CU header (length patched below), version 4, abbrev 0, address size 8
+      (bytes/u32! (mut info) 0)
+      (bytes/u16! (mut info) 4)
+      (bytes/u32! (mut info) 0)
+      (bytes/u8! (mut info) 8)
+      (bytes/uleb! (mut info) 1)
+      (bytes/u32! (mut info) (string! (mut strs) "coil"))
+      (bytes/u16! (mut info) 2)
+      (bytes/u32! (mut info) (string! (mut strs) (.main-path u)))
+      (bytes/u32! (mut info) (string! (mut strs) (.comp-dir u)))
+      (bytes/u32! (mut info) 0)
+      ; low_pc is relocated, high_pc a length
+      (push! (mut relocs) (Reloc :section (Info) :offset (cast u64 (len info))))
+      (bytes/u64! (mut info) 0)
+      (bytes/u64! (mut info) (.text-length u))
+      (for t (.types u)
+        (match (.kind t)
+          (Base []
+                (bytes/uleb! (mut info) 3)
+                (bytes/u32! (mut info) (string! (mut strs) (.name t)))
+                (bytes/u8! (mut info) (.encoding t))
+                (bytes/u8! (mut info) (.size t)))
+          (Pointer []
+                   (if (< (.to t) 0)
+                       (bytes/uleb! (mut info) 5)
+                       (do
+                         (bytes/uleb! (mut info) 4)
+                         (bytes/u32! (mut info) (get offsets (.to t))))))
+          (Struct []
+                  (bytes/uleb! (mut info) 8)
+                  (bytes/u32! (mut info) (string! (mut strs) (.name t)))
+                  (bytes/u16! (mut info) (.size t))
+                  (for f (.fields t)
+                    (bytes/uleb! (mut info) 9)
+                    (bytes/u32! (mut info) (string! (mut strs) (.name f)))
+                    (bytes/u32! (mut info) (get offsets (cast i64 (.type f))))
+                    (bytes/u16! (mut info) (.offset f)))
+                  (bytes/uleb! (mut info) 0))
+          (Array []
+                 (bytes/uleb! (mut info) 10)
+                 (bytes/u32! (mut info) (get offsets (.to t)))
+                 (bytes/uleb! (mut info) 11)
+                 (bytes/u64! (mut info) (.count t))
+                 (bytes/uleb! (mut info) 0))
+          (Enumeration []
+                       (bytes/uleb! (mut info) 13)
+                       (bytes/u32! (mut info) (string! (mut strs) (.name t)))
+                       (bytes/u8! (mut info) (.size t))
+                       (for f (.fields t)
+                         (bytes/uleb! (mut info) 14)
+                         (bytes/u32! (mut info) (string! (mut strs) (.name f)))
+                         (bytes/u32! (mut info) (.offset f)))
+                       (bytes/uleb! (mut info) 0))
+          (Union []
+                 (bytes/uleb! (mut info) 15)
+                 (bytes/u32! (mut info) (string! (mut strs) (.name t)))
+                 (bytes/u16! (mut info) (.size t))
+                 (for f (.fields t)
+                   (bytes/uleb! (mut info) 9)
+                   (bytes/u32! (mut info) (string! (mut strs) (.name f)))
+                   (bytes/u32! (mut info) (get offsets (cast i64 (.type f))))
+                   (bytes/u16! (mut info) (.offset f)))
+                 (bytes/uleb! (mut info) 0))))
+      (for f (.functions u)
+        (let [lc (line-col (slice (get starts (cast i64 (.source f)))) (.at f))
+              fnend (+ (.text-offset f) (.length f))]
+          (bytes/uleb! (mut info) 2)
+          (bytes/u32! (mut info) (string! (mut strs) (.name f)))
+          (bytes/uleb! (mut info) (+ (cast u64 (.source f)) 1))
+          (bytes/u32! (mut info) (.line lc))
+          (push! (mut relocs)
+                 (Reloc :section (Info) :offset (cast u64 (len info))))
+          (bytes/u64! (mut info) (.text-offset f))
+          (bytes/u64! (mut info) (.length f))
+          ; frame_base: DW_OP_reg0 + n
+          (bytes/uleb! (mut info) 1)
+          (bytes/u8! (mut info) (+ 80 (cast u64 (.frame-register u))))
+          ; A local is visible only where it holds its value, so each gets a lexical
+          ; block over its live range; later lets nest in earlier ones, so open
+          ; blocks stay on a stack until a range falls outside them.
+          (clear! (mut ends))
+          (clear! (mut opens))
+          (for vi (range (cast i64 (.first-variable f))
+                         (cast i64 (.end-variable f)))
+            (let [v (get (.variables u) vi)
+                  vlc
+                    (line-col (slice (get starts (cast i64 (.source v))))
+                              (.at v))
+                  fboff (- (.slot v) (+ (.frame-bias u) (.slot-bytes f)))
+                  scoped (and (not (.param v)) (>= (.start v) 0))
+                  vstart (if scoped (cast u64 (.start v)) (.text-offset f))
+                  vend
+                    (if (and scoped (>= (.end v) 0)) (cast u64 (.end v)) fnend)]
+              (while (and (> (len ends) 0)
+                          (or (not scoped)
+                              (< vstart (get opens (- (len opens) 1)))
+                              (> vend (get ends (- (len ends) 1)))))
+                (bytes/uleb! (mut info) 0)
+                (pop! (mut ends))
+                (pop! (mut opens)))
+              (when scoped
+                (bytes/uleb! (mut info) 12)
+                (push! (mut relocs)
+                       (Reloc :section (Info) :offset (cast u64 (len info))))
+                (bytes/u64! (mut info) vstart)
+                (bytes/u64! (mut info) (if (> vend vstart) (- vend vstart) 0))
+                (push! (mut opens) vstart)
+                (push! (mut ends) vend))
+              (bytes/uleb! (mut info) (if (.param v) 6 7))
+              (bytes/u32! (mut info) (string! (mut strs) (.name v)))
+              (bytes/uleb! (mut info) (+ (cast u64 (.source v)) 1))
+              (bytes/u32! (mut info) (.line vlc))
+              (bytes/u32! (mut info) (get offsets (cast i64 (.type v))))
+              ; location: DW_OP_fbreg offset, then DW_OP_deref for an indirect slot
+              (clear! (mut ex))
+              (bytes/u8! (mut ex) 145)
+              (bytes/sleb! (mut ex) fboff)
+              (when (.indirect v) (bytes/u8! (mut ex) 6))
+              (bytes/uleb! (mut info) (cast u64 (len ex)))
+              (bytes/bytes! (mut info) (slice ex))))
+          (for _ ends (bytes/uleb! (mut info) 0))
+          (bytes/uleb! (mut info) 0)))
+      (bytes/uleb! (mut info) 0)
+      (bytes/patch-u32! (mut info) 0 (- (cast u64 (len info)) 4))
+      ; ---- debug_line: unit length and header length patched below, version 4
+      (bytes/u32! (mut line) 0)
+      (bytes/u16! (mut line) 4)
+      (bytes/u32! (mut line) 0)
+      (for v LINE-HEADER (bytes/u8! (mut line) (cast u64 v)))
+      (for path (.paths u)
+        (bytes/bytes! (mut line) path)
+        (bytes/u8! (mut line) 0)
+        (bytes/zeros! (mut line) 3))
+      (bytes/u8! (mut line) 0)
+      (bytes/patch-u32! (mut line) 6 (- (cast u64 (len line)) 10))
+      ; DW_LNE_set_address to the relocated text start, then one row per event
+      (bytes/bytes! (mut line) [0 9 2])
+      (push! (mut relocs) (Reloc :section (Line) :offset (cast u64 (len line))))
+      (bytes/u64! (mut line) 0)
+      (let [(mut at) (: 0 u64)
+            (mut file) (: 1 u64)
+            (mut row) (: 1 u64)]
+        (for e (.lines u)
+          (let [lc
+                  (line-col (slice (get starts (cast i64 (.source e)))) (.at e))
+                f (+ (cast u64 (.source e)) 1)]
+            (when (!= f file)
+              (bytes/u8! (mut line) 4)
+              (bytes/uleb! (mut line) f)
+              (set! file f))
+            (bytes/u8! (mut line) 5)
+            (bytes/uleb! (mut line) (.column lc))
+            (when (!= (.line lc) row)
+              (bytes/u8! (mut line) 3)
+              (bytes/sleb! (mut line)
+                           (- (p/cast i64 (.line lc)) (p/cast i64 row)))
+              (set! row (.line lc)))
+            (when (!= (.text-offset e) at)
+              (bytes/u8! (mut line) 2)
+              (bytes/uleb! (mut line) (- (.text-offset e) at))
+              (set! at (.text-offset e)))
+            (when (.prologue-end e) (bytes/u8! (mut line) 10))
+            (bytes/u8! (mut line) 1)))
+        (when (> (.text-length u) at)
+          (bytes/u8! (mut line) 2)
+          (bytes/uleb! (mut line) (- (.text-length u) at))))
+      ; DW_LNE_end_sequence
+      (bytes/bytes! (mut line) [0 1 1])
+      (bytes/patch-u32! (mut line) 0 (- (cast u64 (len line)) 4))
+      (for i (range 0 (len starts)) (free! (mut (elem (mut starts) i))))
+      (free! (mut starts))
+      (free! (mut ends))
+      (free! (mut opens))
+      (free! (mut ex))
+      (free! (mut offsets))
+      (free! (mut (.offsets strs)))
+      (Ok (Output
+            :abbrev abbrev
+            :info info
+            :line line
+            :strs (.buf strs)
+            :relocs relocs)))))

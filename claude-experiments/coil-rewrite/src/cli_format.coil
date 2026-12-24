@@ -1,0 +1,483 @@
+(module rewrite.cli_format)
+(import "rewrite.project_manifest" :as project :use *)
+(import "rewrite.formatter_rules" :as fmtr)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.trace" :as trace)
+(import "rewrite.cli_io" :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :as str :use * :exclude [parse-int])
+(import "coil.reader" :use [parse-int])
+(import "coil.arraylist" :use *)
+(import "coil.io" :use *)
+(import "coil.fs" :as fs)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.cc" :as cc)
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern setenv :cc (cc/C) [(ptr i8) (ptr i8) i32] (-> i32))
+
+(extern chdir :cc (cc/C) [(ptr i8)] (-> i32))
+
+(defn fmt-one-body [(a (dyn Allocator))
+                    (pathc (ptr i8))
+                    (check bool)
+                    (write bool)
+                    (width i64)] (-> i64)
+  (if (dir? pathc)
+      (let [w (stderr)]
+        (ps w "error: '")
+        (ps w (from-cstr pathc))
+        (ps w "' is a directory")
+        (wb w 10)
+        2)
+      (let [src (options/read-src-rc a pathc 2)
+            out (fmtr/format-src a src width)
+            same (= src out)]
+        (if check
+            (unless same
+              (ps (stderr) "not formatted: ")
+              (ps (stderr) (from-cstr pathc))
+              (wb (stderr) 10)
+              1)
+            (if write
+                (unless same
+                  (d-rewrite-file a
+                                  "fmt input changed while it was formatted"
+                                  (from-cstr pathc)
+                                  src
+                                  out))
+                (write-stdout-all out))))))
+
+(defn fmt-stdin-body [(a (dyn Allocator)) (check bool) (write bool) (width i64)]
+  (-> i64)
+  (if write
+      (do
+        (ps (stderr) "error: coil fmt --write cannot write standard input\n")
+        2)
+      (let [src (read-stdin-all a)
+            out (fmtr/format-src a src width)
+            same (= src out)]
+        (if check
+            (unless same (ps (stderr) "not formatted: standard input\n") 1)
+            (write-stdout-all out)))))
+
+(defn fmt-cmd [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut check) false
+        (mut write) false
+        (mut width) (fmtr/fmt-default-width)
+        (mut nfiles) 0
+        (mut rc) 0
+        (mut i) 2]
+    ; pass 1: flags, wherever they sit
+    (loop (if (>= (load i) (primitive/cast i64 argc))
+              (break)
+              (do
+                (let [arg (from-cstr (load (index argv (load i))))]
+                  (when (and (is-flag? arg) (!= arg "-"))
+                    (if (= arg "--check")
+                        (do (set! check true) 0)
+                        (if (= arg "--write")
+                            (do (set! write true) 0)
+                            (if (= arg "--width")
+                                (do
+                                  (when (>= (primitive/iadd (load i) 1)
+                                            (primitive/cast i64 argc))
+                                    (ps (stderr)
+                                        "error: --width needs a positive column count\n")
+                                    (exit 2)
+                                    0)
+                                  (match (parse-int (from-cstr (load (index argv
+                                                                            (primitive/iadd (load i)
+                                                                                            1)))))
+                                    (Some [n]
+                                          (if (> n 0)
+                                              (set! width n)
+                                              (do
+                                                (ps (stderr)
+                                                    "error: --width needs a positive column count\n")
+                                                (exit 2)
+                                                0)))
+                                    (None []
+                                          (do
+                                            (ps (stderr)
+                                                "error: --width needs a positive column count\n")
+                                            (exit 2)
+                                            0)))
+                                  (set! i (primitive/iadd (load i) 1))
+                                  0)
+                                (let [w (stderr)]
+                                  (ps w "error: unknown flag '")
+                                  (ps w arg)
+                                  (ps w "'")
+                                  (wb w 10)
+                                  (exit 2)
+                                  0))))))
+                (set! i (primitive/iadd (load i) 1)))))
+    ; pass 2: every positional, keeping the worst exit code
+    (set! i 2)
+    (loop (if (>= (load i) (primitive/cast i64 argc))
+              (break)
+              (do
+                (let [arg (from-cstr (load (index argv (load i))))]
+                  (if (= arg "--width")
+                      (set! i (primitive/iadd (load i) 2))
+                      (do
+                        (unless (and (is-flag? arg) (!= arg "-"))
+                          (set! nfiles (primitive/iadd (load nfiles) 1))
+                          (let [r
+                                  (if (= arg "-")
+                                      (fmt-stdin a
+                                                 (load check)
+                                                 (load write)
+                                                 (load width))
+                                      (fmt-one a
+                                               (load (index argv (load i)))
+                                               (load check)
+                                               (load write)
+                                               (load width)))]
+                            (when (> r (load rc)) (set! rc r) 0)))
+                        (set! i (primitive/iadd (load i) 1))))))))
+    (if (= (load nfiles) 0)
+        (let [text (read-file a (to-cstr a "Coil.toml"))]
+          (when (= (len text) 0)
+            (ps (stderr)
+                "usage: coil fmt [--check|--write] [--width N] <file.coil>...\n")
+            (exit 2)
+            0)
+          ; Project mode: every file the package owns, in this process.
+          (let [files
+                  (project-source-files a
+                                        (project-source-index a
+                                                              (parse-manifest a
+                                                                              text)))]
+            (for [k 0 (len (load files))]
+              (let [r
+                      (fmt-one a
+                               (to-cstr a (get (load files) k))
+                               (load check)
+                               (load write)
+                               (load width))]
+                (when (> r (load rc)) (set! rc r) 0))
+              0)
+            (load rc)))
+        (load rc))))
+
+(defn project-pointer [(a (dyn Allocator)) (dir (slice u8))]
+  (-> (Option (slice u8)))
+  (let [text (read-file a (to-cstr a (path-join a dir "Coil.toml")))]
+    (if (= (len text) 0)
+        (None [(slice u8)])
+        (let [m (parse-manifest a text)]
+          (if (= (len (.project-path m)) 0)
+              (None [(slice u8)])
+              (Some (path-join a dir (.project-path m))))))))
+
+(defn require-project-target! [(a (dyn Allocator))
+                               (from (slice u8))
+                               (to (slice u8))] (-> i64)
+  (let [w (stderr)
+        text (read-file a (to-cstr a (path-join a to "Coil.toml")))]
+    (when (= (len text) 0)
+      (ps w "error: ")
+      (ps w (path-join a from "Coil.toml"))
+      (ps w ": [project] path '")
+      (ps w to)
+      (ps w "' has no Coil.toml")
+      (wb w 10)
+      (exit 1))
+    (when (> (len (.project-path (parse-manifest a text))) 0)
+      (ps w "error: ")
+      (ps w (path-join a from "Coil.toml"))
+      (ps w ": [project] path '")
+      (ps w to)
+      (ps w "' is another [project] pointer; name the package it points at")
+      (wb w 10)
+      (exit 1))
+    0))
+
+(defn glob-match? [(pat (slice u8)) (s (slice u8))] (-> bool)
+  (let [pn (len pat)
+        sn (len s)
+        (mut pi) 0
+        (mut si) 0
+        (mut star-p) -1
+        (mut star-s) -1
+        (mut fail) false]
+    (loop (if (or (load fail) (>= (load si) sn))
+              (break)
+              (let [pc
+                      (if (< (load pi) pn)
+                          (primitive/cast i64 (get pat (load pi)))
+                          -1)]
+                (cond (= pc 42)
+                        (do
+                          (store! star-p (load pi))
+                          (store! star-s (load si))
+                          (store! pi (primitive/iadd (load pi) 1))
+                          0)
+                      (or (= pc 63)
+                          (= pc (primitive/cast i64 (get s (load si)))))
+                        (do
+                          (store! pi (primitive/iadd (load pi) 1))
+                          (store! si (primitive/iadd (load si) 1))
+                          0)
+                      (>= (load star-p) 0)
+                        (do
+                          (store! star-s (primitive/iadd (load star-s) 1))
+                          (store! si (load star-s))
+                          (store! pi (primitive/iadd (load star-p) 1))
+                          0)
+                      :else (do (store! fail true) 0)))))
+    (loop (if (and (< (load pi) pn)
+                   (= (primitive/cast i64 (get pat (load pi)))
+                      42))
+              (store! pi (primitive/iadd (load pi) 1))
+              (break)))
+    (and (not (load fail)) (= (load pi) pn))))
+
+(defn exclude-entry-matches? [(entry (slice u8)) (path (slice u8))] (-> bool)
+  (let [en (len entry)
+        (mut glob) false]
+    (for [i 0 en]
+      (let [c (primitive/cast i64 (get entry i))]
+        (when (or (= c 42) (= c 63))
+          (store! glob true)
+          0))
+      0)
+    (if (load glob)
+        (glob-match? entry path)
+        (or (= entry path)
+            (and (> (len path) en)
+                 (and (= (subslice path 0 en) entry)
+                      (= (primitive/cast i64 (get path en))
+                         47)))))))
+
+(defstruct ProjectFiles [(paths (ptr (ArrayList (slice u8))))])
+
+(defn excluded? [(config (slice u8)) (path (slice u8))] (-> bool)
+  (let [(mut start) 0]
+    (block :found
+      (for i (range 0 (+ (len config) 1))
+        (when (or (= i (len config)) (= (get config i) 10))
+          (when (and (> i start)
+                     (exclude-entry-matches? (subslice config start i) path))
+            (break :found true))
+          (set! start (+ i 1))))
+      false)))
+
+(defn reader-source? [(config (slice u8)) (path (slice u8))] (-> bool)
+  (let [(mut start) 0
+        (mut best) 0
+        (mut present) false]
+    (for i (range 0 (+ (len config) 1))
+      (when (or (= i (len config)) (= (get config i) 10))
+        (let [line (subslice config start i)
+              (mut eq) (: -1 i64)]
+          (for j (range 0 (len line)) (when (= (get line j) 61) (set! eq j)))
+          (when (and (> eq best)
+                     (>= (len path) eq)
+                     (= (subslice path (- (len path) eq) (len path))
+                        (subslice line 0 eq)))
+            (set! best eq)
+            (set! present (> (len line) (+ eq 1)))))
+        (set! start (+ i 1))))
+    present))
+
+(defn collect-directory! [(a (dyn Allocator))
+                          (paths (ptr (ArrayList (slice u8))))
+                          (dir (slice u8))
+                          (exclusions (slice u8))
+                          (readers (slice u8))] (-> void)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        memory (allocator arena)]
+    (match (fs/Directory::open memory dir)
+      (Err [_] 0)
+      (Ok [directory]
+          (let [(mut directory) directory]
+            (loop (match (fs/Directory::next! (mut directory))
+                    (Err [_] (break))
+                    (Ok [entry]
+                        (match entry
+                          (None [] (break))
+                          (Some [entry]
+                                (let [name (.name entry)
+                                      path (path-join memory dir name)]
+                                  (match (.kind entry)
+                                    (fs/EntryDirectory []
+                                                       (when (not (starts-with name
+                                                                               "."))
+                                                         (collect-directory! a
+                                                                             paths
+                                                                             path
+                                                                             exclusions
+                                                                             readers)))
+                                    (fs/EntryRegular []
+                                                     (when (and (or (d-ends-with? name
+                                                                                  ".coil")
+                                                                    (reader-source? readers
+                                                                                    path))
+                                                                (not (excluded? exclusions
+                                                                                path)))
+                                                       (push! paths
+                                                              (sconcat a
+                                                                       path
+                                                                       ""))))
+                                    (_ 0))
+                                  (recycle! arena)))))))
+            (match (fs/Directory::close! (mut directory)) (_ 0)))))
+    (ScratchArena::close! arena)))
+
+; File inventory for an explicitly selected root set. Formatting and compiler
+; namespace discovery share traversal and exclusions, but select roots separately.
+(defn source-index [(a (dyn Allocator))
+                    (manifest (ptr Manifest))
+                    (roots (ptr (ArrayList (slice u8))))]
+  (-> (ptr ProjectFiles))
+  (let [index
+          (box! a
+                ProjectFiles
+                (ProjectFiles
+                  :paths
+                    (box! a
+                          (ArrayList (slice u8))
+                          (ArrayList::new [(slice u8)] a))))
+        (mut joined) (StrBuf::new a)
+        (mut files) (ArrayList::new [(slice u8)] a)
+        (mut seen) (ArrayList::new [(slice u8)] a)]
+    (let [ep (getenv c"COIL_NAMESPACE_EXCLUDES")
+          rp (getenv c"COIL_READERS")
+          exclusions
+            (if (= (primitive/cast u64 ep) 0)
+                (m-excludes-env a manifest)
+                (from-cstr ep))
+          readers (if (= (primitive/cast u64 rp) 0) "" (from-cstr rp))]
+      (for root (load roots)
+        (if (dir? (to-cstr a root))
+            (do
+              (when (> (len (str joined)) 0) (push-str! (mut joined) ":"))
+              (push-str! (mut joined) root))
+            (when (= (access (to-cstr a root) 0) 0) (push! (mut files) root))))
+      ; Root lists use the same colon-separated representation as namespace discovery.
+      (let [text (str joined)
+            (mut start) 0]
+        (for i (range 0 (+ (len text) 1))
+          (when (or (= i (len text)) (= (get text i) 58))
+            (when (> i start)
+              (let [spelled (subslice text start i)
+                    root
+                      (match (m-realpath a spelled)
+                        (Some [path] path)
+                        (_ spelled))
+                    (mut duplicate) false]
+                (for previous seen
+                  (when (= previous root) (set! duplicate true)))
+                (when (not duplicate)
+                  (push! (mut seen) root)
+                  (collect-directory! a (.paths index) root exclusions readers))))
+            (set! start (+ i 1)))))
+      (for file files
+        (match (m-realpath a file)
+          (Some [path]
+                (when (not (excluded? exclusions path))
+                  (push! (.paths index) path)))
+          (_ 0))))
+    index))
+
+(defn project-source-index [(a (dyn Allocator)) (manifest (ptr Manifest))]
+  (-> (ptr ProjectFiles))
+  (source-index a manifest (m-configured-roots a manifest)))
+
+(defn project-source-files [(a (dyn Allocator)) (index (ptr ProjectFiles))]
+  (-> (ptr (ArrayList (slice u8))))
+  (let [out (box! a (ArrayList (slice u8)) (ArrayList::new [(slice u8)] a))
+        prefix (sconcat a (cwd-slice a) "/")]
+    (for full (load (.paths index))
+      (let [path
+              (if (starts-with full prefix)
+                  (subslice full (len prefix) (len full))
+                  full)
+            (mut at) (len (load out))]
+        (push! out path)
+        (loop (when (or (= at 0)
+                        (not (slice-lt? path (get (load out) (- at 1)))))
+                (break))
+          (set! out at (get (load out) (- at 1)))
+          (set! at (- at 1)))
+        (set! out at path)))
+    out))
+
+(defn fmt-one [(a (dyn Allocator))
+               (path (ptr i8))
+               (check bool)
+               (write bool)
+               (width i64)] (-> i64)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        result (fmt-one-body (allocator arena) path check write width)]
+    (ScratchArena::close! arena)
+    result))
+
+(defn fmt-stdin [(a (dyn Allocator)) (check bool) (write bool) (width i64)]
+  (-> i64)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        result (fmt-stdin-body (allocator arena) check write width)]
+    (ScratchArena::close! arena)
+    result))
+
+(defn enter-project! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))]
+  (-> (ptr (ArrayList (ptr i8))))
+  (let [out (box! a (ArrayList (ptr i8)) (ArrayList::new [(ptr i8)] a))
+        target
+          (match (project-pointer a ".")
+            (Some [to] (require-project-target! a "." to) to)
+            (_ ""))
+        invocation (if (= (len target) 0) "" (cwd-slice a))
+        (mut i) 0
+        (mut program) false]
+    (loop (when (>= i (primitive/cast i64 argc)) (break))
+      (let [value (load (index argv i))
+            arg (from-cstr value)]
+        (cond (or (< i 2) program (= (len target) 0)) (push! out value)
+              (= arg "--") (do (set! program true) (push! out value))
+              (is-flag? arg)
+                (do
+                  (push! out value)
+                  (when (and (= arg "--width")
+                             (< (+ i 1) (primitive/cast i64 argc)))
+                    (set! i (+ i 1))
+                    (push! out (load (index argv i)))))
+              :else
+                (push! out
+                       (to-cstr a
+                                (if (= (len arg) 0)
+                                    arg
+                                    (path-join a invocation arg)))))
+        (set! i (+ i 1))))
+    (push! out (primitive/cast (ptr i8) 0))
+    (when (and (> (len target) 0) (!= (chdir (to-cstr a target)) 0))
+      (ps (stderr) "error: cannot enter '")
+      (ps (stderr) target)
+      (ps (stderr) "'\n")
+      (exit 1))
+    out))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        args (enter-project! a argc argv)
+        configuration (options/prepare-command! a argc (.data args) arena)
+        result
+          (if (wants-help? argc (.data args))
+              (do
+                (ps (stdout)
+                    "usage: coil fmt [--check|--write] [--width N] [file.coil...|-]\n\n  (default)   print formatted source to stdout\n  --write     rewrite each file in place\n  --check     exit 1 if any input is not formatted\n  --width N   format to N columns (default: 80)\n\nPass - to format standard input. With no input paths, fmt formats the current\nproject's sources. --write cannot be used with standard input.\n\nEvery file given is formatted. Exit: 0 clean, 1 unformatted, 2 error.\n")
+                0)
+              (fmt-cmd a argc (.data args)))]
+    (ScratchArena::close! arena)
+    result))

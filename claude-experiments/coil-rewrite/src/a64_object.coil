@@ -1,0 +1,274 @@
+(module rewrite.a64_object)
+(import "rewrite.native_a64" :as a64)
+(import "rewrite.native_macho" :as macho)
+(import "rewrite.native_bytes" :as bytes)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+
+; One Mach-O object under construction: all function code is appended to one
+; text buffer; data lives in __const (immutable) and __data (writable). Symbol
+; names are owned here until the object is written. Code references every
+; symbol through a relocation, even within the text section, so the linker's
+; dead stripping sees each reference.
+(defstruct Object
+  [(a (dyn Allocator))
+   (obj macho/Object)
+   (asm a64/Asm)
+   (text u32)
+   (consts u32)
+   (rodata u32)
+   (data u32)
+   (sequence u64)
+   (names (ArrayList (slice u8)))
+   (functions (HashMap u32 u32))
+   (externals (HashMap u64 (ArrayList u32)))
+   (strings (HashMap u64 (ArrayList u32)))])
+
+(defn new [(a (dyn Allocator))] (-> Object)
+  (let [(mut o) (macho/new a)
+        text (macho/add-section! (mut o) "__TEXT" "__text" 2 0x80000400)
+        consts (macho/add-section! (mut o) "__TEXT" "__const" 4 0)
+        ; relocated read-only data (pointers) must live in a writable segment
+        rodata (macho/add-section! (mut o) "__DATA" "__const" 4 0)
+        data (macho/add-section! (mut o) "__DATA" "__data" 4 0)]
+    (Object
+      :a a
+      :obj o
+      :asm (a64/new a)
+      :text text
+      :consts consts
+      :rodata rodata
+      :data data
+      :sequence 0
+      :names (ArrayList::new [(slice u8)] a)
+      :functions (HashMap::new-scalar [u32 u32] a)
+      :externals (HashMap::new-scalar [u64 (ArrayList u32)] a)
+      :strings (HashMap::new-scalar [u64 (ArrayList u32)] a))))
+
+(defn free-object! [(o (mut Object))] (-> void)
+  (macho/free-object! (mut (.obj o)))
+  (a64/free-asm! (mut (.asm o)))
+  (for name (.names o) (alloc/free [u8] (.a o) name))
+  (free! (mut (.names o)))
+  (free! (mut (.functions o)))
+  (for key (.externals o)
+    (match (get (.externals o) key)
+      (Some [list] (let [(mut owned) list] (free! (mut owned))))
+      (_ 0)))
+  (free! (mut (.externals o)))
+  (for key (.strings o)
+    (match (get (.strings o) key)
+      (Some [list] (let [(mut owned) list] (free! (mut owned))))
+      (_ 0)))
+  (free! (mut (.strings o))))
+
+; An owned copy of text, freed with the object.
+(defn own! [(o (mut Object)) (text (slice u8))] (-> (slice u8))
+  (let [copy
+          (match (alloc/alloc [u8] (.a o) (len text))
+            (Some [bytes] bytes)
+            (_ (panic "arm64 backend: out of memory for a symbol name")))]
+    (for i (range 0 (len text)) (set! copy i (get text i)))
+    (push! (mut (.names o)) copy)
+    copy))
+
+(defn fnv [(text (slice u8))] (-> u64)
+  (let [(mut h) (: 14695981039346656037 u64)]
+    (for byte text (set! h (p/imul (^ h (cast u64 byte)) 1099511628211)))
+    h))
+
+(defn text-offset [(o Object)] (-> u64)
+  (a64/off (.asm o)))
+
+(defn w! [(o (mut Object)) (word u32)] (-> void)
+  (a64/w! (mut (.asm o)) word))
+
+; The local symbol of one function instance, defined when its body is emitted.
+(defn function-symbol! [(o (mut Object)) (instance u32)] (-> u32)
+  (match (get (.functions o) instance)
+    (Some [symbol] symbol)
+    (_ (let [(mut text) (StrBuf::new (.a o))]
+         (format! (mut text) "_rewrite.fn.{}" instance)
+         (let [name (own! (mut o) (str text))
+               symbol (macho/add-symbol! (mut (.obj o)) name 0 0 false)]
+           (free! (mut text))
+           (set! (mut (.functions o)) instance symbol)
+           symbol)))))
+
+; A fresh local text symbol for compiler-generated code (glue, adapters).
+(defn local-text-symbol! [(o (mut Object)) (prefix (slice u8))] (-> u32)
+  (let [(mut text) (StrBuf::new (.a o))]
+    (format! (mut text) "_rewrite.{}.{}" prefix (.sequence o))
+    (set! (.sequence o) (+ (.sequence o) 1))
+    (let [name (own! (mut o) (str text))]
+      (free! (mut text))
+      (macho/add-symbol! (mut (.obj o)) name 0 0 false))))
+
+; Give a function's local symbol its readable name (module.name.instance) once
+; its definition is known; references already point at the symbol index.
+(defn rename! [(o (mut Object)) (symbol u32) (name (slice u8))] (-> void)
+  (let [owned (own! (mut o) name)
+        entry (elem (mut (.symbols (.obj o))) (cast i64 symbol))]
+    (set! (.name entry) owned)))
+
+(defn symbol-name [(o Object) (symbol u32)] (-> (slice u8))
+  (.name (get (.symbols (.obj o)) (cast i64 symbol))))
+
+(defn symbol-section [(o Object) (symbol u32)] (-> u32)
+  (.section (get (.symbols (.obj o)) (cast i64 symbol))))
+
+; The symbol spelled `_name`: one entry per spelling, undefined until defined.
+(defn named-symbol! [(o (mut Object)) (name (slice u8))] (-> u32)
+  (let [(mut text) (StrBuf::new (.a o))]
+    (push! (mut text) (: 95 u8))
+    (push-str! (mut text) name)
+    (let [spelled (str text)
+          key (fnv spelled)
+          found
+            (block :found
+              (match (get (.externals o) key)
+                (Some [list]
+                      (for s list
+                        (when (= (symbol-name (load o) s) spelled)
+                          (break :found s))))
+                (_ 0))
+              (: 4294967295 u32))]
+      (if (!= found 4294967295)
+          (do (free! (mut text)) found)
+          (let [owned (own! (mut o) spelled)
+                symbol (macho/add-symbol! (mut (.obj o)) owned 0 0 true)]
+            (free! (mut text))
+            (match (get (.externals o) key)
+              (Some [list]
+                    (let [(mut grown) list]
+                      (push! (mut grown) symbol)
+                      (set! (mut (.externals o)) key grown)))
+              (_ (let [(mut fresh) (ArrayList::new [u32] (.a o))]
+                   (push! (mut fresh) symbol)
+                   (set! (mut (.externals o)) key fresh))))
+            symbol)))))
+
+; Define symbol at offset in section; external makes it visible to the linker.
+(defn define! [(o (mut Object))
+               (symbol u32)
+               (section u32)
+               (offset u64)
+               (external bool)] (-> void)
+  (let [entry (elem (mut (.symbols (.obj o))) (cast i64 symbol))]
+    (set! (.section entry) section)
+    (set! (.offset entry) offset)
+    (set! (.external entry) external)))
+
+(defn defined? [(o Object) (symbol u32)] (-> bool)
+  (!= (symbol-section o symbol) 0))
+
+; Make a defined symbol visible to the linker; weak lets it merge with another
+; object's definition of the same name.
+(defn export! [(o (mut Object)) (symbol u32) (weak bool)] (-> void)
+  (let [entry (elem (mut (.symbols (.obj o))) (cast i64 symbol))]
+    (set! (.external entry) true)
+    (set! (.weak entry) weak)))
+
+(defn define-here! [(o (mut Object)) (symbol u32) (external bool)] (-> void)
+  (define! (mut o) symbol (.text o) (text-offset (load o)) external))
+
+(defn reloc! [(o (mut Object)) (symbol u32) (type u32) (pcrel bool)] (-> void)
+  (macho/add-reloc! (mut (.obj o))
+                    (.text o)
+                    (cast u32 (text-offset (load o)))
+                    (macho/Sym symbol)
+                    type
+                    pcrel
+                    2))
+
+; bl symbol
+(defn call! [(o (mut Object)) (symbol u32)] (-> void)
+  (reloc! (mut o) symbol macho/BRANCH26 true)
+  (w! (mut o) (a64/bl-raw)))
+
+; b symbol (a tail transfer)
+(defn jump! [(o (mut Object)) (symbol u32)] (-> void)
+  (reloc! (mut o) symbol macho/BRANCH26 true)
+  (w! (mut o) (a64/b-raw)))
+
+; rd = &symbol. Undefined symbols go through their GOT entry, which also
+; resolves names a dynamic library defines.
+(defn address! [(o (mut Object)) (rd u32) (symbol u32)] (-> void)
+  (if (defined? (load o) symbol)
+      (do
+        (reloc! (mut o) symbol macho/PAGE21 true)
+        (w! (mut o) (a64/adrp rd))
+        (reloc! (mut o) symbol macho/PAGEOFF12 false)
+        (w! (mut o) (a64/add-imm rd rd 0)))
+      (do
+        (reloc! (mut o) symbol macho/GOT-LOAD-PAGE21 true)
+        (w! (mut o) (a64/adrp rd))
+        (reloc! (mut o) symbol macho/GOT-LOAD-PAGEOFF12 false)
+        (w! (mut o) (a64/ldr-x rd rd 0)))))
+
+(defn section-buf [(o (mut Object)) (section u32)] (-> (ptr (ArrayList u8)))
+  (macho/section-buf (mut (.obj o)) section))
+
+; Reserve size bytes at alignment in a data section and give them a fresh
+; local symbol. The bytes start zeroed.
+(defn data-symbol! [(o (mut Object))
+                    (section u32)
+                    (size u64)
+                    (alignment u64)
+                    (prefix (slice u8))] (-> u32)
+  (let [log
+          (let [(mut n) (: 0 u32)]
+            (while (< (<< (: 1 u64) (cast u64 n)) alignment) (set! n (+ n 1)))
+            n)
+        buf (section-buf (mut o) section)]
+    (macho/section-align-at-least! (mut (.obj o)) section log)
+    (bytes/align! (mut buf) (if (< alignment 1) 1 alignment))
+    (let [offset (cast u64 (len (load buf)))
+          (mut text) (StrBuf::new (.a o))]
+      (bytes/zeros! (mut buf) size)
+      (format! (mut text) "l_{}.{}" prefix (.sequence o))
+      (set! (.sequence o) (+ (.sequence o) 1))
+      (let [name (own! (mut o) (str text))]
+        (free! (mut text))
+        (macho/add-symbol! (mut (.obj o)) name section offset false)))))
+
+; An 8-byte pointer to target at offset in a data section.
+(defn data-pointer! [(o (mut Object)) (section u32) (offset u64) (target u32)]
+  (-> void)
+  (macho/add-reloc! (mut (.obj o))
+                    section
+                    (cast u32 offset)
+                    (macho/Sym target)
+                    macho/UNSIGNED
+                    false
+                    3))
+
+(defn symbol-offset [(o Object) (symbol u32)] (-> u64)
+  (.offset (get (.symbols (.obj o)) (cast i64 symbol))))
+
+; Immutable bytes, optionally NUL-terminated. Every written use gets its own
+; storage: pointer identity of distinct literals stays observable, as in the
+; LLVM backend's private globals.
+(defn bytes-symbol! [(o (mut Object)) (text (slice u8)) (nul bool)] (-> u32)
+  (let [symbol
+          (data-symbol! (mut o)
+                        (.consts o)
+                        (cast u64 (+ (len text) (if nul 1 0)))
+                        1
+                        (if nul "cstr" "str"))
+        buf (section-buf (mut o) (.consts o))
+        start (cast i64 (symbol-offset (load o) symbol))]
+    (for i (range 0 (len text)) (set! (mut buf) (+ start i) (get text i)))
+    symbol))
+
+(defn write [(o (mut Object))] (-> (ArrayList u8))
+  (bytes/bytes! (mut (macho/section-buf (mut (.obj o)) (.text o)))
+                (slice (.buf (.asm o))))
+  (let [(mut out) (ArrayList::new [u8] (.a o))]
+    (match (macho/write (.obj o) (mut out))
+      (Ok [_] out)
+      (Err [_]
+           (panic "arm64 backend: the Mach-O object is malformed (compiler bug)")))))

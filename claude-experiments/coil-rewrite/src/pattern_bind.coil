@@ -1,0 +1,293 @@
+(module rewrite.pattern_bind)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.code" :as code)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+; Wrappers are ordered inside out. A structural request must be resolved by
+; coil.binding.destructure before emission; its errors belong to the caller.
+; kind 0: proven variant projection, 1: structural request, 2: mutable binding.
+(defstruct Wrapper
+  [(kind u32) (value (ptr i8)) (pattern (ptr i8)) (start i64) (count i64)])
+
+; Visit structural requests in wrapper order, reversed when reverse is true.
+(defstruct Plan
+  [(wrappers (ArrayList Wrapper)) (slots (ArrayList (ptr i8))) (reverse bool)])
+
+(defn new [(a (dyn Allocator))] (-> Plan)
+  (Plan
+    :wrappers (ArrayList::new [Wrapper] a)
+    :slots (ArrayList::new [(ptr i8)] a)
+    :reverse false))
+
+(defn free! [(plan (mut Plan))] (-> void)
+  (free! (mut (.wrappers plan)))
+  (free! (mut (.slots plan))))
+
+(defn plain? [(context (ref code/Context)) (node (ptr i8)) (tag u32)] (-> bool)
+  (and (code/symbol? tag)
+       (not (syntax/literal? context node tag))
+       (not (syntax/name? context node "_"))))
+
+; Input has already passed syntax validation. Only structural subtrees use this
+; scan; nested variants are walked once by project!, avoiding quadratic descent.
+(defn binds! [(context (mut code/Context)) (root (ptr i8)) (a (dyn Allocator))]
+  (-> (Result bool syntax/Error))
+  (let [(mut work) (ArrayList::new [(ptr i8)] a)]
+    (let [answer
+            (try
+              (push! (mut work) root)
+              (loop (when (= (len work) 0) (break :try (Ok false)))
+                (let [node (get work (- (len work) 1))
+                      _pop (pop! (mut work))
+                      tag (try! (syntax/tag! context node))]
+                  (when (and (plain? context node tag)
+                             (not (syntax/name? context node "&"))
+                             (not (syntax/name? context node "...")))
+                    (break :try (Ok true)))
+                  (when (or (= tag 5) (= tag 6))
+                    (for i (range (if (= tag 5) 1 0)
+                                  (try! (syntax/count! (mut context) node)))
+                      (push! (mut work)
+                             (try! (syntax/at! (mut context) node i))))))))]
+      (free! (mut work))
+      answer)))
+
+(defstruct Frame
+  [(value (ptr i8))
+   (pattern (ptr i8))
+   (fields (ptr i8))
+   (start i64)
+   (count i64)
+   (progress i64)
+   (before i64)
+   (named bool)])
+
+(defn frame! [(context (mut code/Context))
+              (plan (mut Plan))
+              (value (ptr i8))
+              (pattern (ptr i8))]
+  (-> (Result Frame syntax/Error))
+  (try (let [n (try! (syntax/count! (mut context) pattern))
+             fields
+               (if (= n 1) pattern (try! (syntax/at! (mut context) pattern 1)))
+             count (if (= n 1) 0 (try! (syntax/count! (mut context) fields)))
+             start (len (.slots plan))]
+         (for _ (range 0 count) (push! (mut (.slots plan)) (p/cast (ptr i8) 0)))
+         (Ok (Frame
+               :value value
+               :pattern pattern
+               :fields fields
+               :start start
+               :count count
+               :progress 0
+               :before (len (.wrappers plan))
+               :named false)))))
+
+; Re-project a shared arm from the original scrutinee. Plain field binders stay
+; payload references because they are introduced by MATCH, never scalar LET.
+; The iterative postorder preserves the reference compiler's wrapper order.
+(defn project! [(context (mut code/Context))
+                (pattern (ptr i8))
+                (value (ptr i8))
+                (a (dyn Allocator))]
+  (-> (Result Plan syntax/Error))
+  (let [(mut plan) (new a)
+        (mut work) (ArrayList::new [Frame] a)]
+    (let [answer
+            (try
+              (when (not (try! (syntax/variant? (mut context) pattern)))
+                (break
+                  :try
+                    (Err (syntax/Invalid pattern
+                                         "variant projection requires a normalized variant pattern"))))
+              (push! (mut work)
+                     (try! (frame! (mut context) (mut plan) value pattern)))
+              (loop (when (= (len work) 0)
+                      (break :try (Ok [bool syntax/Error] true)))
+                (let [position (- (len work) 1)
+                      frame (get work position)]
+                  (if (= (.progress frame) (.count frame))
+                      (do
+                        (when (or (.named frame)
+                                  (> (len (.wrappers plan)) (.before frame)))
+                          (push! (mut (.wrappers plan))
+                                 (Wrapper
+                                   :kind 0
+                                   :value (.value frame)
+                                   :pattern
+                                     (try! (syntax/at! (mut context)
+                                                       (.pattern frame)
+                                                       0))
+                                   :start (.start frame)
+                                   :count (.count frame))))
+                        (pop! (mut work)))
+                      (let [field
+                              (try! (syntax/at! (mut context)
+                                                (.fields frame)
+                                                (.progress frame)))
+                            tag (try! (syntax/tag! context field))
+                            slot (+ (.start frame) (.progress frame))]
+                        (set! (.progress (elem (mut work) position))
+                              (+ (.progress frame) 1))
+                        (cond (plain? context field tag)
+                                (do
+                                  (set! (mut (.slots plan)) slot field)
+                                  (set! (.named (elem (mut work) position))
+                                        true))
+                              (or (syntax/literal? context field tag)
+                                  (syntax/name? context field "_"))
+                                (set! (mut (.slots plan))
+                                      slot
+                                      (p/cast (ptr i8) 0))
+                              :else
+                                (let [head
+                                        (if (= tag 5)
+                                            (try! (syntax/at! (mut context)
+                                                              field
+                                                              0))
+                                            field)
+                                      alias
+                                        (and (= tag 5)
+                                             (syntax/name? context head "as"))
+                                      sub
+                                        (if alias
+                                            (try! (syntax/at! (mut context)
+                                                              field
+                                                              2))
+                                            field)
+                                      binder
+                                        (if alias
+                                            (try! (syntax/at! (mut context)
+                                                              field
+                                                              1))
+                                            (try! (emit/fresh! (mut context)
+                                                               "payload")))]
+                                  (set! (mut (.slots plan)) slot binder)
+                                  (when alias
+                                    (set! (.named (elem (mut work) position))
+                                          true))
+                                  (if (try! (syntax/variant? (mut context) sub))
+                                      (push! (mut work)
+                                             (try! (frame! (mut context)
+                                                           (mut plan)
+                                                           binder
+                                                           sub)))
+                                      (when (try! (binds! (mut context) sub a))
+                                        (push! (mut (.wrappers plan))
+                                               (Wrapper
+                                                 :kind
+                                                   (if (and (not alias)
+                                                            (= tag 5)
+                                                            (syntax/name? context
+                                                                          head
+                                                                          "mut"))
+                                                       (: 2 u32)
+                                                       (: 1 u32))
+                                                 :value binder
+                                                 :pattern sub
+                                                 :start 0
+                                                 :count 0)))))))))))]
+      (free! (mut work))
+      (match answer
+        (Ok [_] (Ok plan))
+        (Err [error] (free! (mut plan)) (Err error))))))
+
+(defn rematch! [(context (mut code/Context))
+                (layout (ref emit/Layout))
+                (wrapper Wrapper)
+                (binders (slice (ptr i8)))
+                (body (ptr i8))
+                (prototype (ptr i8))] (-> (Result (ptr i8) syntax/Error))
+  (try (let [fields (try! (emit/list! (mut context) prototype binders true))
+             arm
+               (try! (emit/list! (mut context)
+                                 prototype
+                                 [(.pattern wrapper) fields body]
+                                 false))
+             fail
+               (try! (emit/list! (mut context)
+                                 prototype
+                                 [(emit/word layout 8)]
+                                 false))
+             fallback
+               (try! (emit/list! (mut context)
+                                 prototype
+                                 [(emit/word layout 7) fail]
+                                 false))]
+         (emit/list! (mut context)
+                     prototype
+                     [(emit/word layout 0) (.value wrapper) arm fallback]
+                     false))))
+
+; resolved has one entry per wrapper. Structural entries are the binding
+; library's flat pair vectors. They must be supplied even when empty.
+(defn apply! [(context (mut code/Context))
+              (layout (ref emit/Layout))
+              (plan Plan)
+              (resolved (slice (ptr i8)))
+              (body (ptr i8))
+              (prototype (ptr i8))] (-> (Result (ptr i8) syntax/Error))
+  (let [(mut slots) (ArrayList::new [(ptr i8)] (.alc (.slots plan)))]
+    (let [answer
+            (try
+              (when (!= (len resolved) (len (.wrappers plan)))
+                (break
+                  :try
+                    (Err (syntax/Invalid prototype
+                                         "projection normalization count disagrees with its plan"))))
+              (let [(mut result) body]
+                (for i (range 0 (len (.wrappers plan)))
+                  (let [wrapper (get (.wrappers plan) i)]
+                    (if (= (.kind wrapper) 0)
+                        (do
+                          (clear! (mut slots))
+                          (for j (range 0 (.count wrapper))
+                            (let [slot
+                                    (get (.slots plan) (+ (.start wrapper) j))]
+                              (push! (mut slots)
+                                     (if (= (p/cast u64 slot) 0)
+                                         (emit/word layout 7)
+                                         slot))))
+                          (set! result
+                                (try! (rematch! (mut context)
+                                                layout
+                                                wrapper
+                                                (slice slots)
+                                                result
+                                                prototype))))
+                        (let [pairs
+                                (if (= (.kind wrapper) 2)
+                                    (try! (emit/list! (mut context)
+                                                      prototype
+                                                      [(.pattern wrapper)
+                                                       (.value wrapper)]
+                                                      true))
+                                    (get resolved i))]
+                          (when (= (p/cast u64 pairs) 0)
+                            (break
+                              :try
+                                (Err (syntax/Invalid (.pattern wrapper)
+                                                     "structural projection has not been normalized"))))
+                          (when (or (!= (try! (syntax/tag! context pairs)) 6)
+                                    (!= (% (try! (syntax/count! (mut context)
+                                                                pairs))
+                                           2)
+                                        0))
+                            (break
+                              :try
+                                (Err (syntax/Invalid pairs
+                                                     "structural projection requires a flat binding-pair vector"))))
+                          (set! result
+                                (try! (emit/list! (mut context)
+                                                  prototype
+                                                  [(emit/word layout 1)
+                                                   pairs
+                                                   result]
+                                                  false)))))))
+                (Ok result)))]
+      (free! (mut slots))
+      answer)))

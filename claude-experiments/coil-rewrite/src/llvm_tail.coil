@@ -1,0 +1,482 @@
+(module rewrite.llvm_tail)
+(import "rewrite.llvm_cleanup" :as cleanup)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.llvm_types" :as llvm)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.str" :use [from-cstr starts-with])
+(import "coil.cc" :as cc)
+
+(extern LLVMGlobalGetValueType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetReturnType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTypeKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCountStructElementTypes :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMStructGetTypeAtIndex :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMGetArrayLength2 :cc (cc/C) [(ptr i8)] (-> u64))
+
+(extern LLVMGetElementType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetIntTypeWidth :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetVectorSize :cc (cc/C) [(ptr i8)] (-> u32))
+
+; LLVM's AArch64 raw return convention has eight integer and eight FP/vector
+; registers. Larger returns are demoted to hidden storage during instruction
+; selection and cannot satisfy an IR musttail return. Count legalized parts,
+; not byte size: mixed banks and narrow scalar fields are separate results.
+(defstruct ReturnPart [(type (ptr i8)) (at u32) (times u32)])
+
+(defn aarch64-direct-return? [(a (dyn Allocator)) (type (ptr i8))] (-> bool)
+  (let [(mut work) (ArrayList::new [ReturnPart] a)
+        (mut integers) (: 0 u64)
+        (mut floats) (: 0 u64)
+        result
+          (block :return
+            (push! (mut work)
+                   (ReturnPart
+                     :type type
+                     :at 0
+                     :times 1))
+            (while (> (len work) 0)
+              (let [position (- (len work) 1)
+                    part (get work position)
+                    type (.type part)
+                    kind (LLVMGetTypeKind type)
+                    times (cast u64 (.times part))]
+                (cond (= kind 10)
+                        (if (>= (.at part) (LLVMCountStructElementTypes type))
+                            (pop! (mut work))
+                            (do
+                              (set! (.at (elem (mut work) position))
+                                    (+ (.at part) 1))
+                              (push! (mut work)
+                                     (ReturnPart
+                                       :type
+                                         (LLVMStructGetTypeAtIndex type
+                                                                   (.at part))
+                                       :at 0
+                                       :times (.times part)))))
+                      (= kind 11)
+                        (let [count (LLVMGetArrayLength2 type)]
+                          (pop! (mut work))
+                          (when (> count 0)
+                            (push! (mut work)
+                                   (ReturnPart
+                                     :type (LLVMGetElementType type)
+                                     :at 0
+                                     :times
+                                       (cast u32
+                                             (if (or (> count 8)
+                                                     (> (* count times) 8))
+                                                 9
+                                                 (* count times)))))))
+                      :else
+                        (do
+                          (pop! (mut work))
+                          (cond (= kind 0) 0
+                                (= kind 12) (set! integers (+ integers times))
+                                (= kind 8)
+                                  (set! integers
+                                        (+ integers
+                                           (* times
+                                              (/ (+ (cast u64
+                                                          (LLVMGetIntTypeWidth type))
+                                                    63)
+                                                 64))))
+                                (or (= kind 1)
+                                    (= kind 2)
+                                    (= kind 3)
+                                    (= kind 5)
+                                    (= kind 18))
+                                  (set! floats (+ floats times))
+                                (= kind 13)
+                                  (let [element (LLVMGetElementType type)
+                                        shape (LLVMGetTypeKind element)
+                                        bits
+                                          (cond (= shape 8)
+                                                  (cast u64
+                                                        (LLVMGetIntTypeWidth element))
+                                                (= shape 1) (: 16 u64)
+                                                (= shape 2) (: 32 u64)
+                                                (= shape 3) (: 64 u64)
+                                                :else 0)
+                                        lanes
+                                          (cast u64 (LLVMGetVectorSize type))
+                                        (mut rounded) (: 1 u64)]
+                                    (when (or (= bits 0)
+                                              (> bits 64)
+                                              (< bits 8)
+                                              (> lanes 1024))
+                                      (break :return false))
+                                    (while (< rounded lanes)
+                                      (set! rounded (* rounded 2)))
+                                    (set! floats
+                                          (+ floats
+                                             (* times
+                                                (/ (+ (* bits rounded) 127) 128)))))
+                                :else (break :return false))))
+                (when (or (> integers 8) (> floats 8)) (break :return false))))
+            true)]
+    (free! (mut work))
+    result))
+
+(extern LLVMGetFirstBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetInstructionOpcode :cc (cc/C) [(ptr i8)] (-> u32))
+
+; No frame allocation, memory writes, or unproven callees. Loads and pure
+; computations finish before the tail jump. Inspect parsed IR, never text.
+(defn helper-safe? [(function (ptr i8))] (-> bool)
+  (block :proof
+    (let [(mut block) (LLVMGetFirstBasicBlock function)]
+      (loop (when (= (p/cast u64 block) 0) (break))
+        (let [(mut instruction) (LLVMGetFirstInstruction block)]
+          (loop (when (= (p/cast u64 instruction) 0) (break))
+            (let [op (LLVMGetInstructionOpcode instruction)]
+              (when (not (or (= op 1)
+                             (= op 3)
+                             (= op 4)
+                             (= op 7)
+                             (and (>= op 8) (<= op 25))
+                             (= op 27)
+                             (and (>= op 29) (<= op 38))
+                             (and (>= op 40) (<= op 44))
+                             (= op 46)
+                             (and (>= op 50) (<= op 54))
+                             (= op 60)
+                             (= op 66)
+                             (= op 68)
+                             (= op 70)
+                             (= op 71)))
+                (break :proof false)))
+            (set! instruction (LLVMGetNextInstruction instruction))))
+        (set! block (LLVMGetNextBasicBlock block))))
+    true))
+
+(defn has? [(bits (ArrayList u64)) (id u32)] (-> bool)
+  (let [word (cast i64 (p/udiv (cast u64 id) 64))]
+    (and (< word (len bits))
+         (!= (p/iand (get bits word)
+                     (p/ishl (: 1 u64) (p/urem (cast u64 id) 64)))
+             0))))
+
+(defn put! [(bits (mut (ArrayList u64))) (id u32)] (-> void)
+  (let [word (cast i64 (p/udiv (cast u64 id) 64))]
+    (set! (mut bits)
+          word
+          (p/ior (get bits word) (p/ishl (: 1 u64) (p/urem (cast u64 id) 64))))))
+
+(defn allocate! [(bits (mut (ArrayList u64))) (count i64)] (-> void)
+  (let [words (/ (+ count 63) 64)]
+    (reserve! (mut bits) words)
+    (for _ (range 0 words) (push! (mut bits) (: 0 u64)))))
+
+(defn plain? [(model types/Table) (type u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 type)))]
+    (or (= kind k/SIGNED)
+        (= kind k/UNSIGNED)
+        (= kind k/FLOAT)
+        (= kind k/BOOL)
+        (= kind k/FUNCTION)
+        (= kind k/VOID)
+        (= kind k/NEVER))))
+
+(defn child [(body ir/Body) (node ir/Node) (i u32)] (-> u32)
+  (get (.operands body) (+ (cast i64 (.start node)) (cast i64 i))))
+
+(defn address? [(model types/Table) (type u32)] (-> bool)
+  (or (ir/reference? model type)
+      (= (.kind (get (.nodes model) (cast i64 type))) k/POINTER)))
+
+; Prove that outgoing values do not carry addresses into this function's frame.
+; Loads through proven incoming places preserve provenance when no frame
+; address escapes. Unknown pointer-returning calls stay unproven. LOCAL edges
+; are backward, so one postorder pass suffices without recursive walks or maps.
+(defn origins! [(model types/Table) (body ir/Body) (safe (mut (ArrayList u64)))]
+  (-> void)
+  (allocate! (mut safe) (len (.nodes body)))
+  (for id (range 1 (len (.nodes body)))
+    (let [node (get (.nodes body) id)
+          kind (.kind node)
+          known
+            (cond (plain? model (.type node)) true
+                  (or (= kind ir/CODE-OP)
+                      (= kind ir/PARAMETER)
+                      (= kind ir/CSTRING)
+                      (= kind ir/STRING)
+                      (= kind ir/KEYWORD)
+                      (= kind ir/EMPTY-SLICE)
+                      (= kind ir/ZEROED)
+                      (= kind ir/STATIC)
+                      (= kind ir/HEAP))
+                    true
+                  (= kind ir/LOCAL) (has? safe (.payload node))
+                  (or (= kind ir/SEQUENCE) (= kind ir/LET))
+                    (has? safe (child body node (- (.count node) 1)))
+                  (= kind ir/ASCRIPTION) (has? safe (child body node 0))
+                  (or (= kind ir/LOAD) (ir/explicit-load? kind))
+                    (has? safe (child body node 0))
+                  (= kind ir/BORROW)
+                    (and (or (= (.payload node) 0) (= (.payload node) 2))
+                         (has? safe (child body node 0)))
+                  (or (= kind ir/FIELD)
+                      (= kind ir/ARRAY-SLICE)
+                      (= kind ir/INDEX))
+                    (let [base (child body node 0)
+                          type (.type (get (.nodes body) (cast i64 base)))
+                          shape (.kind (get (.nodes model) (cast i64 type)))
+                          inner (ir/pointee model type)]
+                      (and (has? safe base)
+                           (or (and (address? model type)
+                                    (not (and (!= inner 0)
+                                              (= (.kind (get (.nodes model)
+                                                             (cast i64 inner)))
+                                                 k/SLICE))))
+                               (and (= kind ir/INDEX) (= shape k/SLICE)))))
+                  (= kind ir/CAST)
+                    (let [base (child body node 0)
+                          value (get (.nodes body) (cast i64 base))]
+                      (or (and (address? model (.type value)) (has? safe base))
+                          (and (= (.kind value) ir/INTEGER)
+                               (= (.identity (get (.nodes model)
+                                                  (cast i64 (.payload value))))
+                                  0))))
+                  (= kind ir/CONDITIONAL)
+                    (and (has? safe (child body node 1))
+                         (has? safe (child body node 2)))
+                  (or (= kind ir/STRUCT)
+                      (= kind ir/SUM)
+                      (= kind ir/ARRAY)
+                      (= kind ir/STATIC-ELEMENTS)
+                      (= kind ir/MATCH))
+                    (let [(mut all) true]
+                      (for i (range (if (= kind ir/MATCH) 1 0)
+                                    (cast i64 (.count node)))
+                        (when (not (has? safe (child body node (cast u32 i))))
+                          (set! all false)))
+                      all)
+                  :else false)]
+      (when known (put! (mut safe) (cast u32 id))))))
+
+;; Whether SIG passes an aggregate by value (a specialized bare T) or returns one.
+(defn by-value-aggregate? [(model types/Table)
+                           (sigs signatures/Table)
+                           (sig signatures/Signature)] (-> bool)
+  (block :aggregate
+    (when (ir/aggregate? model (.result sig)) (break :aggregate true))
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [parameter (get (.parameters sigs) (+ (cast i64 (.start sig)) i))]
+        (when (and (or (signatures/copy-value? parameter)
+                       (signatures/foreign? sig))
+                   (ir/aggregate? model (.type parameter)))
+          (break :aggregate true))))
+    false))
+
+(defn abi? [(state (mut llvm/Lowerer))
+            (body ir/Body)
+            (node ir/Node)
+            (sigs signatures/Table)
+            (sig signatures/Signature)
+            (caller (ptr i8))
+            (handles (HashMap u32 (ptr i8)))] (-> bool)
+  (block
+    :abi
+      (let [model (load (.model state))
+            own
+              (match (signatures/native-cc model sig)
+                (Some [id] id)
+                (_ (break :abi false)))
+            (mut convention) (: 0 u32)
+            (mut callee) (p/cast (ptr i8) 0)]
+        ; A function that passes or returns an aggregate by value goes through
+        ; ABI adaptation (a hidden result pointer, coerced registers) that a tail
+        ; call cannot carry, as the reference's tail-call-ok refuses any C signature.
+        (when (by-value-aggregate? model sigs sig) (break :abi false))
+        (if (= (.kind node) ir/CALL)
+            (let [called
+                    (match (get (.functions sigs) (.payload node))
+                      (Some [sig] sig)
+                      (_ (break :abi false)))
+                  function
+                    (match (get handles (.payload node))
+                      (Some [function] function)
+                      (_ (break :abi false)))]
+              (when (signatures/c-variadic? called) (break :abi false))
+              (when (by-value-aggregate? model sigs called) (break :abi false))
+              (set! convention
+                    (match (signatures/native-cc model called)
+                      (Some [id] id)
+                      (_ (break :abi false))))
+              (set! callee (LLVMGlobalGetValueType function)))
+            (let [type
+                    (.type (get (.nodes body) (cast i64 (child body node 0))))
+                  args (types/arguments model type)]
+              (for i (range 1 (len args))
+                (when (ir/aggregate? model (get args i)) (break :abi false)))
+              (set! convention
+                    (cast u32
+                          (.identity (get (.nodes model)
+                                          (cast i64 (get args 0))))))
+              (set! callee
+                    (match (llvm/raw-signature! (mut state) type)
+                      (Ok [type] type)
+                      (_ (break :abi false))))))
+        (and (= convention own)
+             (= (LLVMGetReturnType caller) (LLVMGetReturnType callee))
+             (or (= own 18) (= own 20) (= caller (load callee)))))))
+
+; A stored frame address can outlive its argument expression. Opaque IR may
+; capture a borrowed operand too. Run this proof only after finding a candidate.
+; Opaque helper effects are checked during emission, before selecting musttail;
+; this preserves lazy evaluation after nonreturning operands.
+(defn escapes? [(model types/Table) (body ir/Body) (safe (mut (ArrayList u64)))]
+  (-> bool)
+  (block :escape
+    (for id (range 1 (len (.nodes body)))
+      (let [node (get (.nodes body) id)]
+        ; Raw pointer casts can hide frame addresses in integer encodings or
+        ; reinterpreted loads. Keep the frame for casts of private addresses.
+        (when (= (.kind node) ir/CAST)
+          (let [value (child body node 0)
+                type (.type (get (.nodes body) (cast i64 value)))]
+            (when (address? model type)
+              (when (= (len safe) 0) (origins! model body (mut safe)))
+              (when (not (has? safe value)) (break :escape true)))))
+        (when (or (= (.kind node) ir/STORE) (ir/explicit-store? (.kind node)))
+          (let [value (child body node 1)
+                type (.type (get (.nodes body) (cast i64 value)))]
+            (when (not (plain? model type))
+              (when (= (len safe) 0) (origins! model body (mut safe)))
+              (when (not (has? safe value)) (break :escape true)))))
+        (when (or (= (.kind node) ir/CALL)
+                  (= (.kind node) ir/INDIRECT-CALL)
+                  (= (.kind node) ir/LLVM-IR))
+          (for i (range (if (= (.kind node) ir/INDIRECT-CALL) 1 0)
+                        (cast i64 (.count node)))
+            (let [value (child body node (cast u32 i))
+                  type (.type (get (.nodes body) (cast i64 value)))]
+              (when (not (plain? model type))
+                (when (= (len safe) 0) (origins! model body (mut safe)))
+                (when (not (has? safe value)) (break :escape true))))))))
+    false))
+
+(defstruct Branch [(id u32) (cursor u32)])
+
+; Called after native validation/registration. Empty output allocates no bitset.
+; A work stack visits tail contexts, forwarding through wrappers without pushing
+; extra frames. Pointer-origin bits are allocated only when proof is required.
+(defn prepare-cleanups! [(state (mut llvm/Lowerer))
+                         (module (ptr i8))
+                         (body ir/Body)
+                         (sigs signatures/Table)
+                         (sig signatures/Signature)
+                         (caller (ptr i8))
+                         (handles (HashMap u32 (ptr i8)))
+                         (cleanups (ptr cleanup/Context))] (-> (ArrayList u64))
+  (let [a (.alc (.nodes body))
+        model (load (.model state))
+        (mut tails) (ArrayList::new [u64] a)
+        (mut safe) (ArrayList::new [u64] a)
+        (mut work) (ArrayList::new [Branch] a)
+        (mut scanned) false
+        triple (from-cstr (LLVMGetTarget module))
+        return-kind (LLVMGetTypeKind (LLVMGetReturnType caller))
+        aggregate-x86
+          (and (or (= (len triple) 0)
+                   (starts-with triple "x86_64-")
+                   (starts-with triple "i386-"))
+               (or (= return-kind 10) (= return-kind 11)))
+        indirect-aarch64
+          (and (or (starts-with triple "arm64-")
+                   (starts-with triple "aarch64-"))
+               (or (= return-kind 10) (= return-kind 11) (= return-kind 13))
+               (not (aarch64-direct-return? a (LLVMGetReturnType caller))))]
+    (when (not (or aggregate-x86 indirect-aarch64))
+      (push! (mut work) (Branch :id (.root body) :cursor 1))
+      (loop (when (= (len work) 0) (break))
+        (let [position (- (len work) 1)
+              frame (get work position)
+              node (get (.nodes body) (cast i64 (.id frame)))
+              kind (.kind node)]
+          (cond (cleanup/after? cleanups (.id frame)) (pop! (mut work))
+                (or (= kind ir/SEQUENCE) (= kind ir/LET) (= kind ir/ASCRIPTION))
+                  (if (= (.count node) 0)
+                      (pop! (mut work))
+                      (set! (.id (elem (mut work) position))
+                            (child body node (- (.count node) 1))))
+                (or (= kind ir/CONDITIONAL) (= kind ir/MATCH))
+                  (if (>= (.cursor frame) (.count node))
+                      (pop! (mut work))
+                      (do
+                        (set! (.cursor (elem (mut work) position))
+                              (+ (.cursor frame) 1))
+                        (push! (mut work)
+                               (Branch
+                                 :id (child body node (.cursor frame))
+                                 :cursor 1))))
+                :else
+                  (do
+                    (when (and (or (= kind ir/CALL) (= kind ir/INDIRECT-CALL))
+                               (abi? (mut state)
+                                     body
+                                     node
+                                     sigs
+                                     sig
+                                     caller
+                                     handles))
+                      (when (not scanned)
+                        (when (escapes? model body (mut safe)) (break))
+                        (set! scanned true))
+                      (let [(mut allowed) true]
+                        (for i (range (if (= kind ir/INDIRECT-CALL) 1 0)
+                                      (cast i64 (.count node)))
+                          (let [value (child body node (cast u32 i))
+                                type
+                                  (.type (get (.nodes body) (cast i64 value)))]
+                            (when (not (plain? model type))
+                              (when (= (len safe) 0)
+                                (origins! model body (mut safe)))
+                              (when (not (has? safe value))
+                                (set! allowed false)))))
+                        (when allowed
+                          (when (= (len tails) 0)
+                            (allocate! (mut tails) (len (.nodes body))))
+                          (put! (mut tails) (.id frame)))))
+                    (pop! (mut work)))))))
+    (free! (mut safe))
+    (free! (mut work))
+    tails))
+
+(defn prepare! [(state (mut llvm/Lowerer))
+                (module (ptr i8))
+                (body ir/Body)
+                (sigs signatures/Table)
+                (sig signatures/Signature)
+                (caller (ptr i8))
+                (handles (HashMap u32 (ptr i8)))] (-> (ArrayList u64))
+  (prepare-cleanups! (mut state)
+                     module
+                     body
+                     sigs
+                     sig
+                     caller
+                     handles
+                     (p/cast (ptr cleanup/Context) 0)))

@@ -1,0 +1,251 @@
+(module rewrite.tests.migration)
+
+; The syntax migrations of the lint preflight and the build's breaking-change
+; probe (rewrite.api_migration, rewrite.generic_migration,
+; rewrite.breaking_changes, rewrite.migration_sources). The byte-for-byte
+; comparisons with the reference's own migrations are generated into
+; tests/migration_generated.coil (tests/migration/generate.py); these are their
+; helpers, in the oracle's dump format, and the hand-written cases.
+(import "rewrite.api_migration" :use [ar-migrate ArResult ArEdit ArFinding])
+(import "rewrite.api_renames" :use [api-rename-hint])
+(import "rewrite.generic_migration" :use [GmEdit GmNamespaceText gm-migrate])
+(import "rewrite.breaking_changes" :use [breaking-changes-in-source?])
+(import "rewrite.migration_sources" :as sources)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "coil.alloc" :use [Allocator malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.reader" :use [read-all])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.primitive" :as p)
+
+(defn put-text! [(a (dyn Allocator)) (sb (mut StrBuf)) (t (slice u8))] (-> void)
+  (push-str! (mut sb) (project/i64->str a (len t)))
+  (push-str! (mut sb) ":")
+  (push-str! (mut sb) t)
+  (push-str! (mut sb) "\n"))
+
+(defn put-num! [(a (dyn Allocator)) (sb (mut StrBuf)) (n i64)] (-> void)
+  (push-str! (mut sb) (project/i64->str a n)))
+
+(defn splice [(a (dyn Allocator))
+              (text (slice u8))
+              (lo i64)
+              (hi i64)
+              (with (slice u8))] (-> (slice u8))
+  (project/sconcat3 a (subslice text 0 lo) with (subslice text hi (len text))))
+
+;;; The oracle's dump of `ar-migrate` on SRC: each edit with its note, then the
+;;; findings, the notes, and the text with every edit applied.
+(defn ar-dump [(a (dyn Allocator)) (src (slice u8))] (-> (slice u8))
+  (let [(mut sb) (StrBuf::new a)]
+    (match (read-all a src 0)
+      (Err [_] (push-str! (mut sb) "unreadable\n"))
+      (Ok [forms]
+          (let [r (ar-migrate a forms src)
+                (mut applied) src]
+            (for e (load (.edits r))
+              (push-str! (mut sb) "edit ")
+              (put-num! a (mut sb) (.lo e))
+              (push-str! (mut sb) " ")
+              (put-num! a (mut sb) (.hi e))
+              (push-str! (mut sb) " ")
+              (put-text! a (mut sb) (.text e))
+              (push-str! (mut sb) "  note ")
+              (put-text! a (mut sb) (.note e))
+              (set! applied (splice a applied (.lo e) (.hi e) (.text e))))
+            (for f (load (.findings r))
+              (push-str! (mut sb) "finding ")
+              (put-num! a (mut sb) (.lo f))
+              (push-str! (mut sb) " ")
+              (put-text! a (mut sb) (.message f)))
+            (for f (load (.notes r))
+              (push-str! (mut sb) "note ")
+              (put-num! a (mut sb) (.lo f))
+              (push-str! (mut sb) " ")
+              (put-text! a (mut sb) (.message f)))
+            (push-str! (mut sb) "applied ")
+            (put-text! a (mut sb) applied)
+            0)))
+    (project/sconcat a (str sb) "")))
+
+(defn check-ar [(src (slice u8)) (expected (slice u8))] (-> void)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))]
+    (assert-eq (ar-dump (allocator arena) src) expected)
+    (close! arena)))
+
+;;; Namespace texts held in memory, as a `GmNamespaceText`.
+(defstruct NamespaceTable
+  [(names (ArrayList (slice u8))) (texts (ArrayList (slice u8)))])
+
+(defn namespace-table [] (-> (ptr NamespaceTable))
+  (let [a (malloc-allocator)]
+    (box! a
+          NamespaceTable
+          (NamespaceTable
+            :names (ArrayList::new [(slice u8)] a)
+            :texts (ArrayList::new [(slice u8)] a)))))
+
+(defn add-namespace! [(table (ptr NamespaceTable))
+                      (name (slice u8))
+                      (text (slice u8))] (-> void)
+  (push! (mut (.names table)) name)
+  (push! (mut (.texts table)) text))
+
+(defn table-text [(state (ptr u8)) (name (slice u8))] (-> (slice u8))
+  (let [table (p/cast (ptr NamespaceTable) state)
+        (mut found) ""]
+    (for [i 0 (len (.names table))]
+      (when (= (get (.names table) i) name) (set! found (get (.texts table) i))))
+    found))
+
+(defn table-lookup [(table (ptr NamespaceTable))] (-> GmNamespaceText)
+  (GmNamespaceText :state (p/cast (ptr u8) table) :text (fnptr-of table-text)))
+
+;;; The oracle's dump of the generic migration of SRC, imports read through
+;;; NAMESPACES.
+(defn gm-dump [(a (dyn Allocator))
+               (src (slice u8))
+               (namespaces GmNamespaceText)] (-> (slice u8))
+  (let [(mut sb) (StrBuf::new a)]
+    (match (read-all a src 0)
+      (Err [_] (push-str! (mut sb) "unreadable\n"))
+      (Ok [forms]
+          (let [edits (gm-migrate a forms namespaces)
+                (mut applied) src]
+            (for e (load edits)
+              (push-str! (mut sb) "gedit ")
+              (put-num! a (mut sb) (.lo e))
+              (push-str! (mut sb) " ")
+              (put-num! a (mut sb) (.hi e))
+              (push-str! (mut sb) " ")
+              (put-num! a (mut sb) (.what e))
+              (push-str! (mut sb) " ")
+              (put-text! a (mut sb) (.text e))
+              (set! applied (splice a applied (.lo e) (.hi e) (.text e))))
+            (push-str! (mut sb) "applied ")
+            (put-text! a (mut sb) applied)
+            0)))
+    (project/sconcat a (str sb) "")))
+
+(defn check-gm [(src (slice u8))
+                (table (ptr NamespaceTable))
+                (expected (slice u8))] (-> void)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))]
+    (assert-eq (gm-dump (allocator arena) src (table-lookup table)) expected)
+    (close! arena)))
+
+; ---- hand-written cases ---------------------------------------------------------
+
+(deftest breaking-changes-are-read-from-syntax
+  (let [a (malloc-allocator)]
+    ; removed core forms and file-path imports
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(defn f [] (-> i64) (let [x (alloc-stack i64)] 0))"))
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(import \"lib/util.coil\")"))
+    (assert (breaking-changes-in-source? a "(module m)\n(import \"util.coil\")"))
+    ; keyword primitive types, undeclared widths
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(defn f [] (-> :i64) 0)"))
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(defstruct V [T N] [(x (vec T N))])"))
+    ; removed library names, including ones core provided with no import
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(import \"coil.hashmap\" :use [hm-len])\n(defn f [m] (-> i64) (hm-len m))"))
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(defn f [(p (ptr Formatter))] (-> i64) (formatter-disarm! p) 0)"))
+    ; a use the migration cannot rewrite still points at it
+    (assert (breaking-changes-in-source? a
+                                         "(module m)\n(import \"coil.hashmap\" :use [hm-get])\n(def g (fnptr-of hm-get [i64 i64]))"))
+    ; examples in comments, strings and quoted data are not uses
+    (assert (not (breaking-changes-in-source? a
+                                              "(module m)\n; (alloc-stack i64) (hm-len m)\n(defn f [] (-> i64) (do \"(alloc-stack i64)\" 0))")))
+    (assert (not (breaking-changes-in-source? a
+                                              "(module m)\n(import \"coil.hashmap\" :use [HashMap])\n(defn f [] (-> i64) (do (quote (hm-len m)) 0))")))
+    (assert (not (breaking-changes-in-source? a
+                                              "(module m)\n(import \"coil.str\")\n(defn f [] (-> i64) 0)")))
+    ; a damaged file is the compiler's to report
+    (assert (not (breaking-changes-in-source? a
+                                              "(module m)\n(defn f [] (-> i64) (alloc-stack i64)")))))
+
+(deftest removed-names-hint-their-replacement
+  (let [a (malloc-allocator)]
+    (assert-eq (api-rename-hint a "coil.hashmap" "hm-new")
+               "`hm-new` was removed from coil.hashmap; it is `HashMap::new`; `coil lint --fix` rewrites the program to use it")
+    (assert-eq (api-rename-hint a "" "hm-len")
+               "`hm-len` was removed from coil.hashmap; it is `len`, the method of the Len trait; `coil lint --fix` rewrites the program to use it")
+    ; coil.debug re-exports coil.fmt, whose name it was
+    (assert-eq (api-rename-hint a "" "coil.debug.formatter-init")
+               "`formatter-init` was removed from coil.fmt; it is `Formatter::init`; `coil lint --fix` rewrites the program to use it")
+    (assert-eq (api-rename-hint a "coil.debug" "formatter-init")
+               "`formatter-init` was removed from coil.fmt; it is `Formatter::init`; `coil lint --fix` rewrites the program to use it")
+    (assert-eq (api-rename-hint a "" "coil.fmt.formatter-init")
+               "`formatter-init` was removed from coil.fmt; it is `Formatter::init`; `coil lint --fix` rewrites the program to use it")
+    (assert-eq (api-rename-hint a "coil.str" "hm-new") "")
+    (assert-eq (api-rename-hint a "" "no-such-name") "")))
+
+(defn write! [(a (dyn Allocator)) (path (slice u8)) (text (slice u8))] (-> void)
+  (match (fs/write-file a path text) (Ok [_] 0) (_ (assert false))))
+
+(defn directory! [(path (slice u8))] (-> void)
+  (match (fs/create-dir (malloc-allocator) path 448)
+    (Ok [_] 0)
+    (_ (assert false))))
+
+;;; The namespace lookup the preflight uses: a bundled namespace from the
+;;; toolchain's library, a project namespace from the index, an unknown one "".
+(deftest migration-sources-answer-bundled-and-indexed-namespaces
+  (let [a (malloc-allocator)
+        root
+          (match (temp/path "migration-sources")
+            (Ok [root] root)
+            (_ (do (assert false) "")))
+        libs (project/path-join a root "stdlib")
+        src (project/path-join a root "src")
+        nested (project/path-join a src "nested")
+        fixedlist
+          "(module coil.fixedlist)\n(defstruct InlineList [T (const N i64)] [(storage (array T N)) (count i64)])\n"
+        lib
+          "(module g2.lib)\n(defstruct Buf [T (const N i64)] [(xs (array T N))])\n"
+        mapped "(module g2.other)\n(defstruct Wide [N] [(xs (array u8 N))])\n"]
+    (for path [root libs src nested] (directory! path))
+    (write! a (project/path-join a libs "fixedlist.coil") fixedlist)
+    (write! a (project/path-join a nested "lib.coil") lib)
+    (write! a (project/path-join a root "elsewhere.coil") mapped)
+    (let [(mut roots) (ArrayList::new [(slice u8)] a)
+          (mut mappings) (ArrayList::new [project/ManifestMapping] a)
+          layout
+            (toolchain/Layout
+              :command ""
+              :libs libs
+              :sdk ""
+              :prelude "")]
+      (push! (mut roots) src)
+      (push! (mut mappings)
+             (project/ManifestMapping
+               :key "g2.other"
+               :value (project/path-join a root "elsewhere.coil")
+               :line 0))
+      (match (sources/new a (slice roots) (slice mappings) [] (Some layout))
+        (Err [message] (do (println "{}" message) (assert false)))
+        (Ok [found]
+            (assert-eq (sources/text found "coil.fixedlist") fixedlist)
+            (assert-eq (sources/text found "g2.lib") lib)
+            (assert-eq (sources/text found "g2.other") mapped)
+            (assert-eq (sources/text found "g2.missing") "")
+            (let [(mut storage) (zeroed ScratchArena)
+                  arena (ScratchArena::init (mut storage) (malloc-allocator))
+                  b (allocator arena)
+                  text
+                    "(module g3)\n(import \"coil.fixedlist\" :use [InlineList])\n(import \"g2.lib\" :as lib)\n\n(defn cap [T N] [(l (ptr (InlineList T N)))] (-> :i64) N)\n(defn mk [T M] [(b (lib/Buf T M))] (-> i64) 0)\n"]
+              (assert-eq (gm-dump b text (sources/lookup found))
+                         "gedit 153 154 1 13:(const M i64)\ngedit 132 136 0 3:i64\ngedit 96 97 1 13:(const N i64)\napplied 211:(module g3)\n(import \"coil.fixedlist\" :use [InlineList])\n(import \"g2.lib\" :as lib)\n\n(defn cap [T (const N i64)] [(l (ptr (InlineList T N)))] (-> i64) N)\n(defn mk [T (const M i64)] [(b (lib/Buf T M))] (-> i64) 0)\n\n")
+              (close! arena))
+            (sources/free-sources! found))))))

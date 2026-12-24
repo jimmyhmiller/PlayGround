@@ -1,0 +1,5 @@
+; A reference crosses the C boundary as its address: frexp writes the exponent.
+(extern frexp [f64 (mut i32)] (-> f64))
+
+(defn main [] (-> i32)
+  (let [(mut e) (: 0 i32)] (frexp 8.0 (mut e)) e))

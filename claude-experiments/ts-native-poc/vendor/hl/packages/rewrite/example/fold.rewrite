@@ -1,0 +1,5 @@
+# Adding zero changes nothing: `x + 0` and `0 + x` are `x`, wherever they are in the tree.
+rewrite let.grammar
+leaves Num ;
+rule zero-right : Add(x, Num("0")) => x ;
+rule zero-left : Add(Num("0"), x) => x ;

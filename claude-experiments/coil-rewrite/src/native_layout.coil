@@ -1,0 +1,536 @@
+(module rewrite.native_layout)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.storage_graph" :as storage)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.try" :use [try try!])
+
+(extern LLVMCopyStringRepOfTargetData :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCreateTargetData :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeTargetData :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMABISizeOfType :cc (cc/C) [(ptr i8) (ptr i8)] (-> u64))
+
+(extern LLVMABIAlignmentOfType :cc (cc/C) [(ptr i8) (ptr i8)] (-> u32))
+
+(extern LLVMOffsetOfElement :cc (cc/C) [(ptr i8) (ptr i8) u32] (-> u64))
+
+; Byte offsets are flattened in source variant/field order. Sum offsets are
+; relative to the sum address; struct offsets are ordinary LLVM element offsets.
+; conservative is the reference compiler's sum-payload sizing measure, distinct
+; from ABI allocation size/array stride. LLVM handles live in llvm.cache only.
+(defstruct Layout
+  [(size u64) (conservative u64) (alignment u32) (start u32) (count u32)])
+
+(defstruct Table
+  [(llvm llvm/Lowerer)
+   (target (ptr i8))
+   (sum-word u32)
+   (records (HashMap u32 Layout))
+   (offsets (ArrayList u64))
+   (bound fields/Instances)
+   (graph storage/Table)
+   (work (ArrayList types/Work))
+   (validation (ArrayList llvm/CheckFrame))
+   (members (ArrayList (ptr i8)))])
+
+(defsum Error
+  (State)
+  (Pending [(type u32)])
+  (Invalid [(type u32)])
+  (Overflow [(type u32)])
+  (Representation [(type u32)])
+  (Types [(error llvm/Error)])
+  (Graph [(error storage/Error)])
+  (Fields [(error fields/Error)]))
+
+(defn init! [(table (mut Table))
+             (model (ptr types/Table))
+             (target (ptr i8))
+             (sum-word u32)
+             (a (dyn Allocator))] (-> (Result bool Error))
+  (if (or (not (or (= sum-word 4) (= sum-word 8)))
+          (= (p/cast u64 target) 0)
+          (!= (p/cast u64 (.context (.llvm table))) 0))
+      (Err (State))
+      (match (llvm/init! (mut (.llvm table)) model a)
+        (Err [error] (Err (Types error)))
+        (Ok [_]
+            ; LLVM target data caches StructLayout by LLVM type address. A target
+            ; machine can outlive many contexts, so its cache must not be borrowed.
+            (let [description (LLVMCopyStringRepOfTargetData target)]
+              (set! (.target table) (LLVMCreateTargetData description))
+              (LLVMDisposeMessage description))
+            (set! (.sum-word table) sum-word)
+            (set! (.records table) (HashMap::new-scalar [u32 Layout] a))
+            (set! (.offsets table) (ArrayList::new [u64] a))
+            (set! (.bound table) (fields/new-instances a))
+            (set! (.field-types (.llvm table))
+                  (p/cast (ptr fields/Instances) (mut (.bound table))))
+            (set! (.graph table) (storage/new a))
+            (set! (.work table) (ArrayList::new [types/Work] a))
+            (set! (.validation table) (ArrayList::new [llvm/CheckFrame] a))
+            (set! (.members table) (ArrayList::new [(ptr i8)] a))
+            (Ok true)))))
+
+(defn close! [(table (mut Table))] (-> void)
+  ; Target data and layout scratch remain owned here after the LLVM context
+  ; transfers to ORC. Context presence is not a lifetime flag for this storage.
+  (when (!= (p/cast u64 (.target table)) 0)
+    (free! (mut (.records table)))
+    (free! (mut (.offsets table)))
+    (fields/free-instances! (mut (.bound table)))
+    (storage/free-table! (mut (.graph table)))
+    (free! (mut (.work table)))
+    (free! (mut (.validation table)))
+    (free! (mut (.members table)))
+    (LLVMDisposeTargetData (.target table))
+    (set! (.target table) (p/cast (ptr i8) 0)))
+  (llvm/close! (mut (.llvm table))))
+
+(defn add! [(a u64) (b u64) (id u32)] (-> (Result u64 Error))
+  (if (or (> a 9223372036854775807) (> b (- (: 9223372036854775807 u64) a)))
+      (Err (Overflow id))
+      (Ok (+ a b))))
+
+(defn multiply! [(a u64) (b u64) (id u32)] (-> (Result u64 Error))
+  (if (and (!= a 0) (> b (/ (: 9223372036854775807 u64) a)))
+      (Err (Overflow id))
+      (Ok (* a b))))
+
+(defn round! [(value u64) (alignment u64) (id u32)] (-> (Result u64 Error))
+  (let [remainder (% value alignment)]
+    (if (= remainder 0) (Ok value) (add! value (- alignment remainder) id))))
+
+; Validate canonical argument DAGs even behind opaque pointers, without eagerly
+; expanding nominal fields behind them. Only inline fields need storage layout.
+(defn validate! [(table (mut Table))
+                 (source fields/Table)
+                 (parameters kinds/Table)
+                 (root u32)] (-> (Result bool Error))
+  (let [model (.model (.llvm table))
+        (mut failure) (None [Error])]
+    (llvm/ensure! (mut (.llvm table)))
+    (push! (mut (.validation table)) (llvm/CheckFrame :id root :progress -1))
+    (loop (when (or (= (len (.validation table)) 0)
+                    (match failure (Some [_] true) (None [] false)))
+            (break))
+      (let [position (- (len (.validation table)) 1)
+            frame (get (.validation table) position)
+            id (.id frame)
+            node (get (.nodes model) (cast i64 id))]
+        (cond (!= (get (.checked (.llvm table)) (cast i64 id)) 0)
+                (pop! (mut (.validation table)))
+              (< (.progress frame) 0)
+                (do
+                  (when (and (= (.kind node) k/NOMINAL) (!= (.count node) 0))
+                    (set! failure (Some (Invalid id))))
+                  (if (storage/nominal? (.kind node))
+                      (match (fields/bind! (mut (.bound table))
+                                           source
+                                           model
+                                           parameters
+                                           id)
+                        (Err [error] (set! failure (Some (Fields error))))
+                        (Ok [(fields/Pending)]
+                            (set! failure (Some (Pending id))))
+                        (Ok [_] 0))
+                      (if (or (= (.kind node) k/BOOLEAN-CONSTANT)
+                              (= (.kind node) k/KEYWORD-CONSTANT))
+                          (when (or (!= (.count node) 0)
+                                    (and (= (.kind node) k/BOOLEAN-CONSTANT)
+                                         (> (.identity node) 1)))
+                            (set! failure (Some (Invalid id))))
+                          (match (llvm/shape (load model) id)
+                            (Some [error] (set! failure (Some (Types error))))
+                            (None [] 0))))
+                  (llvm/ensure! (mut (.llvm table)))
+                  (set! (.progress (elem (mut (.validation table)) position)) 0))
+              :else
+                (if (< (.progress frame) (cast i64 (.count node)))
+                    (let [child
+                            (get (types/arguments (load model) id)
+                                 (.progress frame))]
+                      (set! (.progress (elem (mut (.validation table)) position))
+                            (+ (.progress frame) 1))
+                      (push! (mut (.validation table))
+                             (llvm/CheckFrame :id child :progress -1)))
+                    (do
+                      (set! (mut (.checked (.llvm table)))
+                            (cast i64 id)
+                            (: 1 u8))
+                      (pop! (mut (.validation table))))))))
+    (clear! (mut (.validation table)))
+    (match failure (Some [error] (Err error)) (None [] (Ok true)))))
+
+(defn record [(table Table) (id u32)] (-> Layout)
+  (match (get (.records table) id)
+    (Some [layout] layout)
+    (None [] (do (assert false) (zeroed Layout)))))
+
+(defn create! [(table (mut Table))
+               (source fields/Table)
+               (index declarations/Index)
+               (id u32)] (-> (Result Layout Error))
+  (try (let [model (.model (.llvm table))
+             node (get (.nodes model) (cast i64 id))
+             kind (.kind node)
+             ctx (.context (.llvm table))
+             (mut handle) (p/cast (ptr i8) 0)
+             (mut conservative) (: 0 u64)
+             start (cast u32 (len (.offsets table)))
+             (mut count) (: 0 u32)]
+         (clear! (mut (.members table)))
+         (if (storage/nominal? kind)
+             (let [owner (cast u32 (.identity node))
+                   decl (get (.declarations index) (cast i64 owner))
+                   definition
+                     (match (get (.definitions source) owner)
+                       (Some [definition] definition)
+                       (None [] (break :try (Err (Invalid id)))))
+                   span
+                     (match (get (.entries (.bound table)) id)
+                       (Some [span] span)
+                       (None [] (break :try (Err (Invalid id)))))
+                   policy
+                     (match (get (.policies source) owner)
+                       (Some [policy] policy)
+                       (_ (zeroed fields/LayoutPolicy)))
+                   sum (= (.kind decl) 5)
+                   (mut best) (: 0 u64)
+                   (mut at) (: 0 u32)]
+               (when sum (set! (mut (.sums (.llvm table))) id true))
+               (match (get (.bits source) owner)
+                 (Some [bits]
+                       (let [handle
+                               (llvm/LLVMIntTypeInContext ctx (.backing bits))
+                             size (LLVMABISizeOfType (.target table) handle)
+                             alignment
+                               (LLVMABIAlignmentOfType (.target table) handle)]
+                         (set! (mut (.cache (.llvm table)))
+                               (cast i64 id)
+                               handle)
+                         (break
+                           :try
+                             (Ok (Layout
+                                   :size size
+                                   :conservative size
+                                   :alignment alignment
+                                   :start start
+                                   :count 0)))))
+                 (_ 0))
+               (when (or (not (fields/known-layout? source owner definition))
+                         (> (+ (len (.offsets table)) (cast i64 (.count span)))
+                            4294967295))
+                 (break :try (Err (Pending id))))
+               ; Explicit storage is bytes at the written offsets: its size is the
+               ; written :size or the furthest field end, its alignment :align or 1.
+               (when (= (.kind policy) 3)
+                 (let [variant
+                         (get (.variants source) (cast i64 (.start definition)))
+                       (mut size) (.size policy)
+                       alignment
+                         (if (= (.alignment policy) 0)
+                             (: 1 u64)
+                             (.alignment policy))]
+                   (for i (range 0 (cast i64 (.count variant)))
+                     (let [child
+                             (get (.types (.bound table))
+                                  (+ (cast i64 (.start span)) i))
+                           offset
+                             (fields/explicit-offset source owner (cast u32 i))
+                           end
+                             (try! (add! offset (.size (record table child)) id))]
+                       (push! (mut (.offsets table)) offset)
+                       (when (> end size) (set! size end))))
+                   (when (or (> alignment 4294967295)
+                             (!= (p/urem size alignment) 0))
+                     (break :try (Err (Representation id))))
+                   (push! (mut (.members table))
+                          (llvm/LLVMArrayType2 (llvm/LLVMIntTypeInContext ctx 8)
+                                               size))
+                   (when (> alignment 1)
+                     (push! (mut (.members table))
+                            (llvm/LLVMArrayType2 (llvm/LLVMVectorType (llvm/LLVMIntTypeInContext ctx
+                                                                                                 8)
+                                                                      (cast u32
+                                                                            alignment))
+                                                 0)))
+                   (let [physical
+                           (llvm/LLVMStructTypeInContext ctx
+                                                         (.data (.members table))
+                                                         (cast u32
+                                                               (len (.members table)))
+                                                         0)]
+                     (when (or (!= (LLVMABISizeOfType (.target table) physical)
+                                   size)
+                               (!= (cast u64
+                                         (LLVMABIAlignmentOfType (.target table)
+                                                                 physical))
+                                   alignment))
+                       (break :try (Err (Representation id))))
+                     (set! (mut (.cache (.llvm table))) (cast i64 id) physical)
+                     (break
+                       :try
+                         (Ok (Layout
+                               :size size
+                               :conservative size
+                               :alignment (cast u32 alignment)
+                               :start start
+                               :count (.count span)))))))
+               (for v (range 0 (cast i64 (.count definition)))
+                 (clear! (mut (.members table)))
+                 (let [variant
+                         (get (.variants source)
+                              (+ (cast i64 (.start definition)) v))
+                       (mut bytes) (: 0 u64)
+                       (mut physical) (: 0 u64)
+                       (mut alignment) (: 1 u64)]
+                   (for field (fields/fields source variant)
+                     (when (!= (.annotations field) 0)
+                       (break :try (Err (Pending id))))
+                     (let [child
+                             (get (.types (.bound table))
+                                  (+ (cast i64 (.start span)) (cast i64 at)))
+                           layout (record table child)]
+                       (when (or (= (.kind (get (.nodes model) (cast i64 child)))
+                                    k/REFERENCE)
+                                 (= (.kind (get (.nodes model) (cast i64 child)))
+                                    k/MUTABLE-REFERENCE))
+                         (break :try (Err (Invalid child))))
+                       (set! physical
+                             (try! (round! physical
+                                           (cast u64 (.alignment layout))
+                                           id)))
+                       (push! (mut (.offsets table))
+                              (if sum
+                                  (try! (add! physical
+                                              (cast u64 (.sum-word table))
+                                              id))
+                                  physical))
+                       (set! physical (try! (add! physical (.size layout) id)))
+                       (when (> (cast u64 (.alignment layout)) alignment)
+                         (set! alignment (cast u64 (.alignment layout))))
+                       (set! bytes
+                             (try! (add! bytes
+                                         (try! (round! (.conservative layout)
+                                                       8
+                                                       id))
+                                         id)))
+                       (push! (mut (.members table))
+                              (get (.cache (.llvm table)) (cast i64 child)))
+                       (set! at (+ at 1))))
+                   (set! physical (try! (round! physical alignment id)))
+                   (let [(mut physical-type)
+                           (llvm/LLVMStructTypeInContext ctx
+                                                         (.data (.members table))
+                                                         (cast u32
+                                                               (len (.members table)))
+                                                         (if (= (.kind policy)
+                                                                1)
+                                                             1
+                                                             0))
+                         offset-start
+                           (- (len (.offsets table))
+                              (cast i64 (.count variant)))]
+                     ; A zero-length alignment carrier changes aggregate alignment
+                     ; without moving or adding any source field. Check the target
+                     ; data result rather than asserting a synthetic size/alignment.
+                     (when (and (= (.kind policy) 2)
+                                (> (.alignment policy)
+                                   (cast u64
+                                         (LLVMABIAlignmentOfType (.target table)
+                                                                 physical-type))))
+                       (when (> (.alignment policy) 4294967295)
+                         (break :try (Err (Representation id))))
+                       (let [carrier
+                               (llvm/LLVMVectorType (llvm/LLVMIntTypeInContext ctx
+                                                                               8)
+                                                    (cast u32
+                                                          (.alignment policy)))]
+                         (when (!= (cast u64
+                                         (LLVMABIAlignmentOfType (.target table)
+                                                                 carrier))
+                                   (.alignment policy))
+                           (break :try (Err (Representation id))))
+                         (push! (mut (.members table))
+                                (llvm/LLVMArrayType2 carrier 0))
+                         (set! physical-type
+                               (llvm/LLVMStructTypeInContext ctx
+                                                             (.data (.members table))
+                                                             (cast u32
+                                                                   (len (.members table)))
+                                                             0))))
+                     (for i (range 0 (cast i64 (.count variant)))
+                       (let [offset
+                               (LLVMOffsetOfElement (.target table)
+                                                    physical-type
+                                                    (cast u32 i))]
+                         (set! (mut (.offsets table))
+                               (+ offset-start i)
+                               (if sum
+                                   (try! (add! offset
+                                               (cast u64 (.sum-word table))
+                                               id))
+                                   offset))))
+                     (set! physical
+                           (LLVMABISizeOfType (.target table) physical-type))
+                     (if sum
+                         (set! (mut (.variant-types (.llvm table)))
+                               (declarations/key id (cast u32 v))
+                               physical-type)
+                         (set! handle physical-type)))
+                   (if sum
+                       (do
+                         (when (> physical bytes)
+                           (break :try (Err (Representation id))))
+                         (when (> bytes best) (set! best bytes)))
+                       (set! conservative
+                             (if (> bytes physical) bytes physical)))))
+               (set! count (.count span))
+               (when sum
+                 (clear! (mut (.members table)))
+                 (set! conservative
+                       (try! (add! best (cast u64 (.sum-word table)) id)))
+                 (push! (mut (.members table))
+                        (llvm/LLVMIntTypeInContext ctx 32))
+                 (push! (mut (.members table))
+                        (llvm/LLVMArrayType2 (llvm/LLVMIntTypeInContext ctx
+                                                                        (* (.sum-word table)
+                                                                           8))
+                                             (/ best
+                                                (cast u64 (.sum-word table)))))
+                 (let [physical-type
+                         (llvm/LLVMStructTypeInContext ctx
+                                                       (.data (.members table))
+                                                       2
+                                                       0)]
+                   (when (or (!= (LLVMOffsetOfElement (.target table)
+                                                      physical-type
+                                                      1)
+                                 (cast u64 (.sum-word table)))
+                             (!= (LLVMABISizeOfType (.target table)
+                                                    physical-type)
+                                 conservative))
+                     (break :try (Err (Representation id))))
+                   (set! handle physical-type))))
+             (do
+               (when (or (= kind k/ARRAY) (= kind k/VECTOR))
+                 (let [args (types/arguments (load model) id)
+                       child (record table (get args 0))
+                       extent
+                         (.identity (get (.nodes model) (cast i64 (get args 1))))]
+                   (try! (multiply! (.size child) extent id))
+                   (when (= kind k/ARRAY)
+                     (set! conservative
+                           (try! (multiply! (.conservative child) extent id))))))
+               (set! handle
+                     (match (llvm/create! (mut (.llvm table)) id)
+                       (Ok [handle] handle)
+                       (Err [error] (break :try (Err (Types error))))))
+               ; An integer occupies its storage size, not its bit width: a u24 is
+               ; four bytes, as the reference measures it.
+               (cond (= kind k/ARRAY) 0
+                     :else
+                       (set! conservative
+                             (LLVMABISizeOfType (.target table) handle)))))
+         (let [size (LLVMABISizeOfType (.target table) handle)
+               alignment (LLVMABIAlignmentOfType (.target table) handle)]
+           (when (> size 9223372036854775807) (break :try (Err (Overflow id))))
+           (set! (mut (.cache (.llvm table))) (cast i64 id) handle)
+           (Ok (Layout
+                 :size size
+                 :conservative conservative
+                 :alignment alignment
+                 :start start
+                 :count count))))))
+
+; The model and source/index/kind snapshots must stay consistent and alive
+; until close!. Target data is cloned at init! and owned by this context.
+; Results/LLVM handles never cross target or context.
+(defn get! [(table (mut Table))
+            (source fields/Table)
+            (index declarations/Index)
+            (parameters kinds/Table)
+            (root u32)] (-> (Result Layout Error))
+  (try
+    (when (= (p/cast u64 (.context (.llvm table))) 0)
+      (break :try (Err (State))))
+    (set! (.nominals (.llvm table)) source)
+    (match (get (.records table) root)
+      (Some [layout] (break :try (Ok layout)))
+      (None [] 0))
+    (match (storage/check! (mut (.graph table))
+                           source
+                           (mut (.bound table))
+                           (.model (.llvm table))
+                           parameters
+                           root)
+      (Err [error] (break :try (Err (Graph error))))
+      (Ok [complete] (when (not complete) (break :try (Err (Pending root))))))
+    (let [model (.model (.llvm table))
+          (mut failure) (None [Error])]
+      (push! (mut (.work table)) (types/Work :id root :cursor 0))
+      (loop (when (or (= (len (.work table)) 0)
+                      (match failure (Some [_] true) (None [] false)))
+              (break))
+        (let [position (- (len (.work table)) 1)
+              frame (get (.work table) position)
+              id (.id frame)
+              node (get (.nodes model) (cast i64 id))
+              nominal (storage/nominal? (.kind node))
+              span
+                (if nominal
+                    (match (get (.entries (.bound table)) id)
+                      (Some [span] span)
+                      (_ (zeroed fields/Span)))
+                    (zeroed fields/Span))
+              count
+                (if nominal
+                    (.count span)
+                    (if (or (= (.kind node) k/ARRAY) (= (.kind node) k/VECTOR))
+                        (: 1 u32)
+                        0))]
+          (cond (contains? (.records table) id) (pop! (mut (.work table)))
+                (< (.cursor frame) count)
+                  (let [child
+                          (if nominal
+                              (get (.types (.bound table))
+                                   (+ (cast i64 (.start span))
+                                      (cast i64 (.cursor frame))))
+                              (get (types/arguments (load model) id) 0))]
+                    (set! (.cursor (elem (mut (.work table)) position))
+                          (+ (.cursor frame) 1))
+                    (push! (mut (.work table)) (types/Work :id child :cursor 0)))
+                :else
+                  (match (validate! (mut table) source parameters id)
+                    (Err [error] (set! failure (Some error)))
+                    (Ok [_]
+                        (let [mark (len (.offsets table))
+                              result (create! (mut table) source index id)]
+                          (match result
+                            (Err [error]
+                                 (loop (when (<= (len (.offsets table)) mark)
+                                         (break))
+                                   (pop! (mut (.offsets table))))
+                                 (set! failure (Some error)))
+                            (Ok [layout]
+                                (set! (mut (.records table)) id layout)
+                                (pop! (mut (.work table)))))))))))
+      (clear! (mut (.work table)))
+      (clear! (mut (.members table)))
+      (match failure
+        (Some [error] (Err error))
+        (None [] (Ok (record table root)))))))

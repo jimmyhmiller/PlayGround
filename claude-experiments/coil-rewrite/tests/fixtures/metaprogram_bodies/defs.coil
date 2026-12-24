@@ -1,0 +1,9 @@
+(module prepared.defs)
+
+(export outer)
+
+(defn take [(head Code) & (tail Code)] (-> Code)
+  head)
+
+(defn outer [(x Code)] (-> Code)
+  (take x))

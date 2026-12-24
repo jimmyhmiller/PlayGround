@@ -1,0 +1,14 @@
+(import "coil.cc" :as cc)
+
+(const UNIT :meters)
+
+(defsum Fault (Negative [(n i64)]))
+
+(defsum Wrapped (Wrap [(fault Fault)]))
+
+(defn map-fault [E F] [(r E) (f (fnptr (cc/C) [E] F))] (-> F)
+  (call-ptr f r))
+
+(defn main [] (-> i64)
+  (match (map-fault (Negative 3) (fn [e] (Wrap e)))
+    (Wrap [f] (match f (Negative [n] n)))))

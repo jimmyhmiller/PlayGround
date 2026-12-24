@@ -1,0 +1,550 @@
+(module rewrite.trait_bounds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.trait_requirements" :as requirements)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as r)
+(import "coil.try" :use [try try!])
+
+; Canonical trait IDs in one pool; ranges key the same owner/position identities
+; as parameter kinds. Retained source supplies inherited method binder syntax.
+(defstruct Application
+  [(owner u32) (site u32) (start u32) (count u32) (arity u32)])
+
+(defstruct Table
+  [(arguments (ArrayList u32))
+   (canonical bool)
+   (applications (HashMap u32 Application))
+   (traits (ArrayList u32))
+   (ranges (HashMap u64 u64))])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :arguments (ArrayList::new [u32] a)
+    :canonical false
+    :applications (HashMap::new-scalar [u32 Application] a)
+    :traits (ArrayList::new [u32] a)
+    :ranges (HashMap::new-scalar [u64 u64] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.arguments table)))
+  (free! (mut (.applications table)))
+  (free! (mut (.traits table)))
+  (free! (mut (.ranges table))))
+
+(defn traits [(table Table) (owner u32) (position u32)] (-> (slice u32))
+  (let [range
+          (match (get (.ranges table) (declarations/key owner position))
+            (Some [range] range)
+            (_ (: 0 u64)))
+        start (cast i64 (p/udiv range 4294967296))
+        count (cast i64 (cast u32 range))]
+    (subslice (slice (.traits table)) start (+ start count))))
+
+(defn application [(table Table) (owner u32) (position u32) (ordinal u32)]
+  (-> (Option Application))
+  (let [range
+          (match (get (.ranges table) (declarations/key owner position))
+            (Some [range] range)
+            (_ (: 0 u64)))]
+    (if (>= ordinal (cast u32 range))
+        (None)
+        (get (.applications table)
+             (+ (cast u32 (p/udiv range 4294967296)) ordinal)))))
+
+; A bare bound on a trait with more parameters than Self, `(C Container)`, leaves
+; the others to the implementation. Each is a hidden generic position of the
+; bound's owner, distinct from every declared one, resolved per instance.
+(defn hidden-position [(position u32) (ordinal u32) (index u32)] (-> u32)
+  (+ (: 65536 u32) (* position 1024) (* ordinal 32) index))
+
+(defn applied? [(table Table) (owner u32) (position u32) (ordinal u32)]
+  (-> bool)
+  (match (application table owner position ordinal) (Some [_] true) (_ false)))
+
+(defn bare? [(table Table) (owner u32) (position u32) (trait u32)] (-> bool)
+  (block :found
+    (let [items (traits table owner position)]
+      (for i (range 0 (len items))
+        (when (and (= (get items i) trait)
+                   (not (applied? table owner position (cast u32 i))))
+          (break :found true))))
+    false))
+
+; The maximum position cannot name a parameter (arity fits u32), so it names
+; this trait's supertrait range in the shared pool without another map.
+(defn required [(table Table) (owner u32)] (-> (slice u32))
+  (traits table owner 4294967295))
+
+; Generic declaration bounds include their transitive supertrait requirements.
+; Walk cycles explicitly; this is scope evidence, not implementation selection.
+(defn implies? [(table Table) (owner u32) (position u32) (trait u32)] (-> bool)
+  (let [a (.alc (.traits table))
+        (mut work) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        (mut found) false]
+    (let [items (traits table owner position)]
+      (for i (range 0 (len items))
+        (when (not (applied? table owner position (cast u32 i)))
+          (push! (mut work) (get items i)))))
+    (loop (when (= (len work) 0) (break))
+      (let [bound (get work (- (len work) 1))]
+        (pop! (mut work))
+        (when (= bound trait) (set! found true) (break))
+        (when (contains? seen bound) (continue))
+        (set! (mut seen) bound true)
+        (for next (required table bound) (push! (mut work) next))))
+    (free! (mut work))
+    (free! (mut seen))
+    found))
+
+(defn append! [(table (mut Table))
+               (symbols (mut names/Names))
+               (env resolver/Environment)
+               (owner u32)]
+  (-> (Result bool signatures/Error))
+  (set! (.canonical table) false)
+  (try (let [decl (get (.declarations (.index env)) (cast i64 owner))
+             file (get (.files (.store env)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                     (.file decl))
+                                                               0
+                                                               0
+                                                               "bound source is unavailable"))))))
+             src (slice (.bytes file))
+             header
+               (match (headers/scoped (.store env) tree src (.index env) owner)
+                 (Ok [header] header)
+                 (Err [diag] (break :try (Err (signatures/Source diag)))))
+             (mut entry)
+               (if (or (= (.parameters header) 0)
+                       (= (.kind decl) 15)
+                       (= (.kind decl) 17)
+                       (= (.kind decl) 20))
+                   0
+                   (.first (s/at tree (.parameters header))))
+             (mut position) (: 0 u32)]
+         ; Collection places an owner before its methods. Inherited bounds share
+         ; the parent's immutable range rather than duplicating resolved trait IDs.
+         ; An anonymous function inherits its enclosing function's the same way.
+         (when (or (= (.kind decl) 15) (= (.kind decl) 17) (= (.kind decl) 20))
+           (let [key
+                   (match (get (.members (.index env)) owner)
+                     (Some [key] key)
+                     (_ (break
+                          :try
+                            (Err (signatures/Source (s/diagnostic tree
+                                                                  (.file decl)
+                                                                  (.node decl)
+                                                                  "method owner is unavailable"))))))
+                 parent (cast u32 (p/udiv key 4294967296))]
+             (for i (range 0 (cast i64 (.arity header)))
+               (match (get (.ranges table)
+                           (declarations/key parent (cast u32 i)))
+                 (Some [range]
+                       (set! (mut (.ranges table))
+                             (declarations/key owner (cast u32 i))
+                             range))
+                 (_ 0))))
+           (break :try (Ok true)))
+         (when (= (.kind decl) 6)
+           (let [option (s/next tree (.parameters header))]
+             (when (and (= (.tag (s/at tree option)) 10)
+                        (= (s/symbol-name tree src option) "requires"))
+               (let [start (len (.traits table))
+                     (mut req) (.first (s/at tree (s/next tree option)))]
+                 (loop (when (= req 0) (break))
+                   (when (not (syntax/symbol? (s/at tree req)))
+                     (break
+                       :try
+                         (Err (signatures/Source (s/diagnostic tree
+                                                               (.file decl)
+                                                               req
+                                                               "supertrait name must be a symbol")))))
+                   (let [name
+                           (match (declarations/intern-site! (mut symbols)
+                                                             tree
+                                                             src
+                                                             req)
+                             (Some [id] id)
+                             (_ (break
+                                  :try
+                                    (Err (signatures/Source (s/diagnostic tree
+                                                                          (.file decl)
+                                                                          req
+                                                                          "supertrait names exceed 32-bit storage"))))))
+                         (mut current) env]
+                     (set! (.symbols current) symbols)
+                     (match (resolver/declaration current
+                                                  (.module decl)
+                                                  name
+                                                  (: 64 u32))
+                       (Err [error]
+                            (break
+                              :try (Err (signatures/Resolution owner req error))))
+                       (Ok [id] (push! (mut (.traits table)) id))))
+                   (set! req (s/next tree req)))
+                 (when (> (len (.traits table)) start)
+                   (when (> (len (.traits table)) 4294967295)
+                     (break
+                       :try
+                         (Err (signatures/Source (s/diagnostic tree
+                                                               (.file decl)
+                                                               option
+                                                               "supertrait storage exceeds 32-bit limit")))))
+                   (set! (mut (.ranges table))
+                         (declarations/key owner 4294967295)
+                         (declarations/key (cast u32 start)
+                                           (cast u32
+                                                 (- (len (.traits table)) start)))))))))
+         (loop (when (= entry 0) (break))
+           (let [start (len (.traits table))
+                 (mut bound)
+                   (if (and (= (.tag (s/at tree entry)) 5)
+                            (= (kinds/value-site tree src entry) 0))
+                       (s/next tree (.first (s/at tree entry)))
+                       0)]
+             (loop (when (= bound 0) (break))
+               (let [node (s/at tree bound)
+                     head (if (= (.tag node) 5) (.first node) bound)]
+                 (when (not (syntax/symbol? (s/at tree head)))
+                   (break
+                     :try
+                       (Err (signatures/Source (s/diagnostic tree
+                                                             (.file decl)
+                                                             bound
+                                                             "trait bound head must be a symbol")))))
+                 (let [name
+                         (match (declarations/intern-site! (mut symbols)
+                                                           tree
+                                                           src
+                                                           head)
+                           (Some [id] id)
+                           (_ (break
+                                :try
+                                  (Err (signatures/Source (s/diagnostic tree
+                                                                        (.file decl)
+                                                                        bound
+                                                                        "bound names exceed 32-bit storage"))))))
+                       (mut current) env]
+                   (set! (.symbols current) symbols)
+                   (match (resolver/declaration current
+                                                (.module decl)
+                                                name
+                                                (: 64 u32))
+                     (Err [error]
+                          (break
+                            :try (Err (signatures/Resolution owner bound error))))
+                     (Ok [id]
+                         (when (>= (len (.traits table)) 4294967295)
+                           (break
+                             :try
+                               (Err (signatures/Source (s/diagnostic tree
+                                                                     (.file decl)
+                                                                     bound
+                                                                     "bound storage exceeds 32-bit limit")))))
+                         (when (and (= (.tag node) 5) (!= (s/next tree head) 0))
+                           (set! (mut (.applications table))
+                                 (cast u32 (len (.traits table)))
+                                 (Application
+                                   :owner owner
+                                   :site bound
+                                   :start 0
+                                   :count 0
+                                   :arity 0)))
+                         (push! (mut (.traits table)) id)))))
+               (set! bound (s/next tree bound)))
+             (when (> (len (.traits table)) start)
+               (set! (mut (.ranges table))
+                     (declarations/key owner position)
+                     (declarations/key (cast u32 start)
+                                       (cast u32
+                                             (- (len (.traits table)) start)))))
+             (set! position (+ position 1))
+             (set! entry (s/next tree entry))))
+         (Ok true))))
+
+(defn build! [(a (dyn Allocator))
+              (symbols (mut names/Names))
+              (env resolver/Environment)]
+  (-> (Result Table signatures/Error))
+  (let [(mut table) (new a)
+        (mut failure) (None [signatures/Error])]
+    ; Anonymous functions are collected before their enclosing functions, so
+    ; they inherit in a second pass, outer before inner.
+    (for pass (range 0 2)
+      (for owner (range 1 (len (.declarations (.index env))))
+        (let [kind (.kind (get (.declarations (.index env)) owner))]
+          (when (not (if (= pass 0)
+                         (or (= kind 1)
+                             (= kind 4)
+                             (= kind 5)
+                             (= kind 6)
+                             (= kind 15)
+                             (= kind 16)
+                             (= kind 17))
+                         (and (= kind 20)
+                              (contains? (.members (.index env))
+                                         (cast u32 owner)))))
+            (continue))
+          (match (append! (mut table) (mut symbols) env (cast u32 owner))
+            (Err [error] (set! failure (Some error)) (break))
+            (_ 0))))
+      (when (match failure (Some [_] true) (_ false)) (break)))
+    (match failure
+      (Some [error] (free-table! (mut table)) (Err error))
+      (_ (Ok table)))))
+
+; Only applied bounds need side storage. Inherited method ranges share authored
+; source, but their canonical parameters are rebound into the requesting owner.
+(defn read-written! [(written Application)
+                     (pool (mut (ArrayList u32)))
+                     (model (mut types/Table))
+                     (symbols (mut names/Names))
+                     (env resolver/Environment)
+                     (owner u32)
+                     (bits u32)]
+  (-> (Result requirements/Requirement signatures/Error))
+  (try (let [decl (get (.declarations (.index env)) (cast i64 (.owner written)))
+             file (get (.files (.store env)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                     (.file decl))
+                                                               0
+                                                               0
+                                                               "trait bound source is unavailable"))))))
+             text (slice (.bytes file))
+             header
+               (match (headers/scoped (.store env)
+                                      tree
+                                      text
+                                      (.index env)
+                                      (.owner written))
+                 (Ok [header] header)
+                 (Err [diag] (break :try (Err (signatures/Source diag)))))
+             (mut variables) (scopes/new (.alc (.nodes model)))]
+         (let [result
+                 (try
+                   (try! (match (kinds/bind-scope! (mut model)
+                                                   (mut variables)
+                                                   tree
+                                                   text
+                                                   (.file decl)
+                                                   owner
+                                                   (.parameters header))
+                           (Ok [_] (Ok [bool signatures/Error] true))
+                           (Err [error]
+                                (Err [bool signatures/Error]
+                                     (signatures/Scope error)))))
+                   (let [ctx
+                           (reader/Context
+                             :module (.module decl)
+                             :file (.file decl)
+                             :word-bits bits
+                             :variables variables)]
+                     (requirements/append! (mut pool)
+                                           (mut model)
+                                           (mut symbols)
+                                           env
+                                           owner
+                                           tree
+                                           text
+                                           ctx
+                                           (.site written))))]
+           (scopes/free-scope! (mut variables))
+           result))))
+
+(defn validate! [(table (mut Table))
+                 (model (mut types/Table))
+                 (symbols (mut names/Names))
+                 (env resolver/Environment)
+                 (bits u32)] (-> (Result bool signatures/Error))
+  (try
+    (when (.canonical table) (break :try (Ok true)))
+    (clear! (mut (.arguments table)))
+    (for i (range 0 (len (.traits table)))
+      (match (get (.applications table) (cast u32 i))
+        (Some [written]
+              (let [requirement
+                      (try! (read-written! written
+                                           (mut (.arguments table))
+                                           (mut model)
+                                           (mut symbols)
+                                           env
+                                           (.owner written)
+                                           bits))
+                    decl
+                      (get (.declarations (.index env))
+                           (cast i64 (.owner written)))
+                    file (get (.files (.store env)) (cast i64 (.file decl)))
+                    tree
+                      (match (.tree file)
+                        (Some [tree] tree)
+                        (_ (break
+                             :try
+                               (Err (signatures/Source (r/mk-diag-src (cast i64
+                                                                            (.file decl))
+                                                                      0
+                                                                      0
+                                                                      "trait bound source is unavailable"))))))
+                    header
+                      (match (headers/scoped (.store env)
+                                             tree
+                                             (slice (.bytes file))
+                                             (.index env)
+                                             (.owner written))
+                        (Ok [header] header)
+                        (Err [diag] (break :try (Err (signatures/Source diag)))))]
+                (set! (mut (.applications table))
+                      (cast u32 i)
+                      (Application
+                        :owner (.owner written)
+                        :site (.site written)
+                        :start (.start requirement)
+                        :count (.count requirement)
+                        :arity (.arity header)))))
+        (_ 0)))
+    (set! (.canonical table) true)
+    (Ok true)))
+
+(defsum Error (NotReady) (MissingRange) (Storage [(error types/Error)]))
+
+; Canonicalize once while names are mutable; specialize by IDs only afterwards.
+; Parent-authored method bounds normalize into the requesting method namespace.
+(defn arguments! [(table Table)
+                  (model (mut types/Table))
+                  (owner u32)
+                  (position u32)
+                  (ordinal u32)
+                  (bindings (HashMap u32 u32))]
+  (-> (Result (ArrayList u32) Error))
+  (try
+    (when (not (.canonical table)) (break :try (Err (NotReady))))
+    (when (>= (cast i64 ordinal) (len (traits table owner position)))
+      (break :try (Err (MissingRange))))
+    (let [a (.alc (.nodes model))
+          written
+            (match (application table owner position ordinal)
+              (Some [written] written)
+              (_ (break :try (Ok (ArrayList::new [u32] a)))))
+          _direct
+            (when (= owner (.owner written))
+              (break
+                :try
+                  (match (types/expand-many! (mut model)
+                                             (subslice (slice (.arguments table))
+                                                       (cast i64
+                                                             (.start written))
+                                                       (+ (cast i64
+                                                                (.start written))
+                                                          (cast i64
+                                                                (.count written))))
+                                             bindings)
+                    (Ok [values] (Ok values))
+                    (Err [error] (Err (Storage error))))))
+          (mut aliases) (HashMap::new-scalar [u32 u32] a)
+          result
+            (try
+              (for key bindings
+                (match (get bindings key)
+                  (Some [value] (set! (mut aliases) key value))
+                  (_ 0)))
+              (when (!= owner (.owner written))
+                (for i (range 0 (cast i64 (.arity written)))
+                  (let [from
+                          (try! (match (types/intern! (mut model)
+                                                      k/PARAMETER
+                                                      (declarations/key (.owner written)
+                                                                        (cast u32
+                                                                              i))
+                                                      [])
+                                  (Ok [id] (Ok [u32 Error] id))
+                                  (Err [error]
+                                       (Err [u32 Error] (Storage error)))))
+                        target
+                          (try! (match (types/intern! (mut model)
+                                                      k/PARAMETER
+                                                      (declarations/key owner
+                                                                        (cast u32
+                                                                              i))
+                                                      [])
+                                  (Ok [id] (Ok [u32 Error] id))
+                                  (Err [error]
+                                       (Err [u32 Error] (Storage error)))))]
+                    (set! (mut aliases)
+                          from
+                          (match (get bindings target)
+                            (Some [id] id)
+                            (_ target))))))
+              (match (types/expand-many! (mut model)
+                                         (subslice (slice (.arguments table))
+                                                   (cast i64 (.start written))
+                                                   (+ (cast i64
+                                                            (.start written))
+                                                      (cast i64
+                                                            (.count written))))
+                                         aliases)
+                (Ok [values] (Ok values))
+                (Err [error] (Err (Storage error)))))]
+      (free! (mut aliases))
+      result)))
+
+(defn entails-canonical! [(table Table)
+                          (model (mut types/Table))
+                          (owner u32)
+                          (position u32)
+                          (trait u32)
+                          (wanted (slice u32))] (-> (Result bool Error))
+  (let [a (.alc (.nodes model))
+        (mut expected) (ArrayList::new [u32] a)
+        (mut bindings) (HashMap::new-scalar [u32 u32] a)
+        _copy (for type wanted (push! (mut expected) type))
+        result
+          (try
+            (when (= (len expected) 0)
+              (break :try (Ok (implies? table owner position trait))))
+            (let [items (traits table owner position)]
+              (for i (range 0 (len items))
+                (when (!= (get items i) trait) (continue))
+                (let [(mut available)
+                        (try! (arguments! table
+                                          (mut model)
+                                          owner
+                                          position
+                                          (cast u32 i)
+                                          bindings))
+                      (mut same) (= (len available) (len expected))]
+                  (when same
+                    (for j (range 0 (len available))
+                      (when (!= (get available j) (get expected j))
+                        (set! same false)
+                        (break))))
+                  (free! (mut available))
+                  (when same (break :try (Ok true))))))
+            (Ok false))]
+    (free! (mut expected))
+    (free! (mut bindings))
+    result))

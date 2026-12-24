@@ -1,0 +1,126 @@
+(module rewrite.tests.code_jit)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; Explicit context in the host bridge. Code operations use checked host APIs;
+; public code-* primitive lowering/implicit invocation context comes later.
+(defn child :cc (cc/C) [(context (ptr code/Context)) (node (ptr i8)) (at i64)]
+  (-> (ptr i8))
+  (match (code/nth! (mut context) node at)
+    (Ok [p] p)
+    (_ (do (assert false) (p/cast (ptr i8) 0)))))
+
+(defn integer :cc (cc/C) [(context (ptr code/Context)) (node (ptr i8))] (-> i64)
+  (match (code/integer (load context) node)
+    (Ok [n] n)
+    (_ (do (assert false) 0))))
+
+(defn count :cc (cc/C) [(context (ptr code/Context)) (node (ptr i8))] (-> i64)
+  (match (code/count! (mut context) node) (Ok [n] n) (_ (do (assert false) 0))))
+
+; Uninstrumented until the bootstrap's dladdr guard accepts executable JIT code.
+(deftest compiled-code-functions-read-admitted-syntax-through-bound-coil-callbacks
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "input"
+                                   (sources/copy-bytes a "(answer 42)")
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [pairs
+              [(jit/Binding
+                 :name c"meta.child"
+                 :symbol
+                   (jit/Symbol
+                     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of child)))
+                     :flags (zeroed jit/SymbolFlags)))
+               (jit/Binding
+                 :name c"meta.integer"
+                 :symbol
+                   (jit/Symbol
+                     :address
+                       (p/cast u64 (p/cast (ptr i8) (p/fnptr-of integer)))
+                     :flags (zeroed jit/SymbolFlags)))
+               (jit/Binding
+                 :name c"meta.count"
+                 :symbol
+                   (jit/Symbol
+                     :address (p/cast u64 (p/cast (ptr i8) (p/fnptr-of count)))
+                     :flags (zeroed jit/SymbolFlags)))]]
+        (for pair pairs
+          (match (jit/bind! executable
+                            a
+                            (.name pair)
+                            (.address (.symbol pair))
+                            true)
+            (Ok [_] 0)
+            (_ (assert false))))
+        (match (jit/bind! executable
+                          a
+                          c"meta.integer"
+                          (.address (.symbol (get pairs 1)))
+                          true)
+          (Ok [_] (assert false))
+          (Err [error] (target/free-error! a error))))
+      (let [(mut s)
+              (from-source "(extern child :as \"meta.child\" [(ptr i8) Code i64] (-> Code))
+              (extern integer :as \"meta.integer\" [(ptr i8) Code] (-> i64))
+              (extern count :as \"meta.count\" [(ptr i8) Code] (-> i64))
+              (defprimitive same :icmp-eq)
+              (defn stage [(ctx (ptr i8)) (input Code)] (-> i64)
+                (let [form (child ctx input 0)]
+                  (if (same (count ctx form) 2) (integer ctx (child ctx form 1)) 0)))")
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (loader/free-session! (mut s)))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f
+              (p/cast (fnptr (cc/C) [(ptr i8) (ptr i8)] i64)
+                      (p/cast (ptr i8) address))]
+        (assert-eq (p/call-ptr f (p/cast (ptr i8) (mut context)) root) 42))
+      (assert-eq (sizeof jit/SymbolFlags) 2)
+      (assert-eq (sizeof jit/Symbol) 16)
+      (assert-eq (sizeof jit/Binding) 24)
+      (assert-eq (p/offsetof jit/SymbolFlags target) 1)
+      (assert-eq (p/offsetof jit/Symbol flags) 8)
+      (assert-eq (p/offsetof jit/Binding symbol) 8)
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))

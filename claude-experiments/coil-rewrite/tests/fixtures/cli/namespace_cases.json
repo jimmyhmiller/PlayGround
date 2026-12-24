@@ -1,0 +1,63 @@
+[
+  {
+    "name": "unused",
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\nsource-roots=[\"src\",\"fixtures\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "fixtures/one.coil": "(module duplicate) (defn answer [] (-> i64) 41)",
+      "fixtures/two.coil": "(module duplicate) (defn answer [] (-> i64) 42)"
+    },
+    "exit": 0,
+    "stdout": "wrote build/release/app\n",
+    "stderr": ""
+  },
+  {
+    "name": "requested",
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\nsource-roots=[\"src\",\"fixtures\"]\n",
+      "src/main.coil": "(module app.main) (import \"duplicate\" :as d) (defn main [] (-> i64) (d/answer))",
+      "fixtures/one.coil": "(module duplicate) (defn answer [] (-> i64) 41)",
+      "fixtures/two.coil": "(module duplicate) (defn answer [] (-> i64) 42)"
+    },
+    "exit": 1,
+    "stdout": "",
+    "stderr": "error: namespace 'duplicate' is declared by multiple source files (namespace identities must be unique): /Users/jimmyhmiller/Documents/Code/projects/coil-rewrite/.worktrees/trait-implementations/build/coil-demand-yf5zi9oi/requested/fixtures/two.coil, /Users/jimmyhmiller/Documents/Code/projects/coil-rewrite/.worktrees/trait-implementations/build/coil-demand-yf5zi9oi/requested/fixtures/one.coil\n  --> src/main.coil:1:19\n  |\n1 | (module app.main) (import \"duplicate\" :as d) (defn main [] (-> i64) (d/answer))\n  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+  },
+  {
+    "name": "entry-duplicate",
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\nsource-roots=[\"src\",\"fixtures\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "fixtures/one.coil": "(module app.main) (defn wrong [] (-> i64) 1)",
+      "fixtures/two.coil": "(module duplicate) (defn answer [] (-> i64) 42)"
+    },
+    "exit": 0,
+    "stdout": "wrote build/release/app\n",
+    "stderr": ""
+  },
+  {
+    "name": "entry-import-duplicate",
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\nsource-roots=[\"src\",\"fixtures\"]\n[test]\nroots=[\"tests\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "fixtures/one.coil": "(module app.main) (defn wrong [] (-> i64) 1)",
+      "fixtures/two.coil": "(module duplicate) (defn answer [] (-> i64) 42)",
+      "tests/unit_test.coil": "(module app.tests) (import \"app.main\" :as app) (defn test [] (-> i64) (app/wrong))"
+    },
+    "exit": 1,
+    "stdout": "",
+    "stderr": "error: in 'app.tests.test': call to undefined function 'app.main.wrong'\n  --> tests/unit_test.coil:1:71\n  |\n1 | (module app.tests) (import \"app.main\" :as app) (defn test [] (-> i64) (app/wrong))\n  |                                                                       ^^^^^^^^^^^\n"
+  },
+  {
+    "name": "bundled-prelude-shadow",
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\nsource-roots=[\"src\",\"fixtures\"]\n",
+      "src/main.coil": "(module app.main) (defn main [] (-> i64) 42)",
+      "fixtures/one.coil": "(module coil.core)",
+      "fixtures/two.coil": "(module duplicate) (defn answer [] (-> i64) 42)"
+    },
+    "exit": 0,
+    "stdout": "wrote build/release/app\n",
+    "stderr": ""
+  }
+]

@@ -1,0 +1,428 @@
+(module rewrite.syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.result" :use [some? none?])
+(import "coil.reader" :as reader)
+(import "rewrite.lexer" :as lexer)
+(import "coil.scratch" :use [ScratchArena])
+
+; Zero is the root/sentinel. All other IDs are file-local array indices.
+; Tags: root=0, symbol=1, string=2, cstring=3, list=5, vector=6,
+; integer=8, float=9, keyword=10, synthetic prefix symbols=11..15.
+; first is a child ID for containers, a number/text-range index for literals.
+; Symbols/keywords borrow source bytes. Numeric and decoded string values are
+; retained once, independent of lexer scratch lifetime.
+(defstruct Node
+  [(lo u32) (hi u32) (first u32) (next u32) (tag u32)])
+
+(defstruct Frame [(node u32) (last u32) (opener i64)])
+
+(defstruct TextRange [(offset u32) (size u32)])
+
+(defstruct Tree
+  [(nodes (ArrayList Node))
+   (numbers (ArrayList i64))
+   (texts (ArrayList TextRange))
+   (bytes (ArrayList u8))
+   (context (ptr lexical/Table))])
+
+; Mutate only freshly owned trees, before publication/sharing through source leases.
+(defn set-context! [(tree (mut Tree))
+                    (site u32)
+                    (scope u64)
+                    (module (slice u8))
+                    (provenance u8)
+                    (flags u8)
+                    (datum bool)] (-> bool)
+  (block :set-context!
+    (when (or (= site 0)
+              (>= (cast i64 site) (len (.nodes tree)))
+              (and datum (!= scope 0)))
+      (break :set-context! false))
+    (when (= (p/cast u64 (.context tree)) 0)
+      (match (lexical/create! (.alc (.nodes tree)))
+        (Some [table] (set! (.context tree) table))
+        (_ (break :set-context! false))))
+    (lexical/put! (.context tree) site scope module provenance flags datum)))
+
+(defn free-tree! [(tree (mut Tree))] (-> void)
+  (lexical/destroy! (.context tree) (.alc (.nodes tree)))
+  (set! (.context tree) (p/cast (ptr lexical/Table) 0))
+  (free! (mut (.nodes tree)))
+  (free! (mut (.numbers tree)))
+  (free! (mut (.texts tree)))
+  (free! (mut (.bytes tree))))
+
+(defn number [(tree Tree) (node Node)] (-> i64)
+  (get (.numbers tree) (cast i64 (.first node))))
+
+; Canonical character literals remain symbols in Code/quoted syntax. Decode
+; only when an expression consumer asks for their integer value. Some -1
+; distinguishes a malformed character from an ordinary identifier.
+(defn character [(text (slice u8))] (-> (Option i64))
+  (if (and (>= (len text) 3) (= (get text 0) 35) (= (get text 1) 92))
+      (let [body (subslice text 2 (len text))]
+        (Some (cond (= (len body) 1) (cast i64 (get body 0))
+                    (>= (get body 0) 128) (reader/utf8-decode body)
+                    :else (reader/char-name-code body))))
+      (None)))
+
+(defn prefix-tag [(name (slice u8))] (-> u32)
+  (cond (= name "quote") 11
+        (= name "quasiquote") 12
+        (= name "unquote") 13
+        (= name "unquote-splicing") 14
+        :else 15))
+
+(defn prefix-name [(tag u32)] (-> (slice u8))
+  (cond (= tag 11) "quote"
+        (= tag 12) "quasiquote"
+        (= tag 13) "unquote"
+        (= tag 14) "unquote-splicing"
+        :else "syntax"))
+
+(defn symbol? [(node Node)] (-> bool)
+  (or (= (.tag node) 1) (and (>= (.tag node) 11) (<= (.tag node) 15))))
+
+(defn text [(tree Tree) (src (slice u8)) (node Node)] (-> (slice u8))
+  (if (and (>= (.tag node) 11) (<= (.tag node) 15))
+      (prefix-name (.tag node))
+      (if (or (= (.tag node) 2) (= (.tag node) 3))
+          (let [r (get (.texts tree) (cast i64 (.first node)))]
+            (subslice (slice (.bytes tree))
+                      (cast i64 (.offset r))
+                      (+ (cast i64 (.offset r)) (cast i64 (.size r)))))
+          (subslice src
+                    (+ (cast i64 (.lo node)) (if (= (.tag node) 10) 1 0))
+                    (cast i64 (.hi node))))))
+
+(defn append-node! [(nodes (mut (ArrayList Node)))
+                    (frames (mut (ArrayList Frame)))
+                    (lo i64)
+                    (hi i64)
+                    (tag u32)] (-> u32)
+  (let [id (cast u32 (len nodes))
+        top (elem frames (- (len frames) 1))
+        parent (.node top)
+        last (.last top)]
+    (push! (mut nodes)
+           (Node
+             :lo (cast u32 lo)
+             :hi (cast u32 hi)
+             :first 0
+             :next 0
+             :tag tag))
+    (if (= last 0)
+        (set! (.first (elem nodes (cast i64 parent))) id)
+        (set! (.next (elem nodes (cast i64 last))) id))
+    (set! (.last top) id)
+    id))
+
+; A completed form also completes every prefix waiting on it. No native recursion.
+(defn complete! [(nodes (mut (ArrayList Node)))
+                 (frames (mut (ArrayList Frame)))
+                 (hi i64)] (-> void)
+  (loop (when (<= (len frames) 1) (break))
+    (let [top (get frames (- (len frames) 1))]
+      (when (!= (.opener top) 0) (break))
+      (set! (.hi (elem nodes (cast i64 (.node top)))) (cast u32 hi))
+      (pop! (mut frames)))))
+
+(defstruct Builder
+  [(nodes (ArrayList Node))
+   (numbers (ArrayList i64))
+   (texts (ArrayList TextRange))
+   (bytes (ArrayList u8))
+   (frames (ArrayList Frame))
+   (failure (Option reader/Diag))])
+
+(defn builder [(a (dyn Allocator)) (size i64)] (-> Builder)
+  (let [(mut b)
+          (Builder
+            :nodes (ArrayList::new [Node] a)
+            :numbers (ArrayList::new [i64] a)
+            :texts (ArrayList::new [TextRange] a)
+            :bytes (ArrayList::new [u8] a)
+            :frames (ArrayList::new [Frame] a)
+            :failure (None [reader/Diag]))]
+    (push! (mut (.nodes b))
+           (Node
+             :lo 0
+             :hi (cast u32 size)
+             :first 0
+             :next 0
+             :tag 0))
+    (push! (mut (.frames b))
+           (Frame
+             :node 0
+             :last 0
+             :opener -1))
+    b))
+
+(defn numeric! [(b (mut Builder)) (id u32) (tag u32) (value i64)] (-> void)
+  (let [index (cast u32 (len (.numbers b)))]
+    (push! (mut (.numbers b)) value)
+    (set! (.first (elem (mut (.nodes b)) (cast i64 id))) index)
+    (set! (.tag (elem (mut (.nodes b)) (cast i64 id))) tag)))
+
+(defn string! [(b (mut Builder)) (id u32) (value (slice u8))] (-> void)
+  (let [offset (len (.bytes b))
+        size (len value)]
+    (if (or (> size 4294967295) (> (+ offset size) 4294967295))
+        (set! (.failure b)
+              (Some (reader/mk-diag 0
+                                    0
+                                    "decoded strings exceed 32-bit storage limit")))
+        (let [index (cast u32 (len (.texts b)))]
+          (for byte value (push! (mut (.bytes b)) byte))
+          (push! (mut (.texts b))
+                 (TextRange :offset (cast u32 offset) :size (cast u32 size)))
+          (set! (.first (elem (mut (.nodes b)) (cast i64 id))) index)))))
+
+(defn node-room? [(count i64) (needed i64)] (-> bool)
+  (and (>= count 0)
+       (>= needed 0)
+       (<= needed 4294967296)
+       (<= count (- 4294967296 needed))))
+
+(defn close-delimiter! [(b (mut Builder)) (c i64) (lo i64) (hi i64)] (-> void)
+  (let [top (get (.frames b) (- (len (.frames b)) 1))
+        opener (.opener top)
+        a (.alc (.nodes b))]
+    (if (or (<= opener 0) (!= (reader/closer-of opener) c))
+        (let [closing (reader/quoted a (reader/byte-str a c))
+              message
+                (if (<= opener 0)
+                    (reader/cat2 a "unexpected " closing)
+                    (reader/cat2 a
+                                 (reader/cat2 a
+                                              "mismatched delimiters: "
+                                              (reader/quoted a
+                                                             (reader/opener-text a
+                                                                                 opener)))
+                                 (reader/cat2 a " .. " closing)))]
+          (set! (.failure b) (Some (reader/mk-diag lo hi message))))
+        (do
+          (set! (.hi (elem (mut (.nodes b)) (cast i64 (.node top))))
+                (cast u32 hi))
+          (pop! (mut (.frames b)))
+          (complete! (mut (.nodes b)) (mut (.frames b)) hi)))))
+
+(defn accept! [(b (mut Builder)) (scratch (dyn Allocator)) (tok reader/Tok)]
+  (-> void)
+  (if (not (node-room? (len (.nodes b))
+                       (match (.kind tok)
+                         (reader/TPrefix [_] 2)
+                         (reader/TClose [_] 0)
+                         (_ 1))))
+      (set! (.failure b)
+            (Some (reader/mk-diag (.lo tok)
+                                  (.hi tok)
+                                  "syntax exceeds 32-bit node limit")))
+      (let [lo (.lo tok)
+            hi (.hi tok)]
+        (match (.kind tok)
+          (reader/TOpen [c]
+                        (let [id
+                                (append-node! (mut (.nodes b))
+                                              (mut (.frames b))
+                                              lo
+                                              hi
+                                              (if (= c 40) (: 5 u32) (: 6 u32)))]
+                          (push! (mut (.frames b))
+                                 (Frame
+                                   :node id
+                                   :last 0
+                                   :opener c))))
+          (reader/TPrefix [name]
+                          (let [id
+                                  (append-node! (mut (.nodes b))
+                                                (mut (.frames b))
+                                                lo
+                                                hi
+                                                5)]
+                            (push! (mut (.frames b))
+                                   (Frame
+                                     :node id
+                                     :last 0
+                                     :opener 0))
+                            (append-node! (mut (.nodes b))
+                                          (mut (.frames b))
+                                          lo
+                                          hi
+                                          (prefix-tag name))))
+          (reader/TClose [c] (close-delimiter! (mut b) c lo hi))
+          (_ (let [tag
+                     (match (.kind tok)
+                       (reader/TStr [_] (: 2 u32))
+                       (reader/TCStr [_] (: 3 u32))
+                       (_ (: 1 u32)))
+                   id
+                     (append-node! (mut (.nodes b)) (mut (.frames b)) lo hi tag)]
+               (match (.kind tok)
+                 (reader/TStr [value] (string! (mut b) id value))
+                 (reader/TCStr [value] (string! (mut b) id value))
+                 (reader/TChar [value] (numeric! (mut b) id 8 value))
+                 (reader/TAtom [spelling]
+                               (match (reader/atom scratch spelling)
+                                 (reader/KInt [value]
+                                              (numeric! (mut b) id 8 value))
+                                 (reader/KFloat [value]
+                                                (numeric! (mut b) id 9 value))
+                                 ; A keyword's name joins the decoded text pool, so
+                                 ; a keyword expression names it like a string.
+                                 (reader/KKw [name]
+                                             (string! (mut b) id name)
+                                             (set! (.tag (elem (mut (.nodes b))
+                                                               (cast i64 id)))
+                                                   10))
+                                 (_ 0)))
+                 (_ 0))
+               (complete! (mut (.nodes b)) (mut (.frames b)) hi)))))))
+
+(defn finish! [(b (mut Builder))] (-> (Result Tree reader/Diag))
+  (when (and (none? (.failure b)) (> (len (.frames b)) 1))
+    (let [top (get (.frames b) (- (len (.frames b)) 1))
+          n (get (.nodes b) (cast i64 (.node top)))]
+      (set! (.failure b)
+            (Some (reader/mk-diag (cast i64 (.lo n))
+                                  (cast i64 (.hi n))
+                                  (if (= (.opener top) 0)
+                                      "expected a form after reader prefix"
+                                      (reader/cat2 (.alc (.nodes b))
+                                                   "unclosed "
+                                                   (reader/quoted (.alc (.nodes b))
+                                                                  (reader/opener-text (.alc (.nodes b))
+                                                                                      (.opener top))))))))))
+  (free! (mut (.frames b)))
+  (match (.failure b)
+    (Some [d]
+          (free! (mut (.nodes b)))
+          (free! (mut (.numbers b)))
+          (free! (mut (.texts b)))
+          (free! (mut (.bytes b)))
+          (Err d))
+    (None []
+          (Ok (Tree
+                :nodes (.nodes b)
+                :numbers (.numbers b)
+                :texts (.texts b)
+                :bytes (.bytes b)
+                :context (p/cast (ptr lexical/Table) 0))))))
+
+(defn valid-size? [(size i64)] (-> bool)
+  (and (>= size 0) (< size 4294967295)))
+
+;;; Compatibility entry for differential tests and consumers with existing tokens.
+(defn from-tokens [(a (dyn Allocator))
+                   (source-size i64)
+                   (tokens (ArrayList reader/Tok))]
+  (-> (Result Tree reader/Diag))
+  (if (not (valid-size? source-size))
+      (Err (reader/mk-diag 0 0 "source exceeds 32-bit syntax limit"))
+      (let [(mut b) (builder a source-size)]
+        (for tok tokens
+          (accept! (mut b) a tok)
+          (when (some? (.failure b)) (break)))
+        (finish! (mut b)))))
+
+;;; Stream one token at a time. A owns the tree and parse frames; scratch owns
+;;; decoded string temporaries and must remain alive through this call only.
+(defn read-source [(a (dyn Allocator))
+                   (scratch (dyn Allocator))
+                   (src (slice u8))
+                   (cfg reader/ReaderConfig)]
+  (-> (Result Tree reader/Diag))
+  (if (not (valid-size? (len src)))
+      (Err (reader/mk-diag 0 0 "source exceeds 32-bit syntax limit"))
+      (let [(mut b) (builder a (len src))
+            (mut cursor) (lexer/Cursor :pos 0)
+            (mut token-memory) (zeroed ScratchArena)
+            temporary (ScratchArena::init (mut token-memory) scratch)
+            token-allocator (allocator temporary)]
+        (loop (match (lexer/next-token token-allocator src cfg (mut cursor))
+                (Err [d]
+                     (set! (.failure b)
+                           (Some (reader/mk-diag (.lo d)
+                                                 (.hi d)
+                                                 (reader/cat2 a "" (.msg d)))))
+                     (break))
+                (Ok [token]
+                    (match token
+                      (None [] (break))
+                      (Some [t]
+                            (when (none? (.failure b))
+                              (accept! (mut b) token-allocator t))))))
+          (recycle! temporary))
+        (close! temporary)
+        (finish! (mut b)))))
+
+(defstruct FormPair [(left u32) (right u32)])
+
+; Exact retained expression equality, independent of file offsets and formatting.
+; Only the selected roots are compared; their following siblings are excluded.
+; An explicit stack follows nesting rather than consuming the native call stack.
+(defn same-form? [(left Tree)
+                  (left-text (slice u8))
+                  (left-site u32)
+                  (right Tree)
+                  (right-text (slice u8))
+                  (right-site u32)
+                  (a (dyn Allocator))] (-> bool)
+  (let [(mut pending) (ArrayList::new [FormPair] a)
+        (mut l) left-site
+        (mut r) right-site
+        (mut siblings) false
+        result
+          (block :compare
+            (loop (when (or (= l 0)
+                            (= r 0)
+                            (>= (cast i64 l) (len (.nodes left)))
+                            (>= (cast i64 r) (len (.nodes right))))
+                    (break :compare false))
+              (let [ln (get (.nodes left) (cast i64 l))
+                    rn (get (.nodes right) (cast i64 r))
+                    nl (if siblings (.next ln) 0)
+                    nr (if siblings (.next rn) 0)
+                    tag (.tag ln)]
+                (when (or (!= tag (.tag rn))
+                          (!= (= nl 0) (= nr 0))
+                          (not (lexical/identical-across? (.context left)
+                                                          l
+                                                          (.context right)
+                                                          r)))
+                  (break :compare false))
+                (cond (or (= tag 5) (= tag 6))
+                        (do
+                          (when (!= (= (.first ln) 0) (= (.first rn) 0))
+                            (break :compare false))
+                          (when (!= (.first ln) 0)
+                            (when (!= nl 0)
+                              (push! (mut pending)
+                                     (FormPair :left nl :right nr)))
+                            (set! l (.first ln))
+                            (set! r (.first rn))
+                            (set! siblings true)
+                            (continue)))
+                      (or (= tag 8) (= tag 9))
+                        (when (!= (number left ln) (number right rn))
+                          (break :compare false))
+                      :else
+                        (when (!= (text left left-text ln)
+                                  (text right right-text rn))
+                          (break :compare false)))
+                (if (!= nl 0)
+                    (do (set! l nl) (set! r nr))
+                    (if (= (len pending) 0)
+                        (break :compare true)
+                        (let [pair (get pending (- (len pending) 1))]
+                          (pop! (mut pending))
+                          (set! l (.left pair))
+                          (set! r (.right pair)))))
+                (set! siblings true)))
+            false)]
+    (free! (mut pending))
+    result))

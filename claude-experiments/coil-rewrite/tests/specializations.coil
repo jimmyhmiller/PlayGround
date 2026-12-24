@@ -1,0 +1,672 @@
+(module rewrite.tests.specializations)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(defn signature-table [(model (mut types/Table)) (session (mut loader/Session))]
+  (-> signatures/Table)
+  (match (signatures/build! (mut model)
+                            (mut (.symbols session))
+                            (environment session)
+                            64)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed signatures/Table)))))
+
+(defn kind-table [(model (mut types/Table)) (session (mut loader/Session))]
+  (-> kinds/Table)
+  (match (kinds/build! (mut model)
+                       (mut (.symbols session))
+                       (environment session)
+                       64)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed kinds/Table)))))
+
+(defn owner [(session loader/Session) (name (slice u8))] (-> u32)
+  (let [(mut result) (: 0 u32)]
+    (for i (range 1 (len (.declarations (.index session))))
+      (when (= (names/spelling (.symbols session)
+                               (.name (get (.declarations (.index session)) i)))
+               name)
+        (set! result (cast u32 i))))
+    result))
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn ready [(result (Result instances/Request instances/Error))] (-> u32)
+  (match result
+    (Ok [request]
+        (match request (instances/Ready [id] id) (_ (do (assert false) 0))))
+    (Err [_] (do (assert false) 0))))
+
+(deftest instances-materialize-signatures-and-share-complete-tuples
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+          (defn identity [T] [(x T)] (-> T) x)
+          (defn sized [T (const N i64)] [(x (ptr (array T N)))] (-> (ptr T)) x)
+          (defn other [T] [(x T)] (-> T) x)")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        integer (key (mut model) k/SIGNED 64 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        two (key (mut model) k/INTEGER-CONSTANT 2 [])
+        three (key (mut model) k/INTEGER-CONSTANT 3 [])
+        env (environment session)
+        identity (owner session "identity")
+        sized (owner session "sized")]
+    (assert-eq (sizeof instances/Instance) 16)
+    (let [first
+            (ready (instances/request! (mut table)
+                                       (mut model)
+                                       source
+                                       parameters
+                                       env
+                                       identity
+                                       [integer]))
+          second
+            (ready (instances/request! (mut table)
+                                       (mut model)
+                                       source
+                                       parameters
+                                       env
+                                       identity
+                                       [byte]))
+          third
+            (ready (instances/request! (mut table)
+                                       (mut model)
+                                       source
+                                       parameters
+                                       env
+                                       (owner session "other")
+                                       [integer]))
+          before (len (.parameters (.signatures table)))]
+      (assert (!= first second))
+      (assert (!= first third))
+      (assert-eq (ready (instances/request! (mut table)
+                                            (mut model)
+                                            source
+                                            parameters
+                                            env
+                                            identity
+                                            [integer]))
+                 first)
+      (assert-eq (len (.parameters (.signatures table))) before)
+      (match (get (.functions (.signatures table)) first)
+        (None [] (assert false))
+        (Some [sig]
+              (assert-eq (.generics sig) 0)
+              (assert (signatures/direct? sig))
+              (assert-eq (.result sig) integer)
+              (assert-eq (.type (get (.parameters (.signatures table))
+                                     (cast i64 (.start sig))))
+                         integer)))
+      (match (get (.functions source) identity)
+        (None [] (assert false))
+        (Some [sig]
+              (assert (!= (.generics sig) 0))
+              (assert (not (signatures/direct? sig)))))
+      (let [s2
+              (ready (instances/request! (mut table)
+                                         (mut model)
+                                         source
+                                         parameters
+                                         env
+                                         sized
+                                         [byte two]))
+            s3
+              (ready (instances/request! (mut table)
+                                         (mut model)
+                                         source
+                                         parameters
+                                         env
+                                         sized
+                                         [byte three]))
+            array (key (mut model) k/ARRAY 0 [byte two])
+            pointer (key (mut model) k/POINTER 0 [array])]
+        (assert (!= s2 s3))
+        (match (get (.functions (.signatures table)) s2)
+          (None [] (assert false))
+          (Some [sig]
+                (assert-eq (.result sig) (key (mut model) k/POINTER 0 [byte]))
+                (assert-eq (.type (get (.parameters (.signatures table))
+                                       (cast i64 (.start sig))))
+                           pointer)))))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest rejected-and-pending-bindings-never-publish-instances
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+          (defn typed [T] [(x T)] (-> T) x)
+          (defn narrow [(const N i7)] [] (-> i64) 0)
+          (defn bounded [(T Trait)] [(x T)] (-> T) x)
+          (defn sized [(const N i64)] [] (-> i64) 0)")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        env (environment session)
+        typed (owner session "typed")
+        integer (key (mut model) k/SIGNED 64 [])
+        constant (key (mut model) k/INTEGER-CONSTANT 64 [])
+        reference (key (mut model) k/CONSTANT-REFERENCE 1 [])
+        pack (key (mut model) k/PACK 0 [integer])]
+    (match (instances/request! (mut table)
+                               (mut model)
+                               source
+                               parameters
+                               env
+                               typed
+                               [])
+      (Err [error]
+           (match error
+             (instances/Arity [_ expected actual]
+                              (assert-eq expected 1)
+                              (assert-eq actual 0))
+             (_ (assert false))))
+      (_ (assert false)))
+    (match (instances/request! (mut table)
+                               (mut model)
+                               source
+                               parameters
+                               env
+                               typed
+                               [constant])
+      (Err [error] (match error (instances/Kind [_] 0) (_ (assert false))))
+      (_ (assert false)))
+    (match (instances/request! (mut table)
+                               (mut model)
+                               source
+                               parameters
+                               env
+                               (owner session "narrow")
+                               [constant])
+      (Err [error]
+           (match error
+             (instances/Kind [error]
+                             (match error
+                               (kinds/OutOfRange [_ _ _ _] 0)
+                               (_ (assert false))))
+             (_ (assert false))))
+      (_ (assert false)))
+    (for bad [(: 0 u32) (: 4294967295 u32)]
+      (match (instances/request! (mut table)
+                                 (mut model)
+                                 source
+                                 parameters
+                                 env
+                                 typed
+                                 [bad])
+        (Err [error]
+             (match error
+               (instances/InvalidArgument [id] (assert-eq id bad))
+               (_ (assert false))))
+        (_ (assert false))))
+    (match (instances/request! (mut table)
+                               (mut model)
+                               source
+                               parameters
+                               env
+                               0
+                               [integer])
+      (Err [error]
+           (match error (instances/MissingSignature [_] 0) (_ (assert false))))
+      (_ (assert false)))
+    (for request [(instances/request! (mut table)
+                                      (mut model)
+                                      source
+                                      parameters
+                                      env
+                                      (owner session "bounded")
+                                      [integer])
+                  (instances/request! (mut table)
+                                      (mut model)
+                                      source
+                                      parameters
+                                      env
+                                      (owner session "sized")
+                                      [reference])
+                  (instances/request! (mut table)
+                                      (mut model)
+                                      source
+                                      parameters
+                                      env
+                                      typed
+                                      [pack integer])]
+      (match request
+        (Ok [state] (match state (instances/Pending [] 0) (_ (assert false))))
+        (_ (assert false))))
+    (assert-eq (len (.instances table)) 1)
+    (assert-eq (len (.arguments table)) 0)
+    (assert-eq (len (.parameters (.signatures table))) 0)
+    (assert-eq (len (.functions (.signatures table))) 0)
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest instance-identity-retains-order-phantom-arguments-and-foreign-metadata
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+          (defn phantom [T U] [] (-> i64) 42)
+          (extern external :as \"abs\" [i32] (-> i32))")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        env (environment session)
+        phantom (owner session "phantom")
+        external (owner session "external")
+        integer (key (mut model) k/SIGNED 64 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        first
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     phantom
+                                     [integer byte]))
+        second
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     phantom
+                                     [byte integer]))
+        foreign
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     external
+                                     []))]
+    (assert (!= first second))
+    (assert-eq (get (instances/arguments table first) 0) integer)
+    (assert-eq (get (instances/arguments table first) 1) byte)
+    (match (get (.functions (.signatures table)) foreign)
+      (None [] (assert false))
+      (Some [sig] (assert (signatures/foreign? sig))))
+    (assert-eq (get (.linkers (.signatures table)) foreign)
+               (get (.linkers source) external))
+    ; Force a collision chain at the lookup boundary. Full owner/tuple comparison
+    ; must reject the first entry and reach the matching second one.
+    (let [hash (: 17 u64)]
+      (set! (.next (elem (mut (.instances table)) (cast i64 first))) second)
+      (set! (mut (.buckets table)) hash first)
+      (assert-eq (instances/find table phantom [byte integer] hash) second)
+      (assert-eq (instances/find table external [byte integer] hash) 0))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest borrowed-instance-arguments-survive-registry-and-type-pool-growth
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+          (defn first [T] [(x (ptr (ptr T)))] (-> (ptr (ptr T))) x)
+          (defn second [T] [(x (ptr (ptr T)))] (-> (ptr (ptr T))) x)")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        env (environment session)
+        first (owner session "first")
+        second (owner session "second")
+        integer (key (mut model) k/SIGNED 64 [])]
+    (for i (range 0 128)
+      (let [current (key (mut model) k/SIGNED (cast u64 (+ i 64)) [])
+            container (key (mut model) k/POINTER 0 [current])
+            id
+              (ready (instances/request! (mut table)
+                                         (mut model)
+                                         source
+                                         parameters
+                                         env
+                                         first
+                                         (types/arguments model container)))
+            other
+              (ready (instances/request! (mut table)
+                                         (mut model)
+                                         source
+                                         parameters
+                                         env
+                                         second
+                                         (instances/arguments table id)))]
+        (assert (!= id other))
+        (assert-eq (get (instances/arguments table id) 0) current)
+        (assert-eq (get (instances/arguments table other) 0) current)))
+    (assert-eq (len (.instances table)) 257)
+    (assert-eq (len (.parameters (.signatures table))) 256)
+    (assert-eq (get (instances/arguments table 1) 0) integer)
+    (assert-eq (ready (instances/request! (mut table)
+                                          (mut model)
+                                          source
+                                          parameters
+                                          env
+                                          first
+                                          [integer]))
+               1)
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest binding-readiness-is-independent-of-native-concreteness-and-depth
+  (let [a (malloc-allocator)
+        (mut session) (from-source "(defn identity [T] [(x T)] (-> T) x)")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        env (environment session)
+        origin (owner session "identity")
+        parameter (key (mut model) k/PARAMETER (declarations/key origin 0) [])
+        pointer (key (mut model) k/POINTER 0 [parameter])
+        symbolic
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     origin
+                                     [pointer]))
+        (mut deep) (key (mut model) k/SIGNED 64 [])]
+    (assert (not (instances/concrete? table model symbolic)))
+    (for i (range 0 63) (set! deep (key (mut model) k/POINTER 0 [deep])))
+    (assert (instances/bounded? model [deep]))
+    (set! deep (key (mut model) k/POINTER 0 [deep]))
+    (assert (not (instances/bounded? model [deep])))
+    (let [id
+            (ready (instances/request! (mut table)
+                                       (mut model)
+                                       source
+                                       parameters
+                                       env
+                                       origin
+                                       [deep]))]
+      (assert (instances/concrete? table model id)))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest bare-type-aggregate-instances-retain-copy-passing-metadata
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+          (defstruct P [(x i64)])
+          (defn value [T] [(x T)] (-> T) x)
+          (defn view [T (const N i64)] [(x (array T N))] (-> (array T N)) x)
+          (defn borrowed [T] [(x (ref T))] (-> T) x)")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        env (environment session)
+        integer (key (mut model) k/SIGNED 64 [])
+        extent (key (mut model) k/INTEGER-CONSTANT 2 [])
+        array (key (mut model) k/ARRAY 0 [integer extent])
+        nominal (key (mut model) k/NOMINAL (cast u64 (owner session "P")) [])
+        copy
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     (owner session "value")
+                                     [nominal]))
+        value
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     (owner session "value")
+                                     [array]))
+        scalar
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     (owner session "value")
+                                     [integer]))
+        view
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     (owner session "view")
+                                     [integer extent]))
+        borrowed
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     (owner session "borrowed")
+                                     [array]))]
+    (assert-eq (sizeof signatures/Parameter) 16)
+    (for id [value copy scalar view borrowed]
+      (match (get (.functions (.signatures table)) id)
+        (None [] (assert false))
+        (Some [sig]
+              (let [parameter
+                      (get (.parameters (.signatures table))
+                           (cast i64 (.start sig)))]
+                (assert-eq (signatures/copy-value? parameter)
+                           (or (= id value) (= id copy)))))))
+    (match (get (.functions source) (owner session "value"))
+      (None [] (assert false))
+      (Some [sig]
+            (assert (not (signatures/copy-value? (get (.parameters source)
+                                                      (cast i64 (.start sig))))))))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest trait-provenance-retains-first-artifact-and-separates-dispatch-identities
+  (let [(mut source) (instances/new-provenance (malloc-allocator))
+        pointer (p/cast (ptr instances/Provenance) (mut source))]
+    (assert (instances/record-use! (p/cast (ptr instances/Provenance) 0)
+                                   1
+                                   2
+                                   3
+                                   4
+                                   17))
+    (assert (instances/record-use! pointer 1 2 3 4 17))
+    (assert (instances/record-use! pointer 1 2 3 4 18))
+    (assert (instances/record-use! pointer 2 2 3 4 19))
+    (assert (instances/record-use! pointer 1 2 5 4 20))
+    (assert (instances/record-use! pointer 1 2 3 6 21))
+    (assert-eq (len (.uses source)) 4)
+    (assert-eq (.instance (get (.uses source) 0)) (: 17 u32))
+    (instances/free-provenance! (mut source))))
+
+(deftest generic-pack-signatures-expand-physical-parameters-with-fixed-neighbors
+  (let [a (malloc-allocator)
+        (mut session)
+          (from-source "
+          (defn packed [Head Args... R] [(head Head) (args Args...) ... (tail R)] (-> R) tail)")
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        env (environment session)
+        target (owner session "packed")
+        integer (key (mut model) k/SIGNED 64 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        extent (key (mut model) k/INTEGER-CONSTANT 2 [])
+        array (key (mut model) k/ARRAY 0 [integer extent])
+        empty
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     target
+                                     [byte integer]))
+        wide
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     target
+                                     [byte integer array integer]))]
+    (for id [empty wide]
+      (match (get (.functions (.signatures table)) id)
+        (None [] (assert false))
+        (Some [sig]
+              (assert-eq (.count sig) (if (= id empty) (: 2 u32) (: 4 u32)))
+              (assert-eq (.result sig) integer)
+              (assert-eq (.type (get (.parameters (.signatures table))
+                                     (cast i64 (.start sig))))
+                         byte)
+              (for i (range 0 (cast i64 (.count sig)))
+                (let [param
+                        (get (.parameters (.signatures table))
+                             (+ (cast i64 (.start sig)) i))]
+                  (assert-eq (p/iand (.flags param) (: 2 u32)) (: 0 u32))
+                  (assert-eq (signatures/copy-value? param)
+                             (and (= id wide) (= i 2))))))))
+    (assert-eq (ready (instances/request! (mut table)
+                                          (mut model)
+                                          source
+                                          parameters
+                                          env
+                                          target
+                                          [byte integer array integer]))
+               wide)
+    (assert-eq (len (instances/arguments table wide)) 3)
+    (match (get (.functions source) target)
+      (Some [sig]
+            (assert-eq (.count sig) (: 3 u32))
+            (assert-eq (p/iand (.flags (get (.parameters source)
+                                            (+ (cast i64 (.start sig)) 1)))
+                               (: 2 u32))
+                       (: 2 u32)))
+      (_ (assert false)))
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))
+
+(deftest rejected-candidates-remove-new-instances-and-preserve-existing-signatures
+  (let [a (malloc-allocator)
+        (mut session) (from-source "(defn identity [T] [(x T)] (-> T) x)")
+        env (environment session)
+        (mut model) (types/new a)
+        (mut source) (signature-table (mut model) (mut session))
+        (mut parameters) (kind-table (mut model) (mut session))
+        (mut table) (instances/new a)
+        target (owner session "identity")
+        integer (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        first
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     target
+                                     [integer]))
+        mark (instances/checkpoint table)
+        argument-count (len (.arguments table))
+        parameter-count (len (.parameters (.signatures table)))
+        second
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     target
+                                     [boolean]))
+        nested (instances/checkpoint table)
+        third
+          (ready (instances/request! (mut table)
+                                     (mut model)
+                                     source
+                                     parameters
+                                     env
+                                     target
+                                     [byte]))]
+    (instances/rollback! (mut table) nested)
+    (assert-eq (instances/find table
+                               target
+                               [byte]
+                               (types/fingerprint target 0 [byte]))
+               0)
+    (assert-eq (ready (instances/request! (mut table)
+                                          (mut model)
+                                          source
+                                          parameters
+                                          env
+                                          target
+                                          [boolean]))
+               second)
+    (instances/rollback! (mut table) mark)
+    (assert-eq (len (.instances table)) (cast i64 mark))
+    (assert-eq (len (.arguments table)) argument-count)
+    (assert-eq (len (.parameters (.signatures table))) parameter-count)
+    (assert-eq (len (.functions (.signatures table))) 1)
+    (assert-eq (instances/find table
+                               target
+                               [boolean]
+                               (types/fingerprint target 0 [boolean]))
+               0)
+    (assert-eq (ready (instances/request! (mut table)
+                                          (mut model)
+                                          source
+                                          parameters
+                                          env
+                                          target
+                                          [integer]))
+               first)
+    (assert-eq (ready (instances/request! (mut table)
+                                          (mut model)
+                                          source
+                                          parameters
+                                          env
+                                          target
+                                          [byte]))
+               second)
+    (instances/free-table! (mut table))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut source))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut session))))

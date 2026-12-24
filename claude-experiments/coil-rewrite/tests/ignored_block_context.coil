@@ -1,0 +1,56 @@
+(module rewrite.tests.ignored_block_context)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+
+(defn accepts [(body (slice u8))] (-> bool)
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text)
+               "(defsum Choice (Yes [(value i64)]) (No)) (defsum Outcome [T E] (Left [(value T)]) (Right [(error E)])) (defn nothing [] (-> void)) (defn number [] (-> i64) 7) (defn main [] (-> i64) ")
+    (push-str! (mut text) body)
+    (push-str! (mut text) ")")
+    (let [(mut session) (from-source (str text))
+          (mut machine) (zeroed target/Machine)]
+      (free! (mut text))
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [ok
+              (match (compiler/check! (mut session) 0 machine)
+                (Ok [_] true)
+                (Err [error] (compiler/free-error! a error) false))]
+        (target/close! (mut machine))
+        (loader/free-session! (mut session))
+        ok))))
+
+(deftest discarded-blocks-propagate-context-through-fallthrough-and-transfers
+  (for expression ["(block* :done (match (Yes 42) (Yes [x] (nothing)) (No [] (number)))) 42"
+                   "(block* :done (break :done (match (Yes 42) (Yes [x] (nothing)) (No [] (number))))) 42"
+                   "(block* :done (if true (nothing) (number))) 42"
+                   "(block* :done (break :done (if true (nothing) (number)))) 42"
+                   "(block* :done (if true (break :done (nothing)) (break :done (number)))) 42"]
+    (assert (accepts expression))))
+
+(deftest value-required-blocks-still-reject-incompatible-results
+  (for expression ["(block* :done (match (Yes 42) (Yes [x] (nothing)) (No [] (number))))"
+                   "(block* :done (break :done (match (Yes 42) (Yes [x] (nothing)) (No [] (number)))))"
+                   "(let [value (block* :done (match (Yes 42) (Yes [x] (nothing)) (No [] (number))))] 42)"]
+    (assert (not (accepts expression)))))
+
+(deftest discarded-blocks-still-check-their-operands
+  (for expression ["(block* :done missing) 42"
+                   "(block* :done (break :done missing)) 42"
+                   "(block* :done (if true (nothing) (number false))) 42"
+                   "(block* :done (break :done (if true (nothing) (number false)))) 42"]
+    (assert (not (accepts expression)))))
+
+(deftest discarded-blocks-do-not-invent-generic-result-context
+  (for expression ["(block* :out (do (if false (break :out (Right 5)) 0) (Left [i64 i64] 1))) 42"
+                   "(block* :out (do (if true (break :out (Right 5)) 0) (Left [i64 i64] 1))) 42"
+                   "(block* :out (do (if false (break :out (Left 1)) 0) (Right [i64 i64] 5))) 42"
+                   "(block* :out (do (if true (break :out (Left 1)) 0) (Right [i64 i64] 5))) 42"]
+    (assert (not (accepts expression)))))

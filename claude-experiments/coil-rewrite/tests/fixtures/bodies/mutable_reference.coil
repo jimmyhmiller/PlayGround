@@ -1,0 +1,36 @@
+(import "coil.primitive" :as p)
+
+(defn set! [(a i64) (b i64) (c i64)] (-> i64)
+  b)
+
+(defn copy-reference [(source (ref i32))] (-> i32)
+  (let [(mut copy) source] (set! copy 42) copy))
+
+(deftest mutable-scalar-reference-semantics
+  (let [(mut original) 1
+        (mut copied) original
+        (mut alias) (mut original)
+        snapshot original]
+    (set! original 40)
+    (set! copied 42)
+    (set! alias 41)
+    (assert-eq original 41)
+    (assert-eq copied 42)
+    (assert-eq snapshot 1)
+    (let [(mut original) original]
+      (set! original 99)
+      (assert-eq original 99))
+    (assert-eq original 41)
+    (coil.core.set! alias 42)
+    (assert-eq original 42))
+  (let [source (p/alloc-stack i32)]
+    (p/store! source 50)
+    (assert-eq (copy-reference source) (: 42 i32))
+    (assert-eq (p/load source) (: 50 i32)))
+  (let [(mut flag) false
+        (mut fraction) 1.25]
+    (set! flag true)
+    (set! fraction 2.5)
+    (assert flag)
+    (assert-eq fraction 2.5))
+  (assert-eq (set! 1 42 3) 42))

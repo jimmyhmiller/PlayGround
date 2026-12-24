@@ -1,0 +1,2289 @@
+(module rewrite.code_program)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.code_results" :as results)
+(import "rewrite.code_program_ops" :as ops)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.loader" :as loader)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.code_fields" :as code-fields)
+(import "rewrite.code_type_syntax" :as writer)
+(import "rewrite.code_field_types" :as reflection)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as parameters)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.implementations" :as implementations)
+(import "rewrite.program_graph" :as graph)
+(import "rewrite.bindings" :as bindings)
+(import "coil.reader" :as reader)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.mem" :use [bits->f64])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; The compiler-SDK queries about the checked program. Each reads the checker's
+; own tables (the declaration index, the module graph, the semantic facts the
+; checker recorded), never a second resolution of the caller's Code.
+; AUTHORED, a checker's, is the program as the loader read it: where an
+; authored node's module is found.
+(defstruct View
+  [(source (ptr loader/Session))
+   (facts (ptr semantic/Table))
+   (authored (ptr loader/Session))])
+
+(defn reported [(context (ref code/Context)) (text (slice u8))] (-> code/Error)
+  (match (code/message! (.alc (.regions context)) text)
+    (Some [message] (code/Reported message))
+    (_ (code/Capacity))))
+
+(defn refusal [(context (ref code/Context)) (op u32)] (-> code/Error)
+  (let [(mut text) (StrBuf::new (.alc (.regions context)))]
+    (format! (mut text)
+             "{}: this compiler does not implement this query yet"
+             (ops/name op))
+    (let [error (reported context (str text))] (free! (mut text)) error)))
+
+(defn usage [(context (ref code/Context)) (text (slice u8))] (-> code/Error)
+  (reported context text))
+
+; A plain symbol, as the original's answers carry qualified names.
+(defn symbol! [(context (mut code/Context)) (text (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (match (storage/atom! (mut (.generated context))
+                        (None [sources/Site])
+                        (p/ior (: 1 u32) storage/LEXICAL)
+                        text)
+    (Some [value] (Ok (p/cast (ptr i8) value)))
+    (_ (Err (code/Capacity)))))
+
+(defn symbols! [(context (mut code/Context)) (texts (slice (slice u8)))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [(mut items) (ArrayList::new [(ptr i8)] (.alc (.regions context)))
+             result
+               (try
+                 (for text texts
+                   (push! (mut items) (try! (symbol! (mut context) text))))
+                 (code/arguments! (mut context) (slice items)))]
+         (free! (mut items))
+         result)))
+
+(defn available? [(view View)] (-> bool)
+  (and (!= (p/cast u64 (.source view)) 0)
+       (!= (p/cast u64 (.facts view)) 0)
+       (.available (load (.facts view)))
+       (!= (p/cast u64 (.model (load (.facts view)))) 0)))
+
+; ---- names -------------------------------------------------------------------
+(defn module-name [(source loader/Session) (module u32) (file u32)]
+  (-> (slice u8))
+  (modules/definition-name (.graph source)
+                           (.symbols source)
+                           (.store source)
+                           module
+                           file))
+
+(defn qualified! [(out (mut StrBuf)) (source loader/Session) (decl u32)]
+  (-> void)
+  (let [d (get (.declarations (.index source)) (cast i64 decl))
+        module (module-name source (.module d) (.file d))]
+    (when (> (len module) 0)
+      (push-str! (mut out) module)
+      (push-str! (mut out) "."))
+    (push-str! (mut out) (names/spelling (.symbols source) (.name d)))))
+
+(defn qualified [(source loader/Session) (decl u32) (a (dyn Allocator))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)] (qualified! (mut out) source decl) (str out)))
+
+(defn last-dot [(text (slice u8))] (-> i64)
+  (let [(mut cut) (: -1 i64)]
+    (for i (range 0 (len text)) (when (= (get text i) (: 46 u8)) (set! cut i)))
+    cut))
+
+; The module a qualified spelling names, or 0.
+(defn module-named [(source loader/Session) (text (slice u8))] (-> u32)
+  (let [name (names/find (.symbols source) text)]
+    (if (= name 0) 0 (modules/lookup (.graph source) name))))
+
+; The declarations whose qualified name is TEXT: a chain head, or 0.
+(defn declared [(source loader/Session) (text (slice u8))] (-> u32)
+  (let [cut (last-dot text)]
+    (if (<= cut 0)
+        (if (= text "main") (entry-main source) 0)
+        (let [module (module-named source (subslice text 0 cut))
+              name
+                (names/find (.symbols source)
+                            (subslice text (+ cut 1) (len text)))]
+          (if (or (= module 0) (= name 0))
+              0
+              (declarations/lookup (.index source) module name))))))
+
+;; The program's `main`, named `main` in no module: its entry function.
+(defn entry-main [(source loader/Session)] (-> u32)
+  (block :main
+    (for i (range 1 (len (.declarations (.index source))))
+      (let [d (get (.declarations (.index source)) i)]
+        (when (and (= (.kind d) 1)
+                   (!= (.name d) 0)
+                   (= (names/spelling (.symbols source) (.name d)) "main"))
+          (break :main (cast u32 i)))))
+    (: 0 u32)))
+
+(defn first-of-kind [(source loader/Session) (head u32) (kind u32)] (-> u32)
+  (let [(mut id) head]
+    (loop (when (= id 0) (break))
+      (let [d (get (.declarations (.index source)) (cast i64 id))]
+        (when (= (.kind d) kind) (break))
+        (set! id (.next d))))
+    id))
+
+; ---- what a definition is ---------------------------------------------------
+(defn code-type? [(model types/Table) (type u32)] (-> bool)
+  (and (> type 0)
+       (< (cast i64 type) (len (.nodes model)))
+       (let [kind (.kind (get (.nodes model) (cast i64 type)))]
+         (or (= kind k/CODE) (= kind k/CODE-BUILDER)))))
+
+(defn function-kind [(facts semantic/Table) (decl u32)] (-> (slice u8))
+  (if (= (p/cast u64 (.sigs facts)) 0)
+      "Function"
+      (match (get (.functions (load (.sigs facts))) decl)
+        (Some [sig]
+              (let [model (load (.model facts))
+                    table (load (.sigs facts))]
+                (cond (!= (.generics sig) 0) "Generic"
+                      (code-type? model (.result sig)) "Macro"
+                      :else
+                        (block :kind
+                          (for i (range 0 (cast i64 (.count sig)))
+                            (when (code-type? model
+                                              (.type (get (.parameters table)
+                                                          (+ (cast i64
+                                                                   (.start sig))
+                                                             i))))
+                              (break :kind "Macro")))
+                          "Function"))))
+        (_ "Function"))))
+
+; coil.primitive.DefinitionKind's arm for QUALIFIED, or "" when the program
+; defines nothing by that name: an alias first, then a nominal, trait, extern,
+; function and constant, as the original asks its tables.
+(defn definition-kind [(view View) (text (slice u8))] (-> (slice u8))
+  (let [source (load (.source view))
+        head (declared source text)]
+    (cond (= head 0) ""
+          (!= (first-of-kind source head 7) 0) "Alias"
+          (!= (first-of-kind source head 4) 0) "Struct"
+          (!= (first-of-kind source head 5) 0) "Sum"
+          (!= (first-of-kind source head 6) 0) "Trait"
+          (!= (first-of-kind source head 3) 0) "Extern"
+          (!= (first-of-kind source head 1) 0)
+            (function-kind (load (.facts view)) (first-of-kind source head 1))
+          (!= (first-of-kind source head 2) 0)
+            (function-kind (load (.facts view)) (first-of-kind source head 2))
+          (!= (first-of-kind source head 9) 0) "Def"
+          (!= (first-of-kind source head 12) 0) "Def"
+          (!= (first-of-kind source head 8)
+              0)
+            (if (declarations/runtime-value? (.index source)
+                                             (get (.declarations (.index source))
+                                                  (cast i64
+                                                        (first-of-kind source
+                                                                       head
+                                                                       8))))
+                "Def"
+                "Const")
+          :else "")))
+
+(defn kind-of-declaration [(view View) (decl u32)] (-> (slice u8))
+  (let [source (load (.source view))
+        d (get (.declarations (.index source)) (cast i64 decl))]
+    (cond (= (.kind d) 7) "Alias"
+          (= (.kind d) 4) "Struct"
+          (= (.kind d) 5) "Sum"
+          (= (.kind d) 6) "Trait"
+          (= (.kind d) 3) "Extern"
+          (or (= (.kind d) 1) (= (.kind d) 2))
+            (function-kind (load (.facts view)) decl)
+          (or (= (.kind d) 9) (= (.kind d) 12)) "Def"
+          (= (.kind d) 8)
+            (if (declarations/runtime-value? (.index source) d) "Def" "Const")
+          :else "")))
+
+(defn program-module? [(source loader/Session) (module u32)] (-> bool)
+  (let [name (get (.modules (.graph source)) (cast i64 module))]
+    (and (!= name 0) (= (modules/lookup (.graph source) name) module))))
+
+(defn program-modules [(view View) (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [source (load (.source view))]
+    (for m (range 1 (len (.modules (.graph source))))
+      (when (program-module? source (cast u32 m))
+        (push! (mut out)
+               (names/spelling (.symbols source)
+                               (get (.modules (.graph source)) m)))))))
+
+(defn push-new! [(out (mut (ArrayList (slice u8))))
+                 (seen (mut (HashMap u64 bool)))
+                 (source loader/Session)
+                 (decl u32)] (-> void)
+  (let [d (get (.declarations (.index source)) (cast i64 decl))]
+    (when (not (contains? seen (p/cast u64 (.name d))))
+      (set! (mut seen) (p/cast u64 (.name d)) true)
+      (push! (mut out) (qualified source decl (.alc (load out)))))))
+
+; MODULE's definitions, qualified: its callables, then its types, traits,
+; constants, externs and aliases, each in declaration order.
+(defn module-definitions [(view View)
+                          (module u32)
+                          (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [source (load (.source view))
+        a (.alc (.files (.store source)))
+        (mut seen) (HashMap::new-scalar [u64 bool] a)]
+    (for group [[(: 1 u32) 2]
+                [(: 4 u32) 5]
+                [(: 6 u32) 6]
+                [(: 8 u32) 9]
+                [(: 3 u32) 3]
+                [(: 7 u32) 7]]
+      (for i (range 1 (len (.declarations (.index source))))
+        (let [d (get (.declarations (.index source)) i)]
+          (when (and (= (declarations/namespace (.index source) (.module d))
+                        module)
+                     (!= (.name d) 0)
+                     (or (= (.kind d) (get group 0))
+                         (= (.kind d) (get group 1)))
+                     ; a program's `main` is its entry, named `main`, in no module
+                     (not (and (= (.kind d) 1)
+                               (= (names/spelling (.symbols source) (.name d))
+                                  "main"))))
+            (push-new! (mut out) (mut seen) source (cast u32 i))))))
+    (free! (mut seen))))
+
+(defn definitions-of-kind [(view View)
+                           (kind (slice u8))
+                           (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [source (load (.source view))]
+    (for i (range 1 (len (.declarations (.index source))))
+      (let [d (get (.declarations (.index source)) i)]
+        (when (and (!= (.name d) 0)
+                   (or (= (.kind d) 1)
+                       (= (.kind d) 2)
+                       (= (.kind d) 3)
+                       (= (.kind d) 4)
+                       (= (.kind d) 5)
+                       (= (.kind d) 6)
+                       (= (.kind d) 7)
+                       (= (.kind d) 8)
+                       (= (.kind d) 9)
+                       (= (.kind d) 12))
+                   (= (kind-of-declaration view (cast u32 i)) kind))
+          (push! (mut out) (qualified source (cast u32 i) (.alc (load out)))))))))
+
+; ---- source text --------------------------------------------------------------
+(defn escape! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (for byte text
+    (cond (= byte 34) (push-str! (mut out) "\\\"")
+          (= byte 92) (push-str! (mut out) "\\\\")
+          (= byte 10) (push-str! (mut out) "\\n")
+          (= byte 13) (push-str! (mut out) "\\r")
+          (= byte 9) (push-str! (mut out) "\\t")
+          (= byte 0) (push-str! (mut out) "\\0")
+          (or (< byte 32) (= byte 127))
+            (format! (mut out) "\\u{{{:x}}}" (cast u64 byte))
+          :else (push! (mut (.bytes out)) byte))))
+
+(defstruct Pending
+  [(node (ptr i8)) (cursor code/Cursor) (close u8) (first bool)])
+
+; CODE as the original's display prints it: atoms as written, strings escaped,
+; lists and vectors with single spaces. Explicit frames; no native recursion.
+(defn display! [(context (mut code/Context)) (root (ptr i8)) (out (mut StrBuf))]
+  (-> (Result bool code/Error))
+  (let [(mut frames) (ArrayList::new [Pending] (.alc (.regions context)))
+        result
+          (try (let [(mut current) root]
+                 (loop (let [tag (try! (code/tag context current))]
+                         (if (code/list? tag)
+                             (do
+                               (push-str! (mut out) (if (= tag 6) "[" "("))
+                               (push! (mut frames)
+                                      (Pending
+                                        :node current
+                                        :cursor
+                                          (try! (code/cursor (mut context)
+                                                             current))
+                                        :close
+                                          (if (= tag 6) (: 93 u8) (: 41 u8))
+                                        :first true)))
+                             (cond (= tag 8)
+                                     (format! (mut out)
+                                              "{}"
+                                              (try! (code/number context
+                                                                 current
+                                                                 8)))
+                                   (= tag 9)
+                                     (format! (mut out)
+                                              "{}"
+                                              (bits->f64 (try! (code/number context
+                                                                            current
+                                                                            9))))
+                                   (= tag 10)
+                                     (do
+                                       (push-str! (mut out) ":")
+                                       (push-str! (mut out)
+                                                  (try! (code/text context
+                                                                   current))))
+                                   (= tag 2)
+                                     (do
+                                       (push-str! (mut out) "\"")
+                                       (escape! (mut out)
+                                                (try! (code/text context
+                                                                 current)))
+                                       (push-str! (mut out) "\""))
+                                   (= tag 3)
+                                     (do
+                                       (push-str! (mut out) "c\"")
+                                       (escape! (mut out)
+                                                (try! (code/text context
+                                                                 current)))
+                                       (push-str! (mut out) "\""))
+                                   (code/symbol? tag)
+                                     (push-str! (mut out)
+                                                (try! (code/text context
+                                                                 current)))
+                                   :else
+                                     (break
+                                       :try
+                                         (Err (code/Expected (try! (code/origin-of context
+                                                                                   current))))))))
+                   (loop (when (= (len frames) 0) (break :try (Ok true)))
+                     (let [at (- (len frames) 1)]
+                       (match (code/next! context
+                                          (mut (.cursor (elem (mut frames) at))))
+                         (Some [child]
+                               (when (not (.first (get frames at)))
+                                 (push-str! (mut out) " "))
+                               (set! (.first (elem (mut frames) at)) false)
+                               (set! current child)
+                               (break))
+                         (_ (push! (mut (.bytes out)) (.close (get frames at)))
+                            (pop! (mut frames)))))))))]
+    (free! (mut frames))
+    result))
+
+; Source text read back as Code, with no location, as the original re-reads
+; what it renders.
+(defn read-forms! [(context (mut code/Context)) (text (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (let [store (.store context)
+          a (.alc (.files store))
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "<program-query>"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [file] file)
+              (Err [diag] (break :try (Err (code/Read diag)))))]
+      (code/admit! (mut context) file))))
+
+(defn first-form! [(context (mut code/Context)) (text (slice u8))]
+  (-> (Result (Option (ptr i8)) code/Error))
+  (try (let [root (try! (read-forms! (mut context) text))
+             (mut cursor) (try! (code/cursor (mut context) root))]
+         (match (code/next! context (mut cursor))
+           (Some [form]
+                 (if (match (code/next! context (mut cursor))
+                       (Some [_] true)
+                       (_ false))
+                     (Ok (None))
+                     (Ok (Some form))))
+           (_ (Ok (None)))))))
+
+(defn defining-head? [(text (slice u8))] (-> bool)
+  (or (= text "defn")
+      (= text "defn*")
+      (= text "defstruct")
+      (= text "defsum")
+      (= text "deftrait")
+      (= text "const")
+      (= text "def")
+      (= text "extern")
+      (= text "declare")))
+
+; The name a definition form introduces, as written.
+(defn defined-name [(context (mut code/Context)) (form (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try (if (and (code/list? (try! (code/tag context form)))
+                (> (try! (code/count! (mut context) form)) 1))
+           (let [second (try! (code/nth! (mut context) form 1))]
+             (if (code/symbol? (try! (code/tag context second)))
+                 (Ok (try! (code/text context second)))
+                 (Ok "")))
+           (Ok ""))))
+
+(defn head-text [(context (mut code/Context)) (form (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try (if (and (code/list? (try! (code/tag context form)))
+                (> (try! (code/count! (mut context) form)) 0))
+           (let [head (try! (code/nth! (mut context) form 0))]
+             (if (code/symbol? (try! (code/tag context head)))
+                 (Ok (try! (code/text context head)))
+                 (Ok "")))
+           (Ok ""))))
+
+; The top-level form of the program that defines DECL, looking inside `do`
+; forms a macro spliced several definitions into, or None.
+(defn defining-form! [(context (mut code/Context))
+                      (source loader/Session)
+                      (decl u32)] (-> (Result (Option (ptr i8)) code/Error))
+  (try (let [d (get (.declarations (.index source)) (cast i64 decl))
+             spelled (names/spelling (.symbols source) (.name d))
+             form
+               (code/pointer context
+                             (sources/Site :file (.file d) :node (.node d)))
+             head (try! (head-text (mut context) form))]
+         (if (and (defining-head? head)
+                  (= (try! (defined-name (mut context) form)) spelled))
+             (Ok (Some form))
+             (Ok (None))))))
+
+; A form's text: its authored source when that reads back as one definition
+; of the same name, so a definition is copied as written; else as printed.
+(defn form-text! [(context (mut code/Context))
+                  (form (ptr i8))
+                  (out (mut StrBuf))] (-> (Result bool code/Error))
+  (try
+    (match (try! (code/origin-of context form))
+      (Some [site]
+            (let [store (.store context)]
+              (when (< (cast i64 (.file site)) (len (.files store)))
+                (let [file (get (.files store) (cast i64 (.file site)))]
+                  (match (sources/node (load store) site)
+                    (Some [span]
+                          (when (and (<= (.lo span) (.hi span))
+                                     (<= (cast i64 (.hi span))
+                                         (len (.bytes file))))
+                            (let [text
+                                    (subslice (slice (.bytes file))
+                                              (cast i64 (.lo span))
+                                              (cast i64 (.hi span)))
+                                  name (try! (defined-name (mut context) form))]
+                              (match (try! (first-form! (mut context) text))
+                                (Some [copy]
+                                      (when (and (> (len name) 0)
+                                                 (= (try! (defined-name (mut context)
+                                                                        copy))
+                                                    name))
+                                        (push-str! (mut out) text)
+                                        (break :try (Ok true))))
+                                (_ 0)))))
+                    (_ 0))))))
+      (_ 0))
+    (display! (mut context) form (mut out))))
+
+; ---- answers -----------------------------------------------------------------
+(defn names-answer! [(context (mut code/Context))
+                     (texts (ArrayList (slice u8)))]
+  (-> (Result results/Answer code/Error))
+  (try (Ok (results/answer1 "Answer"
+                            (results/code-value (try! (symbols! (mut context)
+                                                                (slice texts))))))))
+
+(defn name-argument [(context (ref code/Context)) (op u32) (node (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try
+    (when (or (= (p/cast u64 node) 0)
+              (not (code/symbol? (try! (code/tag context node)))))
+      (let [(mut text) (StrBuf::new (.alc (.regions context)))]
+        (format! (mut text) "{}: expects a qualified symbol" (ops/name op))
+        (let [error (reported context (str text))]
+          (free! (mut text))
+          (break :try (Err error)))))
+    (code/text context node)))
+
+(defn program-query! [(context (mut code/Context))
+                      (view View)
+                      (op u32)
+                      (node (ptr i8))] (-> (Result results/Answer code/Error))
+  (try
+    (when (not (available? view))
+      (break
+        :try
+          (Ok (results/answer0 (if (= op ops/DEFINITION-KIND)
+                                   "KindNoProgram"
+                                   "NoProgram")))))
+    (let [source (load (.source view))
+          a (.alc (.regions context))
+          (mut texts) (ArrayList::new [(slice u8)] a)
+          result
+            (try
+              (when (= op ops/PROGRAM-MODULES)
+                (program-modules view (mut texts))
+                (break :try (names-answer! (mut context) texts)))
+              (let [name (try! (name-argument context op node))]
+                (cond (= op ops/MODULE-DEFINITIONS)
+                        (let [module (module-named source name)]
+                          (if (or (= module 0)
+                                  (not (program-module? source module)))
+                              (Ok (results/answer0 "NotInProgram"))
+                              (do
+                                (module-definitions view module (mut texts))
+                                (names-answer! (mut context) texts))))
+                      (= op ops/DEFINITIONS-OF-KIND)
+                        (do
+                          (definitions-of-kind view name (mut texts))
+                          (names-answer! (mut context) texts))
+                      (= op ops/DEFINITION-KIND)
+                        (let [kind (definition-kind view name)]
+                          (if (= (len kind) 0)
+                              (Ok (results/answer0 "KindNotInProgram"))
+                              (Ok (results/answer1 "KindIs"
+                                                   (results/enum-value kind)))))
+                      (= op ops/DEFINITION-SOURCE)
+                        (if (= (len (definition-kind view name)) 0)
+                            (Ok (results/answer0 "NotInProgram"))
+                            (let [head (declared source name)
+                                  (mut found) (None [(ptr i8)])]
+                              (let [(mut id) head]
+                                (loop (when (or (= id 0)
+                                                (match found
+                                                  (Some [_] true)
+                                                  (_ false)))
+                                        (break))
+                                  (set! found
+                                        (try! (defining-form! (mut context)
+                                                              source
+                                                              id)))
+                                  (set! id
+                                        (.next (get (.declarations (.index source))
+                                                    (cast i64 id))))))
+                              (match found
+                                (Some [form]
+                                      (let [(mut text) (StrBuf::new a)
+                                            answer
+                                              (try
+                                                (try! (form-text! (mut context)
+                                                                  form
+                                                                  (mut text)))
+                                                (match (try! (first-form! (mut context)
+                                                                          (str text)))
+                                                  (Some [copy]
+                                                        (Ok (results/answer1 "Answer"
+                                                                             (results/code-value copy))))
+                                                  (_ (Err [results/Answer
+                                                           code/Error]
+                                                          (reported context
+                                                                    "definition-source: internal: rendered source does not read as one form")))))]
+                                        (free! (mut text))
+                                        answer))
+                                (_ (let [(mut text) (StrBuf::new a)]
+                                     (format! (mut text)
+                                              "definition-source: the source of '{}' is not retained by this compilation"
+                                              name)
+                                     (let [error (reported context (str text))]
+                                       (free! (mut text))
+                                       (Err [results/Answer code/Error] error)))))))
+                      :else (Err (refusal context op)))))]
+      (free! (mut texts))
+      result)))
+
+; ---- what the checker recorded at a node ------------------------------------
+; Facts are keyed by the checked nodes and by their authored origins; a fork's
+; sites name the same nodes in the checked session's store.
+(defn fact-at [(context (ref code/Context))
+               (facts (ptr semantic/Table))
+               (site sources/Site)] (-> (Option semantic/Fact))
+  (match (semantic/find (load facts) (load (.store context)) site)
+    (Some [fact] (Some fact))
+    (_ (let [store (.store (load (.source (load facts))))]
+         (match (code-fields/corresponding-file context store (.file site))
+           (Some [file]
+                 (semantic/find (load facts)
+                                store
+                                (sources/Site :file file :node (.node site))))
+           (_ (None)))))))
+
+(defn fact-of [(context (ref code/Context))
+               (facts (ptr semantic/Table))
+               (node (ptr i8))] (-> (Option semantic/Fact))
+  (if (= (p/cast u64 facts) 0)
+      (None)
+      (match (match (code/source-site context node)
+               (Ok [site] (fact-at context facts site))
+               (_ (None [semantic/Fact])))
+        (Some [fact] (Some fact))
+        (_ (match (code/origin-of context node)
+             (Ok [(Some [site])] (fact-at context facts site))
+             (_ (None [semantic/Fact])))))))
+
+(defn environment [(source loader/Session)] (-> (Option resolver/Environment))
+  (match (.table source)
+    (Some [table]
+          (Some (resolver/Environment
+                  :bindings table
+                  :graph (.graph source)
+                  :store (.store source)
+                  :symbols (.symbols source)
+                  :index (.index source))))
+    (_ (None))))
+
+; Is NAME, written plainly, one of the locals in scope at FACT? A binder an
+; expansion introduced hygienically is not.
+(defn binds? [(source loader/Session)
+              (facts semantic/Table)
+              (fact semantic/Fact)
+              (name (slice u8))] (-> bool)
+  (block :binds
+    (when (or (= (.owner fact) 0)
+              (>= (cast i64 (.owner fact))
+                  (len (.declarations (.index source)))))
+      (break :binds false))
+    (let [decl (get (.declarations (.index source)) (cast i64 (.owner fact)))
+          file (get (.files (.store source)) (cast i64 (.file decl)))
+          tree (match (.tree file) (Some [tree] tree) (_ (break :binds false)))
+          (mut link) (.scope fact)]
+      (loop (when (or (= link 0) (>= (cast i64 link) (len (.links facts))))
+              (break))
+        (let [entry (get (.links facts) (cast i64 link))]
+          (when (= (s/symbol-name tree (slice (.bytes file)) (.site entry))
+                   name)
+            (match (lexical/identity (.context tree) (.site entry))
+              (Some [id]
+                    (when (and (= (.scope id) 0) (not (.datum id)))
+                      (break :binds true)))
+              (_ (break :binds true))))
+          (set! link (.parent entry))))
+      false)))
+
+(defn owner-module [(source loader/Session) (fact semantic/Fact)] (-> u32)
+  (.module (get (.declarations (.index source)) (cast i64 (.owner fact)))))
+
+; The callables a call head reaches: functions, forward declarations, externs,
+; constructors and variants, and constants holding a function pointer.
+(const CALLABLE (: 17182 u32))
+
+(const PRIMITIVE (: 8192 u32))
+
+(const TRAIT-METHOD (: 32768 u32))
+
+(const TYPES (: 112 u32))
+
+(defn found [(env resolver/Environment)
+             (module u32)
+             (text (slice u8))
+             (mask u32)] (-> u32)
+  (let [r (resolver/lookup-text env module text mask)]
+    (if (and (!= (.first r) 0) (= (.second r) 0)) (.first r) 0)))
+
+(defn ambiguous? [(env resolver/Environment)
+                  (module u32)
+                  (text (slice u8))
+                  (mask u32)] (-> bool)
+  (!= (.second (resolver/lookup-text env module text mask)) 0))
+
+(defn symbol-text [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Result (Option (slice u8)) code/Error))
+  (try (if (code/symbol? (try! (code/tag context node)))
+           (Ok (Some (try! (code/text context node))))
+           (Ok (None)))))
+
+(defn qualified-answer! [(context (mut code/Context))
+                         (source loader/Session)
+                         (arm (slice u8))
+                         (decl u32)] (-> (Result results/Answer code/Error))
+  (try (let [(mut text) (StrBuf::new (.alc (.regions context)))]
+         (qualified! (mut text) source decl)
+         (let [value (symbol! (mut context) (str text))]
+           (free! (mut text))
+           (Ok (results/answer1 arm (results/code-value (try! value))))))))
+
+; `resolve-at NODE NAME`: what NAME written as a call head at NODE would denote.
+(defn resolve-at! [(context (mut code/Context))
+                   (view View)
+                   (node (ptr i8))
+                   (name-node (ptr i8))] (-> (Result results/Answer code/Error))
+  (try (let [name
+               (match (if (= (p/cast u64 name-node) 0)
+                          (None [(slice u8)])
+                          (try! (symbol-text context name-node)))
+                 (Some [text] text)
+                 (_ (break
+                      :try
+                        (Err (usage context
+                                    "resolve-at: expects (primitive/resolve-at NODE NAME), NAME a symbol")))))]
+         (when (not (available? view))
+           (break :try (Ok (results/answer0 "ResolutionUnknown"))))
+         (let [source (load (.source view))
+               facts (load (.facts view))]
+           (match (fact-of context (.facts view) node)
+             (None [] (Ok (results/answer0 "ResolutionUnknown")))
+             (Some [fact]
+                   (when (binds? source facts fact name)
+                     (break :try (Ok (results/answer0 "ResolvesLocal"))))
+                   (let [env
+                           (match (environment source)
+                             (Some [env] env)
+                             (_ (break
+                                  :try
+                                    (Ok (results/answer0 "ResolutionUnknown")))))
+                         module (owner-module source fact)
+                         primitive (found env module name PRIMITIVE)]
+                     (when (!= primitive 0)
+                       (break
+                         :try
+                           (qualified-answer! (mut context)
+                                              source
+                                              "ResolvesTo"
+                                              primitive)))
+                     (when (ambiguous? env module name CALLABLE)
+                       (break :try (Ok (results/answer0 "ResolvesNothing"))))
+                     (let [callable (found env module name CALLABLE)]
+                       (when (!= callable 0)
+                         (break
+                           :try
+                             (qualified-answer! (mut context)
+                                                source
+                                                "ResolvesTo"
+                                                callable))))
+                     (let [method (found env module name TRAIT-METHOD)]
+                       (if (!= method 0)
+                           (qualified-answer! (mut context)
+                                              source
+                                              "ResolvesTo"
+                                              method)
+                           (Ok (results/answer0 "ResolvesNothing")))))))))))
+
+; `code-alias-of NODE`: the defalias the reference NODE resolves through.
+(defn alias-of! [(context (mut code/Context)) (view View) (node (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (try (let [message
+               "code-alias-of: expects (primitive/code-alias-of NODE), NODE a symbol or a call"
+             tag
+               (if (= (p/cast u64 node) 0)
+                   (break :try (Err (usage context message)))
+                   (try! (code/tag context node)))
+             name
+               (cond (code/symbol? tag) (try! (code/text context node))
+                     (and (code/list? tag)
+                          (!= tag 6)
+                          (> (try! (code/count! (mut context) node)) 0))
+                       (match (try! (symbol-text context
+                                                 (try! (code/nth! (mut context)
+                                                                  node
+                                                                  0))))
+                         (Some [text] text)
+                         (_ (break :try (Err (usage context message)))))
+                     :else (break :try (Err (usage context message))))]
+         (when (not (available? view))
+           (break :try (Ok (results/answer0 "AliasUnknown"))))
+         (let [source (load (.source view))
+               facts (load (.facts view))]
+           (match (fact-of context (.facts view) node)
+             (None [] (Ok (results/answer0 "AliasUnknown")))
+             (Some [fact]
+                   (when (binds? source facts fact name)
+                     (break :try (Ok (results/answer0 "NoAlias"))))
+                   (let [env
+                           (match (environment source)
+                             (Some [env] env)
+                             (_ (break
+                                  :try (Ok (results/answer0 "AliasUnknown")))))
+                         alias
+                           (resolver/alias-of env
+                                              (owner-module source fact)
+                                              name
+                                              (p/ior CALLABLE TYPES))]
+                     (if (= alias 0)
+                         (Ok (results/answer0 "NoAlias"))
+                         (qualified-answer! (mut context)
+                                            source
+                                            "ThroughAlias"
+                                            alias)))))))))
+
+; `code-macro-of NODE`: the macro whose expansion synthesized NODE.
+(defn macro-of! [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (try
+    (when (= (p/cast u64 node) 0)
+      (break :try (Err (usage context "code-macro-of: expects a Code node"))))
+    (try! (code/tag context node))
+    (let [name
+            (match (get (.expansions context) (p/cast u64 node))
+              (Some [symbol] (try! (code/text context symbol)))
+              (_ (match (code/source-site context node)
+                   (Ok [site]
+                       (lexical/expansion (.context (code/tree context
+                                                               (.file site)))
+                                          (.node site)))
+                   (_ ""))))]
+      (if (= (len name) 0)
+          (Ok (results/answer0 "Handwritten"))
+          (Ok (results/answer1 "ExpandedBy"
+                               (results/code-value (try! (symbol! (mut context)
+                                                                  name)))))))))
+
+;; The module NODE was written in: the authored form holding it when it is the
+;; author's (as the loader read the program), else the checked program's.
+(defn node-module [(context (ref code/Context)) (view View) (node (ptr i8))]
+  (-> u32)
+  (block :module
+    (when (!= (p/cast u64 (.authored view)) 0)
+      (match (code/origin-of context node)
+        (Ok [(Some [site])]
+            (match (sources/node (load (.store context)) site)
+              (Some [at]
+                    (let [fork (load (.authored view))]
+                      (for form (.forms (.graph fork))
+                        (when (= (.file form) (.file site))
+                          (match (sources/node (.store fork)
+                                               (sources/Site
+                                                 :file (.file form)
+                                                 :node (.node form)))
+                            (Some [span]
+                                  (when (and (<= (.lo span) (.lo at))
+                                             (>= (.hi span) (.hi at)))
+                                    (break :module (.module form))))
+                            (_ 0))))))
+              (_ 0)))
+        (_ 0)))
+    (code-fields/namespace context (.source view) node 0)))
+
+;; `code-macro-call? NODE`: did the expander expand NODE as a macro call?
+(defn macro-call? [(context (ref code/Context)) (view View) (node (ptr i8))]
+  (-> bool)
+  (and (!= (p/cast u64 (.source view)) 0)
+       (facts/macro-call? (.facts (load (.source view))) context node)))
+
+; `binding-of NODE`: the local NODE reads, an identity nonzero for a local and
+; the same for every read of it, or 0.
+(defn binding-of [(context (ref code/Context)) (view View) (node (ptr i8))]
+  (-> (Result u64 code/Error))
+  (try
+    (when (= (p/cast u64 node) 0)
+      (break :try (Err (usage context "binding-of: expects a Code node"))))
+    (try! (code/tag context node))
+    (if (not (available? view))
+        (Ok 0)
+        (match (fact-of context (.facts view) node)
+          (Some [fact]
+                (Ok (if (= (.local fact) 0)
+                        0
+                        (p/ior (p/ishl (cast u64 (.owner fact)) 32)
+                               (cast u64 (.local fact))))))
+          (_ (Ok 0))))))
+
+; ---- code-decl ----------------------------------------------------------------
+(defn type-view [(facts (ptr semantic/Table)) (source (ptr loader/Session))]
+  (-> reflection/View)
+  (reflection/View
+    :model (.model (load facts))
+    :fields (p/cast (ptr fields/Table) (mut (.fields facts)))
+    :parameters (p/cast (ptr parameters/Table) (mut (.parameters facts)))
+    :instances (p/cast (ptr fields/Instances) (mut (.bound facts)))
+    :index (p/cast (ptr declarations/Index) (mut (.index source)))
+    :bits (.bits (load facts))))
+
+; A type as Code, its type parameters by the names their declarations give.
+(defn type-code! [(context (mut code/Context))
+                  (view View)
+                  (owner u32)
+                  (type u32)] (-> (Result (ptr i8) code/Error))
+  (let [facts (.facts view)
+        source (.source view)
+        model (load (.model (load facts)))
+        a (.alc (.regions context))
+        variables
+          (match (get (.variables (load facts)) owner)
+            (Some [scope] scope)
+            (_ (.empty (load facts))))
+        (mut replacements) (HashMap::new-scalar [u64 (ptr i8)] a)
+        (mut work) (ArrayList::new [u32] a)
+        (mut text) (StrBuf::new a)
+        result
+          (try
+            (when (and (> type 0) (< (cast i64 type) (len (.nodes model))))
+              (push! (mut work) type))
+            (loop (when (= (len work) 0) (break))
+              (let [id (get work (- (len work) 1))
+                    node (get (.nodes model) (cast i64 id))]
+                (pop! (mut work))
+                (when (and (= (.kind node) k/PARAMETER)
+                           (not (contains? replacements (.identity node))))
+                  (match (environment (load source))
+                    (Some [env]
+                          (clear! (mut (.bytes text)))
+                          (match (artifact-names/parameter! (mut text)
+                                                            env
+                                                            (.identity node))
+                            (Ok [_]
+                                (set! (mut replacements)
+                                      (.identity node)
+                                      (try! (symbol! (mut context) (str text)))))
+                            (_ 0)))
+                    (_ 0)))
+                (for arg (types/arguments model id)
+                  (when (and (> arg 0) (< (cast i64 arg) (len (.nodes model))))
+                    (push! (mut work) arg)))))
+            (writer/write-mode! (mut context)
+                                (load source)
+                                (type-view facts source)
+                                variables
+                                replacements
+                                type
+                                true))]
+    (free! (mut replacements))
+    (free! (mut work))
+    (free! (mut text))
+    result))
+
+(defn empty! [(context (mut code/Context))] (-> (Result (ptr i8) code/Error))
+  (code/arguments! (mut context) []))
+
+; `([PARAM-TYPE...] RET)`, then the extra items of a method's signature.
+(defn signature! [(context (mut code/Context))
+                  (view View)
+                  (decl u32)
+                  (extra (slice (ptr i8)))] (-> (Result (ptr i8) code/Error))
+  (try (let [facts (load (.facts view))]
+         (when (= (p/cast u64 (.sigs facts)) 0)
+           (break :try (empty! (mut context))))
+         (match (get (.functions (load (.sigs facts))) decl)
+           (Some [sig]
+                 (let [a (.alc (.regions context))
+                       (mut params) (ArrayList::new [(ptr i8)] a)
+                       (mut items) (ArrayList::new [(ptr i8)] a)
+                       result
+                         (try
+                           (for i (range 0 (cast i64 (.count sig)))
+                             (push! (mut params)
+                                    (try! (type-code! (mut context)
+                                                      view
+                                                      decl
+                                                      (.type (get (.parameters (load (.sigs facts)))
+                                                                  (+ (cast i64
+                                                                           (.start sig))
+                                                                     i)))))))
+                           (push! (mut items)
+                                  (try! (code/list-origin! (mut context)
+                                                           (None [sources/Site])
+                                                           (slice params)
+                                                           true)))
+                           (push! (mut items)
+                                  (try! (type-code! (mut context)
+                                                    view
+                                                    decl
+                                                    (.result sig))))
+                           (for item extra (push! (mut items) item))
+                           (code/arguments! (mut context) (slice items)))]
+                   (free! (mut params))
+                   (free! (mut items))
+                   result))
+           (_ (empty! (mut context)))))))
+
+(defn declared-answer! [(context (mut code/Context))
+                        (module (slice u8))
+                        (kind (slice u8))
+                        (name (slice u8))
+                        (signature (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (try (Ok (results/answer4 "Declared"
+                            (results/code-value (try! (symbol! (mut context)
+                                                               module)))
+                            (results/enum-value kind)
+                            (results/code-value (try! (symbol! (mut context)
+                                                               name)))
+                            (results/code-value signature)))))
+
+(defn decl-module [(source loader/Session) (decl u32)] (-> (slice u8))
+  (let [d (get (.declarations (.index source)) (cast i64 decl))]
+    (module-name source (.module d) (.file d))))
+
+; The implementation an impl method belongs to.
+(defn implementation-of [(view View) (method u32)]
+  (-> (Option implementations/Definition))
+  (let [source (load (.source view))
+        facts (load (.facts view))]
+    (match (get (.members (.index source)) method)
+      (Some [key]
+            (match (.traits facts)
+              (Some [context]
+                    (artifact-names/definition (.impls context)
+                                               (cast u32
+                                                     (p/udiv key 4294967296))))
+              (_ (None))))
+      (_ (None)))))
+
+(defn nominal-owner [(model types/Table) (type u32)] (-> u32)
+  (if (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      0
+      (let [node (get (.nodes model) (cast i64 type))]
+        (if (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+            (cast u32 (.identity node))
+            0))))
+
+; The first type parameter a trait's header names: its Self.
+(defn self-name [(source loader/Session) (trait u32)] (-> (slice u8))
+  (block
+    :self
+      (let [d (get (.declarations (.index source)) (cast i64 trait))
+            file (get (.files (.store source)) (cast i64 (.file d)))
+            tree
+              (match (.tree file) (Some [tree] tree) (_ (break :self "Self")))
+            head (.first (s/at tree (.node d)))
+            name (s/next tree head)
+            params (s/next tree name)]
+        (when (or (= params 0) (!= (.tag (s/at tree params)) 6))
+          (break :self "Self"))
+        (let [first (.first (s/at tree params))]
+          (if (and (!= first 0) (syntax/symbol? (s/at tree first)))
+              (s/symbol-name tree (slice (.bytes file)) first)
+              "Self")))))
+
+;; The extern the program keeps for EXTERN's C symbol: as the reference merges
+;; each module's externs in load order and keeps the first of a name, the first
+;; extern declaring that symbol, in depth-first load order (the prelude first).
+(defn canonical-extern [(view View) (extern u32)] (-> u32)
+  (let [source (load (.source view))
+        facts (load (.facts view))]
+    (match (environment source)
+      (Some [env]
+            (if (= (p/cast u64 (.sigs facts)) 0)
+                extern
+                (let [a (.alc (.files (.store source)))
+                      sigs (load (.sigs facts))
+                      symbol (signatures/extern-link-text sigs env extern)
+                      (mut externs) (HashMap::new-scalar [u64 u32] a)]
+                  (for i (range 1 (len (.declarations (.index source))))
+                    (let [d (get (.declarations (.index source)) i)]
+                      (when (= (.kind d) 3)
+                        (set! (mut externs)
+                              (modules/form-key (.file d) (.node d))
+                              (cast u32 i)))))
+                  (let [(mut order)
+                          (modules/load-order-forms (.graph source)
+                                                    (.symbols source)
+                                                    a
+                                                    true)
+                        found
+                          (block :found
+                            (for form order
+                              (match (get externs
+                                          (modules/form-key (.file form)
+                                                            (.node form)))
+                                (Some [id]
+                                      (when (= (signatures/extern-link-text sigs
+                                                                            env
+                                                                            id)
+                                               symbol)
+                                        (break :found id)))
+                                (_ 0)))
+                            extern)]
+                    (free! (mut order))
+                    (free! (mut externs))
+                    found))))
+      (_ extern))))
+
+(defn decl-record! [(context (mut code/Context)) (view View) (written u32)]
+  (-> (Result (Option results/Answer) code/Error))
+  (try (let [source (load (.source view))
+             a (.alc (.regions context))
+             decl
+               (if (= (.kind (get (.declarations (.index source))
+                                  (cast i64 written)))
+                      3)
+                   (canonical-extern view written)
+                   written)
+             d (get (.declarations (.index source)) (cast i64 decl))
+             kind (.kind d)
+             name (qualified source decl a)
+             module (decl-module source decl)]
+         (cond (or (= kind 1) (= kind 2))
+                 (Ok (Some (try! (declared-answer! (mut context)
+                                                   module
+                                                   "FunctionDecl"
+                                                   name
+                                                   (try! (signature! (mut context)
+                                                                     view
+                                                                     decl
+                                                                     (subslice (: [(p/cast (ptr i8)
+                                                                                           0)]
+                                                                                  (slice (ptr i8)))
+                                                                               0
+                                                                               0)))))))
+               (= kind 17)
+                 (match (implementation-of view decl)
+                   (Some [definition]
+                         (let [model (load (.model (load (.facts view))))
+                               owner (nominal-owner model (.target definition))
+                               owner-module
+                                 (if (= owner 0) "" (decl-module source owner))
+                               method
+                                 (names/spelling (.symbols source) (.name d))
+                               (mut text) (StrBuf::new a)
+                               self
+                                 (try! (type-code! (mut context)
+                                                   view
+                                                   decl
+                                                   (.target definition)))
+                               trait
+                                 (if (= (.trait definition) 0)
+                                     self
+                                     (try! (symbol! (mut context)
+                                                    (qualified source
+                                                               (.trait definition)
+                                                               a))))
+                               both [self trait]
+                               sig
+                                 (try! (signature! (mut context)
+                                                   view
+                                                   decl
+                                                   (subslice (: both
+                                                                (slice (ptr i8)))
+                                                             0
+                                                             (if (= (.trait definition)
+                                                                    0)
+                                                                 1
+                                                                 2))))]
+                           (when (> (len owner-module) 0)
+                             (push-str! (mut text) owner-module)
+                             (push-str! (mut text) "."))
+                           (push-str! (mut text) method)
+                           (let [answer
+                                   (declared-answer! (mut context)
+                                                     owner-module
+                                                     "MethodDecl"
+                                                     (str text)
+                                                     sig)]
+                             (free! (mut text))
+                             (Ok (Some (try! answer))))))
+                   (_ (Ok (None))))
+               (= kind 15)
+                 (match (get (.members (.index source)) decl)
+                   (Some [key]
+                         (let [trait (cast u32 (p/udiv key 4294967296))
+                               extra
+                                 [(try! (symbol! (mut context)
+                                                 (self-name source trait)))
+                                  (try! (symbol! (mut context)
+                                                 (qualified source trait a)))]]
+                           (Ok (Some (try! (declared-answer! (mut context)
+                                                             module
+                                                             "MethodDecl"
+                                                             name
+                                                             (try! (signature! (mut context)
+                                                                               view
+                                                                               decl
+                                                                               (: extra
+                                                                                  (slice (ptr i8)))))))))))
+                   (_ (Ok (None))))
+               :else
+                 (let [arm
+                         (cond (= kind 3) "ExternDecl"
+                               (= kind 4) "StructDecl"
+                               (= kind 5) "SumDecl"
+                               (= kind 14) "VariantDecl"
+                               (= kind 6) "TraitDecl"
+                               (or (= kind 8) (= kind 9) (= kind 12))
+                                 "ConstDecl"
+                               (= kind 13) "PrimitiveDecl"
+                               :else "")]
+                   (if (= (len arm) 0)
+                       (Ok (None))
+                       (Ok (Some (try! (declared-answer! (mut context)
+                                                         module
+                                                         arm
+                                                         name
+                                                         (try! (empty! (mut context)))))))))))))
+
+(defn after-last-dot [(text (slice u8))] (-> (slice u8))
+  (let [cut (last-dot text)]
+    (if (< cut 0) text (subslice text (+ cut 1) (len text)))))
+
+; The original's last resort for a bare symbol: a function, else another kind
+; of declaration, by its simple name (and written module, when qualified).
+(defn by-name [(source loader/Session) (text (slice u8)) (kinds (slice u32))]
+  (-> (Result u32 bool))
+  (let [cut (last-dot text)
+        simple (after-last-dot text)
+        wanted (if (< cut 0) "" (subslice text 0 cut))
+        (mut first) (: 0 u32)
+        (mut count) 0]
+    (for i (range 1 (len (.declarations (.index source))))
+      (let [d (get (.declarations (.index source)) i)]
+        (when (and (!= (.name d) 0)
+                   (= (names/spelling (.symbols source) (.name d)) simple)
+                   (block :kind
+                     (for k kinds (when (= (.kind d) k) (break :kind true)))
+                     false)
+                   (or (= (len wanted) 0)
+                       (= (module-name source (.module d) (.file d)) wanted)))
+          (when (= count 0) (set! first (cast u32 i)))
+          (when (not (and (> count 0)
+                          (= (qualified source
+                                        first
+                                        (.alc (.files (.store source))))
+                             (qualified source
+                                        (cast u32 i)
+                                        (.alc (.files (.store source)))))))
+            (set! count (+ count 1))))))
+    (if (> count 1) (Err true) (Ok first))))
+
+; Written plainly: no expansion's hygienic scope, or constructed datum.
+(defn plain? [(context (ref code/Context)) (node (ptr i8))] (-> bool)
+  (let [id (code/effective-identity context node)]
+    (or (.datum id) (= (.scope id) 0))))
+
+; The interned name of a symbol, its lexical scope included, or 0.
+(defn identity-name [(context (ref code/Context))
+                     (source loader/Session)
+                     (node (ptr i8))
+                     (text (slice u8))] (-> u32)
+  (let [id (code/effective-identity context node)
+        base (names/find (.symbols source) text)]
+    (if (or (.datum id) (= (.scope id) 0) (= base 0))
+        base
+        (let [definition (code/definition-module id)
+              module
+                (if (= (len definition) 0)
+                    0
+                    (names/find (.symbols source) definition))]
+          (names/find-scoped (.symbols source) base (.scope id) module)))))
+
+(defn decl! [(context (mut code/Context)) (view View) (node (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (try
+    (when (= (p/cast u64 node) 0)
+      (break :try (Err (usage context "code-decl: expects a Code node"))))
+    (let [tag (try! (code/tag context node))]
+      (when (not (available? view))
+        (break :try (Ok (results/answer0 "DeclUnresolved"))))
+      (let [source (load (.source view))
+            list (code/list? tag)
+            resolved
+              (match (fact-of context (.facts view) node)
+                (Some [fact] (.decl fact))
+                (_ (: 0 u32)))
+            raw
+              (if list
+                  (if (and (!= tag 6)
+                           (> (try! (code/count! (mut context) node)) 0))
+                      (match (try! (symbol-text context
+                                                (try! (code/nth! (mut context)
+                                                                 node
+                                                                 0))))
+                        (Some [text] text)
+                        (_ ""))
+                      "")
+                  (match (try! (symbol-text context node))
+                    (Some [text] text)
+                    (_ "")))
+            env (environment source)
+            spelled
+              (if list
+                  (if (= (len raw) 0)
+                      node
+                      (try! (code/nth! (mut context) node 0)))
+                  node)
+            plain (plain? context spelled)
+            module
+              (if (= resolved 0)
+                  (code-fields/namespace context (.source view) node 0)
+                  0)
+            decl
+              (cond (!= resolved 0) resolved
+                    (or (= (len raw) 0) (match env (None [] true) (_ false))) 0
+                    ; a primitive operation names no callee in its checked node:
+                    ; its head is the primitive it resolves to as a call head
+                    list
+                      (let [env
+                              (match env
+                                (Some [env] env)
+                                (_ (zeroed resolver/Environment)))
+                            module (node-module context view node)]
+                        (if plain (found env module raw PRIMITIVE) 0))
+                    :else
+                      (let [env
+                              (match env
+                                (Some [env] env)
+                                (_ (zeroed resolver/Environment)))
+                            ; a value as the checker resolved that spelling (with its
+                            ; lexical identity) in the node's module; a type, written
+                            ; plainly, as its module resolves it
+                            value
+                              (if list
+                                  0
+                                  (semantic/value (load (.facts view))
+                                                  module
+                                                  (identity-name context
+                                                                 source
+                                                                 spelled
+                                                                 raw)))]
+                        (cond (!= value 0) value
+                              plain (found env module raw TYPES)
+                              :else 0)))]
+        (when (!= decl 0)
+          (match (try! (decl-record! (mut context) view decl))
+            (Some [answer] (break :try (Ok answer)))
+            (_ 0)))
+        ; A scoped identifier never names a declaration by its spelling alone.
+        (when (or list (= (len raw) 0) (not plain))
+          (break :try (Ok (results/answer0 "DeclUnresolved"))))
+        (match (by-name source raw [(: 1 u32) 2])
+          (Err [_] (Ok (results/answer0 "DeclAmbiguous")))
+          (Ok [function]
+              (if (!= function 0)
+                  (match (try! (decl-record! (mut context) view function))
+                    (Some [answer] (Ok answer))
+                    (_ (Ok (results/answer0 "DeclUnresolved"))))
+                  (match (by-name source raw [(: 4 u32) 5 6 8 9 12 3])
+                    (Err [_] (Ok (results/answer0 "DeclAmbiguous")))
+                    (Ok [other]
+                        (if (= other 0)
+                            (Ok (results/answer0 "DeclUnresolved"))
+                            (match (try! (decl-record! (mut context) view other))
+                              (Some [answer] (Ok answer))
+                              (_ (Ok (results/answer0 "DeclUnresolved"))))))))))))))
+
+; ---- the declaration dependency graph -----------------------------------------
+; As the original's graph: every function (with its signature, checked body
+; and calling convention), nominal, variant, constant, trait and trait method,
+; extern, impl method and alias, each with the declarations its checked form
+; names, the defaliases its references were written through, the constants
+; it read before folding and the macros expanded in it.
+(defn node-kind? [(kind u32)] (-> bool)
+  (or (= kind 1)
+      (= kind 2)
+      (= kind 3)
+      (= kind 4)
+      (= kind 5)
+      (= kind 6)
+      (= kind 7)
+      (= kind 8)
+      (= kind 9)
+      (= kind 11)
+      (= kind 12)
+      (= kind 14)
+      (= kind 15)
+      (= kind 17)))
+
+(defn node-name! [(out (mut StrBuf)) (view View) (decl u32)] (-> void)
+  (let [source (load (.source view))
+        facts (load (.facts view))
+        d (get (.declarations (.index source)) (cast i64 decl))
+        spelled (names/spelling (.symbols source) (.name d))]
+    (cond (and (= (.kind d) 1) (= spelled "main")) (push-str! (mut out) spelled)
+          (= (.kind d) 15)
+            (match (get (.members (.index source)) decl)
+              (Some [key]
+                    (qualified! (mut out)
+                                source
+                                (cast u32 (p/udiv key 4294967296)))
+                    (push-str! (mut out) "$$Self$")
+                    (push-str! (mut out) spelled))
+              (_ (qualified! (mut out) source decl)))
+          (= (.kind d) 17)
+            (let [mark (len (.bytes out))]
+              (match (.traits facts)
+                (Some [context]
+                      (match (environment source)
+                        (Some [env]
+                              (match (artifact-names/source! (mut out)
+                                                             (load (.model facts))
+                                                             env
+                                                             (.impls context)
+                                                             decl)
+                                (Ok [_] 0)
+                                (_ (set! (.len (.bytes out)) mark)
+                                   (qualified! (mut out) source decl))))
+                        (_ (qualified! (mut out) source decl))))
+                (_ (qualified! (mut out) source decl))))
+          :else (qualified! (mut out) source decl))))
+
+(defn nominals! [(model types/Table)
+                 (type u32)
+                 (from u32)
+                 (g (mut graph/Graph))
+                 (work (mut (ArrayList u32)))] (-> void)
+  (clear! (mut work))
+  (when (and (> type 0) (< (cast i64 type) (len (.nodes model))))
+    (push! (mut work) type))
+  (let [(mut steps) 0]
+    (loop (when (or (= (len (load work)) 0) (> steps 4096)) (break))
+      (set! steps (+ steps 1))
+      (let [id (get (load work) (- (len (load work)) 1))]
+        (pop! (mut work))
+        (let [node (get (.nodes model) (cast i64 id))]
+          (when (or (= (.kind node) k/NOMINAL)
+                    (= (.kind node) k/APPLICATION)
+                    (= (.kind node) k/DYNAMIC-TRAIT))
+            (graph/edge! (mut g) from (cast u32 (.identity node))))
+          (for arg (types/arguments model id)
+            (when (and (> arg 0) (< (cast i64 arg) (len (.nodes model))))
+              (push! (mut work) arg))))))))
+
+; One past the last node of DECL's form, whose nodes are numbered in order.
+(defn form-end [(tree syntax/Tree) (root u32) (stack (mut (ArrayList u32)))]
+  (-> u32)
+  (clear! (mut stack))
+  (push! (mut stack) root)
+  (let [(mut last) root]
+    (loop (when (= (len (load stack)) 0) (break))
+      (let [id (get (load stack) (- (len (load stack)) 1))]
+        (pop! (mut stack))
+        (when (> id last) (set! last id))
+        (let [n (s/at tree id)]
+          (when (and (!= (.tag n) 1)
+                     (!= (.tag n) 2)
+                     (!= (.tag n) 3)
+                     (!= (.tag n) 8)
+                     (!= (.tag n) 9)
+                     (!= (.tag n) 10))
+            (let [(mut child) (.first n)]
+              (loop (when (= child 0) (break))
+                (push! (mut stack) child)
+                (set! child (s/next tree child))))))))
+    (+ last 1)))
+
+(defn convention-decl [(source loader/Session)
+                       (model types/Table)
+                       (sig signatures/Signature)] (-> u32)
+  (let [defined (signatures/defined-convention model sig)]
+    (if (!= defined 0)
+        defined
+        (match (signatures/native-cc model sig)
+          (Some [id]
+                (let [text
+                        (cond (= id 0) "coil.cc.C"
+                              (= id 8) "coil.cc.Fast"
+                              (= id 9) "coil.cc.Cold"
+                              (= id 18) "coil.cc.Tail"
+                              (= id 20) "coil.cc.SwiftTail"
+                              :else "")]
+                  (if (= (len text) 0)
+                      0
+                      (first-of-kind source (declared source text) 14))))
+          (_ 0)))))
+
+(defn signature-edges! [(view View)
+                        (decl u32)
+                        (g (mut graph/Graph))
+                        (work (mut (ArrayList u32)))] (-> void)
+  (let [source (load (.source view))
+        facts (load (.facts view))
+        model (load (.model facts))]
+    (when (!= (p/cast u64 (.sigs facts)) 0)
+      (match (get (.functions (load (.sigs facts))) decl)
+        (Some [sig]
+              (for i (range 0 (cast i64 (.count sig)))
+                (nominals! model
+                           (.type (get (.parameters (load (.sigs facts)))
+                                       (+ (cast i64 (.start sig)) i)))
+                           decl
+                           (mut g)
+                           (mut work)))
+              (nominals! model (.result sig) decl (mut g) (mut work))
+              (let [cc (convention-decl source model sig)]
+                (when (!= cc 0) (graph/edge! (mut g) decl cc))))
+        (_ 0)))))
+
+(defn field-edges! [(view View)
+                    (decl u32)
+                    (variant i64)
+                    (g (mut graph/Graph))
+                    (work (mut (ArrayList u32)))] (-> void)
+  (let [facts (load (.facts view))
+        model (load (.model facts))
+        table (.fields facts)]
+    (match (get (.definitions table) decl)
+      (Some [definition]
+            (for v (range 0 (cast i64 (.count definition)))
+              (when (or (< variant 0) (= v variant))
+                (for field (fields/fields table
+                                          (get (.variants table)
+                                               (+ (cast i64 (.start definition))
+                                                  v)))
+                  (nominals! model (.type field) decl (mut g) (mut work))))))
+      (_ 0))))
+
+;; A function's built-in `:inline` option names its InlinePolicy variant, as
+;; the original's annotation values name what they construct. (Other options
+;; are checked annotation values, whose references the facts already hold.)
+(defn option-edges! [(view View) (decl u32) (g (mut graph/Graph))] (-> void)
+  (let [source (load (.source view))
+        d (get (.declarations (.index source)) (cast i64 decl))
+        file (get (.files (.store source)) (cast i64 (.file d)))]
+    (match (.tree file)
+      (Some [tree]
+            (match (environment source)
+              (Some [env]
+                    (let [bytes (slice (.bytes file))
+                          head (.first (s/at tree (.node d)))
+                          (mut at)
+                            (s/next tree
+                                    (if (= (.kind d) 1) (s/next tree head) head))]
+                      (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10))
+                              (break))
+                        (let [value (s/next tree at)]
+                          (when (= value 0) (break))
+                          (when (= (s/symbol-name tree bytes at) "inline")
+                            (let [node (s/at tree value)
+                                  name
+                                    (if (= (.tag node) 5) (.first node) value)]
+                              (when (and (!= name 0)
+                                         (syntax/symbol? (s/at tree name)))
+                                (let [found
+                                        (resolver/lookup-site env
+                                                              (.module d)
+                                                              tree
+                                                              bytes
+                                                              name
+                                                              (: 16384 u32))]
+                                  (when (and (!= (.first found) 0)
+                                             (= (.second found) 0))
+                                    (graph/edge! (mut g) decl (.first found)))))))
+                          (set! at (s/next tree value))))))
+              (_ 0)))
+      (_ 0))))
+
+(defn macro-edges! [(view View)
+                    (decl u32)
+                    (ends (ref (HashMap u32 u32)))
+                    (g (mut graph/Graph))] (-> void)
+  (let [source (load (.source view))
+        d (get (.declarations (.index source)) (cast i64 decl))
+        file (get (.files (.store source)) (cast i64 (.file d)))]
+    (match (.tree file)
+      (Some [tree]
+            (let [table (.context tree)
+                  end (match (get ends decl) (Some [e] e) (_ (.node d)))]
+              (when (!= (p/cast u64 table) 0)
+                (for node (.expansions table)
+                  (when (and (>= node (.node d)) (< node end))
+                    (let [macro
+                            (first-of-kind source
+                                           (declared source
+                                                     (lexical/expansion table
+                                                                        node))
+                                           1)]
+                      (when (!= macro 0) (graph/edge! (mut g) decl macro)))))
+                (for call (.calls table)
+                  (when (and (>= (.node call) (.node d)) (< (.node call) end))
+                    (let [macro
+                            (first-of-kind source
+                                           (declared source
+                                                     (names/spelling (.modules table)
+                                                                     (.name call)))
+                                           1)]
+                      (when (!= macro 0) (graph/edge! (mut g) decl macro))))))))
+      (_ 0))))
+
+; The declaration a lambda's body belongs to: the node whose form holds it.
+(defn enclosing [(source loader/Session)
+                 (ends (ref (HashMap u32 u32)))
+                 (lambda u32)] (-> u32)
+  (let [l (get (.declarations (.index source)) (cast i64 lambda))]
+    (block :found
+      (for decl ends
+        (let [d (get (.declarations (.index source)) (cast i64 decl))]
+          (when (and (= (.file d) (.file l))
+                     (>= (.node l) (.node d))
+                     (< (.node l)
+                        (match (get ends decl) (Some [e] e) (_ (: 0 u32)))))
+            (break :found decl))))
+      (: 0 u32))))
+
+(defn folded? [(source loader/Session) (decl u32)] (-> bool)
+  (let [kind (.kind (get (.declarations (.index source)) (cast i64 decl)))]
+    (or (= kind 8) (= kind 9) (= kind 12))))
+
+(defn stamp [(view View)] (-> u64)
+  (let [facts (load (.facts view))
+        source (load (.source view))]
+    (p/ior (p/ishl (cast u64 (len (.facts facts))) 32)
+           (cast u64 (len (.declarations (.index source)))))))
+
+(defn build! [(view View)] (-> void)
+  (let [facts (.facts view)
+        source (load (.source view))
+        model (load (.model (load facts)))
+        g (p/cast (ptr graph/Graph) (mut (.dependencies facts)))]
+    (when (or (not (.built (load g))) (!= (.stamp (load g)) (stamp view)))
+      (graph/reset! (mut g))
+      (let [a (.alc (.files (.store source)))
+            (mut text) (StrBuf::new a)
+            (mut work) (ArrayList::new [u32] a)
+            (mut ends) (HashMap::new-scalar [u32 u32] a)
+            (mut stack) (ArrayList::new [u32] a)
+            env (environment source)
+            native-cc
+              (first-of-kind source (declared source "coil.cc.NativeCc") 5)]
+        (for i (range 1 (len (.declarations (.index source))))
+          (let [d (get (.declarations (.index source)) i)]
+            (when (and (node-kind? (.kind d)) (!= (.name d) 0))
+              (clear! (mut (.bytes text)))
+              (node-name! (mut text) view (cast u32 i))
+              (graph/declare! (mut g) (cast u32 i) (str text))
+              (match (.tree (get (.files (.store source)) (cast i64 (.file d))))
+                (Some [tree]
+                      (when (and (!= (.node d) 0)
+                                 (< (cast i64 (.node d)) (len (.nodes tree))))
+                        (set! (mut ends)
+                              (cast u32 i)
+                              (form-end tree (.node d) (mut stack)))))
+                (_ 0)))))
+        (for key (.facts (load facts))
+          (match (get (.facts (load facts)) key)
+            (Some [fact]
+                  (let [owner
+                          (if (and (< (cast i64 (.owner fact))
+                                      (len (.declarations (.index source))))
+                                   (= (.kind (get (.declarations (.index source))
+                                                  (cast i64 (.owner fact))))
+                                      20))
+                              (enclosing source ends (.owner fact))
+                              (.owner fact))]
+                    (when (graph/known? (load g) owner)
+                      ; A constant is folded: what remains of its initializer is
+                      ; what it named, not the impl methods operators dispatched to.
+                      (when (and (!= (.decl fact) 0)
+                                 (not (and (folded? source owner)
+                                           (= (.kind (get (.declarations (.index source))
+                                                          (cast i64
+                                                                (.decl fact))))
+                                              17))))
+                        (graph/edge! (mut g) owner (.decl fact)))
+                      (when (!= (.alias fact) 0)
+                        (graph/edge! (mut g) owner (.alias fact)))
+                      (nominals! model (.written fact) owner (mut g) (mut work)))))
+            (_ 0)))
+        (for i (range 1 (len (.declarations (.index source))))
+          (let [decl (cast u32 i)
+                d (get (.declarations (.index source)) i)
+                kind (.kind d)]
+            (when (graph/known? (load g) decl)
+              (when (or (= kind 1)
+                        (= kind 2)
+                        (= kind 3)
+                        (= kind 15)
+                        (= kind 17))
+                (signature-edges! view decl (mut g) (mut work)))
+              (when (or (= kind 1) (= kind 15) (= kind 17))
+                (option-edges! view decl (mut g)))
+              (when (or (= kind 4) (= kind 5))
+                (field-edges! view decl -1 (mut g) (mut work)))
+              (when (or (= kind 14) (= kind 15) (= kind 17))
+                (match (get (.members (.index source)) decl)
+                  (Some [key]
+                        (let [parent (cast u32 (p/udiv key 4294967296))]
+                          ; A native convention (coil.cc.C, ...) is the original's
+                          ; built-in convention declaration, which reads nothing.
+                          (cond (and (= kind 14) (= parent native-cc)) 0
+                                (= kind 14)
+                                  (do
+                                    (graph/edge! (mut g) decl parent)
+                                    (field-edges! view
+                                                  parent
+                                                  (cast i64 (cast u32 key))
+                                                  (mut g)
+                                                  (mut work)))
+                                (= kind 15) (graph/edge! (mut g) decl parent)
+                                :else
+                                  (match (implementation-of view decl)
+                                    (Some [definition]
+                                          (when (!= (.trait definition) 0)
+                                            (graph/edge! (mut g)
+                                                         decl
+                                                         (.trait definition))))
+                                    (_ 0)))))
+                  (_ 0)))
+              (when (= kind 7)
+                (match env
+                  (Some [env]
+                        (let [target
+                                (bindings/alias-target (.bindings env)
+                                                       (.module d)
+                                                       (.name d))
+                              found
+                                (resolver/lookup-text env
+                                                      (.module d)
+                                                      (names/spelling (.symbols source)
+                                                                      target)
+                                                      0)]
+                          (when (and (!= target (.name d))
+                                     (!= (.first found) 0)
+                                     (= (.second found) 0))
+                            (graph/edge! (mut g) decl (.first found)))))
+                  (_ 0)))
+              (macro-edges! view decl ends (mut g)))))
+        (set! (.built g) true)
+        (set! (.stamp g) (stamp view))
+        (free! (mut text))
+        (free! (mut work))
+        (free! (mut ends))
+        (free! (mut stack))))))
+
+(defn before? [(x (slice u8)) (y (slice u8))] (-> bool)
+  (block :order
+    (for i (range 0 (if (< (len x) (len y)) (len x) (len y)))
+      (when (!= (get x i) (get y i)) (break :order (< (get x i) (get y i)))))
+    (< (len x) (len y))))
+
+(defn dependencies! [(context (mut code/Context))
+                     (view View)
+                     (op u32)
+                     (node (ptr i8))] (-> (Result results/Answer code/Error))
+  (try
+    (when (= (p/cast u64 node) 0)
+      (break
+        :try
+          (Err (usage context
+                      "dependency query: expects a Code declaration reference"))))
+    (let [tag (try! (code/tag context node))]
+      (when (not (available? view))
+        (break :try (Ok (results/answer0 "NoProgram"))))
+      (build! view)
+      (let [source (load (.source view))
+            g (.dependencies (load (.facts view)))
+            raw
+              (if (code/list? tag)
+                  (if (and (!= tag 6)
+                           (> (try! (code/count! (mut context) node)) 0))
+                      (match (try! (symbol-text context
+                                                (try! (code/nth! (mut context)
+                                                                 node
+                                                                 0))))
+                        (Some [text] text)
+                        (_ ""))
+                      "")
+                  (match (try! (symbol-text context node))
+                    (Some [text] text)
+                    (_ "")))
+            named (if (= (len raw) 0) 0 (graph/find g raw))
+            resolved
+              (match (fact-of context (.facts view) node)
+                (Some [fact] (.decl fact))
+                (_ (: 0 u32)))
+            decl
+              (cond (!= named 0) named
+                    (and (!= resolved 0) (graph/known? g resolved)) resolved
+                    (= (len raw) 0) 0
+                    :else
+                      (match (environment source)
+                        (Some [env]
+                              (let [module
+                                      (code-fields/namespace context
+                                                             (.source view)
+                                                             node
+                                                             0)
+                                    value
+                                      (found env
+                                             module
+                                             raw
+                                             (p/ior CALLABLE PRIMITIVE))]
+                                (if (!= value 0)
+                                    value
+                                    (found env module raw TYPES))))
+                        (_ 0)))]
+        (when (not (graph/known? g decl))
+          (break :try (Ok (results/answer0 "NotInProgram"))))
+        (let [a (.alc (.regions context))
+              (mut ids) (ArrayList::new [u32] a)
+              (mut texts) (ArrayList::new [(slice u8)] a)]
+          (graph/query g
+                       decl
+                       (or (= op ops/DEPENDENTS) (= op ops/DEPENDENT-CLOSURE))
+                       (or (= op ops/DEPENDENCY-CLOSURE)
+                           (= op ops/DEPENDENT-CLOSURE))
+                       (mut ids))
+          (for id ids
+            (let [text (graph/name g id)
+                  (mut at) (len texts)]
+              (push! (mut texts) text)
+              (loop (when (or (= at 0)
+                              (not (before? text (get texts (- at 1)))))
+                      (break))
+                (set! (mut texts) at (get texts (- at 1)))
+                (set! at (- at 1)))
+              (set! (mut texts) at text)))
+          (let [answer (names-answer! (mut context) texts)]
+            (free! (mut ids))
+            (free! (mut texts))
+            answer))))))
+
+;; ---- what a module uses, field uses, casts, resolved uses, headers -----------
+(defn sort-texts! [(texts (mut (ArrayList (slice u8))))] (-> void)
+  (for i (range 1 (len texts))
+    (let [value (get texts i)
+          (mut j) i]
+      (loop (when (or (= j 0) (not (before? value (get texts (- j 1)))))
+              (break))
+        (set! (mut texts) j (get texts (- j 1)))
+        (set! j (- j 1)))
+      (set! (mut texts) j value))))
+
+(defn tree-of [(source loader/Session) (file u32)] (-> (Option syntax/Tree))
+  (if (>= (cast i64 file) (len (.files (.store source))))
+      (None)
+      (.tree (get (.files (.store source)) (cast i64 file)))))
+
+(defn form-head [(source loader/Session) (form modules/Form)] (-> (slice u8))
+  (match (tree-of source (.file form))
+    (Some [tree]
+          (let [head (.first (s/at tree (.node form)))]
+            (if (and (!= head 0) (syntax/symbol? (s/at tree head)))
+                (s/symbol-name tree
+                               (slice (.bytes (get (.files (.store source))
+                                                   (cast i64 (.file form)))))
+                               head)
+                "")))
+    (_ "")))
+
+;; The declaration the symbol at NODE of FORM's file names in MODULE, or 0.
+(defn site-decl [(source loader/Session)
+                 (env resolver/Environment)
+                 (module u32)
+                 (file u32)
+                 (node u32)
+                 (mask u32)] (-> u32)
+  (match (tree-of source file)
+    (Some [tree]
+          (if (or (= node 0) (not (syntax/symbol? (s/at tree node))))
+              0
+              (let [found
+                      (resolver/lookup-site env
+                                            module
+                                            tree
+                                            (slice (.bytes (get (.files (.store source))
+                                                                (cast i64 file))))
+                                            node
+                                            mask)]
+                (if (and (!= (.first found) 0) (= (.second found) 0))
+                    (.first found)
+                    0))))
+    (_ 0)))
+
+;; `code-module-uses MODULE`: what MODULE uses outside its own declarations
+;; (the original's module-uses!): its exports and `export-c`s, its impls'
+;; methods, what its `meta` forms and assertions name, the functions it
+;; registers as checkers and transforms, and the macros it calls outside every
+;; function; the graph's declarations among them, sorted.
+(defn module-uses! [(context (mut code/Context))
+                    (view View)
+                    (module u32)
+                    (out (mut (ArrayList (slice u8))))] (-> void)
+  (build! view)
+  (let [source (load (.source view))
+        facts (load (.facts view))
+        g (.dependencies facts)
+        a (.alc (load out))
+        (mut uses) (HashMap::new-scalar [u32 bool] a)
+        (mut owners) (HashMap::new-scalar [u32 bool] a)
+        (mut ends) (HashMap::new-scalar [u32 u32] a)
+        (mut stack) (ArrayList::new [u32] a)]
+    (match (environment source)
+      (Some [env]
+            (for i (range 1 (len (.declarations (.index source))))
+              (let [d (get (.declarations (.index source)) i)]
+                (when (= (declarations/namespace (.index source) (.module d))
+                         module)
+                  (cond (= (.kind d) 17) (set! (mut uses) (cast u32 i) true)
+                        (or (= (.kind d) 16) (= (.kind d) 18) (= (.kind d) 19))
+                          (set! (mut owners) (cast u32 i) true)
+                        (or (= (.kind d) 1)
+                            (= (.kind d) 15)
+                            (= (.kind d) 17)
+                            (= (.kind d) 20))
+                          (match (tree-of source (.file d))
+                            (Some [tree]
+                                  (when (and (!= (.node d) 0)
+                                             (< (cast i64 (.node d))
+                                                (len (.nodes tree))))
+                                    (set! (mut ends)
+                                          (cast u32 i)
+                                          (form-end tree (.node d) (mut stack)))))
+                            (_ 0))
+                        :else 0))))
+            (for key (.facts facts)
+              (match (get (.facts facts) key)
+                (Some [fact]
+                      (when (and (contains? owners (.owner fact))
+                                 (!= (.decl fact) 0))
+                        (set! (mut uses) (.decl fact) true)))
+                (_ 0)))
+            ; the module's declarations of exports and registrations, as written
+            (let [written
+                    (if (= (p/cast u64 (.authored view)) 0)
+                        source
+                        (load (.authored view)))]
+              (for form (.forms (.graph written))
+                (when (= (.module form) module)
+                  (let [head (form-head written form)
+                        tree
+                          (match (tree-of written (.file form))
+                            (Some [tree] tree)
+                            (_ (zeroed syntax/Tree)))]
+                    (cond (or (= head "export") (= head "export-c"))
+                            (let [(mut at)
+                                    (s/next tree
+                                            (.first (s/at tree (.node form))))]
+                              (loop (when (= at 0) (break))
+                                (let [node (s/at tree at)
+                                      name
+                                        (if (= (.tag node) 6) (.first node) at)
+                                      decl
+                                        (site-decl written
+                                                   env
+                                                   module
+                                                   (.file form)
+                                                   name
+                                                   0)]
+                                  (when (!= decl 0) (set! (mut uses) decl true)))
+                                (set! at (s/next tree at))))
+                          (or (= head "checker")
+                              (= head "transform")
+                              (= head "transform-once"))
+                            (let [decl
+                                    (site-decl written
+                                               env
+                                               module
+                                               (.file form)
+                                               (s/next tree
+                                                       (.first (s/at tree
+                                                                     (.node form))))
+                                               CALLABLE)]
+                              (when (!= decl 0) (set! (mut uses) decl true)))
+                          :else 0)))))
+            (for form (.forms (.graph source))
+              (when (= (.module form) module)
+                (let [head (form-head source form)
+                      tree
+                        (match (tree-of source (.file form))
+                          (Some [tree] tree)
+                          (_ (zeroed syntax/Tree)))]
+                  ; macros this form's expansion called, outside every function
+                  (let [table (.context tree)]
+                    (when (!= (p/cast u64 table) 0)
+                      (do
+                        (for node (.expansions table)
+                          (when (and (form-holds? tree (.node form) node)
+                                     (not (inside-function? source
+                                                            ends
+                                                            (.file form)
+                                                            node)))
+                            (let [macro
+                                    (first-of-kind source
+                                                   (declared source
+                                                             (lexical/expansion table
+                                                                                node))
+                                                   1)]
+                              (when (!= macro 0) (set! (mut uses) macro true)))))
+                        (for call (.calls table)
+                          (when (and (form-holds? tree
+                                                  (.node form)
+                                                  (.node call))
+                                     (not (inside-function? source
+                                                            ends
+                                                            (.file form)
+                                                            (.node call))))
+                            (let [macro
+                                    (first-of-kind source
+                                                   (declared source
+                                                             (names/spelling (.modules table)
+                                                                             (.name call)))
+                                                   1)]
+                              (when (!= macro 0) (set! (mut uses) macro true))))))))))))
+      (_ 0))
+    (for decl uses
+      (when (graph/known? g decl) (push! (mut out) (graph/name g decl))))
+    (sort-texts! (mut out))
+    (free! (mut uses))
+    (free! (mut owners))
+    (free! (mut ends))
+    (free! (mut stack))))
+
+;; Does the top-level form at ROOT hold NODE (nodes are numbered in order)?
+(defn form-holds? [(tree syntax/Tree) (root u32) (node u32)] (-> bool)
+  (let [next (s/next tree root)]
+    (and (>= node root) (or (= next 0) (< node next)))))
+
+(defn inside-function? [(source loader/Session)
+                        (ends (ref (HashMap u32 u32)))
+                        (file u32)
+                        (node u32)] (-> bool)
+  (block :inside
+    (for decl ends
+      (let [d (get (.declarations (.index source)) (cast i64 decl))]
+        (when (and (= (.file d) file)
+                   (>= node (.node d))
+                   (< node (match (get ends decl) (Some [e] e) (_ (: 0 u32)))))
+          (break :inside true))))
+    false))
+
+;; The nominal struct a field access reads through TYPE (a pointer's pointee),
+;; 0 for none, or u32 max for a type parameter.
+(defn accessed-struct [(model types/Table) (type u32)] (-> u32)
+  (if (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      0
+      (let [node (get (.nodes model) (cast i64 type))]
+        (cond (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+                (cast u32 (.identity node))
+              (= (.kind node) k/PARAMETER) (: 4294967295 u32)
+              (or (= (.kind node) k/POINTER)
+                  (= (.kind node) k/REFERENCE)
+                  (= (.kind node) k/MUTABLE-REFERENCE))
+                (let [args (types/arguments model type)]
+                  (if (= (len args) 0) 0 (accessed-struct model (get args 0))))
+              :else 0))))
+
+;; `code-field-uses STRUCT`: the fields of STRUCT the checked program reads,
+;; writes or takes the offset of, in the order first used; `_`: those read
+;; through a type parameter.
+(defn field-uses! [(view View)
+                   (name (slice u8))
+                   (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [source (load (.source view))
+        facts (load (.facts view))
+        model (load (.model facts))
+        generic (= name "_")
+        target (if generic 0 (first-of-kind source (declared source name) 4))
+        (mut seen) (HashMap::new-scalar [u32 bool] (.alc (load out)))]
+    (when (or generic (!= target 0))
+      (for key (.facts facts)
+        (match (get (.facts facts) key)
+          (Some [fact]
+                (when (and (or (= (.kind fact) 38) (= (.kind fact) 39))
+                           (!= (.selector fact) 0)
+                           (< (cast i64 (.selector fact))
+                              (len (.entries (.symbols source)))))
+                  (let [owner (accessed-struct model (.operand fact))]
+                    (when (and (if generic
+                                   (= owner 4294967295)
+                                   (= owner target))
+                               (not (contains? seen (.selector fact))))
+                      (set! (mut seen) (.selector fact) true)
+                      (push! (mut out)
+                             (names/spelling (.symbols source) (.selector fact)))))))
+          (_ 0))))
+    (free! (mut seen))))
+
+;; The struct a pointer cast converts to or from: TYPE's pointee, when a struct.
+(defn cast-struct [(model types/Table) (type u32)] (-> u32)
+  (if (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      0
+      (let [node (get (.nodes model) (cast i64 type))]
+        (if (!= (.kind node) k/POINTER)
+            0
+            (let [args (types/arguments model type)]
+              (if (= (len args) 0)
+                  0
+                  (let [inner (get (.nodes model) (cast i64 (get args 0)))]
+                    (if (or (= (.kind inner) k/NOMINAL)
+                            (= (.kind inner) k/APPLICATION))
+                        (cast u32 (.identity inner))
+                        0))))))))
+
+(defn cast-end! [(source loader/Session)
+                 (model types/Table)
+                 (type u32)
+                 (seen (mut (HashMap u32 bool)))
+                 (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [struct (cast-struct model type)]
+    (when (and (!= struct 0)
+               (= (.kind (get (.declarations (.index source)) (cast i64 struct)))
+                  4)
+               (not (contains? seen struct)))
+      (set! (mut seen) struct true)
+      (push! (mut out) (qualified source struct (.alc (load out)))))))
+
+;; `code-cast-structs`: the structs some pointer cast converts to or from.
+(defn cast-structs! [(view View) (out (mut (ArrayList (slice u8))))] (-> void)
+  (let [source (load (.source view))
+        facts (load (.facts view))
+        model (load (.model facts))
+        (mut seen) (HashMap::new-scalar [u32 bool] (.alc (load out)))]
+    (for key (.facts facts)
+      (match (get (.facts facts) key)
+        (Some [fact]
+              (when (= (.kind fact) 12)
+                (cast-end! source model (.written fact) (mut seen) (mut out))
+                (cast-end! source model (.operand fact) (mut seen) (mut out))))
+        (_ 0)))
+    (free! (mut seen))))
+
+;; `code-resolved-uses NAME`: how many checked uses resolve to NAME, generated
+;; code included; a match arm's pattern is none.
+(defn resolved-uses [(view View) (name (slice u8))] (-> i64)
+  (let [source (load (.source view))
+        facts (load (.facts view))
+        head (declared source name)
+        (mut count) 0]
+    (for key (.facts facts)
+      (match (get (.facts facts) key)
+        (Some [fact]
+              (when (and (!= (.decl fact) 0)
+                         (!= (.kind fact) 46)
+                         (block :named
+                           (let [(mut id) head]
+                             (loop (when (= id 0) (break))
+                               (when (= id (.decl fact)) (break :named true))
+                               (set! id
+                                     (.next (get (.declarations (.index source))
+                                                 (cast i64 id))))))
+                           false))
+                (set! count (+ count 1))))
+        (_ 0)))
+    count))
+
+;; `module-header MODULE`: `(module MODULE)` and the module's own import and
+;; export forms, each once, as written.
+(defn module-header! [(context (mut code/Context))
+                      (view View)
+                      (module u32)
+                      (name (slice u8))] (-> (Result results/Answer code/Error))
+  (try (let [source (load (.source view))
+             a (.alc (.regions context))
+             (mut text) (StrBuf::new a)
+             (mut texts) (ArrayList::new [StrBuf] a)
+             result
+               (try
+                 (format! (mut text) "(module {})\n" name)
+                 (for head ["import" "export"]
+                   (for form (.forms (.graph source))
+                     (when (and (= (.module form) module)
+                                (= (form-head source form) head))
+                       (let [(mut one) (StrBuf::new a)
+                             node
+                               (p/cast (ptr i8)
+                                       (match (tree-of source (.file form))
+                                         (Some [tree]
+                                               (p/index (.data (.nodes tree))
+                                                        (cast i64 (.node form))))
+                                         (_ (p/cast (ptr syntax/Node) 0))))]
+                         (try! (form-text! (mut context) node (mut one)))
+                         (if (block :seen
+                               (for t texts
+                                 (when (= (str t) (str one)) (break :seen true)))
+                               false)
+                             (free! (mut one))
+                             (do
+                               (format! (mut text) "{}\n" (str one))
+                               (push! (mut texts) one)))))))
+                 (let [root (try! (read-forms! (mut context) (str text)))]
+                   (Ok (results/answer1 "Answer" (results/code-value root)))))]
+         (for t texts (let [(mut t) t] (free! (mut t))))
+         (free! (mut texts))
+         (free! (mut text))
+         result)))
+
+(defn uses-query! [(context (mut code/Context))
+                   (view View)
+                   (op u32)
+                   (node (ptr i8))] (-> (Result results/Answer code/Error))
+  (try
+    (when (not (available? view))
+      (break :try (Ok (results/answer0 "NoProgram"))))
+    (let [source (load (.source view))
+          a (.alc (.regions context))
+          (mut texts) (ArrayList::new [(slice u8)] a)
+          result
+            (try
+              (when (= op ops/CAST-STRUCTS)
+                (cast-structs! view (mut texts))
+                (break :try (names-answer! (mut context) texts)))
+              (let [name (try! (name-argument context op node))]
+                (cond (= op ops/FIELD-USES)
+                        (do
+                          (field-uses! view name (mut texts))
+                          (names-answer! (mut context) texts))
+                      (= op ops/RESOLVED-USES)
+                        (Ok (results/answer1 "Answer"
+                                             (results/code-value (try! (code/publish! (mut context)
+                                                                                      (None [sources/Site])
+                                                                                      8
+                                                                                      (p/cast u64
+                                                                                              (resolved-uses view
+                                                                                                             name))
+                                                                                      0)))))
+                      :else
+                        (let [module (module-named source name)]
+                          (if (or (= module 0)
+                                  (not (program-module? source module)))
+                              (Ok (results/answer0 "NotInProgram"))
+                              (if (= op ops/MODULE-USES)
+                                  (do
+                                    (module-uses! (mut context)
+                                                  view
+                                                  module
+                                                  (mut texts))
+                                    (names-answer! (mut context) texts))
+                                  (module-header! (mut context)
+                                                  view
+                                                  module
+                                                  name)))))))]
+      (free! (mut texts))
+      result)))
+
+; Answer a declared-sum query: its arm and fields, for code_results/encode.
+(defn query! [(context (mut code/Context))
+              (view View)
+              (op u32)
+              (node (ptr i8))
+              (argument (ptr i8))]
+  (-> (Result results/Answer code/Error))
+  (cond (not (ops/implemented? op)) (Err (refusal context op))
+        (= op ops/RESOLVE-AT) (resolve-at! (mut context) view node argument)
+        (= op ops/ALIAS-OF) (alias-of! (mut context) view node)
+        (= op ops/MACRO-OF) (macro-of! (mut context) node)
+        (= op ops/DECL) (decl! (mut context) view node)
+        (and (>= op ops/DEPENDENCIES) (<= op ops/DEPENDENT-CLOSURE))
+          (dependencies! (mut context) view op node)
+        (and (>= op ops/PROGRAM-MODULES) (<= op ops/DEFINITION-SOURCE))
+          (program-query! (mut context) view op node)
+        (or (= op ops/MODULE-USES)
+            (= op ops/RESOLVED-USES)
+            (= op ops/FIELD-USES)
+            (= op ops/CAST-STRUCTS)
+            (= op ops/MODULE-HEADER))
+          (uses-query! (mut context) view op node)
+        :else (Err (refusal context op))))
+
+; `code-source`: CODE as source text, borrowed from the invocation's regions.
+(defn source! [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result (slice u8) code/Error))
+  (try
+    (when (= (p/cast u64 node) 0)
+      (break :try (Err (usage context "code-source: expects a Code form"))))
+    (let [(mut out) (StrBuf::new (.alc (.regions context)))
+          result (display! (mut context) node (mut out))]
+      (match result
+        (Err [error] (free! (mut out)) (Err error))
+        (Ok [_]
+            ; The text lives in the context's generated pool, as a string atom.
+            (let [atom
+                    (storage/atom! (mut (.generated context))
+                                   (None [sources/Site])
+                                   2
+                                   (str out))]
+              (free! (mut out))
+              (match atom
+                (Some [value] (code/text context (p/cast (ptr i8) value)))
+                (_ (Err (code/Capacity))))))))))

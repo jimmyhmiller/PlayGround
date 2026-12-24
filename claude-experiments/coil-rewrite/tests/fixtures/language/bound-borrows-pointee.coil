@@ -1,0 +1,9 @@
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn none-left? [(xs (ptr (ArrayList i64)))] (-> bool)
+  (empty? xs))
+
+(defn main [] (-> i64)
+  (let [(mut xs) (ArrayList::new [i64] (malloc-allocator))]
+    (if (none-left? (cast (ptr (ArrayList i64)) (mut xs))) 1 0)))

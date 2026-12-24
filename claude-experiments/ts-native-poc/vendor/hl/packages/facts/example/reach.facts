@@ -1,0 +1,6 @@
+facts
+relation root(n)
+relation edge(f, g)
+relation reach(n)
+reach(N) :- root(N) ;
+reach(G) :- reach(F), edge(F, G) ;

@@ -1,0 +1,28 @@
+(deftrait Container [Self Elem]
+  (head [(c Self)] (-> (Option Elem)))
+  (size [(c Self)] (-> i64)))
+
+(defstruct IntBox [(v i64)])
+
+(impl Container IntBox
+  (head [(c IntBox)] (-> (Option i64))
+    (Some (.v c)))
+  (size [(c IntBox)] (-> i64)
+    1))
+
+(defstruct NoBox [(x i64)])
+
+(impl Container NoBox
+  (head [(c NoBox)] (-> (Option i64))
+    (None))
+  (size [(c NoBox)] (-> i64)
+    0))
+
+(defn describe [(C Container)] [(c C)] (-> i64)
+  (match (head c) (Some [_] (+ 100 (size c))) (None [] (size c))))
+
+(defn just-size [(C Container)] [(c C)] (-> i64)
+  (size c))
+
+(defn main [] (-> i64)
+  (+ (describe (IntBox :v 3)) (describe (NoBox :x 1)) (just-size (IntBox :v 3))))

@@ -1,0 +1,541 @@
+(module rewrite.wasm_ir)
+(import "rewrite.wasm_core" :use *)
+(import "rewrite.wasm_ops" :use *)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [starts-with])
+(import "coil.primitive" :as p)
+
+; (primitive/llvm-ir TYPE [ARGS...] "IR") on the wasm backend, as the original's
+; codegen_wasm interprets it: `ret`, `extractvalue`/`insertvalue` on slices and
+; structs, the scalar float intrinsics (`call T @llvm.OP.fN(...)`, one wasm
+; instruction where wasm has it, otherwise the libm function), `declare`, and
+; `call void @llvm.trap()` / `unreachable`. Anything else is a hard error
+; naming the offending line or operation, with the original's messages.
+
+; ---------------------------------------------------------------- IR types
+(const TINT (: 1 u32))  ; iN
+
+(const TFLOAT (: 2 u32))  ; float / double
+
+(const TPTR (: 3 u32))  ; ptr
+
+(const TCOIL (: 4 u32))  ; a Coil type
+
+(defstruct IType [(kind u32) (bits u32) (coil u32)])
+
+(defstruct IValue [(value Loc) (type IType)])
+
+(defstruct Binding [(name (slice u8)) (value IValue)])
+
+(defstruct State
+  [(env (ArrayList Binding))
+   (args (ArrayList IValue))
+   (result IType)
+   (toks (ArrayList (slice u8)))
+   (at i64)
+   (done bool)
+   (ret Loc)])
+
+; The IR type a Coil type stands for.
+(defn coil-itype [(f (ref Fn)) (type u32)] (-> IType)
+  (let [kind (kind-of f type)]
+    (cond (integer-kind? kind)
+            (IType
+              :kind TINT
+              :bits (cast u32 (bits-of f type))
+              :coil type)
+          (= kind k/BOOL)
+            (IType
+              :kind TINT
+              :bits 1
+              :coil type)
+          (= kind k/FLOAT)
+            (IType
+              :kind TFLOAT
+              :bits (cast u32 (.identity (tnode f type)))
+              :coil type)
+          (= (class-of f type) X-CLASS)
+            (IType
+              :kind TPTR
+              :bits 64
+              :coil type)
+          :else
+            (IType
+              :kind TCOIL
+              :bits 0
+              :coil type))))
+
+(defn scalar? [(t IType)] (-> bool)
+  (!= (.kind t) TCOIL))
+
+; ---------------------------------------------------------------- tokens
+(defn tokenize! [(st (mut State)) (line (slice u8))] (-> void)
+  (clear! (mut (.toks st)))
+  (set! (.at st) 0)
+  (let [(mut start) -1]
+    (for i (range 0 (len line))
+      (let [c (get line i)]
+        (cond (or (= c 32) (= c 9) (= c 44) (= c 13))
+                (do
+                  (when (>= start 0)
+                    (push! (mut (.toks st)) (subslice line start i)))
+                  (set! start -1))
+              (or (= c 123) (= c 125) (= c 40) (= c 41) (= c 60) (= c 62))
+                (do
+                  (when (>= start 0)
+                    (push! (mut (.toks st)) (subslice line start i)))
+                  (push! (mut (.toks st)) (subslice line i (+ i 1)))
+                  (set! start -1))
+              :else (when (< start 0) (set! start i)))))
+    (when (>= start 0)
+      (push! (mut (.toks st)) (subslice line start (len line))))))
+
+(defn tok [(st (ref State)) (i i64)] (-> (slice u8))
+  (if (< i (len (.toks st))) (get (.toks st) i) ""))
+
+(defn peek [(st (ref State))] (-> (slice u8))
+  (tok st (.at st)))
+
+(defn next! [(st (mut State))] (-> (slice u8))
+  (let [t (tok st (.at st))] (set! (.at st) (+ (.at st) 1)) t))
+
+; flags that do not change this backend's lowering
+(defn flag? [(word (slice u8))] (-> bool)
+  (or (= word "fast")
+      (= word "nnan")
+      (= word "ninf")
+      (= word "nsz")
+      (= word "arcp")
+      (= word "contract")
+      (= word "afn")
+      (= word "reassoc")
+      (= word "tail")
+      (= word "notail")
+      (= word "noundef")))
+
+(defn skip-flags! [(st (mut State))] (-> void)
+  (while (flag? (peek st)) (next! (mut st))))
+
+(defn digits [(text (slice u8)) (start i64)] (-> (Option u64))
+  (if (>= start (len text))
+      (None)
+      (block
+        :parse
+          (let [(mut v) (: 0 u64)]
+            (for i (range start (len text))
+              (let [c (get text i)]
+                (when (or (< c 48) (> c 57)) (break :parse (None [u64])))
+                (set! v (p/iadd (p/imul v 10) (cast u64 (- c 48))))))
+            (Some v)))))
+
+(defn integer! [(f (mut Fn)) (text (slice u8))] (-> i64)
+  (match (if (and (> (len text) 0) (= (get text 0) 45))
+             (match (digits text 1)
+               (Some [v] (Some (p/isub 0 v)))
+               (_ (None [u64])))
+             (digits text 0))
+    (Some [v] (p/cast i64 v))
+    (_ (fail! (mut f)
+              (concat-text (mut f) "llvm-ir: not an integer token: " text))
+       0)))
+
+; ---------------------------------------------------------------- parsing
+(defn parse-type! [(f (mut Fn)) (st (mut State))] (-> IType)
+  (let [t (next! (mut st))]
+    (cond (= t "$ret") (.result st)
+          (and (starts-with t "$t") (> (len t) 2))
+            (match (digits t 2)
+              (Some [index]
+                    (if (< (cast i64 index) (len (.args st)))
+                        (.type (get (.args st) (cast i64 index)))
+                        (do
+                          (fail! (mut f)
+                                 (concat-text (mut f)
+                                              "llvm-ir: unsupported type token: "
+                                              t))
+                          (.result st))))
+              (_ (fail! (mut f)
+                        (concat-text (mut f)
+                                     "llvm-ir: unsupported type token: "
+                                     t))
+                 (.result st)))
+          (= t "i64")
+            (IType
+              :kind TINT
+              :bits 64
+              :coil 0)
+          (= t "i32")
+            (IType
+              :kind TINT
+              :bits 32
+              :coil 0)
+          (= t "i16")
+            (IType
+              :kind TINT
+              :bits 16
+              :coil 0)
+          (= t "i8")
+            (IType
+              :kind TINT
+              :bits 8
+              :coil 0)
+          (= t "i1")
+            (IType
+              :kind TINT
+              :bits 1
+              :coil 0)
+          (= t "ptr")
+            (IType
+              :kind TPTR
+              :bits 64
+              :coil 0)
+          (= t "double")
+            (IType
+              :kind TFLOAT
+              :bits 64
+              :coil 0)
+          (= t "float")
+            (IType
+              :kind TFLOAT
+              :bits 32
+              :coil 0)
+          :else
+            (do
+              (fail! (mut f)
+                     (concat-text (mut f) "llvm-ir: unsupported type token: " t))
+              (.result st)))))
+
+(defn slot-of-type! [(f (mut Fn)) (t IType)] (-> i64)
+  (if (scalar? t) (slot! (mut f) 8 8) (slot-for! (mut f) (.coil t))))
+
+(defn value! [(f (mut Fn)) (st (mut State)) (t IType)] (-> IValue)
+  (let [text (next! (mut st))]
+    (cond (and (> (len text) 0) (= (get text 0) 37))
+            (block :found
+              (for i (range 0 (len (.env st)))
+                (let [b (get (.env st) (- (- (len (.env st)) 1) i))]
+                  (when (= (.name b) text) (break :found (.value b)))))
+              (fail! (mut f)
+                     (concat-text (mut f) "llvm-ir: undefined value " text))
+              (IValue :value (none) :type t))
+          (and (> (len text) 1) (= (get text 0) 36))
+            (match (digits text 1)
+              (Some [index]
+                    (if (< (cast i64 index) (len (.args st)))
+                        (get (.args st) (cast i64 index))
+                        (do
+                          (fail! (mut f)
+                                 (concat-text (mut f)
+                                              "llvm-ir: undefined value "
+                                              text))
+                          (IValue :value (none) :type t))))
+              (_ (fail! (mut f)
+                        (concat-text (mut f) "llvm-ir: undefined value " text))
+                 (IValue :value (none) :type t)))
+          (= text "undef")
+            (IValue
+              :value
+                (if (scalar? t)
+                    (loc IMM 0)
+                    (loc SLOT (slot-of-type! (mut f) t)))
+              :type t)
+          (= text "zeroinitializer")
+            (if (scalar? t)
+                (IValue :value (loc IMM 0) :type t)
+                (let [slot (slot-of-type! (mut f) t)]
+                  (zero-slot! (mut f) slot (size-of (mut f) (.coil t)))
+                  (IValue :value (loc SLOT slot) :type t)))
+          :else (IValue :value (loc IMM (integer! (mut f) text)) :type t))))
+
+; ---------------------------------------------------------------- aggregates
+; The byte offset and type of element INDEX of an aggregate: a slice's data
+; pointer or length, or a struct's field.
+(defstruct Element [(offset i64) (type IType)])
+
+(defn element! [(f (mut Fn)) (agg IType) (index i64)] (-> Element)
+  (let [coil (.coil agg)]
+    (cond (and (= (.kind agg) TCOIL) (= (kind-of f coil) k/SLICE))
+            (if (= index 0)
+                (Element
+                  :offset 0
+                  :type
+                    (IType
+                      :kind TPTR
+                      :bits 64
+                      :coil 0))
+                (Element
+                  :offset 8
+                  :type
+                    (IType
+                      :kind TINT
+                      :bits 64
+                      :coil 0)))
+          (and (= (.kind agg) TCOIL)
+               (ir/nominal? (.model (.view f)) coil)
+               (not (sum-type? f coil)))
+            (let [members (variant-types f coil 0)]
+              (if (or (< index 0) (>= index (len members)))
+                  (do
+                    (fail! (mut f) "llvm-ir: extract from unknown struct")
+                    (Element :offset 0 :type agg))
+                  (Element
+                    :offset (field-offset (mut f) coil 0 (cast u32 index))
+                    :type (coil-itype f (get members index)))))
+          :else
+            (do
+              (fail! (mut f) "llvm-ir: extract/insert on unsupported aggregate")
+              (Element :offset 0 :type agg)))))
+
+; Bytes an element of IR type T occupies.
+(defn element-bytes [(f (mut Fn)) (t IType)] (-> u64)
+  (cond (= (.kind t) TCOIL) (size-of (mut f) (.coil t))
+        (!= (.coil t) 0) (store-bytes (mut f) (.coil t))
+        (= (.kind t) TINT)
+          (cond (<= (.bits t) 8) 1
+                (<= (.bits t) 16) 2
+                (<= (.bits t) 32) 4
+                :else 8)
+        (= (.kind t) TFLOAT) (cast u64 (/ (.bits t) 8))
+        :else 8))
+
+(defn signed-element? [(f (ref Fn)) (t IType)] (-> bool)
+  (and (!= (.coil t) 0) (= (.kind t) TINT) (signed-type? f (.coil t))))
+
+(defn extract! [(f (mut Fn)) (st (mut State)) (name (slice u8))] (-> void)
+  (let [agg-type (parse-type! (mut f) (mut st))
+        agg (value! (mut f) (mut st) agg-type)
+        index (integer! (mut f) (next! (mut st)))
+        e (element! (mut f) agg-type index)
+        base
+          (bytes-pointer (Arg
+                           :value (.value agg)
+                           :type 0
+                           :pointer false))]
+    (when (not (failed? f))
+      (let [t (.type e)
+            value
+              (if (scalar? t)
+                  (let [slot (begin-x! (mut f))
+                        n (element-bytes (mut f) t)
+                        o (base! (mut f) base (.offset e))]
+                    (load! (mut f) n (signed-element? f t) o)
+                    (mem-store! (mut f) 8 (p/cast u64 slot))
+                    (loc SLOT slot))
+                  (load-from! (mut f) (.coil t) base (.offset e)))]
+        (push! (mut (.env st))
+               (Binding
+                 :name name
+                 :value (IValue :value value :type t)))))))
+
+(defn insert! [(f (mut Fn)) (st (mut State)) (name (slice u8))] (-> void)
+  (let [agg-type (parse-type! (mut f) (mut st))
+        agg (value! (mut f) (mut st) agg-type)
+        element-type (parse-type! (mut f) (mut st))
+        element (value! (mut f) (mut st) element-type)
+        index (integer! (mut f) (next! (mut st)))
+        e (element! (mut f) agg-type index)]
+    (when (not (failed? f))
+      (let [size (size-of (mut f) (.coil agg-type))
+            slot (slot-for! (mut f) (.coil agg-type))
+            t (.type e)]
+        ; copy the whole aggregate in, then overwrite the element
+        (push-frame! (mut f) slot)
+        (push-addr! (mut f) (.value agg))
+        (copy-bytes! (mut f) size)
+        (if (scalar? t)
+            (let [o (base! (mut f) (loc FRAME slot) (.offset e))]
+              (push-x! (mut f) (.value element))
+              (mem-store! (mut f) (element-bytes (mut f) t) o))
+            (store-to! (mut f)
+                       (.coil t)
+                       (.value element)
+                       (loc FRAME slot)
+                       (.offset e)))
+        (push! (mut (.env st))
+               (Binding
+                 :name name
+                 :value (IValue :value (loc SLOT slot) :type agg-type)))))))
+
+; ---------------------------------------------------------------- float intrinsics
+(defn libm-arity [(name (slice u8))] (-> i64)
+  (cond (= name "fma") 3
+        (or (= name "minimum")
+            (= name "maximum")
+            (= name "copysign")
+            (= name "atan2")
+            (= name "pow"))
+          2
+        (or (= name "sqrt")
+            (= name "fabs")
+            (= name "floor")
+            (= name "ceil")
+            (= name "trunc")
+            (= name "round")
+            (= name "roundeven")
+            (= name "sin")
+            (= name "cos")
+            (= name "tan")
+            (= name "asin")
+            (= name "acos")
+            (= name "atan")
+            (= name "sinh")
+            (= name "cosh")
+            (= name "tanh")
+            (= name "exp")
+            (= name "exp2")
+            (= name "log")
+            (= name "log2")
+            (= name "log10"))
+          1
+        :else 0))
+
+; The one wasm instruction computing an intrinsic, or 0: wasm min/max propagate
+; NaN and order -0 < +0, as llvm.minimum/maximum.
+(defn native-float [(name (slice u8)) (single bool)] (-> u64)
+  (cond (= name "sqrt") (if single 0x91 0x9F)
+        (= name "fabs") (if single 0x8B 0x99)
+        (= name "ceil") (if single 0x8D 0x9B)
+        (= name "floor") (if single 0x8E 0x9C)
+        (= name "trunc") (if single 0x8F 0x9D)
+        (= name "roundeven") (if single 0x90 0x9E)
+        (= name "minimum") (if single 0x96 0xA4)
+        (= name "maximum") (if single 0x97 0xA5)
+        (= name "copysign") (if single 0x98 0xA6)
+        :else 0))
+
+(defn intrinsic-call! [(f (mut Fn)) (st (mut State)) (name (slice u8))]
+  (-> void)
+  (skip-flags! (mut st))
+  (let [rt (parse-type! (mut f) (mut st))
+        callee (next! (mut st))
+        suffix
+          (if (> (len callee) 4)
+              (subslice callee (- (len callee) 4) (len callee))
+              "")
+        base
+          (if (and (starts-with callee "@llvm.") (> (len callee) 10))
+              (subslice callee 6 (- (len callee) 4))
+              "")
+        arity (libm-arity base)]
+    (if (or (not (or (= suffix ".f32") (= suffix ".f64"))) (= arity 0))
+        (fail! (mut f)
+               (concat-text (mut f) "llvm-ir: unsupported call: " callee))
+        (let [single (= suffix ".f32")
+              (mut values) (ArrayList::new [Loc] (.alc (.toks st)))]
+          (when (= (peek st) "(") (next! (mut st)))
+          (for _ (range 0 arity)
+            (let [t (parse-type! (mut f) (mut st))]
+              (skip-flags! (mut st))
+              (push! (mut values) (.value (value! (mut f) (mut st) t)))))
+          (when (not (failed? f))
+            (let [native (native-float base single)
+                  result
+                    (if (!= native 0)
+                        (let [slot (slot! (mut f) 8 8)]
+                          (fp! (mut f))
+                          (for v values (push-float! (mut f) v single))
+                          (op! (mut f) native)
+                          (float-bits! (mut f) single)
+                          (mem-store! (mut f) 8 (p/cast u64 slot))
+                          (loc SLOT slot))
+                        (libm-call! (mut f)
+                                    (cond (= base "roundeven")
+                                            (if single "nearbyintf" "nearbyint")
+                                          single (concat-text (mut f) base "f")
+                                          :else base)
+                                    single
+                                    (slice values)))]
+              (push! (mut (.env st))
+                     (Binding
+                       :name name
+                       :value (IValue :value result :type rt)))))
+          (free! (mut values))))))
+
+; ---------------------------------------------------------------- lines
+(defn line! [(f (mut Fn)) (st (mut State)) (line (slice u8))] (-> void)
+  (tokenize! (mut st) line)
+  (let [t0 (peek st)
+        count (len (.toks st))]
+    (cond (= count 0) 0
+          (= t0 "declare") 0
+          ; `call void @llvm.trap()` then `unreachable`: stop at a trap instruction
+          (and (= t0 "call") (>= count 3) (= (tok st 2) "@llvm.trap"))
+            (trap! (mut f))
+          (= t0 "unreachable")
+            (do (set! (.done st) true) (set! (.terminated f) true))
+          (= t0 "ret")
+            (do
+              (next! (mut st))
+              (let [rt (parse-type! (mut f) (mut st))]
+                (set! (.ret st) (.value (value! (mut f) (mut st) rt)))
+                (set! (.done st) true)))
+          (and (>= count 3) (= (get t0 0) 37))
+            (let [name (next! (mut st))
+                  _ (next! (mut st))
+                  op (next! (mut st))]
+              (cond (= op "extractvalue") (extract! (mut f) (mut st) name)
+                    (= op "insertvalue") (insert! (mut f) (mut st) name)
+                    (= op "call") (intrinsic-call! (mut f) (mut st) name)
+                    :else
+                      (fail! (mut f)
+                             (concat-text (mut f)
+                                          "llvm-ir: unsupported op (only extractvalue/insertvalue/call/ret): "
+                                          op))))
+          :else
+            (fail! (mut f)
+                   (concat-text (mut f) "llvm-ir: unsupported line: " line)))))
+
+(defn llvm-ir! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [a (.alc (.nodes (.body f)))
+        body (text f (.payload n))
+        (mut st)
+          (State
+            :env (ArrayList::new [Binding] a)
+            :args (ArrayList::new [IValue] a)
+            :result (coil-itype f (.type n))
+            :toks (ArrayList::new [(slice u8)] a)
+            :at 0
+            :done false
+            :ret (none))]
+    (for i (range 0 (cast i64 (.count n)))
+      (let [arg (child f n (cast u32 i))]
+        (push! (mut (.args st))
+               (IValue :value (val f arg) :type (coil-itype f (type-of f arg))))))
+    (let [(mut start) 0]
+      (for i (range 0 (+ (len body) 1))
+        (when (or (= i (len body)) (= (get body i) 10))
+          (let [line (subslice body start i)]
+            (set! start (+ i 1))
+            (when (and (> (len line) 0) (not (failed? f)))
+              (if (.done st)
+                  (let [(mut blank) true]
+                    (for c line
+                      (when (and (!= c 32) (!= c 9) (!= c 13))
+                        (set! blank false)))
+                    (when (not blank)
+                      (fail! (mut f)
+                             (concat-text (mut f)
+                                          "llvm-ir: code after ret: "
+                                          line))))
+                  (line! (mut f) (mut st) line)))))))
+    (when (and (not (.done st)) (not (failed? f)))
+      (fail! (mut f) "llvm-ir: body did not ret"))
+    (let [type (.type n)
+          value (.ret st)]
+      (cond (.terminated f) (set-val! (mut f) id (none))
+            (and (= (class-of f type) X-CLASS) (= (.kind value) IMM))
+              (set-val! (mut f)
+                        id
+                        (integer-imm f type (p/cast u64 (.value value))))
+            (and (= (class-of f type) X-CLASS) (!= (.kind value) NONE))
+              (let [slot (begin-x! (mut f))]
+                (push-x! (mut f) value)
+                (canon! (mut f) (bits-of f type) (signed-type? f type))
+                (end-x! (mut f) id slot))
+            :else (set-val! (mut f) id value)))
+    (free! (mut (.env st)))
+    (free! (mut (.args st)))
+    (free! (mut (.toks st)))))

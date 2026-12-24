@@ -1,0 +1,195 @@
+(module gui.app.ui)
+(import "coil.primitive" :as primitive)
+(import "gui.api" :use [AppInput ButtonState])
+(import "gui.math" :use *)
+(import "gui.render.group" :use [RenderGroup push-ui-rect])
+(import "gui.app.state" :use [UiMemory])
+(import "gui.app.font" :use [Font push-text text-width])
+
+; Immediate-mode widgets: each frame, a widget call draws the widget and
+; answers what the mouse did to it. Coordinates are UI pixels. Widgets are
+; named by integer ids the caller chooses; the only memory between frames is
+; UiMemory (which widget is hot, which is held).
+(defstruct Ui
+  [(group (ptr RenderGroup))
+   (font (ptr Font))
+   (memory (ptr UiMemory))
+   (mouse V2)
+   (down bool)
+   (pressed bool)
+   (released bool)])
+
+(defn pressed? [(b ButtonState)] (-> bool)
+  (or (and (.ended-down b) (> (.half-transitions b) (: 0 i32)))
+      (> (.half-transitions b) (: 1 i32))))
+
+(defn released? [(b ButtonState)] (-> bool)
+  (or (and (not (.ended-down b)) (> (.half-transitions b) (: 0 i32)))
+      (> (.half-transitions b) (: 1 i32))))
+
+(defn ui-begin [(memory (ptr UiMemory))
+                (group (ptr RenderGroup))
+                (font (ptr Font))
+                (input (ptr AppInput))
+                (ui-scale i64)] (-> Ui)
+  (let [mouse (field input mouse)
+        left (.left mouse)]
+    (set! (.hot memory) 0)
+    (Ui
+      :group group
+      :font font
+      :memory memory
+      :mouse (scale (/ (: 1.0 f32) (f32-of ui-scale)) (.p mouse))
+      :down (.ended-down left)
+      :pressed (and (.inside mouse) (pressed? left))
+      :released (released? left))))
+
+;;; Let go of whatever the mouse held when the button came up.
+(defn ui-end [(ui (ptr Ui))] (-> i64)
+  (if (or (.released ui) (not (.down ui)))
+      (set! (.active (.memory ui)) 0)
+      0)
+  0)
+
+(defn inside? [(ui (ptr Ui)) (lo V2) (hi V2)] (-> bool)
+  (let [m (.mouse ui)]
+    (and (>= (.x m) (.x lo))
+         (>= (.y m) (.y lo))
+         (< (.x m) (.x hi))
+         (< (.y m) (.y hi)))))
+
+;;; The interaction core: true when the widget `id` over [lo, hi) was
+;;; clicked (pressed and released on it). Marks it hot while hovered and
+;;; active while held.
+(defn interact [(ui (ptr Ui)) (id i64) (lo V2) (hi V2)] (-> bool)
+  (let [memory (.memory ui)
+        over (inside? ui lo hi)]
+    (if (and over (or (= (.active memory) 0) (= (.active memory) id)))
+        (do (set! (.hot memory) id) 0)
+        0)
+    (if (and over (.pressed ui) (= (.active memory) 0))
+        (do
+          (set! (.active memory) id)
+          (set! (.drag-start memory) (.mouse ui))
+          0)
+        0)
+    (and (= (.active memory) id) (.released ui) over)))
+
+(defn held? [(ui (ptr Ui)) (id i64)] (-> bool)
+  (= (.active (.memory ui)) id))
+
+(defn hot? [(ui (ptr Ui)) (id i64)] (-> bool)
+  (= (.hot (.memory ui)) id))
+
+; ---------------------------------------------------------------- look
+(defn background [] (-> V4)
+  (rgb 0x16141f))
+
+(defn ink [] (-> V4)
+  (rgb 0xe4def2))
+
+(defn dim-ink [] (-> V4)
+  (rgb 0x8d84a8))
+
+(defn panel-color [] (-> V4)
+  (rgb 0x221f30))
+
+(defn edge-color [] (-> V4)
+  (rgb 0x3d3854))
+
+(defn accent [] (-> V4)
+  (rgb 0x5fcca9))
+
+(defn button-color [(ui (ptr Ui)) (id i64)] (-> V4)
+  (cond (held? ui id) (rgb 0x1d5c4c)
+        (hot? ui id) (rgb 0x3a9c81)
+        :else (rgb 0x2b7a65)))
+
+; ---------------------------------------------------------------- drawing
+(defn rect [(ui (ptr Ui)) (lo V2) (hi V2) (color V4)] (-> i64)
+  (push-ui-rect (.group ui) lo hi color))
+
+;;; A one-pixel outline just inside [lo, hi).
+(defn frame [(ui (ptr Ui)) (lo V2) (hi V2) (color V4)] (-> i64)
+  (rect ui lo (v2 (.x hi) (+ (.y lo) 1.0)) color)
+  (rect ui (v2 (.x lo) (- (.y hi) 1.0)) hi color)
+  (rect ui lo (v2 (+ (.x lo) 1.0) (.y hi)) color)
+  (rect ui (v2 (- (.x hi) 1.0) (.y lo)) hi color))
+
+(defn panel [(ui (ptr Ui)) (lo V2) (hi V2)] (-> i64)
+  (rect ui lo hi (panel-color))
+  (frame ui lo hi (edge-color)))
+
+;;; Text with its top-left at `p`, `size` pixels per font pixel.
+(defn label [(ui (ptr Ui)) (s (slice u8)) (p V2) (size i64) (color V4)]
+  (-> i64)
+  (push-text (.group ui) (.font ui) s p size color))
+
+;;; Text centered in [lo, hi).
+(defn label-in [(ui (ptr Ui)) (s (slice u8)) (lo V2) (hi V2) (color V4)]
+  (-> i64)
+  (label ui
+         s
+         (v2 (floorf (* (: 0.5 f32) (- (+ (.x lo) (.x hi)) (text-width s 1))))
+             (floorf (- (* (: 0.5 f32) (+ (.y lo) (.y hi))) 3.5)))
+         1
+         color))
+
+; ---------------------------------------------------------------- widgets
+;;; A text button. True on the frame it is clicked. A primary button is
+;;; filled; the others are outlined.
+(defn button [(ui (ptr Ui))
+              (id i64)
+              (lo V2)
+              (hi V2)
+              (text (slice u8))
+              (primary bool)] (-> bool)
+  (let [clicked (interact ui id lo hi)]
+    (if primary
+        (rect ui lo hi (button-color ui id))
+        (rect ui lo hi (if (hot? ui id) (edge-color) (panel-color))))
+    (frame ui lo hi (accent))
+    (label-in ui text lo hi (if primary (rgb 0xffffff) (accent)))
+    clicked))
+
+;;; A box, ticked or not, with its label to its right; clicking either flips
+;;; it. Returns whether it is ticked after this frame.
+(defn checkbox [(ui (ptr Ui)) (id i64) (p V2) (text (slice u8)) (on bool)]
+  (-> bool)
+  (let [hi (+ p (v2 10.0 10.0))
+        clicked
+          (interact ui id p (v2 (+ (.x hi) (+ 6.0 (text-width text 1))) (.y hi)))
+        now (if clicked (not on) on)]
+    (rect ui p hi (if (hot? ui id) (rgb 0x2f2a44) (rgb 0x1b1828)))
+    (frame ui p hi (accent))
+    (if now (rect ui (+ p (v2 3.0 3.0)) (- hi (v2 3.0 3.0)) (accent)) 0)
+    (label ui text (v2 (+ (.x hi) 6.0) (+ (.y p) 2.0)) 1 (ink))
+    now))
+
+;;; A value from 0 to 1 along a track over [lo, hi): pressing or dragging on
+;;; the track sets it. Returns the value after this frame.
+(defn slider [(ui (ptr Ui)) (id i64) (lo V2) (hi V2) (value f32)] (-> f32)
+  (interact ui id lo hi)
+  (let [w (- (.x hi) (.x lo))
+        now
+          (if (held? ui id)
+              (clampf (/ (- (.x (.mouse ui)) (.x lo)) w) 0.0 1.0)
+              value)
+        knob (floorf (+ (.x lo) (* now w)))
+        mid (floorf (* (: 0.5 f32) (+ (.y lo) (.y hi))))]
+    (rect ui (v2 (.x lo) (- mid 1.0)) (v2 (.x hi) (+ mid 1.0)) (edge-color))
+    (rect ui (v2 (.x lo) (- mid 1.0)) (v2 knob (+ mid 1.0)) (accent))
+    (rect ui
+          (v2 (- knob 2.0) (.y lo))
+          (v2 (+ knob 3.0) (.y hi))
+          (if (or (hot? ui id) (held? ui id)) (rgb 0xffffff) (ink)))
+    now))
+
+;;; One of a row of choices: a button drawn lit when it is the chosen one.
+(defn tab [(ui (ptr Ui)) (id i64) (lo V2) (hi V2) (text (slice u8)) (on bool)]
+  (-> bool)
+  (let [clicked (interact ui id lo hi)]
+    (rect ui lo hi (if on (accent) (if (hot? ui id) (edge-color) (panel-color))))
+    (frame ui lo hi (accent))
+    (label-in ui text lo hi (if on (background) (ink)))
+    clicked))

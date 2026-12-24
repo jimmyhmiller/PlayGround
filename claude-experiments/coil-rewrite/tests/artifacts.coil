@@ -1,0 +1,149 @@
+(module rewrite.tests.artifacts)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.process" :as process)
+(import "coil.fs" :as fs)
+(import "coil.str" :use [StrBuf format!])
+
+(deftest publication-is-atomic-and-linker-arguments-are-literal
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut s) (from-source "(defn main [] (-> i32) 42)")
+        (mut path) (StrBuf::new a)]
+    (format! (mut path) "build/artifact ' ; $literal-{}" (process/id))
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (match (compiler/object! (mut s) 0 machine)
+      (Err [error] (compiler/free-error! a error) (assert false))
+      (Ok [buffer]
+          (match (fs/write-file a (str path) "previous output")
+            (Ok [_] 0)
+            (Err [_] (assert false)))
+          (for program ["/usr/bin/false" "/nonexistent/linker"]
+            (match (artifacts/publish! a buffer (str path) false program)
+              (Ok [_] (assert false))
+              (Err [error] (target/free-error! a error)))
+            (match (fs/read-file a (str path))
+              (Ok [bytes]
+                  (assert-eq bytes "previous output")
+                  (alloc/free [u8] a bytes))
+              (Err [_] (assert false))))
+          (match (artifacts/publish-linked-backend! a
+                                                    buffer
+                                                    (str path)
+                                                    false
+                                                    "cc"
+                                                    1
+                                                    2
+                                                    ["-lcoil_missing_atomic_test_library"])
+            (Err [error] (target/free-error! a error))
+            (_ (assert false)))
+          (match (fs/read-file a (str path))
+            (Ok [bytes]
+                (assert-eq bytes "previous output")
+                (alloc/free [u8] a bytes))
+            (_ (assert false)))
+          (match (artifacts/publish! a buffer (str path) true "")
+            (Ok [_] 0)
+            (Err [error] (target/free-error! a error) (assert false)))
+          (match (fs/read-file a (str path))
+            (Ok [bytes]
+                (assert-eq bytes (target/bytes buffer))
+                (alloc/free [u8] a bytes))
+            (Err [_] (assert false)))
+          (match (artifacts/publish! a buffer (str path) false "cc")
+            (Ok [_] 0)
+            (Err [error]
+                 (println "{}: {}" (.phase error) (.message error))
+                 (target/free-error! a error)
+                 (assert false)))
+          (let [child (p/alloc-stack process/Child)]
+            (store! child (zeroed process/Child))
+            (match (process/Child::spawn a
+                                         child
+                                         (str path)
+                                         []
+                                         (process/Inherit)
+                                         (process/Inherit)
+                                         (process/Inherit))
+              (Ok [_] 0)
+              (Err [_] (assert false)))
+            (match (process/Child::wait child)
+              (Ok [status] (assert-eq status (process/Exited 42)))
+              (Err [_] (assert false)))
+            (process/Child::close child))
+          (target/LLVMDisposeMemoryBuffer buffer)))
+    (artifacts/remove-file! a (str path))
+    (free! (mut path))
+    (target/close! (mut machine))
+    (loader/free-session! (mut s))))
+
+(deftest partitioned-publication-is-atomic-and-linker-arguments-are-literal
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut s) (from-source "(defn main [] (-> i32) 42)")
+        (mut path) (StrBuf::new a)]
+    (format! (mut path) "build/artifact ' ; $literal-{}" (process/id))
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (match (compiler/output! (mut s) 0 machine (target/BitcodeOutput))
+      (Err [error] (compiler/free-error! a error) (assert false))
+      (Ok [buffer]
+          (match (fs/write-file a (str path) "previous output")
+            (Ok [_] 0)
+            (Err [_] (assert false)))
+          (for program ["/usr/bin/false" "/nonexistent/linker"]
+            (match (artifacts/publish-backend! a
+                                               buffer
+                                               (str path)
+                                               false
+                                               program
+                                               4
+                                               2)
+              (Ok [_] (assert false))
+              (Err [error] (target/free-error! a error)))
+            (match (fs/read-file a (str path))
+              (Ok [bytes]
+                  (assert-eq bytes "previous output")
+                  (alloc/free [u8] a bytes))
+              (Err [_] (assert false))))
+          (match (artifacts/publish-backend! a buffer (str path) true "cc" 4 2)
+            (Ok [_] 0)
+            (Err [error] (target/free-error! a error) (assert false)))
+          (match (fs/read-file a (str path))
+            (Ok [bytes] (assert (> (len bytes) 0)) (alloc/free [u8] a bytes))
+            (Err [_] (assert false)))
+          (match (artifacts/publish-backend! a buffer (str path) false "cc" 4 2)
+            (Ok [_] 0)
+            (Err [error]
+                 (println "{}: {}" (.phase error) (.message error))
+                 (target/free-error! a error)
+                 (assert false)))
+          (let [child (p/alloc-stack process/Child)]
+            (store! child (zeroed process/Child))
+            (match (process/Child::spawn a
+                                         child
+                                         (str path)
+                                         []
+                                         (process/Inherit)
+                                         (process/Inherit)
+                                         (process/Inherit))
+              (Ok [_] 0)
+              (Err [_] (assert false)))
+            (match (process/Child::wait child)
+              (Ok [status] (assert-eq status (process/Exited 42)))
+              (Err [_] (assert false)))
+            (process/Child::close child))
+          (target/LLVMDisposeMemoryBuffer buffer)))
+    (artifacts/remove-file! a (str path))
+    (free! (mut path))
+    (target/close! (mut machine))
+    (loader/free-session! (mut s))))

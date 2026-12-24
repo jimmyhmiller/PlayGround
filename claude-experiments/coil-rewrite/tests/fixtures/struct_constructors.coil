@@ -1,0 +1,63 @@
+(defprimitive same :icmp-eq)
+
+(defprimitive add :iadd)
+
+(defprimitive zero :zeroed)
+
+(defprimitive fetch :load)
+
+(defprimitive field :field)
+
+(defprimitive at :index)
+
+(defstruct Pair [(x i64) (y i64)])
+
+(defstruct Box [T] [(value T)])
+
+(defstruct Empty [])
+
+(defstruct Block [(const N i64)] [(items (array i64 N))])
+
+(defn makezero [T] [] (-> T)
+  (zero T))
+
+(defstruct Nest [(pair Pair) (items (array i64 2))])
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defn tick [(state (mut i64)) (value i64)] (-> i64)
+  (set! state (add state 1))
+  (puts c"tick")
+  (add value state))
+
+(defn boxed [T] [(x T)] (-> (Box T))
+  (Box [T] :value x))
+
+(defn expected [] (-> (Box i64))
+  (Box :value 42))
+
+(defn empty [] (-> Empty)
+  (zero Empty))
+
+(defn main [] (-> i64)
+  (let [(mut counter) (: 0 i64)
+        p (Pair :y (tick (mut counter) 0) :x (tick (mut counter) 39))
+        q (Pair :x 41 :y 1)
+        b (boxed [Pair] p)
+        n (Nest :items [20 42] :pair q)
+        e (empty)
+        z (makezero [Nest])
+        block (Block [(const 2)] :items [40 2])]
+    (if (and (same (add (.x p) (.y p)) 42)
+             (same counter 2)
+             (same (.x p) 41)
+             (same (.y p) 1)
+             (same (.x (.value b)) 41)
+             (same (.y (.pair n)) 1)
+             (same (.value (expected)) 42)
+             (same (.x (.pair z)) 0)
+             (same (fetch (at (field z items) 1)) 0)
+             (same (fetch (at (field block items) 1)) 2)
+             (same (sizeof Empty) 0))
+        42
+        1)))

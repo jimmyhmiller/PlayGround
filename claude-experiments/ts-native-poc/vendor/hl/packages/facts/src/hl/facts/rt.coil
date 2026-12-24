@@ -1,0 +1,955 @@
+;;; The runtime of `.facts` programs: relations, their indexes and rows, the rules run at once
+;;; over them, and relations updated rather than solved again.
+(module hl.facts.rt)
+(import "coil.alloc"
+        :use
+        [malloc-allocator overflow-arena-allocator box! Allocator AllocRequest alloc
+         reallocate free create unwrap-ptr oom-at])
+(import "coil.mem" :as mem)
+(import "coil.math" :use [max min])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.hashmap" :use [HashMap MapIter KeyOps Entry i64-keyops bytewise-hash])
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.fmt" :as fmt)
+(import "coil.os" :as os)
+(import "coil.path" :as cpath)
+(import "coil.primitive" :as primitive)
+(import "coil.unicode" :as u)
+(import "coil.time"
+        :use
+        [monotonic-now-ms monotonic-now Instant sleep Duration])
+(import "coil.thread"
+        :use
+        [Thread ThreadConfig available-parallelism current-id])
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.socket" :use [TcpListener TcpConnection])
+(import "coil.args" :as args)
+(import "hl.rt" :as rt)
+
+;;; An index from a key to the rows holding it: a table to the bucket's number, and the buckets.
+;;; A column's rows by key. Every key that occurs has a slot; a slot's rows are a chain in the
+;;; order they came: its first, its last, how many, and for each row of the relation the next
+;;; with the same key (`links`, -1 at a chain's end). A key costs three numbers and a row one,
+;;; with no list of its own. Rows join in the relation's order, none passed over.
+;; ---------------------------------------------------------------- relations
+
+(defstruct Index
+  [(table rt/IntTable)
+   (heads (ArrayList i32))
+   (tails (ArrayList i32))
+   (counts (ArrayList i32))
+   (links (ArrayList i32))
+   (alc (dyn Allocator))])
+(defn index-new [(a (dyn Allocator))] (-> Index)
+  (Index
+    :table (rt/int-table-in 0 a)
+    :heads (ArrayList::new [i32] a)
+    :tails (ArrayList::new [i32] a)
+    :counts (ArrayList::new [i32] a)
+    :links (ArrayList::new [i32] a)
+    :alc a))
+
+;;; How many slots there are: the next new key's.
+(defn index-slots [(x (mut Index))] (-> i64)
+  (len (.heads x)))
+
+;;; `row` joins `slot`'s chain at its end; a slot one past the last is new.
+(defn index-link! [(x (mut Index)) (slot i64) (row i64)] (-> void)
+  (when (!= (len (.links x)) row)
+    (panic "a relation's index takes its rows in order: row {} after {}" row (len (.links x))))
+  (push! (mut (.links x)) (: -1 i32))
+  (if (< slot (len (.heads x)))
+      (do
+        (set! (mut (.links x)) (cast i64 (get (.tails x) slot)) (cast i32 row))
+        (set! (mut (.tails x)) slot (cast i32 row))
+        (set! (mut (.counts x)) slot (+ (get (.counts x) slot) (: 1 i32))))
+      (do
+        (push! (mut (.heads x)) (cast i32 row))
+        (push! (mut (.tails x)) (cast i32 row))
+        (push! (mut (.counts x)) (: 1 i32))))
+  0)
+(defn index-push! [(x (mut Index)) (key i64) (row i64)] (-> void)
+  (let [at (rt/int-get (mut (.table x)) key)]
+    (if (>= at 0)
+        (index-link! (mut x) at row)
+        (let [slot (index-slots (mut x))]
+          (rt/int-put! (mut (.table x)) key slot)
+          (index-link! (mut x) slot row)))
+    0))
+
+;;; The rows of one key, in the order they came: as many as there were when it was asked for,
+;;; whatever joins the chain meanwhile.
+(defstruct RelRows [(links (ptr (ArrayList i32))) (row i64) (left i64)])
+(impl Iterable RelRows
+  (iter [(r RelRows)] (-> RelRows) r))
+(impl Iterator RelRows
+  (next [(r (mut RelRows))]
+        (-> (Option i64))
+        (if (> (.left r) 0)
+            (let [row (.row r)]
+              (set! (.left r) (- (.left r) 1))
+              (set! (.row r) (cast i64 (get (load (.links r)) row)))
+              (Some row))
+            (None))))
+(impl Len RelRows
+  (len [(r RelRows)] (-> i64) (.left r)))
+
+;;; No rows: what a query that matches nothing walks.
+(defn no-rows [] (-> RelRows)
+  (primitive/zeroed RelRows))
+(defn index-slot-rows [(x (mut Index)) (slot i64)] (-> RelRows)
+  (RelRows :links (primitive/cast (ptr (ArrayList i32)) (field x links))
+           :row (cast i64 (get (.heads x) slot))
+           :left (cast i64 (get (.counts x) slot))))
+(defn index-rows [(x (mut Index)) (key i64)] (-> RelRows)
+  (let [at (rt/int-get (mut (.table x)) key)]
+    (if (>= at 0) (index-slot-rows (mut x) at) (no-rows))))
+
+;;; A relation's rows by what they hold: row numbers (plus one, 0 for none) in an open table, a
+;;; row found by its hash and then by its columns. Four bytes a slot, and nothing else per row.
+(defstruct RowTable [(slots (ArrayList i32)) (mask i64) (count i64)])
+(defn row-table-in [(cap i64) (a (dyn Allocator))] (-> RowTable)
+  (let [(mut slots) (ArrayList::new [i32] a)]
+    (when (> cap 0) (ArrayList::extend-zeroed! (mut slots) cap))
+    (RowTable :slots slots :mask (- cap 1) :count 0)))
+
+;;; A fact's columns are numbers of 32 bits (names, symbols, parts, modules), and are kept so.
+(defstruct Rel
+  [(arity i64)
+   (data (ArrayList i32))
+   (count i64)
+   (heads RowTable)  ; the rows of a relation with more than one column, or keys too big to mark
+   (index (ArrayList Index))
+   ;; Numeric keys map to slots (plus one) of the column's index below, with no hashing. Only
+   ;; keys that occur have a slot, shared with the keys the index hashes.
+   (dense (ArrayList (ArrayList i32)))
+   (indexed (ArrayList i64))
+   ;; By two columns at once, for `(col1 * arity + col2)`.
+   (pair-index (ArrayList Index))
+   (pair-indexed (ArrayList i64))
+   (queue (ArrayList i64))
+   ;; A one-column relation's small keys: which are there, by position, with no hashing.
+   (present (ArrayList u8))
+   ;; The rows the last round added, for evaluating only what they make possible.
+   (seen i64)
+   (delta-from i64)
+   (delta-to i64)
+   ;; Rows taken out, as a database is brought up to date in place (see `solved-from` in hl.facts):
+   ;; each row's mark (0 in, 2 taken out by this update, 1 by an earlier one) and how many are out.
+   ;; A row taken out stays where it is, in its chain and its indexes, until the relation is made
+   ;; again (`rel-settle!`), and what reads the relation passes it by.
+   (dead (ArrayList u8))
+   (gone i64)
+   ;; While an update runs, the rows below `start` are those it began with: what it reads of the
+   ;; relation as it was. The rows it took out (`killed`) and the small keys whose presence it
+   ;; changed (`touched`), to put right when it ends.
+   (start i64)
+   (updating bool)
+   (killed (ArrayList i64))
+   (touched (ArrayList i64))
+   ;; For a relation of given facts: how many of the facts state each row.
+   (counts (ArrayList i64))
+   ;; How many updates have changed it in place: kept in its memory (`stamp`), which every copy of it
+   ;; shares, and as this copy last saw it (`version`). A copy whose `version` is behind was made
+   ;; before an update changed what it reads.
+   (stamp (ArrayList i64))
+   (version i64)
+   ;; When its rows came: for each round of the solve that added some, the round and the first row
+   ;; it added (see `rel-stamp!`). A row is explained by rows that came before it (`why` in hl.facts).
+   (rounds (ArrayList i64))
+   ;; Where all of its memory comes from, as it grows and is indexed, whichever thread asks: while
+   ;; the run reclaims memory, a region of its own (`region`), which the region it is made in holds,
+   ;; and anything else that holds the relation holds too (`rel-held!`); else malloc's.
+   (alc (dyn Allocator))
+   (region i64)])
+
+;;; A relation's memory, of its own: what it is made in holds it. 0 where the run keeps everything.
+(defn rel-region-new [] (-> i64)
+  (let [cur (rt/region-current)]
+    (if (and (rt/reclaiming?) (not (.lasting cur)))
+        (let [r (rt/region-new)]
+          (set! (.label r) "a relation")
+          (when (rt/region-labels?) (rt/regions-live-add! r))
+          (rt/region-ref! cur r)
+          (rt/region-release! r)
+          (primitive/cast i64 r))
+        0)))
+
+;;; What is being made now holds `r`.
+(defn rel-held! [(r Rel)] (-> void)
+  (rt/region-uses-id! (.region r))
+  0)
+(defn rel-new [(arity i64)] (-> Rel)
+  (let [region (rel-region-new)
+        a (if (= region 0)
+              (malloc-allocator)
+              (rt/region-shared-allocator (primitive/cast (ptr rt/Region) region)))
+        (mut index) (ArrayList::new [Index] a)
+        (mut indexed) (ArrayList::new [i64] a)
+        (mut dense) (ArrayList::new [(ArrayList i32)] a)
+        (mut pair-index) (ArrayList::new [Index] a)
+        (mut pair-indexed) (ArrayList::new [i64] a)]
+    (for _ (range 0 arity)
+      (push! (mut index) (index-new a))
+      (push! (mut dense) (ArrayList::new [i32] a))
+      (push! (mut indexed) 0))
+    (for _ (range 0 (* arity arity))
+      (push! (mut pair-index) (index-new a))
+      (push! (mut pair-indexed) 0))
+    (Rel
+      :alc a
+      :region region
+      :arity arity
+      :data (ArrayList::new [i32] a)
+      :count 0
+      :heads (row-table-in 0 a)
+      :index index
+      :indexed indexed
+      :dense dense
+      :pair-index pair-index
+      :pair-indexed pair-indexed
+      :queue (ArrayList::new [i64] a)
+      :present (ArrayList::new [u8] a)
+      :seen 0
+      :delta-from 0
+      :delta-to 0
+      :dead (ArrayList::new [u8] a)
+      :gone 0
+      :start 0
+      :updating false
+      :killed (ArrayList::new [i64] a)
+      :touched (ArrayList::new [i64] a)
+      :counts (ArrayList::new [i64] a)
+      :stamp (let [(mut s) (ArrayList::new [i64] a)] (push! (mut s) 0) s)
+      :version 0
+      :rounds (ArrayList::new [i64] a))))
+
+;;; Room for `n` more rows, when about that many are known to be coming: no growing as they come.
+(defn rel-reserve! [(r (mut Rel)) (n i64)] (-> void)
+  (reserve! (mut (.data r)) (+ (len (.data r)) (* n (.arity r))))
+  (when (> (.arity r) 1)
+    (let [cap (rt/int-capacity (+ (.count r) n))]
+      (when (> cap (+ (.mask (.heads r)) 1)) (rows-grow! (mut r) cap))))
+  0)
+(defn rel-at :inline (Always) [(r (mut Rel)) (row i64) (col i64)] (-> i64)
+  (cast i64 (get (.data r) (+ (* row (.arity r)) col))))
+
+;;; A row's hash, from its own columns: unused ones count as 0, as whoever asks passes them.
+(defn row-hash-of [(r (mut Rel)) (row i64)] (-> i64)
+  (let [n (.arity r)]
+    (row-hash (rel-at (mut r) row 0)
+              (if (>= n 2) (rel-at (mut r) row 1) 0)
+              (if (>= n 3) (rel-at (mut r) row 2) 0)
+              (if (>= n 4) (rel-at (mut r) row 3) 0))))
+
+;;; The row table with `cap` slots (a power of two), every row it had in it.
+(defn rows-grow! [(r (mut Rel)) (cap i64)] (-> void)
+  (let [old (.heads r)
+        (mut bigger) (row-table-in cap (.alc r))]
+    (for i (range 0 (len (.slots old)))
+      (let [s (cast i64 (get (.slots old) i))]
+        (when (> s 0)
+          (let [(mut at) (& (rt/memo-hash (row-hash-of (mut r) (- s 1))) (.mask bigger))]
+            (while (!= (get (.slots bigger) at) (: 0 i32))
+              (set! at (& (+ at 1) (.mask bigger))))
+            (set! (mut (.slots bigger)) at (cast i32 s))
+            (set! (.count bigger) (+ (.count bigger) 1))))))
+    (let [(mut gone) (.slots old)] (free! (mut gone)))
+    (set! (.heads r) bigger)
+    0))
+
+;;; A row just appended goes in the table.
+(defn rows-put! [(r (mut Rel)) (hash i64) (row i64)] (-> void)
+  (when (> (* (+ (.count (.heads r)) 1) 2) (+ (.mask (.heads r)) 1))
+    (rows-grow! (mut r) (if (< (.mask (.heads r)) 31) 64 (* (+ (.mask (.heads r)) 1) 2))))
+  (let [(mut at) (& (rt/memo-hash hash) (.mask (.heads r)))]
+    (while (!= (get (.slots (.heads r)) at) (: 0 i32))
+      (set! at (& (+ at 1) (.mask (.heads r)))))
+    (set! (mut (.slots (.heads r))) at (cast i32 (+ row 1)))
+    (set! (.count (.heads r)) (+ (.count (.heads r)) 1))
+    0))
+
+;;; The row that holds these columns and is in (`old`: was in as the update running began), or -1.
+(defn rows-find [(r (mut Rel)) (old bool) (a i64) (b i64) (c i64) (d i64)] (-> i64)
+  (if (= (.count (.heads r)) 0)
+      -1
+      (let [(mut at) (& (rt/memo-hash (row-hash a b c d)) (.mask (.heads r)))
+            (mut out) -1
+            (mut go) true]
+        (while go
+          (let [s (cast i64 (get (.slots (.heads r)) at))]
+            (cond (= s 0) (set! go false)
+                  (and (if old (rel-old-row? (mut r) (- s 1)) (rel-live-row? (mut r) (- s 1)))
+                       (row-equal? (mut r) (- s 1) a b c d))
+                    (do (set! out (- s 1)) (set! go false))
+                  :else (set! at (& (+ at 1) (.mask (.heads r)))))))
+        out)))
+
+;;; FNV-style mixing, which wraps on purpose.
+(defn row-hash [(a i64) (b i64) (c i64) (d i64)] (-> i64)
+  (let [p 1099511628211
+        h1 (primitive/imul (^ -3750763034362895579 a) p)
+        h2 (primitive/imul (^ h1 b) p)
+        h3 (primitive/imul (^ h2 c) p)]
+    (primitive/imul (^ h3 d) p)))
+(defn row-equal? [(r (mut Rel)) (row i64) (a i64) (b i64) (c i64) (d i64)]
+  (-> bool)
+  (let [n (.arity r)]
+    (and (= (rel-at (mut r) row 0) a)
+         (or (< n 2) (= (rel-at (mut r) row 1) b))
+         (or (< n 3) (= (rel-at (mut r) row 2) c))
+         (or (< n 4) (= (rel-at (mut r) row 3) d)))))
+
+;;; Unused columns are passed as 0.
+(defn rel-has? [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> bool)
+  (if (and (= (.arity r) 1) (dense-key? a))
+      (and (< a (len (.present r)))
+           (!= (& (cast i64 (get (.present r) a)) 1) 0))
+      (>= (rows-find (mut r) false a b c d) 0)))
+
+;;; A small key's mark in a one-column relation: 1 while the row is in; 2 once an update has changed
+;;; whether it is, with 4 when it was in as the update began.
+(defn present-mark [(r (mut Rel)) (a i64)] (-> i64)
+  (if (< a (len (.present r))) (cast i64 (get (.present r) a)) 0))
+(defn present-mark! [(r (mut Rel)) (a i64) (mark i64)] (-> void)
+  (while (<= (len (.present r)) a)
+    (push! (mut (.present r)) (: 0 u8)))
+  (set! (mut (.present r)) a (cast u8 mark))
+  0)
+
+;;; A small key's mark as an update changes whether it is in: the first change says whether it was
+;;; in as the update began, and files the key to be put right when the update ends.
+(defn rel-changed-mark [(r (mut Rel)) (a i64) (mark i64)] (-> i64)
+  (cond (not (.updating r)) (& mark 1)
+        (!= (& mark 2) 0) mark
+        :else
+          (do
+            (push! (mut (.touched r)) a)
+            (| 2 (if (!= (& mark 1) 0) 4 0)))))
+
+;;; Whether a row is in now: not taken out.
+(defn rel-live-row? :inline (Always) [(r (mut Rel)) (row i64)] (-> bool)
+  (or (= (.gone r) 0)
+      (>= row (len (.dead r)))
+      (= (get (.dead r) row) (: 0 u8))))
+
+;;; Whether a row was in as the update running began: one of those it began with, not taken out
+;;; before it.
+(defn rel-old-row? :inline (Always) [(r (mut Rel)) (row i64)] (-> bool)
+  (and (< row (.start r))
+       (or (= (.gone r) 0)
+           (>= row (len (.dead r)))
+           (!= (get (.dead r) row) (: 1 u8)))))
+
+;;; `rel-has?` of the relation as the update running began.
+(defn rel-has-old? [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> bool)
+  (if (and (= (.arity r) 1) (dense-key? a))
+      (let [mark (present-mark (mut r) a)]
+        (if (!= (& mark 2) 0) (!= (& mark 4) 0) (!= (& mark 1) 0)))
+      (>= (rows-find (mut r) true a b c d) 0)))
+(defn dense-key? :inline (Always) [(key i64)] (-> bool)
+  (and (>= key 0) (< key 4194304)))
+(defn index-add! [(r (mut Rel)) (col i64) (row i64)] (-> void)
+  (let [key (rel-at (mut r) row col)]
+    (if (dense-key? key)
+        (let [d (elem (mut (.dense r)) col)
+              x (elem (mut (.index r)) col)]
+          (when (<= (len (load d)) key)
+            (ArrayList::extend-zeroed! d (+ (- key (len (load d))) 1)))
+          (when (= (get (load d) key) (: 0 i32))
+            (set! d key (cast i32 (+ (index-slots x) 1))))
+          (index-link! x (- (cast i64 (get (load d) key)) 1) row))
+        (index-push! (elem (mut (.index r)) col) key row))))
+
+;;; One key for two columns. Different pairs may share it, and a scan tests each column anyway.
+(defn pair-key [(x i64) (y i64)] (-> i64)
+  (primitive/imul (^ (primitive/imul (^ -3750763034362895579 x) 1099511628211)
+                     y)
+                  1099511628211))
+(defn pair-index-add! [(r (mut Rel)) (slot i64) (c1 i64) (c2 i64) (row i64)]
+  (-> void)
+  (index-push! (elem (mut (.pair-index r)) slot)
+               (pair-key (rel-at (mut r) row c1) (rel-at (mut r) row c2))
+               row))
+
+;;; True when the row is new.
+(defn rel-add! [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> bool)
+  (if (and (= (.arity r) 1) (dense-key? a))
+      (if (rel-has? (mut r) a 0 0 0)
+          false
+          (let [mark (present-mark (mut r) a)]
+            (present-mark! (mut r) a (| (rel-changed-mark (mut r) a mark) 1))
+            (rel-append! (mut r) a b c d)
+            true))
+      (rel-add-hashed! (mut r) a b c d)))
+(defn rel-add-hashed! [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> bool)
+  (if (>= (rows-find (mut r) false a b c d) 0)
+      false
+      (do
+        (rel-append! (mut r) a b c d)
+        (rows-put! (mut r) (row-hash a b c d) (- (.count r) 1))
+        true)))
+
+;;; A column's value as a relation keeps it. One that does not fit is no fact's column.
+(defn rel-column [(x i64)] (-> i32)
+  (when (or (> x 2147483647) (< x -2147483648))
+    (panic "a relation's column holds {}, which is not a number of 32 bits" x))
+  (cast i32 x))
+
+;;; A new row at the end, in its indexes.
+(defn rel-append! [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)]
+  (-> void)
+  (let [row (.count r)
+        n (.arity r)]
+    (when (>= row 2147483646) (panic "a relation has more rows than it can number"))
+    (push! (mut (.data r)) (rel-column a))
+    (when (>= n 2) (push! (mut (.data r)) (rel-column b)))
+    (when (>= n 3) (push! (mut (.data r)) (rel-column c)))
+    (when (>= n 4) (push! (mut (.data r)) (rel-column d)))
+    (set! (.count r) (+ row 1))
+    (for col (range 0 n)
+      (when (!= (get (.indexed r) col) 0)
+        (index-add! (mut r) col row)))
+    (for c1 (range 0 n)
+      (for c2 (range 0 n)
+        (when (!= (get (.pair-indexed r) (+ (* c1 n) c2)) 0)
+          (pair-index-add! (mut r) (+ (* c1 n) c2) c1 c2 row))))
+    0))
+(defn rel-queue! [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> void)
+  (push! (mut (.queue r)) a)
+  (push! (mut (.queue r)) b)
+  (push! (mut (.queue r)) c)
+  (push! (mut (.queue r)) d))
+
+;;; Move queued rows in. True when any was new.
+(defn rel-flush! [(r (mut Rel))] (-> bool)
+  (let [(mut changed) false
+        n (/ (len (.queue r)) 4)]
+    (for i (range 0 n)
+      (when (rel-add! (mut r)
+                      (get (.queue r) (* i 4))
+                      (get (.queue r) (+ (* i 4) 1))
+                      (get (.queue r) (+ (* i 4) 2))
+                      (get (.queue r) (+ (* i 4) 3)))
+        (set! changed true)))
+    ;; A long queue's memory goes back: a relation is flushed often, and filled like that once.
+    (if (> (cap (.queue r)) 4096)
+        (do (free! (mut (.queue r)))
+            (set! (.queue r) (ArrayList::new [i64] (.alc r))))
+        (clear! (mut (.queue r))))
+    changed))
+
+;;; The rows whose column equals `key`. Stable until the next flush.
+;;; An index is made the first time a query needs it. Queries may run on many threads at once
+;;; once nothing adds rows, so the first to need it makes it under a lock, and says so last.
+(defn rel-bucket :inline (Always) [(r (mut Rel)) (col i64) (key i64)]
+  (-> RelRows)
+  (when (!= (atomic/read (elem (mut (.indexed r)) col)) 1)
+    (rel-index-column! (mut r) col))
+  (if (dense-key? key)
+      (let [d (get (.dense r) col)
+            bucket (if (< key (len d)) (cast i64 (get d key)) 0)]
+        (if (> bucket 0) (index-slot-rows (elem (mut (.index r)) col) (- bucket 1)) (no-rows)))
+      (index-rows (elem (mut (.index r)) col) key)))
+
+;;; The rows whose two columns equal these keys, and perhaps a few others. Stable until the next flush.
+;;; The index a query needs first, made under a lock by whichever thread needs it first.
+;;; Made by the first thread to need it, with the column's own word to say so: threads that need
+;;; other columns, of this relation or another, make theirs meanwhile.
+(defn rel-index-column! [(r (mut Rel)) (col i64)] (-> void)
+  (let [flag (elem (mut (.indexed r)) col)]
+    (when (rt/once-mine? flag)
+      (for row (range 0 (.count r)) (index-add! (mut r) col row))
+      (rt/once-made! flag))
+    0))
+
+;; ---------------------------------------------------------------- rules run at once
+;;;
+;;; A round of a stratum's rules (see `stratum-rounds` in hl.facts): `run(db, i, out)` runs rule
+;;; `i`, which queues the rows it finds on `out`; the rules marked `active` run, each once, on
+;;; however many threads the program has at work.
+
+(defn row-queue! [(q (ptr (ArrayList i64))) (a i64) (b i64) (c i64) (d i64)] (-> void)
+  (push! q a)
+  (push! q b)
+  (push! q c)
+  (push! q d)
+  0)
+(defn rule-outs [(n i64)] (-> (ArrayList (ArrayList i64)))
+  (let [(mut outs) (ArrayList::new [(ArrayList i64)] (malloc-allocator))]
+    (for _ (range 0 n) (push! (mut outs) (ArrayList::new [i64] (malloc-allocator))))
+    outs))
+(defn rule-outs-free! [(outs (mut (ArrayList (ArrayList i64))))] (-> void)
+  (for i (range 0 (len outs)) (free! (elem (mut outs) i)))
+  (free! (mut outs))
+  0)
+(defn rule-flags [(n i64)] (-> (ArrayList bool))
+  (let [(mut flags) (ArrayList::new [bool] (malloc-allocator))]
+    (for _ (range 0 n) (push! (mut flags) false))
+    flags))
+(defstruct RulesJob
+  [(next i64)
+   (db (ptr i8))
+   (run (fnptr (cc/C) [(ptr i8) i64 (ptr i8)] (ptr i8)))
+   (active (ArrayList bool))
+   (outs (ptr (ArrayList (ArrayList i64))))])
+(defn rules-job [(arg (ptr i8))] (-> (ptr i8))
+  (let [j (primitive/cast (ptr RulesJob) arg)
+        n (len (.active j))
+        (mut go) true]
+    (while go
+      (let [i (atomic/add (primitive/cast (ptr i64) j) 1)]
+        (if (< i n)
+            (when (get (.active j) i)
+              (primitive/call-ptr (.run j)
+                                  (.db j)
+                                  i
+                                  (primitive/cast (ptr i8) (elem (.outs j) i))))
+            (set! go false))))
+    arg))
+(defn rules-run! [(db (ptr i8))
+                  (run (fnptr (cc/C) [(ptr i8) i64 (ptr i8)] (ptr i8)))
+                  (active (ArrayList bool))
+                  (outs (mut (ArrayList (ArrayList i64))))] (-> void)
+  (let [(mut count) 0]
+    (for a active (when a (set! count (+ count 1))))
+    (let [(mut job) (RulesJob :next 0
+                              :db db
+                              :run run
+                              :active active
+                              :outs (primitive/cast (ptr (ArrayList (ArrayList i64))) (mut outs)))]
+      (if (> count 1)
+          (rt/run-map-workers (primitive/fnptr-of rules-job) (primitive/cast (ptr i8) (mut job)) (rt/pool-size))
+          (rules-job (primitive/cast (ptr i8) (mut job)))))
+    0))
+
+;;; What a round's rules queued, taken into the relations: `take(db, h, outs)` takes what the rules
+;;; of head `h` queued, in their order; each of the `heads` is taken once, many at once when
+;;; there is enough queued to be worth waking anyone for.
+(defstruct TakeJob
+  [(next i64)
+   (db (ptr i8))
+   (take (fnptr (cc/C) [(ptr i8) i64 (ptr i8)] (ptr i8)))
+   (heads i64)
+   (outs (ptr i8))])
+(defn take-job [(arg (ptr i8))] (-> (ptr i8))
+  (let [j (primitive/cast (ptr TakeJob) arg)
+        (mut go) true]
+    (while go
+      (let [i (atomic/add (primitive/cast (ptr i64) j) 1)]
+        (if (< i (.heads j))
+            (primitive/call-ptr (.take j) (.db j) i (.outs j))
+            (set! go false))))
+    arg))
+(defn rules-take! [(db (ptr i8))
+                   (take (fnptr (cc/C) [(ptr i8) i64 (ptr i8)] (ptr i8)))
+                   (heads i64)
+                   (outs (mut (ArrayList (ArrayList i64))))] (-> void)
+  (let [(mut queued) 0]
+    (for i (range 0 (len outs)) (set! queued (+ queued (len (get outs i)))))
+    (let [(mut job) (TakeJob :next 0
+                             :db db
+                             :take take
+                             :heads heads
+                             :outs (primitive/cast (ptr i8) (mut outs)))]
+      (if (and (> heads 1) (> queued 16000))
+          (rt/run-map-workers (primitive/fnptr-of take-job) (primitive/cast (ptr i8) (mut job)) (rt/pool-size))
+          (take-job (primitive/cast (ptr i8) (mut job)))))
+    0))
+
+;;; The rows a rule queued, added to its head's relation. True when any was new.
+(defn rel-take! [(r (mut Rel)) (rows (ptr (ArrayList i64)))] (-> bool)
+  (let [(mut changed) false
+        q (load rows)
+        n (/ (len q) 4)]
+    ;; Room in the table of rows for all that is queued, at once: grown a doubling at a time,
+    ;; every row it holds is placed again each time.
+    (when (and (> n 256) (> (.arity r) 1))
+      (let [need (* (+ (.count (.heads r)) n 1) 2)]
+        (when (> need (+ (.mask (.heads r)) 1))
+          (let [(mut cap) 64]
+            (while (< cap need) (set! cap (* cap 2)))
+            (rows-grow! (mut r) cap)))))
+    (for i (range 0 n)
+      (when (rel-add! (mut r)
+                      (get q (* i 4))
+                      (get q (+ (* i 4) 1))
+                      (get q (+ (* i 4) 2))
+                      (get q (+ (* i 4) 3)))
+        (set! changed true)))
+    (clear! rows)
+    changed))
+(defn rel-bucket2 [(r (mut Rel)) (c1 i64) (c2 i64) (k1 i64) (k2 i64)]
+  (-> RelRows)
+  (let [slot (+ (* c1 (.arity r)) c2)
+        flag (elem (mut (.pair-indexed r)) slot)]
+    (when (rt/once-mine? flag)
+      (set! (.table (elem (mut (.pair-index r)) slot))
+            (rt/int-table-in (rt/int-capacity (.count r)) (.alc r)))
+      (for row (range 0 (.count r)) (pair-index-add! (mut r) slot c1 c2 row))
+      (rt/once-made! flag))
+    (index-rows (elem (mut (.pair-index r)) slot) (pair-key k1 k2))))
+
+;; -------------------------------------------------------------- relations updated, not solved again
+
+;;; One of `r`'s rows, its columns as `rel-add!` takes them.
+(defn row-col [(r (mut Rel)) (row i64) (col i64)] (-> i64)
+  (if (< col (.arity r)) (rel-at (mut r) row col) 0))
+
+;;; A database's id of its own, one more than the last: which a database made from it in place names.
+(defn db-id-next! [] (-> i64)
+  (let [cell (primitive/alloc-static DbIds)]
+    (+ (atomic/add (field cell next) 1) 1)))
+(defstruct DbIds [(next i64)])
+
+;;; ---------------------------------------------------------------- updated in place
+
+;;; An update in place begins (see `solved-from` in hl.facts): the rows there now are what it reads
+;;; as the relation as it was, whatever it adds or takes out.
+(defn rel-begin! [(r (mut Rel))] (-> void)
+  (unless (= (len (.queue r)) 0)
+    (panic "a relation with rows still queued cannot be brought up to date"))
+  (set! (.start r) (.count r))
+  (set! (.updating r) true)
+  (clear! (mut (.killed r)))
+  (clear! (mut (.touched r)))
+  (set! (mut (.stamp r)) 0 (+ (get (.stamp r) 0) 1))
+  (set! (.version r) (get (.stamp r) 0))
+  0)
+
+;;; Whether this copy of a relation is what its memory holds: no update has changed it in place since.
+(defn rel-current? [(r (mut Rel))] (-> bool)
+  (= (get (.stamp r) 0) (.version r)))
+
+;;; The row that holds these columns now, or -1.
+(defn rel-find [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> i64)
+  (if (and (= (.arity r) 1) (dense-key? a))
+      (if (!= (& (present-mark (mut r) a) 1) 0)
+          (let [rows (rel-bucket (mut r) 0 a)
+                (mut out) -1]
+            (for row rows
+              (when (and (< out 0) (rel-live-row? (mut r) row)) (set! out row)))
+            out)
+          -1)
+      (rows-find (mut r) false a b c d)))
+
+;;; An aggregate being worked out (`count`, `sum`, `min`, `max` in a `.facts` rule's head): its groups
+;;; as rows of a relation of their columns, in the order first met, and each group's value so far.
+;;; `kind`: 1 count, 2 sum, 3 min, 4 max. A group of no columns is the one row 0.
+(defstruct Agg [(groups Rel) (values (ArrayList i64)) (kind i64)])
+(defn agg-new [(columns i64) (kind i64)] (-> Agg)
+  (Agg :groups (rel-new (if (> columns 0) columns 1))
+       :values (ArrayList::new [i64] (rt/value-allocator))
+       :kind kind))
+
+;;; One more of the body's answers, in the group `a b c`, with `v` the aggregated column's value.
+(defn agg-step! [(g (mut Agg)) (a i64) (b i64) (c i64) (v i64)] (-> void)
+  (if (rel-add! (mut (.groups g)) a b c 0)
+      (push! (mut (.values g)) (if (= (.kind g) 1) 1 v))
+      (let [row (rel-find (mut (.groups g)) a b c 0)
+            old (get (.values g) row)]
+        (set! (mut (.values g))
+              row
+              (cond (= (.kind g) 1) (+ old 1)
+                    (= (.kind g) 2) (+ old v)
+                    (= (.kind g) 3) (if (< v old) v old)
+                    :else (if (> v old) v old)))))
+  0)
+(defn agg-count [(g (mut Agg))] (-> i64) (len (.values g)))
+(defn agg-group [(g (mut Agg)) (row i64) (col i64)] (-> i64) (rel-at (mut (.groups g)) row col))
+(defn agg-value [(g (mut Agg)) (row i64)] (-> i64) (get (.values g) row))
+
+;;; Take out the row that holds these columns. True when one did. It stays where it is, passed by,
+;;; until the relation is made again.
+(defn rel-kill! [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64)] (-> bool)
+  (let [row (rel-find (mut r) a b c d)]
+    (if (< row 0)
+        false
+        (do
+          (while (<= (len (.dead r)) row)
+            (push! (mut (.dead r)) (: 0 u8)))
+          (set! (mut (.dead r)) row (if (.updating r) (: 2 u8) (: 1 u8)))
+          (set! (.gone r) (+ (.gone r) 1))
+          (when (.updating r) (push! (mut (.killed r)) row))
+          (when (and (= (.arity r) 1) (dense-key? a))
+            (present-mark! (mut r)
+                           a
+                           (& (rel-changed-mark (mut r) a (present-mark (mut r) a)) 6)))
+          true))))
+
+;;; Take out each row `gone` holds; then every row there is counted seen, so what is added after is
+;;; what the next round starts from. Answers how many were taken out.
+(defn rel-kill-rows! [(r (mut Rel)) (gone (mut Rel))] (-> i64)
+  (let [(mut n) 0]
+    (for row (range 0 (.count gone))
+      (when (and (rel-live-row? (mut gone) row)
+                 (rel-kill! (mut r)
+                            (row-col (mut gone) row 0)
+                            (row-col (mut gone) row 1)
+                            (row-col (mut gone) row 2)
+                            (row-col (mut gone) row 3)))
+        (set! n (+ n 1))))
+    (set! (.seen r) (.count r))
+    n))
+
+;;; The update ends: what it took out is out as an earlier update's is, and the keys it changed are
+;;; marked plainly again. A relation more than half taken out is made again of what is in, in its
+;;; own memory, so what was taken out goes with the memory it was in.
+(defn rel-settle! [(r (mut Rel))] (-> void)
+  (for row (.killed r) (set! (mut (.dead r)) row (: 1 u8)))
+  (for a (.touched r) (present-mark! (mut r) a (& (present-mark (mut r) a) 1)))
+  (clear! (mut (.killed r)))
+  (clear! (mut (.touched r)))
+  (set! (.updating r) false)
+  (set! (.start r) (.count r))
+  (when (and (> (.gone r) 64) (> (* (.gone r) 2) (.count r)))
+    (set! r (rel-compacted (mut r))))
+  0)
+
+;;; A relation of its own with the rows of `r` that are in, in their order, and how many facts state
+;;; each; every row counted seen.
+(defn rel-compacted [(r (mut Rel))] (-> Rel)
+  (let [(mut out) (rel-new (.arity r))
+        counted (> (len (.counts r)) 0)]
+    (rel-reserve! (mut out) (- (.count r) (.gone r)))
+    (for row (range 0 (.count r))
+      (when (rel-live-row? (mut r) row)
+        (rel-add! (mut out)
+                  (row-col (mut r) row 0)
+                  (row-col (mut r) row 1)
+                  (row-col (mut r) row 2)
+                  (row-col (mut r) row 3))
+        (when counted (push! (mut (.counts out)) (rel-count-at (mut r) row)))))
+    (set! (.seen out) (.count out))
+    (set! (.start out) (.count out))
+    out))
+
+;;; Every row that is in, taken out: what solving a stratum afresh in place starts from. Every row
+;;; counted seen.
+(defn rel-kill-all! [(r (mut Rel))] (-> void)
+  (for row (range 0 (.count r))
+    (when (rel-live-row? (mut r) row)
+      (rel-kill! (mut r)
+                 (row-col (mut r) row 0)
+                 (row-col (mut r) row 1)
+                 (row-col (mut r) row 2)
+                 (row-col (mut r) row 3))))
+  (set! (.seen r) (.count r))
+  0)
+
+;;; What an update that solved the relation afresh changed: the rows in now that were not as it began
+;;; (to `plus`), and those in as it began that are not now (to `minus`).
+(defn rel-whole-diff! [(r (mut Rel)) (plus (mut Rel)) (minus (mut Rel))] (-> void)
+  (for row (range 0 (.count r))
+    (let [a (row-col (mut r) row 0)
+          b (row-col (mut r) row 1)
+          c (row-col (mut r) row 2)
+          d (row-col (mut r) row 3)]
+      (when (and (rel-live-row? (mut r) row) (not (rel-has-old? (mut r) a b c d)))
+        (rel-add! (mut plus) a b c d))
+      (when (and (rel-old-row? (mut r) row) (not (rel-has? (mut r) a b c d)))
+        (rel-add! (mut minus) a b c d))))
+  0)
+
+;;; How many rows are in.
+(defn rel-live-count [(r (mut Rel))] (-> i64)
+  (- (.count r) (.gone r)))
+
+;;; How many of the given facts state row `row`.
+(defn rel-count-at [(r (mut Rel)) (row i64)] (-> i64)
+  (if (< row (len (.counts r))) (get (.counts r) row) 0))
+(defn rel-count-set! [(r (mut Rel)) (row i64) (n i64)] (-> void)
+  (while (<= (len (.counts r)) row)
+    (push! (mut (.counts r)) 0))
+  (set! (mut (.counts r)) row n)
+  0)
+
+;;; One more fact states this row (`by` more, or fewer when negative): the row added when it is new.
+(defn rel-tally! [(r (mut Rel)) (a i64) (b i64) (c i64) (d i64) (by i64)] (-> void)
+  (if (rel-add! (mut r) a b c d)
+      (rel-count-set! (mut r) (- (.count r) 1) by)
+      (let [row (rel-find (mut r) a b c d)]
+        (rel-count-set! (mut r) row (+ (rel-count-at (mut r) row) by))))
+  0)
+
+;;; How many rows of `tally` say a change: an upper bound on how many rows of the relation they
+;;; tally will be added or taken out.
+(defn rel-tally-changes [(tally (mut Rel))] (-> i64)
+  (let [(mut n) 0]
+    (for row (range 0 (.count tally))
+      (unless (= (rel-count-at (mut tally) row) 0) (set! n (+ n 1))))
+    n))
+
+;;; Each row of `tally` by how many more (or fewer) facts state it: a row no fact stated before is
+;;; added to `r` and to `plus`; one no fact states now is taken out of `r` and added to `minus`.
+;;; Answers how many rows were added or taken out.
+(defn rel-apply-tally! [(r (mut Rel)) (tally (mut Rel)) (plus (mut Rel)) (minus (mut Rel))]
+  (-> i64)
+  (let [(mut n) 0]
+    (for row (range 0 (.count tally))
+      (let [by (rel-count-at (mut tally) row)]
+        (unless (= by 0)
+          (let [a (row-col (mut tally) row 0)
+                b (row-col (mut tally) row 1)
+                c (row-col (mut tally) row 2)
+                d (row-col (mut tally) row 3)
+                at (rel-find (mut r) a b c d)
+                was (if (< at 0) 0 (rel-count-at (mut r) at))
+                now (+ was by)]
+            (when (< now 0)
+              (panic "a fact is counted out of a relation more often than it was counted in"))
+            (cond (and (= was 0) (> now 0))
+                    (do
+                      (when (>= at 0)
+                        (panic "a relation of given facts holds a row no fact states"))
+                      (rel-add! (mut r) a b c d)
+                      (rel-count-set! (mut r) (- (.count r) 1) now)
+                      (rel-add! (mut plus) a b c d)
+                      (set! n (+ n 1)))
+                  (and (> was 0) (= now 0))
+                    (do
+                      (rel-kill! (mut r) a b c d)
+                      (rel-add! (mut minus) a b c d)
+                      (set! n (+ n 1)))
+                  :else (rel-count-set! (mut r) at now))))))
+    n))
+
+;;; `r` made to hold just what `tally` counts, each row stated by as many facts as it says: what it
+;;; held that `tally` has not taken out (and added to `minus`), what `tally` has that it had not
+;;; added (and to `plus`). For a relation whose counts are not known: one read back from the cache.
+(defn rel-reset-tally! [(r (mut Rel)) (tally (mut Rel)) (plus (mut Rel)) (minus (mut Rel))]
+  (-> i64)
+  (let [(mut n) 0
+        before (.count r)]
+    (for row (range 0 before)
+      (when (rel-live-row? (mut r) row)
+        (let [a (row-col (mut r) row 0)
+              b (row-col (mut r) row 1)
+              c (row-col (mut r) row 2)
+              d (row-col (mut r) row 3)]
+          (when (< (rel-find (mut tally) a b c d) 0)
+            (rel-kill! (mut r) a b c d)
+            (rel-add! (mut minus) a b c d)
+            (set! n (+ n 1))))))
+    (for row (range 0 (.count tally))
+      (let [a (row-col (mut tally) row 0)
+            b (row-col (mut tally) row 1)
+            c (row-col (mut tally) row 2)
+            d (row-col (mut tally) row 3)
+            at (rel-find (mut r) a b c d)]
+        (if (< at 0)
+            (do
+              (rel-add! (mut r) a b c d)
+              (rel-count-set! (mut r) (- (.count r) 1) (rel-count-at (mut tally) row))
+              (rel-add! (mut plus) a b c d)
+              (set! n (+ n 1)))
+            (rel-count-set! (mut r) at (rel-count-at (mut tally) row)))))
+    n))
+
+;;; The rows that are in, every column of each, in order: what a database says it gained or lost.
+(defn rel-rows [(r (mut Rel))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (rt/value-allocator))]
+    (for row (range 0 (.count r))
+      (when (rel-live-row? (mut r) row)
+        (for c (range 0 (.arity r)) (push! (mut out) (rel-at (mut r) row c)))))
+    out))
+
+;;; Rows `from` to `to` of `a` that `b` has not, added to `out`. Answers how many.
+(defn rel-range-diff-into! [(a (mut Rel))
+                            (from i64)
+                            (to i64)
+                            (b (mut Rel))
+                            (out (mut Rel))] (-> i64)
+  (let [(mut n) 0]
+    (for row (range from to)
+      (when (rel-live-row? (mut a) row)
+        (let [x0 (row-col (mut a) row 0)
+              x1 (row-col (mut a) row 1)
+              x2 (row-col (mut a) row 2)
+              x3 (row-col (mut a) row 3)]
+          (unless (rel-has? (mut b) x0 x1 x2 x3)
+            (when (rel-add! (mut out) x0 x1 x2 x3) (set! n (+ n 1)))))))
+    n))
+
+;;; Rows of `a` that `b` has not, added to `out`. Answers how many.
+(defn rel-diff-into! [(a (mut Rel)) (b (mut Rel)) (out (mut Rel))] (-> i64)
+  (rel-range-diff-into! (mut a) 0 (.count a) (mut b) (mut out)))
+
+;;; Whether `a` and `b` hold the same rows, whatever their order.
+(defn rel-same-rows? [(a (mut Rel)) (b (mut Rel))] (-> bool)
+  (and (= (rel-live-count (mut a)) (rel-live-count (mut b)))
+       (let [(mut none) (rel-new (.arity a))]
+         (= (rel-diff-into! (mut a) (mut b) (mut none)) 0))))
+
+;;; Start a round: what arrived since the last start is now the delta. True when there is any.
+(defn rel-advance! [(r (mut Rel))] (-> bool)
+  (set! (.delta-from r) (.seen r))
+  (set! (.delta-to r) (.count r))
+  (set! (.seen r) (.count r))
+  (< (.delta-from r) (.delta-to r)))
+
+;;; The rows the last advance made new came in round `time` of the solve.
+(defn rel-stamp! [(r (mut Rel)) (time i64)] (-> void)
+  (when (< (.delta-from r) (.delta-to r))
+    (push! (mut (.rounds r)) time)
+    (push! (mut (.rounds r)) (.delta-from r)))
+  0)
+
+;;; The round row `row` came in; -1 for a given fact, there before any round.
+(defn rel-row-time [(r (mut Rel)) (row i64)] (-> i64)
+  (let [(mut time) -1
+        (mut i) 0
+        n (/ (len (.rounds r)) 2)]
+    (while (and (< i n) (<= (get (.rounds r) (+ (* 2 i) 1)) row))
+      (set! time (get (.rounds r) (* 2 i)))
+      (set! i (+ i 1)))
+    time))
+(defn rel-delta? :inline (Always) [(r (mut Rel))] (-> bool)
+  (< (.delta-from r) (.delta-to r)))
+
+;;; A relation: its rows, in order, and where its last round started and stopped. Its indexes are
+;;; made again as queries ask for them.
+;; ---------------------------------------------------------------- texts and functions
+
+(defn rel-encode! [(w (ptr rt/Writer)) (x Rel)] (-> void)
+  (unless (= (len (.queue x)) 0)
+    (panic "a relation with rows still queued cannot be kept"))
+  (when (.updating x)
+    (panic "a relation an update is still changing cannot be kept"))
+  (let [(mut y) x
+        live (rel-live-count (mut y))]
+    (rt/put-varint! w (.arity x))
+    (rt/put-varint! w live)
+    ;; The rows that are in, numbered again from 0, so what was taken out is not kept.
+    (for row (range 0 (.count x))
+      (when (rel-live-row? (mut y) row)
+        (for c (range 0 (.arity x)) (rt/put-int! w (rel-at (mut y) row c)))))
+    (if (= (.gone x) 0)
+        (do
+          (rt/put-int! w (.seen x))
+          (rt/put-int! w (.delta-from x))
+          (rt/put-int! w (.delta-to x)))
+        (do (rt/put-int! w live) (rt/put-int! w live) (rt/put-int! w live))))
+  0)
+(defn rel-decode [(r (ptr rt/Reader))] (-> Rel)
+  (let [arity (rt/take-varint r)
+        count (rt/take-varint r)
+        (mut x) (rel-new arity)]
+    (rel-reserve! (mut x) count)
+    (for _ (range 0 count)
+      (let [a (rt/take-int r)
+            b (if (>= arity 2) (rt/take-int r) 0)
+            c (if (>= arity 3) (rt/take-int r) 0)
+            d (if (>= arity 4) (rt/take-int r) 0)]
+        (unless (rel-add! (mut x) a b c d)
+          (panic "a relation in the cache holds a row twice"))))
+    (set! (.seen x) (rt/take-int r))
+    (set! (.delta-from x) (rt/take-int r))
+    (set! (.delta-to x) (rt/take-int r))
+    (set! (.start x) (.count x))
+    x))

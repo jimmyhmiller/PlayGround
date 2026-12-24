@@ -1,0 +1,10 @@
+(module app)
+(import "varargs" :as v)
+
+(extern abort [] (-> never))
+
+(defn never-evaluate [] (-> Code)
+  (do (abort) '0))
+
+(defn main [] (-> i64)
+  (let [x 42] (v/keep (v/sequence 1 2 x) (never-evaluate))))

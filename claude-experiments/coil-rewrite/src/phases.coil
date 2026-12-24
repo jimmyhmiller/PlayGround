@@ -1,0 +1,210 @@
+(module rewrite.phases)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.signatures" :as signatures)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+
+; Reverse dependencies give a linear worklist closure, including recursive
+; components. IDs are canonical type IDs or concrete function-instance IDs.
+(defstruct Vertex [(first u32) (cause u32) (site u32) (scheduled bool)])
+
+(defstruct Edge [(caller u32) (next u32) (site u32)])
+
+(defstruct Graph [(vertices (ArrayList Vertex)) (edges (ArrayList Edge))])
+
+(defn new [(a (dyn Allocator))] (-> Graph)
+  (Graph :vertices (ArrayList::new [Vertex] a) :edges (ArrayList::new [Edge] a)))
+
+(defn free-graph! [(graph (mut Graph))] (-> void)
+  (free! (mut (.vertices graph)))
+  (free! (mut (.edges graph))))
+
+(defn ensure! [(graph (mut Graph)) (id u32)] (-> void)
+  (loop (when (> (len (.vertices graph)) (cast i64 id)) (break))
+    (push! (mut (.vertices graph)) (zeroed Vertex))))
+
+(defn schedule! [(graph (mut Graph)) (queue (mut (ArrayList u32))) (id u32)]
+  (-> void)
+  (ensure! (mut graph) id)
+  (when (not (.scheduled (get (.vertices graph) (cast i64 id))))
+    (set! (.scheduled (elem (mut (.vertices graph)) (cast i64 id))) true)
+    (push! (mut queue) id)))
+
+(defn link! [(graph (mut Graph)) (caller u32) (callee u32) (site u32)] (-> bool)
+  (ensure! (mut graph) caller)
+  (ensure! (mut graph) callee)
+  (when (= (len (.edges graph)) 0) (push! (mut (.edges graph)) (zeroed Edge)))
+  (let [first (.first (get (.vertices graph) (cast i64 callee)))]
+    ; A caller's references are visited together. Retain one edge and source site
+    ; per repeated caller/callee pair instead of one edge per call occurrence.
+    (if (and (!= first 0)
+             (= (.caller (get (.edges graph) (cast i64 first))) caller))
+        true
+        (if (>= (len (.edges graph)) 4294967295)
+            false
+            (let [at (cast u32 (len (.edges graph)))]
+              (push! (mut (.edges graph))
+                     (Edge
+                       :caller caller
+                       :next first
+                       :site site))
+              (set! (.first (elem (mut (.vertices graph)) (cast i64 callee)))
+                    at)
+              true)))))
+
+(defn seed! [(graph (mut Graph)) (id u32) (site u32)] (-> void)
+  (ensure! (mut graph) id)
+  (let [vertex (elem (mut (.vertices graph)) (cast i64 id))]
+    (when (= (.cause vertex) 0)
+      (set! (.cause vertex) id)
+      (set! (.site vertex) site))))
+
+(defn close! [(graph (mut Graph))] (-> void)
+  (let [(mut queue) (ArrayList::new [u32] (.alc (.vertices graph)))
+        (mut cursor) 0]
+    (for id (range 1 (len (.vertices graph)))
+      (when (!= (.cause (get (.vertices graph) id)) 0)
+        (push! (mut queue) (cast u32 id))))
+    (loop (when (>= cursor (len queue)) (break))
+      (let [id (get queue cursor)
+            vertex (get (.vertices graph) (cast i64 id))
+            (mut edge) (.first vertex)]
+        (set! cursor (+ cursor 1))
+        (loop (when (= edge 0) (break))
+          (let [link (get (.edges graph) (cast i64 edge))
+                caller (elem (mut (.vertices graph)) (cast i64 (.caller link)))]
+            (when (= (.cause caller) 0)
+              (set! (.cause caller) (.cause vertex))
+              (set! (.site caller) (.site link))
+              (push! (mut queue) (.caller link)))
+            (set! edge (.next link))))))
+    (free! (mut queue))))
+
+(defn cause [(graph Graph) (id u32)] (-> u32)
+  (if (< (cast i64 id) (len (.vertices graph)))
+      (.cause (get (.vertices graph) (cast i64 id)))
+      0))
+
+; The phase graph stores callee-to-caller edges. Transpose them to follow
+; dependencies from explicit roots, retaining recursive components in O(V+E).
+; The input graph and its phase causes remain unchanged.
+(defn dependencies! [(graph Graph) (roots (slice u32))] (-> (Option Graph))
+  (let [(mut result) (new (.alc (.vertices graph)))
+        (mut failed) false]
+    (for callee (range 1 (len (.vertices graph)))
+      (let [(mut at) (.first (get (.vertices graph) callee))]
+        (loop (when (= at 0) (break))
+          (let [edge (get (.edges graph) (cast i64 at))]
+            (when (not (link! (mut result)
+                              (cast u32 callee)
+                              (.caller edge)
+                              (.site edge)))
+              (set! failed true)
+              (break))
+            (set! at (.next edge)))))
+      (when failed (break)))
+    (if failed
+        (do (free-graph! (mut result)) (None))
+        (do
+          (for root roots (seed! (mut result) root 0))
+          (close! (mut result))
+          (Some result)))))
+
+(defstruct Types [(flags (ArrayList u8)) (nominals u32)])
+
+(defn empty-types [(a (dyn Allocator))] (-> Types)
+  (Types :flags (ArrayList::new [u8] a) :nominals 0))
+
+(defn free-types! [(table (mut Types))] (-> void)
+  (free! (mut (.flags table))))
+
+(defn type? [(table Types) (id u32)] (-> bool)
+  (and (< id (.nominals table)) (!= (get (.flags table) (cast i64 id)) 0)))
+
+(defn nominal? [(table Types) (owner u32)] (-> bool)
+  (let [id (+ (cast i64 (.nominals table)) (cast i64 owner))]
+    (and (< id (len (.flags table))) (!= (get (.flags table) id) 0))))
+
+; A nominal definition containing syntax is phase-only even behind a pointer.
+; Generic applications also inherit the phases of their written arguments.
+(defn types! [(model types/Table) (source fields/Table) (declarations i64)]
+  (-> (Result Types bodies/Error))
+  (let [a (.alc (.nodes model))
+        (mut graph) (new a)
+        offset (len (.nodes model))
+        (mut result) (empty-types a)
+        (mut failed) (> (+ offset declarations) 4294967295)]
+    (when (not failed)
+      (set! (.nominals result) (cast u32 offset))
+      (ensure! (mut graph) (cast u32 (- (+ offset declarations) 1)))
+      (for id (range 1 offset)
+        (let [node (get (.nodes model) id)
+              kind (.kind node)]
+          (when (or (= kind k/CODE) (= kind k/CODE-BUILDER))
+            (seed! (mut graph) (cast u32 id) 0))
+          (for child (types/arguments model (cast u32 id))
+            (if (>= (cast i64 child) offset)
+                (set! failed true)
+                (when (not (link! (mut graph) (cast u32 id) child 0))
+                  (set! failed true))))
+          (when (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+            (if (or (= (.identity node) 0)
+                    (>= (.identity node) (cast u64 declarations)))
+                (set! failed true)
+                (when (not (link! (mut graph)
+                                  (cast u32 id)
+                                  (cast u32
+                                        (+ offset (cast i64 (.identity node))))
+                                  0))
+                  (set! failed true))))))
+      (for owner (.definitions source)
+        (match (get (.definitions source) owner)
+          (Some [definition]
+                (for i (range 0 (cast i64 (.count definition)))
+                  (for field (fields/fields source
+                                            (get (.variants source)
+                                                 (+ (cast i64
+                                                          (.start definition))
+                                                    i)))
+                    (when (not (link! (mut graph)
+                                      (cast u32 (+ offset (cast i64 owner)))
+                                      (.type field)
+                                      0))
+                      (set! failed true)))))
+          (_ 0)))
+      (when (not failed)
+        (close! (mut graph))
+        (for vertex (.vertices graph)
+          (push! (mut (.flags result)) (if (!= (.cause vertex) 0) (: 1 u8) 0)))))
+    (free-graph! (mut graph))
+    (if failed (do (free-types! (mut result)) (Err (bodies/Limit))) (Ok result))))
+
+(defn signature? [(table Types)
+                  (signatures signatures/Table)
+                  (sig signatures/Signature)] (-> bool)
+  (let [(mut found) (type? table (.result sig))]
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (type? table
+                   (.type (get (.parameters signatures)
+                               (+ (cast i64 (.start sig)) i))))
+        (set! found true)))
+    found))
+
+(defn body! [(graph (mut Graph))
+             (table Types)
+             (id u32)
+             (body bodies/Body)
+             (syntax-only bool)] (-> void)
+  (for node (.nodes body)
+    (when (or (type? table (.type node))
+              (= (.kind node) bodies/CODE-OP)
+              (= (.kind node) bodies/QUOTE)
+              (and (not syntax-only)
+                   (or (bodies/field-query? (.kind node))
+                       (bodies/field-table? (.kind node))))
+              (and (bodies/layout-query? (.kind node))
+                   (type? table (.payload node))))
+      (seed! (mut graph) id (.site node)))))

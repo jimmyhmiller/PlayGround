@@ -1,0 +1,127 @@
+(module rewrite.code_promote)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Expansion consumes immutable syntax, but done(CodeBuilder) is a live view.
+; Memo entries are null while active and hold the promoted result when complete.
+; This distinguishes a back edge from DAG sharing without native recursion.
+; shape: bit 0 vector, bit 1 a changed child or live builder requires a copy.
+(defstruct Frame [(node (ptr i8)) (cursor code/Cursor) (start u32) (shape u32)])
+
+; Reader trees and source-only windows cannot contain builder descendants.
+; A validated source handle can therefore pass through without child indexing.
+(defn terminal? [(context (ref code/Context)) (handle (ptr i8)) (tag u32)]
+  (-> bool)
+  (or (not (code/list? tag))
+      (match (storage/code-node (.generated context) handle)
+        (Some [node] (storage/source-view? node))
+        (_ true))))
+
+(defn walk! [(context (mut code/Context))
+             (root (ptr i8))
+             (memo (mut (HashMap u64 (ptr i8))))
+             (frames (mut (ArrayList Frame)))
+             (items (mut (ArrayList (ptr i8))))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [(mut current) root]
+         (loop (let [original current
+                     key (p/cast u64 current)
+                     known (get memo key)
+                     (mut ready) true]
+                 (match known
+                   (Some [copy]
+                         (when (= (p/cast u64 copy) 0)
+                           (break
+                             :try
+                               (Err (code/Cyclic (try! (code/origin-of context
+                                                                       current))))))
+                         (set! current copy))
+                   (None []
+                         (let [tag (try! (code/tag context current))]
+                           (when (not (terminal? context current tag))
+                             (set! ready false)
+                             (when (> (len items) 4294967295)
+                               (break :try (Err (code/Capacity))))
+                             (let [cursor
+                                     (try! (code/cursor (mut context) current))
+                                   live
+                                     (match (storage/code-node (.generated context)
+                                                               current)
+                                       (Some [node]
+                                             (= (storage/kind node)
+                                                storage/BUILDER-LIST))
+                                       (_ false))]
+                               (set! (mut memo) key (p/cast (ptr i8) 0))
+                               (push! (mut frames)
+                                      (Frame
+                                        :node current
+                                        :cursor cursor
+                                        :start (cast u32 (len items))
+                                        :shape
+                                          (cast u32
+                                                (+ (if (= tag 6) 1 0)
+                                                   (if live 2 0)))))
+                               (match (code/next! context
+                                                  (mut (.cursor (elem (mut frames)
+                                                                      (- (len frames)
+                                                                         1)))))
+                                 (Some [child] (set! current child) (continue))
+                                 (_ 0)))))))
+                 ; A leaf or a completed memo entry is ready for its parent.
+                 (when (and ready (> (len frames) 0) (!= original current))
+                   (let [frame (elem (mut frames) (- (len frames) 1))]
+                     (set! (.shape frame) (p/ior (.shape frame) (: 2 u32)))))
+                 (when ready (push! (mut items) current)))
+           (loop (when (= (len frames) 0) (break :try (Ok (get items 0))))
+             (let [position (- (len frames) 1)
+                   frame (get frames position)]
+               (match (code/next! context
+                                  (mut (.cursor (elem (mut frames) position))))
+                 (Some [child] (set! current child) (break))
+                 (_ 0))
+               (let [copy
+                       (if (= (p/iand (.shape frame) (: 2 u32)) 0)
+                           (.node frame)
+                           (try! (code/list! (mut context)
+                                             (.node frame)
+                                             (slice::new [(ptr i8)]
+                                                         (p/index (.data items)
+                                                                  (cast i64
+                                                                        (.start frame)))
+                                                         (- (len items)
+                                                            (cast i64
+                                                                  (.start frame))))
+                                             (!= (p/iand (.shape frame)
+                                                         (: 1 u32))
+                                                 0))))]
+                 (code/inherit! (mut context) (.node frame) copy)
+                 (set! (mut memo) (p/cast u64 (.node frame)) copy)
+                 (loop (when (<= (len items) (cast i64 (.start frame))) (break))
+                   (pop! (mut items)))
+                 (pop! (mut frames))
+                 (when (and (> (len frames) 0) (!= copy (.node frame)))
+                   (let [parent (elem (mut frames) (- (len frames) 1))]
+                     (set! (.shape parent) (p/ior (.shape parent) (: 2 u32)))))
+                 (push! (mut items) copy))))))))
+
+; Input and output stay owned by the invocation's Code context. Immutable
+; subgraphs and leaf text are reused. Copies occur only along live-view paths;
+; memoization retains DAG sharing and detects cyclic builder graphs.
+(defn snapshot! [(context (mut code/Context)) (root (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (let [tag (try! (code/tag context root))]
+      (when (terminal? context root tag) (break :try (Ok root))))
+    (let [a (.alc (.regions context))
+          (mut memo) (HashMap::new-scalar [u64 (ptr i8)] a)
+          (mut frames) (ArrayList::new [Frame] a)
+          (mut items) (ArrayList::new [(ptr i8)] a)
+          result (walk! (mut context) root (mut memo) (mut frames) (mut items))]
+      (free! (mut memo))
+      (free! (mut frames))
+      (free! (mut items))
+      result)))

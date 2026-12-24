@@ -1,0 +1,126 @@
+(module rewrite.impl_selection)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.types" :as types)
+(import "rewrite.type_inference" :as infer)
+(import "coil.primitive" :as p)
+
+(defsum Selection
+  (None)
+  (Winner [(id u32)])
+  (Ambiguous [(first u32) (second u32)]))
+
+(defsum Error
+  (InvalidCandidate [(id u32)])
+  (MixedTraits)
+  (Inference [(error infer/Error)]))
+
+(defn accepts-core! [(solver (mut infer/Solver))
+                     (model types/Table)
+                     (storage (ptr types/Table))
+                     (pattern impl/Definition)
+                     (actual u32)]
+  (-> (Result bool Error))
+  (set! (.owner solver) (.owner pattern))
+  (clear! (mut (.bindings solver)))
+  (match (if (= (p/cast u64 storage) 0)
+             (infer/exact! (mut solver) model (.target pattern) actual)
+             (infer/exact-expanded! (mut solver)
+                                    storage
+                                    (.target pattern)
+                                    actual))
+    (Ok [same] (Ok same))
+    (Err [error]
+         (match error
+           (infer/Conflict [_ _ _] (Ok false))
+           (_ (Err (Inference error)))))))
+
+; Candidates must already be eligible for this use (receiver match, visibility,
+; blanket constraints). This operation only orders their canonical target sets.
+(defn choose-core! [(solver (mut infer/Solver))
+                    (model types/Table)
+                    (storage (ptr types/Table))
+                    (table impl/Table)
+                    (candidates (slice u32))]
+  (-> (Result Selection Error))
+  (block
+    :choose
+      (let [(mut best) (: 0 u32)
+            (mut trait) (: 0 u32)]
+        (for id candidates
+          (when (or (= id 0) (>= (cast i64 id) (len (.definitions table))))
+            (break :choose (Err (InvalidCandidate id))))
+          (let [candidate (get (.definitions table) (cast i64 id))]
+            (if (= best 0)
+                (do (set! best id) (set! trait (.trait candidate)))
+                (do
+                  (when (!= trait (.trait candidate))
+                    (break :choose (Err (MixedTraits))))
+                  (let [previous (get (.definitions table) (cast i64 best))
+                        better
+                          (match (accepts-core! (mut solver)
+                                                model
+                                                storage
+                                                previous
+                                                (.target candidate))
+                            (Ok [same] same)
+                            (Err [error] (break :choose (Err error))))]
+                    (when better
+                      (let [equivalent
+                              (match (accepts-core! (mut solver)
+                                                    model
+                                                    storage
+                                                    candidate
+                                                    (.target previous))
+                                (Ok [same] same)
+                                (Err [error] (break :choose (Err error))))]
+                        ; Equal patterns use the last source definition, independently
+                        ; of index traversal order, as the reference source-order scan.
+                        (when (or (not equivalent) (> id best)) (set! best id)))))))))
+        (when (= best 0) (break :choose (Ok (None))))
+        (for id candidates
+          (match (accepts-core! (mut solver)
+                                model
+                                storage
+                                (get (.definitions table) (cast i64 id))
+                                (.target (get (.definitions table)
+                                              (cast i64 best))))
+            (Err [error] (break :choose (Err error)))
+            (Ok [same]
+                (when (not same) (break :choose (Ok (Ambiguous best id)))))))
+        (Ok (Winner best)))))
+
+(defn accepts! [(solver (mut infer/Solver))
+                (model types/Table)
+                (pattern impl/Definition)
+                (actual u32)]
+  (-> (Result bool Error))
+  (accepts-core! (mut solver) model (p/cast (ptr types/Table) 0) pattern actual))
+
+(defn accepts-expanded! [(solver (mut infer/Solver))
+                         (model (mut types/Table))
+                         (pattern impl/Definition)
+                         (actual u32)]
+  (-> (Result bool Error))
+  (accepts-core! (mut solver)
+                 (load model)
+                 (p/cast (ptr types/Table) model)
+                 pattern
+                 actual))
+
+(defn choose-with-solver! [(solver (mut infer/Solver))
+                           (model types/Table)
+                           (table impl/Table)
+                           (candidates (slice u32))]
+  (-> (Result Selection Error))
+  (choose-core! (mut solver)
+                model
+                (p/cast (ptr types/Table) 0)
+                table
+                candidates))
+
+(defn choose! [(model types/Table) (table impl/Table) (candidates (slice u32))]
+  (-> (Result Selection Error))
+  (let [(mut solver) (infer/new (.alc (.nodes model)) 0)
+        result (choose-with-solver! (mut solver) model table candidates)]
+    (infer/free-solver! (mut solver))
+    result))

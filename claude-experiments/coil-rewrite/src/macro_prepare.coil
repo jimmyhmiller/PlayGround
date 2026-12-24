@@ -1,0 +1,1217 @@
+(module rewrite.macro_prepare)
+(import "rewrite.pattern_expand" :as patterns)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.storage_graph" :as storage)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.code" :as code)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.code_provenance" :as provenance)
+(import "rewrite.names" :as names)
+(import "rewrite.sources" :as sources)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as source-syntax)
+(import "rewrite.type_resolver" :as resolver)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defstruct Prepared
+  [(index declarations/Index)
+   (signatures signatures/Table)
+   (roots (HashMap u32 (ptr i8)))
+   (written (HashMap u64 (ptr i8)))
+   (waiting (HashMap u32 Error))
+   (owned bool)
+   (linkers-owned bool)
+   ; A cross build prepares the program's own copy of a function whose
+   ; expansion asked a target question again, answering for the target.
+   (program bool)
+   ; for the program's preparation: the host's, whose view compiles every macro
+   (host (ptr Prepared))
+   ; owners whose expansion asked a target question
+   (sensitive (HashMap u32 bool))])
+
+(defsum Error
+  (Build [(error compiler/Error)])
+  (Invocation [(site sources/Site) (error engine/Error)])
+  (At [(site sources/Site) (message (slice u8))])
+  ; a body that does not check yet: it may name what a later generation introduces
+  (Incomplete [(site sources/Site) (message (slice u8))]))
+
+(defsum Step (Expanded) (Dependency [(owner u32)]))
+
+(defn new [(source loader/Session) (sigs signatures/Table) (a (dyn Allocator))]
+  (-> Prepared)
+  (Prepared
+    :index (.index source)
+    :signatures sigs
+    :roots (HashMap::new-scalar [u32 (ptr i8)] a)
+    :written (HashMap::new-scalar [u64 (ptr i8)] a)
+    :waiting (HashMap::new-scalar [u32 Error] a)
+    :owned false
+    :linkers-owned false
+    :program false
+    :host (p/cast (ptr Prepared) 0)
+    :sensitive (HashMap::new-scalar [u32 bool] a)))
+
+(defn own! [(prepared (mut Prepared)) (staged (mut engine/Engine))] (-> void)
+  (engine/invalidate-values! (mut staged))
+  (when (not (.owned prepared))
+    (let [a (.alc (.roots prepared))
+          (mut entries) (ArrayList::new [declarations/Declaration] a)
+          sigs (.signatures prepared)
+          (mut table)
+            (signatures/Table
+              :functions (HashMap::new-scalar [u32 signatures/Signature] a)
+              :parameters (ArrayList::new [signatures/Parameter] a)
+              :linkers (.linkers sigs)
+              :pending (HashMap::new-scalar [u32 signatures/Error] a)
+              :rejected (HashMap::new-scalar [u32 signatures/Error] a))]
+      (extend! (mut entries)
+               (.data (.declarations (.index prepared)))
+               (len (.declarations (.index prepared))))
+      (set! (.declarations (.index prepared)) entries)
+      (extend! (mut (.parameters table))
+               (.data (.parameters sigs))
+               (len (.parameters sigs)))
+      (for owner (.functions sigs)
+        (match (get (.functions sigs) owner)
+          (Some [sig] (set! (mut (.functions table)) owner sig))
+          (_ 0)))
+      (for owner (.pending sigs)
+        (match (get (.pending sigs) owner)
+          (Some [error] (set! (mut (.pending table)) owner error))
+          (_ 0)))
+      (set! (.signatures prepared) table)
+      (set! (.owned prepared) true)
+      (set! (.index staged) (.index prepared))
+      (set! (.signatures staged) table))))
+
+(defn close! [(prepared (mut Prepared))] (-> void)
+  ; Other index tables borrow the authoritative loader index.
+  (when (.owned prepared)
+    (free! (mut (.declarations (.index prepared))))
+    (free! (mut (.functions (.signatures prepared))))
+    (free! (mut (.parameters (.signatures prepared))))
+    (free! (mut (.pending (.signatures prepared))))
+    (free! (mut (.rejected (.signatures prepared)))))
+  (when (.linkers-owned prepared)
+    (free! (mut (.linkers (.signatures prepared)))))
+  (free! (mut (.roots prepared)))
+  (free! (mut (.written prepared)))
+  (free! (mut (.waiting prepared)))
+  (free! (mut (.sensitive prepared))))
+
+(defn own-linkers! [(prepared (mut Prepared))] (-> void)
+  (when (not (.linkers-owned prepared))
+    (let [a (.alc (.roots prepared))
+          old (.linkers (.signatures prepared))
+          (mut linkers) (HashMap::new-scalar [u32 u32] a)]
+      (for owner old
+        (match (get old owner)
+          (Some [site] (set! (mut linkers) owner site))
+          (_ 0)))
+      (set! (.linkers (.signatures prepared)) linkers)
+      (set! (.linkers-owned prepared) true))))
+
+; Called after own! and authoritative collection. Existing entries retain their
+; prepared source sites; all lookup maps follow the newly grown source index.
+(defn refresh! [(prepared (mut Prepared))
+                (staged (mut engine/Engine))
+                (start i64)] (-> (Result bool Error))
+  (try
+    ; Generated forms can add registrations even without adding declarations.
+    ; Body-only projection preserves registration forms and checked headers.
+    (set! (.registrations-ready staged) false)
+    (set! (.registrations-final staged) false)
+    (engine/invalidate-values! (mut staged))
+    (assert (.owned prepared))
+    (let [source (.source staged)
+          model (.model staged)
+          a (.alc (.roots prepared))
+          (mut index) (.index source)
+          entries (.declarations (.index prepared))]
+      (set! (.declarations index) entries)
+      (for owner (range start (len (.declarations (.index source))))
+        (let [decl (get (.declarations (.index source)) owner)]
+          (push! (mut (.declarations index)) decl)
+          (when (= (.kind decl) 3) (own-linkers! (mut prepared)))))
+      (for owner (.pending (.signatures prepared))
+        (when (= (.kind (get (.declarations index) (cast i64 owner))) 3)
+          (own-linkers! (mut prepared))))
+      (set! (.index prepared) index)
+      (match (signatures/extend-mode! (mut (.signatures prepared))
+                                      (mut model)
+                                      (mut (.symbols source))
+                                      (compiler/environment-index (load source)
+                                                                  index)
+                                      start
+                                      (target/word-bits (.machine staged))
+                                      true)
+        (Err [error] (break :try (Err (Build (compiler/Signatures error)))))
+        (_ 0))
+      (set! (.index staged) index)
+      (set! (.signatures staged) (.signatures prepared))
+      (Ok true))))
+
+; Only pre-invocation compilation failures caused by missing declarations wait.
+; Runtime faults never retry: native execution may already have made effects.
+(defn waiting-build? [(error compiler/Error)] (-> bool)
+  (match error
+    (compiler/Signatures [error] (signatures/waiting? error))
+    (compiler/Traits [error] (traits/waiting? error))
+    (compiler/Body [(bodies/Annotation [error])] (signatures/waiting? error))
+    ; A name that resolves to nothing may be one a later generation declares:
+    ; an unsupported body for every purpose but its report.
+    (compiler/Body [(bodies/Unresolved [_ _ _ _])] true)
+    (compiler/Body [(bodies/Unknown [_ _ _ _ _])] true)
+    (compiler/Layout [_ _ error]
+                     (match error
+                       (layout/Fields [(fields/Annotation [error])]
+                                      (signatures/waiting? error))
+                       (layout/Graph [(storage/Fields [(fields/Annotation [error])])]
+                                     (signatures/waiting? error))
+                       (_ false)))
+    (_ false)))
+
+(defn waiting? [(error Error)] (-> bool)
+  (match error
+    (Build [error] (waiting-build? error))
+    (Invocation [_ (engine/Build [error])] (waiting-build? error))
+    (_ false)))
+
+(defn pending-error [(prepared (ref Prepared))] (-> (Option Error))
+  (let [(mut owner) (: 4294967295 u32)]
+    (for key (.waiting prepared) (when (< key owner) (set! owner key)))
+    (get (.waiting prepared) owner)))
+
+(defn block! [(prepared (mut Prepared))
+              (blocked (mut (HashMap u32 bool)))
+              (tasks (mut (ArrayList u32)))
+              (owner u32)
+              (error Error)] (-> void)
+  (set! (mut (.waiting prepared)) owner error)
+  (set! (mut blocked) owner true)
+  (pop! (mut tasks)))
+
+(defn complete? [(checked (HashMap u32 bool)) (owner u32)] (-> bool)
+  (match (get checked owner) (Some [complete] complete) (_ false)))
+
+(defn syntax-error [(site sources/Site) (error code/Error)] (-> Error)
+  (Invocation site (engine/Syntax error)))
+
+(defn body-error [(prepared (ref Prepared)) (error bodies/Error)] (-> Error)
+  (match error
+    (bodies/Unsupported [owner node]
+                        (Incomplete (sources/Site
+                                      :file
+                                        (.file (get (.declarations (.index prepared))
+                                                    (cast i64 owner)))
+                                      :node node)
+                                    "unsupported expression; compilation is incomplete"))
+    (bodies/Conversion [owner node _ _]
+                       (At (sources/Site
+                             :file
+                               (.file (get (.declarations (.index prepared))
+                                           (cast i64 owner)))
+                             :node node)
+                           "expression cannot be converted to its expected type"))
+    (_ (Build (compiler/Body error)))))
+
+; Publish one replacement before retrying its type check. Original written calls
+; follow exact handles across projection; macro results are not expanded eagerly.
+(defn project! [(prepared (mut Prepared))
+                (staged (mut engine/Engine))
+                (context (mut code/Context))
+                (owner u32)
+                (site sources/Site)
+                (replacement (ptr i8))
+                (copies (mut (ArrayList material/Written)))
+                (variables (mut scopes/Scope))
+                (spelling (mut StrBuf))] (-> (Result bool Error))
+  (try
+    (own! (mut prepared) (mut staged))
+    (let [source (.source staged)
+          model (.model staged)
+          a (.alc (.roots prepared))
+          decl (get (.declarations (.index prepared)) (cast i64 owner))
+          root
+            (code/pointer context
+                          (sources/Site :file (.file decl) :node (.node decl)))
+          changed
+            (match (material/replace-source-with! (mut context)
+                                                  root
+                                                  (code/pointer context site)
+                                                  replacement
+                                                  (p/cast (ptr (HashMap u64
+                                                                        (ptr i8)))
+                                                          (mut (.written prepared))))
+              (Ok [value] value)
+              (Err [error] (break :try (Err (syntax-error site error)))))
+          document
+            (match (material/materialize-tracked! (mut context)
+                                                  changed
+                                                  a
+                                                  1000000
+                                                  (mut (.written prepared))
+                                                  (mut copies))
+              (Ok [document] document)
+              (Err [error] (break :try (Err (syntax-error site error)))))
+          original (get (.declarations (.index source)) (cast i64 owner))
+          (mut path) (StrBuf::new a)]
+      (push-str! (mut path) "<prepared>/")
+      (push-str! (mut path)
+                 (slice (.path (get (.files (.store source))
+                                    (cast i64 (.file original))))))
+      (let [file
+              (sources/adopt-tree! (mut (.store source))
+                                   (str path)
+                                   (.source document)
+                                   (.tree document))]
+        (free! (mut path))
+        (let [file
+                (match file
+                  (Some [file] file)
+                  (_ (break
+                       :try (Err (At site "prepared source capacity exhausted")))))
+              admitted
+                (match (code/admit! (mut context) file)
+                  (Ok [root] root)
+                  (Err [error] (break :try (Err (syntax-error site error)))))
+              root
+                (match (code/nth! (mut context) admitted 0)
+                  (Ok [root] root)
+                  (Err [error] (break :try (Err (syntax-error site error)))))
+              tree (code/tree context file)
+              node (.first (get (.nodes tree) 0))]
+          (for copy (load copies)
+            (set! (mut (.written prepared))
+                  (p/cast u64
+                          (code/pointer context
+                                        (sources/Site
+                                          :file file
+                                          :node (.node copy))))
+                  (.raw copy)))
+          (clear! (mut copies))
+          (let [entry
+                  (elem (mut (.declarations (.index prepared)))
+                        (cast i64 owner))]
+            (set! (.file entry) file)
+            (set! (.node entry) node))
+          ; The prepared form's anonymous functions are new syntax: each needs its
+          ; own identity, enclosed by the function they were written in. The
+          ; session allocates it, so a later refresh keeps declaration IDs aligned.
+          (let [first (len (.declarations (.index source)))]
+            (when (!= first (len (.declarations (.index prepared))))
+              (break
+                :try
+                  (Err (At site
+                           "internal compiler error: prepared declarations diverged from the session's"))))
+            (match (declarations/collect-lambdas! (mut (.index source))
+                                                  (.module decl)
+                                                  file
+                                                  tree
+                                                  (slice (.bytes (get (.files (.store source))
+                                                                      (cast i64
+                                                                            file))))
+                                                  node)
+              (Err [message] (break :try (Err (At site message))))
+              (_ 0))
+            (for lambda (range first (len (.declarations (.index source))))
+              (set! (mut (.members (.index source)))
+                    (cast u32 lambda)
+                    (declarations/key owner 0))
+              (push! (mut (.declarations (.index prepared)))
+                     (get (.declarations (.index source)) lambda)))
+            ; Both indexes, and the engine's copy, hold these tables by value.
+            (set! (.lambdas (.index prepared)) (.lambdas (.index source)))
+            (set! (.members (.index prepared)) (.members (.index source)))
+            (set! (.index staged) (.index prepared)))
+          (modules/inherit-file! (mut (.graph source)) file (.file original))
+          (when (!= (.kind (get (.declarations (.index prepared))
+                                (cast i64 owner)))
+                    18)
+            (let [decl (get (.declarations (.index prepared)) (cast i64 owner))
+                  previous
+                    (match (get (.functions (.signatures prepared)) owner)
+                      (Some [sig] sig)
+                      (_ (break :try (Err (Build (compiler/State))))))
+                  mark (len (.parameters (.signatures prepared)))
+                  result
+                    (try (let [(mut sig)
+                                 (match (signatures/append! (mut (.signatures prepared))
+                                                            (mut model)
+                                                            (mut (.symbols source))
+                                                            (compiler/environment-index (load source)
+                                                                                        (.index prepared))
+                                                            (mut variables)
+                                                            (mut spelling)
+                                                            owner
+                                                            decl
+                                                            tree
+                                                            (slice (.bytes (get (.files (.store source))
+                                                                                (cast i64
+                                                                                      file))))
+                                                            (target/word-bits (.machine staged)))
+                                   (Ok [sig] sig)
+                                   (Err [error]
+                                        (break
+                                          :try
+                                            (Err (Build (compiler/Signatures error))))))]
+                           (when (or (!= (.count sig) (.count previous))
+                                     (!= (.result sig) (.result previous))
+                                     (!= (.flags sig) (.flags previous))
+                                     (!= (.convention sig)
+                                         (.convention previous)))
+                             (break
+                               :try
+                                 (Err (At site
+                                          "source preparation changed a function signature"))))
+                           (for i (range 0 (cast i64 (.count sig)))
+                             (let [old
+                                     (get (.parameters (.signatures prepared))
+                                          (+ (cast i64 (.start previous)) i))
+                                   new
+                                     (get (.parameters (.signatures prepared))
+                                          (+ (cast i64 (.start sig)) i))]
+                               (when (or (!= (.type old) (.type new))
+                                         (!= (.flags old) (.flags new)))
+                                 (break
+                                   :try
+                                     (Err (At site
+                                              "source preparation changed a function parameter"))))))
+                           ; Reuse the range only after every header check succeeds.
+                           (for i (range 0 (cast i64 (.count sig)))
+                             (set! (mut (.parameters (.signatures prepared)))
+                                   (+ (cast i64 (.start previous)) i)
+                                   (get (.parameters (.signatures prepared))
+                                        (+ (cast i64 (.start sig)) i))))
+                           (set! (.start sig) (.start previous))
+                           (Ok [signatures/Signature Error] sig)))]
+              ; Parsing and failed validation also release the temporary suffix.
+              (loop (when (<= (len (.parameters (.signatures prepared))) mark)
+                      (break))
+                (pop! (mut (.parameters (.signatures prepared)))))
+              (let [sig (try! result)]
+                (set! (mut (.functions (.signatures prepared))) owner sig))))
+          (set! (.signatures staged) (.signatures prepared))
+          (set! (mut (.roots prepared)) owner root)
+          (Ok true))))))
+
+;; Stamp a macro expansion's result with its provenance: the macro OWNER's
+;; qualified name, at the CALL's location (SITE when the call has none).
+(defn stamp-expansion! [(context (mut code/Context))
+                        (source loader/Session)
+                        (index declarations/Index)
+                        (owner u32)
+                        (call (ptr i8))
+                        (site sources/Site)
+                        (result (ptr i8))] (-> (Result bool code/Error))
+  (let [decl (get (.declarations index) (cast i64 owner))
+        (mut name) (StrBuf::new (.alc (.regions context)))
+        module
+          (modules/definition-name (.graph source)
+                                   (.symbols source)
+                                   (.store source)
+                                   (.module decl)
+                                   (.file decl))]
+    (when (> (len module) 0)
+      (push-str! (mut name) module)
+      (push-str! (mut name) "."))
+    (push-str! (mut name) (names/spelling (.symbols source) (.name decl)))
+    (let [outcome (provenance/stamp! (mut context) call site (str name) result)]
+      (free! (mut name))
+      outcome)))
+
+;; A check that fails inside an argument of a call to a Code-signature function
+;; judges that call, as the reference's definition-time tower does: the call is
+;; a macro use, since its arguments do not check as Code values. The innermost
+;; such call around the failure expands next (from its written form); a call the
+;; failure is not inside, or one inside a template, is not judged.
+(defn judged [(prepared (ref Prepared))
+              (staged (ref engine/Engine))
+              (owner u32)
+              (error bodies/Error)] (-> bodies/Error)
+  (match error
+    (bodies/Source [diag]
+                   (let [source (.source staged)
+                         decl
+                           (get (.declarations (.index prepared))
+                                (cast i64 owner))
+                         file
+                           (get (.files (.store source))
+                                (cast i64 (.file decl)))]
+                     (if (!= (.source diag) (cast i64 (.file decl)))
+                         error
+                         (match (.tree file)
+                           (Some [tree]
+                                 (let [src (slice (.bytes file))
+                                       env
+                                         (compiler/environment-index (load source)
+                                                                     (.index prepared))
+                                       model (load (.model staged))
+                                       (mut best) (: 0 u32)
+                                       (mut callee) (: 0 u32)]
+                                   (for i (range 1 (len (.nodes tree)))
+                                     (let [node (get (.nodes tree) i)
+                                           head (.first node)]
+                                       (when (and (= (.tag node) 5)
+                                                  (!= head 0)
+                                                  (syntax/symbol? (get (.nodes tree)
+                                                                       (cast i64
+                                                                             head)))
+                                                  (<= (cast i64 (.lo node))
+                                                      (.lo diag))
+                                                  (>= (cast i64 (.hi node))
+                                                      (.hi diag))
+                                                  (or (= best 0)
+                                                      (< (- (.hi node)
+                                                            (.lo node))
+                                                         (- (.hi (get (.nodes tree)
+                                                                      (cast i64
+                                                                            best)))
+                                                            (.lo (get (.nodes tree)
+                                                                      (cast i64
+                                                                            best))))))
+                                                  (not (templated? tree
+                                                                   src
+                                                                   (cast u32 i))))
+                                         (let [found
+                                                 (resolver/lookup-site env
+                                                                       (.module decl)
+                                                                       tree
+                                                                       src
+                                                                       head
+                                                                       (: 2 u32))
+                                               target
+                                                 (if (!= (.second found) 0)
+                                                     (signatures/macro-candidate model
+                                                                                 (.signatures prepared)
+                                                                                 env
+                                                                                 (.module decl)
+                                                                                 tree
+                                                                                 src
+                                                                                 head
+                                                                                 (: 2
+                                                                                    u32))
+                                                     (.first found))]
+                                           (when (!= target 0)
+                                             (match (get (.functions (.signatures prepared))
+                                                         target)
+                                               (Some [sig]
+                                                     (when (signatures/code-macro? model
+                                                                                   (.signatures prepared)
+                                                                                   sig)
+                                                       (set! best (cast u32 i))
+                                                       (set! callee target)))
+                                               (_ 0)))))))
+                                   (if (= best 0)
+                                       error
+                                       (bodies/MacroCall owner best callee))))
+                           (_ error)))))
+    (_ error)))
+
+;; Whether NODE is template data: inside a quote, or a quasiquote, outside an
+;; unquote of it.
+(defn templated? [(tree syntax/Tree) (src (slice u8)) (node u32)] (-> bool)
+  (let [target (get (.nodes tree) (cast i64 node))
+        (mut depth) (: 0 i64)
+        (mut quoted) false]
+    (for i (range 1 (len (.nodes tree)))
+      (let [outer (get (.nodes tree) i)
+            head (.first outer)]
+        (when (and (!= (cast u32 i) node)
+                   (= (.tag outer) 5)
+                   (!= head 0)
+                   (<= (.lo outer) (.lo target))
+                   (>= (.hi outer) (.hi target)))
+          (let [text (source-syntax/symbol-name tree src head)]
+            (cond (= text "quote") (set! quoted true)
+                  (= text "quasiquote") (set! depth (+ depth 1))
+                  (or (= text "unquote") (= text "unquote-splicing"))
+                    (set! depth (- depth 1))
+                  :else 0)))))
+    (or quoted (> depth 0))))
+
+(defn expand-call! [(prepared (mut Prepared))
+                    (staged (mut engine/Engine))
+                    (context (mut code/Context))
+                    (owner u32)
+                    (node u32)
+                    (callee u32)
+                    (checked (HashMap u32 bool))
+                    (copies (mut (ArrayList material/Written)))
+                    (arguments (mut (ArrayList (ptr i8))))
+                    (variables (mut scopes/Scope))
+                    (spelling (mut StrBuf))]
+  (-> (Result Step Error))
+  (try (let [decl (get (.declarations (.index prepared)) (cast i64 owner))
+             site (sources/Site :file (.file decl) :node node)
+             current (code/pointer context site)
+             raw
+               (match (get (.written prepared) (p/cast u64 current))
+                 (Some [raw] raw)
+                 (_ current))
+             (mut cursor)
+               (match (code/cursor (mut context) raw)
+                 (Ok [cursor] cursor)
+                 (Err [error] (break :try (Err (syntax-error site error)))))]
+         (match (code/nth! (mut context) raw 0)
+           (Ok [head]
+               (let [source (load (.source staged))
+                     d (get (.declarations (.index staged)) (cast i64 callee))]
+                 (facts/macro! (.facts source)
+                               (load context)
+                               raw
+                               head
+                               (modules/definition-name (.graph source)
+                                                        (.symbols source)
+                                                        (.store source)
+                                                        (.module d)
+                                                        (.file d))
+                               (names/spelling (.symbols source) (.name d)))))
+           (_ 0))
+         (clear! (mut arguments))
+         (code/next! context (mut cursor))
+         (loop (match (code/next! context (mut cursor))
+                 (Some [arg] (push! (mut arguments) arg))
+                 (_ (break))))
+         ; A macro is compiler code: the program's preparation runs it from the
+         ; host's prepared view, where its closure was prepared for the host.
+         (match (let [index (.index staged)
+                      signatures (.signatures staged)
+                      host (.host prepared)
+                      _view
+                        (when (and (.program prepared) (!= (p/cast u64 host) 0))
+                          (set! (.index staged) (.index (load host)))
+                          (set! (.signatures staged) (.signatures (load host))))
+                      invocation (.invocation staged)
+                      asked (.target-asked invocation)
+                      _fresh (set! (.target-asked invocation) false)
+                      result
+                        (engine/invoke-at! (mut staged)
+                                           callee
+                                           (slice (load arguments))
+                                           raw)]
+                  (when (.target-asked invocation)
+                    (set! (mut (.sensitive prepared)) owner true))
+                  (set! (.target-asked invocation)
+                        (or asked (.target-asked invocation)))
+                  (set! (.index staged) index)
+                  (set! (.signatures staged) signatures)
+                  result)
+           (Err [error]
+                (match error
+                  (engine/Build [(compiler/Body [(bodies/MacroCall [dependency _
+                                                                    _])])]
+                                (when (not (complete? checked dependency))
+                                  (break :try (Ok (Dependency dependency)))))
+                  (engine/Build [(compiler/Body [error])]
+                                (break :try (Err (body-error prepared error))))
+                  (_ 0))
+                (Err (Invocation site error)))
+           (Ok [replacement]
+               (match (stamp-expansion! (mut context)
+                                        (load (.source staged))
+                                        (.index prepared)
+                                        callee
+                                        raw
+                                        site
+                                        replacement)
+                 (Err [error] (break :try (Err (syntax-error site error))))
+                 (_ 0))
+               (try! (project! (mut prepared)
+                               (mut staged)
+                               (mut context)
+                               owner
+                               site
+                               replacement
+                               (mut copies)
+                               (mut variables)
+                               (mut spelling)))
+               (Ok (Expanded)))))))
+
+; This is a cold-build preparation context. Compact type/field tables are shared
+; across checks, then released before ordinary expression expansion begins.
+;; CLOSURE prepares only REQUIRED and what its checked bodies reach: a phase's
+;; own entry, in the session generation its handler forked, needs nothing else.
+; Preparation expands code that runs inside the compiler, so in a cross build
+; every target question answers for the host while it runs.
+(defn all-mode! [(prepared (mut Prepared))
+                 (staged (mut engine/Engine))
+                 (context (mut code/Context))
+                 (limit u32)
+                 (required u32)
+                 (closure bool)]
+  (-> (Result u32 Error))
+  (let [program-machine (.machine staged)
+        index (.index staged)
+        signatures (.signatures staged)
+        _host
+          (when (not (.program prepared))
+            (set! (.machine staged) (target/host-question program-machine)))
+        ; the program's preparation checks against its own view, and leaves the host's in place after
+        _view
+          (when (.program prepared)
+            (set! (.index staged) (.index prepared))
+            (set! (.signatures staged) (.signatures prepared)))
+        result
+          (all-mode-host! (mut prepared)
+                          (mut staged)
+                          (mut context)
+                          limit
+                          required
+                          closure)]
+    (set! (.machine staged) program-machine)
+    (when (.program prepared)
+      (set! (.index staged) index)
+      (set! (.signatures staged) signatures))
+    result))
+
+(defn all-mode-host! [(prepared (mut Prepared))
+                      (staged (mut engine/Engine))
+                      (context (mut code/Context))
+                      (limit u32)
+                      (required u32)
+                      (closure bool)]
+  (-> (Result u32 Error))
+  (let [source (.source staged)
+        model (.model staged)
+        a (.alc (.roots prepared))
+        (mut parameters) (kinds/new a)
+        (mut nominals) (fields/new a)
+        (mut bound) (fields/new-instances a)
+        (mut trait-context) (zeroed traits/Context)
+        (mut trait-owned) false
+        (mut trait-error) (None [traits/Error])
+        (mut trait-pointer) (p/cast (ptr traits/Context) 0)
+        (mut has-traits) false
+        (mut registry) (instances/new a)
+        (mut variables) (scopes/new a)
+        (mut spelling) (StrBuf::new a)
+        (mut blocked) (HashMap::new-scalar [u32 bool] a)
+        (mut checked) (HashMap::new-scalar [u32 bool] a)
+        (mut ordinary) (HashMap::new-scalar [u32 bool] a)
+        (mut late) (HashMap::new-scalar [u32 bool] a)
+        (mut tasks) (ArrayList::new [u32] a)
+        (mut queue) (ArrayList::new [u32] a)
+        (mut arguments) (ArrayList::new [(ptr i8)] a)
+        (mut copies) (ArrayList::new [material/Written] a)
+        (mut count) (: 0 u32)
+        (mut failure) (None [Error])
+        (mut cursor) 0]
+    (match (kinds/build! (mut model)
+                         (mut (.symbols source))
+                         (compiler/environment-index (load source)
+                                                     (.index prepared))
+                         (target/word-bits (.machine staged)))
+      (Ok [table] (kinds/free-table! (mut parameters)) (set! parameters table))
+      (Err [error]
+           (set! failure
+                 (Some (Build (compiler/Signatures (signatures/Scope error)))))))
+    (when (match failure (None [] true) (_ false))
+      (match (fields/build-mode! (mut model)
+                                 (mut (.symbols source))
+                                 (compiler/environment-index (load source)
+                                                             (.index prepared))
+                                 (target/word-bits (.machine staged))
+                                 true)
+        (Ok [table] (fields/free-table! (mut nominals)) (set! nominals table))
+        (Err [error] (set! failure (Some (Build (compiler/Signatures error)))))))
+    (when (!= required 0)
+      (set! (mut checked) required false)
+      (push! (mut queue) required))
+    (when (not closure)
+      (for owner (.waiting prepared)
+        (set! (mut checked) owner false)
+        (push! (mut queue) owner)))
+    (for owner (range 1 (len (.declarations (.index prepared))))
+      (let [kind (.kind (get (.declarations (.index prepared)) owner))]
+        (when (or (= kind 6) (= kind 16)) (set! has-traits true)))
+      (match (get (.functions (.signatures prepared)) (cast u32 owner))
+        (Some [sig]
+              (when (and (not closure)
+                         (not (signatures/foreign? sig))
+                         (signatures/metaprogram? (load model)
+                                                  (.signatures prepared)
+                                                  sig)
+                         (not (contains? checked (cast u32 owner)))
+                         (not (let [decl
+                                      (get (.declarations (.index prepared))
+                                           owner)]
+                                (contains? (.phase-owned source)
+                                           (declarations/key (.module decl)
+                                                             (.name decl))))))
+                (set! (mut checked) (cast u32 owner) false)
+                (push! (mut queue) (cast u32 owner))))
+        (_ 0)))
+    (when (and has-traits (match failure (None [] true) (_ false)))
+      (match (traits/build-mode! (mut model)
+                                 (mut (.symbols source))
+                                 (compiler/environment-index (load source)
+                                                             (.index prepared))
+                                 (.signatures prepared)
+                                 (target/word-bits (.machine staged))
+                                 true)
+        (Ok [metadata] (set! trait-context metadata) (set! trait-owned true))
+        (Err [error]
+             (if (waiting-build? (compiler/Traits error))
+                 (do
+                   (set! trait-context
+                         (traits/routing (compiler/environment-index (load source)
+                                                                     (.index prepared))))
+                   (set! trait-error (Some error))
+                   (set! trait-owned true))
+                 (set! failure (Some (Build (compiler/Traits error)))))))
+      (when trait-owned
+        (set! trait-pointer (p/cast (ptr traits/Context) (mut trait-context)))
+        (set! (.traits registry) trait-pointer)))
+    ; Registered callbacks run in their own phase, which prepares and
+    ; annotates their closure. Their bodies are still prepared here, after the
+    ; ordinary closure, so the program's own copy expands each Code-signature
+    ; call the checker judges a macro use, and keeps an ordinary call. What
+    ; only they reach is not annotated by this preparation.
+    (for pass (range 0 2)
+      (when (= pass 1)
+        (for owner (range 1 (len (.declarations (.index prepared))))
+          (when (contains? checked (cast u32 owner))
+            (set! (mut ordinary) (cast u32 owner) true)))
+        (when (and (not closure) (match failure (None [] true) (_ false)))
+          (for owner (range 1 (len (.declarations (.index prepared))))
+            (match (get (.functions (.signatures prepared)) (cast u32 owner))
+              (Some [sig]
+                    (when (and (not (signatures/foreign? sig))
+                               (signatures/metaprogram? (load model)
+                                                        (.signatures prepared)
+                                                        sig)
+                               (not (contains? checked (cast u32 owner)))
+                               (let [decl
+                                       (get (.declarations (.index prepared))
+                                            owner)]
+                                 (contains? (.phase-owned source)
+                                            (declarations/key (.module decl)
+                                                              (.name decl)))))
+                      (set! (mut checked) (cast u32 owner) false)
+                      (push! (mut queue) (cast u32 owner))))
+              (_ 0)))))
+      (loop (when (match failure (Some [_] true) (_ false)) (break))
+        (when (= (len tasks) 0)
+          (when (>= cursor (len queue)) (break))
+          (push! (mut tasks) (get queue cursor))
+          (set! cursor (+ cursor 1)))
+        (let [owner (get tasks (- (len tasks) 1))]
+          (when (or (complete? checked owner) (contains? blocked owner))
+            (pop! (mut tasks))
+            (continue))
+          (let [decl (get (.declarations (.index prepared)) (cast i64 owner))]
+            (set! (mut (.roots prepared))
+                  owner
+                  (code/pointer context
+                                (sources/Site
+                                  :file (.file decl)
+                                  :node (.node decl)))))
+          (match (let [decl
+                         (get (.declarations (.index prepared))
+                              (cast i64 owner))]
+                   (if (= (.kind decl) 18)
+                       (engine/check-expression-type! (mut staged)
+                                                      owner
+                                                      (.node decl))
+                       (let [(mut resolver)
+                               (compiler/ConstantResolver
+                                 :per-use false
+                                 :state
+                                   (p/cast (ptr u8)
+                                           (p/cast (ptr engine/Engine)
+                                                   (mut staged)))
+                                 :resolve (p/fnptr-of engine/validate-constant!))]
+                         (match (compiler/check-owner-resolved! (mut model)
+                                                                (mut (.symbols source))
+                                                                (compiler/environment-index (load source)
+                                                                                            (.index prepared))
+                                                                (p/cast (ptr signatures/Table)
+                                                                        (mut (.signatures staged)))
+                                                                owner
+                                                                (target/word-bits (.machine staged))
+                                                                (p/cast (ptr instances/Table)
+                                                                        (mut registry))
+                                                                parameters
+                                                                nominals
+                                                                (p/cast (ptr fields/Instances)
+                                                                        (mut bound))
+                                                                trait-pointer
+                                                                (p/cast (ptr compiler/ConstantResolver)
+                                                                        (mut resolver)))
+                           (Ok [body] (Ok [bodies/Body engine/Error] body))
+                           (Err [error]
+                                (Err [bodies/Body engine/Error]
+                                     (engine/Build error)))))))
+            (Ok [body]
+                ; A check may install anonymous-function signatures in the engine's
+                ; table; the prepared table is the same one and must see them.
+                (set! (.signatures prepared) (.signatures staged))
+                (let [(mut body) body
+                      active-registry
+                        (if (= (.kind (get (.declarations (.index prepared))
+                                           (cast i64 owner)))
+                               18)
+                            (.registry (.values staged))
+                            registry)]
+                  (for node (.nodes body)
+                    (let [kind (.kind node)
+                          (mut dependency) (: 0 u32)]
+                      (cond (or (= kind bodies/CALL)
+                                (= kind bodies/FUNCTION-ADDRESS))
+                              (set! dependency (.payload node))
+                            (or (= kind bodies/GENERIC-CALL)
+                                (= kind bodies/GENERIC-ADDRESS))
+                              (set! dependency
+                                    (.owner (get (.instances active-registry)
+                                                 (cast i64 (.payload node))))))
+                      ; A trait contract is not a source body. Concrete native
+                      ; specialization selects its implementation; any unprepared
+                      ; source macro there returns the existing dependency request.
+                      (when (and (!= dependency 0)
+                                 (= (.kind (get (.declarations (.index prepared))
+                                                (cast i64 dependency)))
+                                    15))
+                        (continue))
+                      (when (and (!= dependency 0)
+                                 (not (contains? checked dependency)))
+                        (match (get (.functions (.signatures prepared))
+                                    dependency)
+                          ; the program's preparation leaves compile-time code to the host's
+                          (Some [sig]
+                                (when (and (not (signatures/foreign? sig))
+                                           (not (and (.program prepared)
+                                                     (signatures/metaprogram? (load model)
+                                                                              (.signatures prepared)
+                                                                              sig))))
+                                  (set! (mut checked) dependency false)
+                                  (push! (mut queue) dependency)))
+                          (_ 0)))))
+                  (bodies/free-body! (mut body)))
+                (remove! (mut (.waiting prepared)) owner)
+                (set! (mut checked) owner true)
+                (pop! (mut tasks)))
+            (Err [failure-error]
+                 (set! (.signatures prepared) (.signatures staged))
+                 (match failure-error
+                   (engine/Build [(compiler/Body [error])]
+                                 ; An unresolved name waits as any unsupported body does; the
+                                 ; error it reports is still the body's own.
+                                 (match (bodies/as-unsupported (judged prepared
+                                                                       staged
+                                                                       owner
+                                                                       error))
+                                   (bodies/TraitMetadata [_ _]
+                                                         (match trait-error
+                                                           (Some [error]
+                                                                 (block! (mut prepared)
+                                                                         (mut blocked)
+                                                                         (mut tasks)
+                                                                         owner
+                                                                         (Build (compiler/Traits error))))
+                                                           (_ (set! failure
+                                                                    (Some (Build (compiler/State)))))))
+                                   (bodies/Unsupported [_ node]
+                                                       (let [decl
+                                                               (get (.declarations (.index prepared))
+                                                                    (cast i64
+                                                                          owner))
+                                                             site
+                                                               (sources/Site
+                                                                 :file
+                                                                   (.file decl)
+                                                                 :node node)
+                                                             root
+                                                               (code/pointer context
+                                                                             (sources/Site
+                                                                               :file
+                                                                                 (.file decl)
+                                                                               :node
+                                                                                 (.node decl)))
+                                                             selected
+                                                               (patterns/containing! (mut context)
+                                                                                     root
+                                                                                     (code/pointer context
+                                                                                                   site))]
+                                                         (match selected
+                                                           (Err [error]
+                                                                (set! failure
+                                                                      (Some (Invocation site
+                                                                                        (patterns/failure context
+                                                                                                          (patterns/Pattern error))))))
+                                                           ; A body that does not check yet may name a declaration a
+                                                           ; later generation (a `meta` form) introduces. Only a body
+                                                           ; something requires now fails now; the rest wait, and an
+                                                           ; error still standing after the last generation is reported.
+                                                           (Ok [(None)]
+                                                               (if (= owner
+                                                                      required)
+                                                                   (set! failure
+                                                                         (Some (body-error prepared
+                                                                                           error)))
+                                                                   (block! (mut prepared)
+                                                                           (mut blocked)
+                                                                           (mut tasks)
+                                                                           owner
+                                                                           (body-error prepared
+                                                                                       error))))
+                                                           (Ok [(Some [form])]
+                                                               (if (>= count
+                                                                       limit)
+                                                                   (set! failure
+                                                                         (Some (At site
+                                                                                   "macro expansion limit exhausted")))
+                                                                   (match (patterns/lower! (mut staged)
+                                                                                           (mut context)
+                                                                                           form)
+                                                                     (Err [error]
+                                                                          (set! failure
+                                                                                (Some (match (patterns/located error)
+                                                                                        (Some [message]
+                                                                                              (At (match (code/source-site context
+                                                                                                                           form)
+                                                                                                    (Ok [at]
+                                                                                                        at)
+                                                                                                    (_ site))
+                                                                                                  message))
+                                                                                        (_ (Invocation site
+                                                                                                       (patterns/failure context
+                                                                                                                         error)))))))
+                                                                     (Ok [(None)]
+                                                                         (set! failure
+                                                                               (Some (body-error prepared
+                                                                                                 error))))
+                                                                     (Ok [(Some [value])]
+                                                                         (let [location
+                                                                                 (match (code/source-site context
+                                                                                                          form)
+                                                                                   (Ok [site]
+                                                                                       site)
+                                                                                   (_ site))]
+                                                                           (match (project! (mut prepared)
+                                                                                            (mut staged)
+                                                                                            (mut context)
+                                                                                            owner
+                                                                                            location
+                                                                                            value
+                                                                                            (mut copies)
+                                                                                            (mut variables)
+                                                                                            (mut spelling))
+                                                                             (Ok [_]
+                                                                                 (set! count
+                                                                                       (+ count
+                                                                                          1)))
+                                                                             (Err [error]
+                                                                                  (set! failure
+                                                                                        (Some error))))))))))))
+                                   (bodies/MacroCall [_ node callee]
+                                                     (let [decl
+                                                             (get (.declarations (.index prepared))
+                                                                  (cast i64
+                                                                        owner))
+                                                           site
+                                                             (sources/Site
+                                                               :file
+                                                                 (.file decl)
+                                                               :node node)]
+                                                       (if (>= count limit)
+                                                           (set! failure
+                                                                 (Some (At site
+                                                                           "macro expansion limit exhausted")))
+                                                           (match (expand-call! (mut prepared)
+                                                                                (mut staged)
+                                                                                (mut context)
+                                                                                owner
+                                                                                node
+                                                                                callee
+                                                                                checked
+                                                                                (mut copies)
+                                                                                (mut arguments)
+                                                                                (mut variables)
+                                                                                (mut spelling))
+                                                             (Err [error]
+                                                                  (if (waiting? error)
+                                                                      (block! (mut prepared)
+                                                                              (mut blocked)
+                                                                              (mut tasks)
+                                                                              owner
+                                                                              error)
+                                                                      (set! failure
+                                                                            (Some error))))
+                                                             (Ok [step]
+                                                                 (match step
+                                                                   (Expanded []
+                                                                             (set! count
+                                                                                   (+ count
+                                                                                      1)))
+                                                                   (Dependency [dependency]
+                                                                               (if (and (.program prepared)
+                                                                                        (!= (p/cast u64
+                                                                                                    (.host prepared))
+                                                                                            0)
+                                                                                        (match (get (.functions (.signatures prepared))
+                                                                                                    dependency)
+                                                                                          (Some [sig]
+                                                                                                (signatures/metaprogram? (load model)
+                                                                                                                         (.signatures prepared)
+                                                                                                                         sig))
+                                                                                          (_ false)))
+                                                                                   ; a macro the host has yet to prepare: its preparation is the host's
+                                                                                   (let [index
+                                                                                           (.index staged)
+                                                                                         signatures
+                                                                                           (.signatures staged)
+                                                                                         host
+                                                                                           (.host prepared)
+                                                                                         outcome
+                                                                                           (all-mode! (mut host)
+                                                                                                      (mut staged)
+                                                                                                      (mut context)
+                                                                                                      (- limit
+                                                                                                         count)
+                                                                                                      dependency
+                                                                                                      true)]
+                                                                                     (set! (.index staged)
+                                                                                           index)
+                                                                                     (set! (.signatures staged)
+                                                                                           signatures)
+                                                                                     (match outcome
+                                                                                       (Ok [calls]
+                                                                                           (set! count
+                                                                                                 (+ count
+                                                                                                    calls)))
+                                                                                       (Err [error]
+                                                                                            (set! failure
+                                                                                                  (Some error)))))
+                                                                                   (if (contains? blocked
+                                                                                                  dependency)
+                                                                                       (match (get (.waiting prepared)
+                                                                                                   dependency)
+                                                                                         (Some [error]
+                                                                                               (block! (mut prepared)
+                                                                                                       (mut blocked)
+                                                                                                       (mut tasks)
+                                                                                                       owner
+                                                                                                       error))
+                                                                                         (_ (set! failure
+                                                                                                  (Some (Build (compiler/State))))))
+                                                                                       (let [(mut cycle)
+                                                                                               false]
+                                                                                         (for active tasks
+                                                                                           (when (= active
+                                                                                                    dependency)
+                                                                                             (set! cycle
+                                                                                                   true)))
+                                                                                         (if cycle
+                                                                                             (set! failure
+                                                                                                   (Some (At site
+                                                                                                             "cyclic metaprogram source preparation")))
+                                                                                             (push! (mut tasks)
+                                                                                                    dependency))))))))))))
+                                   (_ (let [error (body-error prepared error)]
+                                        (if (waiting? error)
+                                            (block! (mut prepared)
+                                                    (mut blocked)
+                                                    (mut tasks)
+                                                    owner
+                                                    error)
+                                            (set! failure (Some error)))))))
+                   (engine/Build [error] (set! failure (Some (Build error))))
+                   (_ (let [decl
+                              (get (.declarations (.index prepared))
+                                   (cast i64 owner))]
+                        (set! failure
+                              (Some (Invocation (sources/Site
+                                                  :file (.file decl)
+                                                  :node (.node decl))
+                                                failure-error)))))))))))
+    (for owner (range 1 (len (.declarations (.index prepared))))
+      (when (and (contains? checked (cast u32 owner))
+                 (not (contains? ordinary (cast u32 owner))))
+        (set! (mut late) (cast u32 owner) true)))
+    (when (match failure (None [] true) (_ false))
+      ; The closure retains settled nominal headers and compile-time constant
+      ; declarations, as well as checked callable dependencies. Pending types
+      ; still belong to later expansion generations, and runtime defs to target.
+      (for owner (range 1 (len (.declarations (.index prepared))))
+        (let [decl (get (.declarations (.index prepared)) owner)
+              kind (.kind decl)]
+          (when (or (and (= kind 9)
+                         (not (declarations/runtime-value? (.index prepared)
+                                                           decl)))
+                    (and (or (= kind 4) (= kind 5))
+                         (match (get (.definitions nominals) (cast u32 owner))
+                           (Some [definition] (not (.pending definition)))
+                           (_ false))))
+            (set! (mut checked) (cast u32 owner) true))))
+      (for owner (range 1 (len (.declarations (.index prepared))))
+        (when (contains? late (cast u32 owner))
+          (set! (mut checked) (cast u32 owner) false)))
+      ; The program's preparation runs no annotation: the host's evaluated them
+      ; for the compiler's code, and the program's are folded after expansion.
+      (match (if (.program prepared)
+                 (Ok [bool engine/Error] true)
+                 (engine/prepare-closure-annotations! (mut staged) checked))
+        (Err [error]
+             (set! failure
+                   (Some (Invocation (sources/Site :file 0 :node 0) error))))
+        (_ 0)))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut nominals))
+    (fields/free-instances! (mut bound))
+    (instances/free-table! (mut registry))
+    (when trait-owned (traits/free-context! (mut trait-context)))
+    (scopes/free-scope! (mut variables))
+    (free! (mut spelling))
+    (free! (mut blocked))
+    (free! (mut checked))
+    (free! (mut ordinary))
+    (free! (mut late))
+    (free! (mut tasks))
+    (free! (mut queue))
+    (free! (mut arguments))
+    (free! (mut copies))
+    (match failure (Some [error] (Err error)) (_ (Ok count)))))
+
+(defn all-root! [(prepared (mut Prepared))
+                 (staged (mut engine/Engine))
+                 (context (mut code/Context))
+                 (limit u32)
+                 (required u32)]
+  (-> (Result u32 Error))
+  (all-mode! (mut prepared) (mut staged) (mut context) limit required false))
+
+(defn closure! [(prepared (mut Prepared))
+                (staged (mut engine/Engine))
+                (context (mut code/Context))
+                (limit u32)
+                (required u32)]
+  (-> (Result u32 Error))
+  (all-mode! (mut prepared) (mut staged) (mut context) limit required true))
+
+(defn all! [(prepared (mut Prepared))
+            (staged (mut engine/Engine))
+            (context (mut code/Context))
+            (limit u32)]
+  (-> (Result u32 Error))
+  (all-root! (mut prepared) (mut staged) (mut context) limit 0))

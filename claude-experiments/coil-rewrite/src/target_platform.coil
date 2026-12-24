@@ -1,0 +1,79 @@
+(module rewrite.target_platform)
+(import "coil.slice" :use [subslice])
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [starts-with StrBuf format!])
+
+; These views borrow the selected triple; platform queries never probe the host.
+(defn arch [(triple (slice u8))] (-> (slice u8))
+  (cond (starts-with triple "wasm32") "wasm32"
+        (starts-with triple "wasm64") "wasm64"
+        (starts-with triple "x86_64") "x86_64"
+        (or (starts-with triple "aarch64") (starts-with triple "arm64"))
+          "aarch64"
+        (starts-with triple "riscv32") "riscv32"
+        :else ""))
+
+(defn contains? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (_ false)))
+
+(defn os-field [(triple (slice u8))] (-> (slice u8))
+  (match (find triple "-")
+    (None [] triple)
+    (Some [first]
+          (let [rest (subslice triple (+ first 1) (len triple))]
+            (match (find rest "-")
+              (None [] rest)
+              (Some [second]
+                    (let [os (subslice rest (+ second 1) (len rest))]
+                      (match (find os "-")
+                        (None [] os)
+                        (Some [end] (subslice os 0 end))))))))))
+
+(defn os [(triple (slice u8))] (-> (slice u8))
+  (cond (contains? triple "linux") "linux"
+        (or (contains? triple "darwin")
+            (contains? triple "macos")
+            (and (contains? triple "-apple-")
+                 (or (contains? triple "-ios")
+                     (contains? triple "-tvos")
+                     (contains? triple "-watchos")
+                     (contains? triple "-xros"))))
+          "darwin"
+        (starts-with triple "wasm") "wasm"
+        (contains? triple "-none") "none"
+        :else (os-field triple)))
+
+;; Is TRIPLE a WebAssembly triple naming no vendor or system: `wasm32`, or its
+;; architecture followed only by `-unknown` parts?
+(defn wasm-plain? [(triple (slice u8))] (-> bool)
+  (let [(mut at) 0
+        (mut ok) true]
+    (while (and (< at (len triple)) (!= (get triple at) 45)) (set! at (+ at 1)))
+    (while (and ok (< at (len triple)))
+      (let [start (+ at 1)
+            (mut end) start]
+        (while (and (< end (len triple)) (!= (get triple end) 45))
+          (set! end (+ end 1)))
+        (when (!= (subslice triple start end) "unknown") (set! ok false))
+        (set! at end)))
+    ok))
+
+;; Why --target TRIPLE is refused before anything expands, or None: an
+;; architecture no backend knows, or a WebAssembly system interface (a wasm
+;; program's C functions come from the host that loads it).
+(defn refusal [(a (dyn Allocator)) (triple (slice u8))] (-> (Option (slice u8)))
+  (let [kind (arch triple)]
+    (cond (= (len kind) 0)
+            (let [(mut text) (StrBuf::new a)]
+              (format! (mut text)
+                       "unsupported --target '{}': Coil targets aarch64, x86_64, riscv32, wasm32 and wasm64"
+                       triple)
+              (Some (str text)))
+          (and (or (= kind "wasm32") (= kind "wasm64"))
+               (not (wasm-plain? triple)))
+            (let [(mut text) (StrBuf::new a)]
+              (format! (mut text)
+                       "unsupported --target '{}': Coil's WebAssembly targets are wasm32-unknown-unknown and wasm64-unknown-unknown, whose host provides the C functions the program imports"
+                       triple)
+              (Some (str text)))
+          :else (None))))

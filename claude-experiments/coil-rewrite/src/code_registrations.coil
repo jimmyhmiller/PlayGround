@@ -1,0 +1,223 @@
+(module rewrite.code_registrations)
+(import "rewrite.code_entry" :as entry)
+(import "rewrite.reader_context" :as reader)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.code" :as code)
+(import "rewrite.code_output" :as output)
+(import "rewrite.pipeline_expand" :as host)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.sources" :as sources)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf])
+(import "coil.scratch" :as scratch)
+(import "coil.alloc" :use [Allocator])
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+
+(defsum Error
+  (Syntax [(error code/Error)])
+  (Invocation [(error expand/Error)])
+  (Missing [(name (slice u8))])
+  (MissingReader [(name (slice u8))]))
+
+; Entry registration lookup is intentionally the public runner's unique-leaf
+; contract, independently of normal lexical resolution of pipeline declarations.
+(defn lookup [(handler host/Handler) (name (slice u8))] (-> u32)
+  (block
+    :lookup
+      (let [source (.source handler)
+            (mut cut) 0
+            (mut found) (: 0 u32)]
+        (for i (range 0 (len name))
+          (when (= (get name i) 47) (set! cut (+ i 1))))
+        (let [leaf (subslice name cut (len name))]
+          (for i (range 1 (len (.declarations (.index source))))
+            (let [owner (cast u32 i)
+                  decl (get (.declarations (.index source)) i)]
+              (when (= (names/spelling (.symbols source) (.name decl)) leaf)
+                (match (get (.functions (.signatures handler)) owner)
+                  (Some [sig]
+                        (when (signatures/code-macro? (.model handler)
+                                                      (.signatures handler)
+                                                      sig)
+                          (when (!= found 0) (break :lookup 0))
+                          (set! found owner)))
+                  (_ 0))))))
+        found)))
+
+(defn record! [(context (mut code/Context)) (forms (ptr i8)) (path (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (let [a (.alc (.regions context))
+        (mut items) (ArrayList::new [(ptr i8)] a)
+        (mut name) (StrBuf::new a)
+        result
+          (try (let [empty (try! (code/arguments! (mut context) []))
+                     count (try! (code/count! (mut context) forms))
+                     (mut declared) (cast (ptr i8) 0)]
+                 (for i (range 0 count)
+                   (let [form (try! (code/nth! (mut context) forms i))
+                         tag (try! (code/tag context form))
+                         n
+                           (if (= tag 5)
+                               (try! (code/count! (mut context) form))
+                               0)]
+                     (if (and (> n 0)
+                              (let [head (try! (code/nth! (mut context) form 0))]
+                                (and (code/symbol? (try! (code/tag context head)))
+                                     (= (try! (code/text context head))
+                                        "module"))))
+                         (when (and (= n 2) (= (cast u64 declared) 0))
+                           (let [value (try! (code/nth! (mut context) form 1))]
+                             (when (code/symbol? (try! (code/tag context value)))
+                               (set! declared value))))
+                         (push! (mut items) form))))
+                 (when (= (cast u64 declared) 0)
+                   (let [(mut lo) 0
+                         (mut dot) (len path)]
+                     (for i (range 0 (len path))
+                       (cond (= (get path i) 47)
+                               (do (set! lo (+ i 1)) (set! dot (len path)))
+                             (= (get path i) 46) (set! dot i)
+                             :else 0))
+                     (for i (range lo dot)
+                       (let [c (get path i)]
+                         (push! (mut name)
+                                (if (or (and (>= c 97) (<= c 122))
+                                        (and (>= c 65) (<= c 90))
+                                        (and (>= c 48) (<= c 57)))
+                                    c
+                                    (: 95 u8)))))
+                     (when (= (len (.bytes name)) 0)
+                       (push-str! (mut name) "stdinprog")))
+                   (set! declared
+                         (try! (code/atom! (mut context) empty 1 (str name)))))
+                 (let [builder (try! (code/builder! (mut context)))]
+                   (try! (code/push! (mut context) builder declared))
+                   (for item items
+                     (try! (code/push! (mut context) builder item)))
+                   (code/freeze! (mut context) builder))))]
+    (free! (mut items))
+    (free! (mut name))
+    result))
+
+(defn records! [(context (mut code/Context)) (files (slice u32))]
+  (-> (Result (ptr i8) code/Error))
+  (let [(mut records) (ArrayList::new [(ptr i8)] (.alc (.regions context)))
+        result
+          (try
+            (for file files
+              (let [forms (try! (code/admit! (mut context) file))
+                    path
+                      (slice (.path (get (.files (.store context))
+                                         (cast i64 file))))]
+                (push! (mut records) (try! (record! (mut context) forms path)))))
+            (code/arguments! (mut context) (slice records)))]
+    (free! (mut records))
+    result))
+
+(defn reader-records! [(handler (mut host/Handler))
+                       (provider entry/Reader)
+                       (files (slice u32))
+                       (manifest (ptr project/Manifest))]
+  (-> (Result (ptr i8) Error))
+  (let [a (.alc (.regions (.context handler)))
+        (mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) a)
+        (mut records) (ArrayList::new [(ptr i8)] a)
+        result
+          (try (let [owner (lookup (load handler) (.name provider))
+                     source (.source handler)]
+                 (when (= owner 0)
+                   (break :try (Err (MissingReader (.name provider)))))
+                 (let [decl
+                         (get (.declarations (.index source)) (cast i64 owner))
+                       site (sources/Site :file (.file decl) :node (.node decl))]
+                   (for file files
+                     (let [path
+                             (slice (.path (get (.files (.store (.context handler)))
+                                                (cast i64 file))))
+                           context
+                             (match (reader/make! (mut (.context handler))
+                                                  file
+                                                  (reader/package-for (allocator arena)
+                                                                      manifest
+                                                                      path))
+                               (Ok [value] value)
+                               (Err [error] (break :try (Err (Syntax error)))))
+                           value
+                             (match (host/invoke-entry! (mut handler)
+                                                        owner
+                                                        site
+                                                        [context]
+                                                        (cast (ptr runtime/Environment)
+                                                              0))
+                               (Ok [value] value)
+                               (Err [error]
+                                    (break :try (Err (Invocation error)))))
+                           forms
+                             (match (output/forms! (mut (.context handler))
+                                                   value
+                                                   1000000)
+                               (Ok [value] value)
+                               (Err [error] (break :try (Err (Syntax error)))))
+                           record
+                             (match (record! (mut (.context handler))
+                                             forms
+                                             path)
+                               (Ok [value] value)
+                               (Err [error] (break :try (Err (Syntax error)))))]
+                       (push! (mut records) record))))
+                 (match (code/arguments! (mut (.context handler))
+                                         (slice records))
+                   (Ok [value] (Ok value))
+                   (Err [error] (Err (Syntax error))))))]
+    (free! (mut records))
+    (scratch/ScratchArena::close! arena)
+    result))
+
+(defn run! [(handler (mut host/Handler))
+            (entries (slice entry/Registration))
+            (files (slice u32))
+            (provider (Option entry/Reader))
+            (manifest (ptr project/Manifest))]
+  (-> (Result (Option (ptr i8)) Error))
+  (try (let [(mut modules)
+               (match (match provider
+                        (Some [provider]
+                              (reader-records! (mut handler)
+                                               provider
+                                               files
+                                               manifest))
+                        (_ (match (records! (mut (.context handler)) files)
+                             (Ok [value] (Ok [(ptr i8) Error] value))
+                             (Err [error] (Err [(ptr i8) Error] (Syntax error))))))
+                 (Ok [value] value)
+                 (Err [error] (break :try (Err error))))
+             (mut changed) (match provider (Some [_] true) (_ false))]
+         (for entry entries
+           (let [owner (lookup (load handler) (.name entry))
+                 source (.source handler)]
+             (when (= owner 0) (break :try (Err (Missing (.name entry)))))
+             (let [decl (get (.declarations (.index source)) (cast i64 owner))
+                   site (sources/Site :file (.file decl) :node (.node decl))
+                   value
+                     (match (host/invoke-entry! (mut handler)
+                                                owner
+                                                site
+                                                [modules]
+                                                (cast (ptr runtime/Environment)
+                                                      0))
+                       (Ok [value] value)
+                       (Err [error] (break :try (Err (Invocation error)))))]
+               (when (not (.checker entry))
+                 (set! changed true)
+                 (set! modules
+                       (match (output/forms! (mut (.context handler))
+                                             value
+                                             1000000)
+                         (Ok [value] value)
+                         (Err [error] (break :try (Err (Syntax error))))))))))
+         (Ok (if changed (Some modules) (None [(ptr i8)]))))))

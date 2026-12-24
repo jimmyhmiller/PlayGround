@@ -1,0 +1,9 @@
+(import "coil.cc" :as cc)
+
+(defcc fast2 :params [x9 rax] :ret x9 :clobber [x9] :lower (cc/Shim))
+
+(defn add :cc fast2 [(a i64) (b i64)] (-> i64)
+  (+ a (* 2 b)))
+
+(defn main [] (-> i64)
+  (add 5 7))

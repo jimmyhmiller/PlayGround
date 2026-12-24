@@ -1,0 +1,204 @@
+# The `.rules` language, in the grammar language.
+syntax
+start File
+space HashSpace
+newline LineEnd
+word NameChar
+precedence AssignLevel Binary NotLevel IsLevel Unary Postfix Primary ;
+
+fragment LineEnd = [\n\r] ;
+fragment NameChar = [a-zA-Z0-9_\-?!] ;
+fragment Keyword = ("let" | "var" | "if" | "then" | "else" | "match" | "for" | "in" | "is" | "while"
+                  | "return" | "with" | "and" | "or" | "not" | "true" | "false" | "none" | "some"
+                  | "panic" | "print" | "assert" | "mut" | "Fn" | "where") !NameChar ;
+token Name = !Keyword [a-z_] NameChar* ;
+token Upper = !Keyword [A-Z] [a-zA-Z0-9_\-]* ;
+token QName = !Keyword [a-z_] [a-zA-Z0-9_\-]* ("." [a-z_] [a-zA-Z0-9_\-]*)* ;
+token Qvar = "?" [a-z_] NameChar* ;
+token Rest = !Keyword [a-z_] NameChar* "..." ;
+token Str = DoubleQuoted ;
+# A number with a fraction (`0.5`, `1.0e-3`) is a Float (a double), or an F32 where the code around it wants one.
+token Float = [0-9]+ "." [0-9]+ ([eE] "-"? [0-9]+)? ;
+token Int = [0-9]+ ;
+token Char = "'" ("\\" . | [^'\\]) "'" ;
+token Tmpl = [a-z] [a-z0-9\-]* "`" ("\\" . | [^`\\])* "`" ;
+
+rule File = "rules" QName ("over" QName)? Decl* -> File
+          | "attrs" QName "over" QName Decl* -> AttrsFile ;
+rule Decl
+  = "use" QName "as" Name -> Use
+  | "foreign" QName "as" Name "{" ForeignItem* "}" -> Foreign
+  | "record" Upper "{" Field,* "}" -> Record
+  | "boxed" "record" Upper "{" Field,* "}" -> BoxedRecord
+  | "enum" Upper "{" Upper,* "}" -> Enum
+  | "state" Name ":" Type "=" Expr -> State
+  | "task" "state" Name ":" Type "=" Expr -> TaskState
+  | "context" Name ":" Type "=" Expr -> Context
+  | "const" Name ":" Type "=" Expr -> Const
+  # A constant with no value here: how big a unit of work is, which the program's pipeline gives
+  # (`size module/name N`). The rules say how work may be cut; the pipeline, how finely.
+  | "const" Name ":" Type -> Sized
+  | "quote" Name "at" Int* ";" -> QuoteDecl
+  | "fn" Name "(" Param,* ")" ("->" Type)? FnBody -> Fn
+  | "everywhere" "fn" Name "(" Param,* ")" ("->" Type)? FnBody -> EverywhereFn
+  | "memo" "fn" Name "(" Param,* ")" ("->" Type)? FnBody -> MemoFn
+  | "main" Name BigStack? -> MainDecl
+  # How `json` and `json-compact` escape a control character in text: `short` (the default)
+  # writes `\n`, `\r` and `\t` and the rest as `\u00XX`; `unicode` writes every one as `\u00XX`,
+  # as a program does whose stored JSON must match another's byte for byte.
+  | "json" "escapes" Name -> JsonEscapes
+  | "inh" Name ":" Type "=" Expr -> Inh
+  | "given" Name ":" Type "=" Expr -> Given
+  | "input" Name ":" Type -> Input
+  | "setting" Name ":" Type ("=" Expr)? -> Setting
+  | "collect" Name ":" Type -> Collect
+  | "on" PatAs ("if" Expr)? Block OnWhere? -> On
+  | "rewrite" PatAs ("if" Expr)? "=>" Expr -> Rewrite
+  | "include" QName -> Include
+  ;
+rule BigStack = "on" "big" "stack" -> BigStack ;
+# `on Pat { … } where x = …`: names for what the block's equations are made of.
+rule OnWhere = "where" Init,+ -> OnWhere ;
+rule FnBody = "=" WhereLevel | Block ;
+# `e where x = …, y = …`: names for what `e` is made of, each an equation, in any order.
+suffix WhereLevel over Expr "where" Init,+ -> WhereE ;
+rule ForeignItem
+  = "type" Upper -> FType
+  | "record" Upper "{" Field,* "}" -> FRecord
+  # `changes f(a…), g(b…)`: a function that changes its first argument in place, which may change
+  # what only these of the module's functions say of it (named by the parameters' names).
+  | "fn" Name ("=" Name)? "(" Param,* ")" ("->" Type)? ("changes" Expr,+)? -> FFn
+  ;
+rule Field = Name ":" Type -> Field ;
+rule Param = Name ":" Type -> Param ;
+
+suffix Type over TypeAtom "?" -> TOpt ;
+rule TypeAtom
+  = "[" Type "]" -> TList
+  | "{" Type ":" Type "}" -> TMap
+  | "Fn" "(" Type,* ")" "->" Type -> TFn
+  | "mut" Type -> TMut
+  | Name "." Upper -> TQual
+  | Upper
+  ;
+
+rule Block = "{" Stmt* "}" -> Block ;
+rule Stmt
+  = "let" Name (":" Type)? "=" Expr -> Let
+  | "var" Name (":" Type)? "=" Expr -> Var
+  | "for" Head Block -> For
+  | "while" Expr Block -> While
+  | "assert" Postfix -> Assert
+  | "print" Str CommaExpr* -> Print
+  | AssignLevel
+  ;
+# One parse of the left side: trying each form from scratch would multiply work by nesting.
+suffix AssignLevel over Expr
+  "=" Expr -> Assign
+  | "+=" Expr -> Append
+  | "++=" Expr -> Extend
+  ;
+rule CommaExpr = "," Expr ;
+rule Init = Name "=" Expr -> Init ;
+# A context of this module, or an input of any: `with res.options = o { … }`.
+rule WithInit = QName "=" Expr -> WithBind ;
+rule Head
+  = Name "in" Expr ".." Expr -> RangeHead
+  | Name "in" Expr ".." -> FromHead
+  | Name "in" Expr -> InHead
+  | PatAs "in" Expr -> PatHead
+  | Postfix -> QueryHead
+  ;
+
+memo rule Expr = Binary ;
+rule FieldInit = Name ":" Expr -> FieldInit ;
+rule MapEntry = Expr ":" Expr -> MapEntry ;
+infix Binary over NotLevel
+  left "??" Default
+  left "or" Or
+  left "and" And
+  left "==" Eq "!=" Ne "<=" Le ">=" Ge "<" Lt ">" Gt "in" In
+  left "++" Concat "+" Add "-" Sub
+  left "*" Mul "/" Div "%" Mod
+  ;
+rule NotLevel = "not" NotLevel -> Not | IsLevel ;
+suffix IsLevel over Unary
+  "is" PatAs -> IsE
+  | "with" "{" FieldInit,* "}" -> WithE
+  ;
+rule Unary = "-" Unary -> Neg | Postfix ;
+postfix Postfix over Primary
+  "." Upper -> Member
+  | "." Name -> FieldE
+  | @nonl "(" Arg,* ")" -> Call
+  | @nonl "[" Expr ".." Expr "]" -> Slice
+  | @nonl "[" Expr "]" -> Index
+  ;
+rule Arg = Name ":" Expr -> Named | Rest | Expr "..." -> Spread | Expr ;
+rule Primary
+  = Float | Int | Str | Char | Tmpl
+  | "panic" Str CommaExpr* -> Panic
+  | "return" (@nonl Expr)? -> Return
+  | "true" -> True
+  | "false" -> False
+  | "none" -> NoneE
+  | "some" "(" Expr ")" -> SomeE
+  | Upper "(" Arg,* ")" -> Ctor
+  | "all" Head Clause* ":" Expr -> All
+  | "any" Head Clause* ":" Expr -> Any
+  | "first" Head Clause* ":" Expr -> First
+  | "last" Head Clause* ":" Expr -> Last
+  | "count" Head Clause* ":" Expr -> Count
+  | "sum" Head Clause* ":" Expr -> Sum
+  | "fold" Name "=" Expr Clause+ ":" Expr -> Fold
+  | "scan" Name "=" Expr Clause+ ":" Expr -> Scan
+  | "sort" Name "in" Expr "by" Expr Desc? -> Sort
+  | Upper
+  | Qvar
+  | Name
+  | "(" WhereLevel ")" -> Group
+  | "[" Expr Clause+ "]" -> Comp
+  | "[" Expr "..." Clause+ "]" -> CompSpread
+  | "{" Expr ":" Expr Clause+ "}" -> MapComp
+  | "{" MapEntry,+ "}" -> MapLit
+  | "[" Arg,* "]" -> ListLit
+  | "with" WithInit,+ Block -> WithCtx
+  | "if" "let" PatAs "=" Expr Block ("else" Else)? -> IfLet
+  | "if" Expr Then ("else" Else)? -> If
+  | "match" Expr "," Expr,+ "{" ArmN* "}" -> MatchN
+  | "match" Expr "{" Arm* "}" -> Match
+  | Block
+  ;
+rule Then = "then" Stmt | Block ;
+rule Else = Stmt ;
+rule Desc = "desc" -> Desc ;
+# What a comprehension takes, in order: loops, tests, and patterns one value must match. `while`
+# ends the loop before it at the first item that fails; `distinct` lets each key through once.
+rule Clause = "for" Head | "if" "let" PatAs "=" Expr -> LetClause | "if" Expr -> IfClause
+            | "while" Expr -> WhileClause | "distinct" Expr -> DistinctClause ;
+rule Arm = PatAs ("if" Expr)? "=>" ArmBody -> Arm ;
+# An arm's value may name what it is made of: `p => e where x = …`.
+rule ArmBody = WhereLevel !("=" | "+=" | "++=") | Stmt ;
+# An arm of a match on several values: a pattern for each.
+rule ArmN = PatAs "," PatAs,+ ("if" Expr)? "=>" ArmBody -> ArmN ;
+
+suffix PatAs over Pat "as" Name -> PAs ;
+suffix Pat over PatCat BarPat+ -> POr ;
+rule BarPat = "|" PatCat ;
+# Text that starts or ends with a literal, or both: `"./" ++ rest`, `stem ++ ".js"`, `"/*" ++ x ++ "*/"`.
+suffix PatCat over PatAtom "++" PatCat -> PCat ;
+rule PatAtom
+  = "some" "(" PatAs ")" -> PSome
+  | "none" -> PNone
+  | "true" -> PTrue
+  | "false" -> PFalse
+  | Int | Str | Char
+  | "[" PatArg,* "]" -> PList
+  | Upper "(" PatArg,* ")" -> PNode
+  | Name "." Upper "(" PatArg,* ")" -> PNodeQ
+  | Name "." Upper -> PEnumQ
+  | Upper
+  | Name
+  ;
+# A record's field is named: `Options(explicit: true, ...)`.
+rule PatArg = "..." -> PAny | Rest | Name ":" PatAs -> PField | PatAs ;

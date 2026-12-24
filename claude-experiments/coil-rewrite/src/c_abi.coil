@@ -1,0 +1,46 @@
+(module rewrite.c_abi)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.str" :use [starts-with])
+(import "coil.slice" :use [subslice])
+
+(defn narrow? [(model types/Table) (type u32)] (-> bool)
+  (let [shape (get (.nodes model) (cast i64 type))
+        kind (.kind shape)]
+    (or (= kind k/BOOL)
+        (and (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+             (> (.identity shape) 0)
+             (< (.identity shape) 32)))))
+
+; LLVM scalar extension contracts for the supported native C targets.
+; AAPCS64 and Win64 leave narrow integer extension to the callee; Darwin
+; AArch64, SysV x86-64 and RV32 require the caller to extend narrow values.
+; Windows bool is the exception: its i1 representation has a zeroext contract.
+(defn extension [(triple (slice u8)) (model types/Table) (type u32)] (-> u32)
+  (block
+    :extension
+      (let [shape (get (.nodes model) (cast i64 type))
+            kind (.kind shape)
+            boolean (= kind k/BOOL)
+            width (if boolean (: 1 u64) (.identity shape))
+            (mut apple) false
+            (mut windows) false]
+        (when (not (and (or boolean (= kind k/SIGNED) (= kind k/UNSIGNED))
+                        (> width 0)
+                        (< width 32)))
+          (break :extension (: 0 u32)))
+        (for i (range 0 (len triple))
+          (when (and (<= (+ i 7) (len triple))
+                     (= (subslice triple i (+ i 7)) "-apple-"))
+            (set! apple true))
+          (when (and (<= (+ i 9) (len triple))
+                     (= (subslice triple i (+ i 9)) "-windows-"))
+            (set! windows true)))
+        (if (or (and windows boolean)
+                (starts-with triple "riscv32-")
+                (and (starts-with triple "x86_64-") (not windows))
+                (and apple
+                     (or (starts-with triple "aarch64-")
+                         (starts-with triple "arm64-"))))
+            (if (= kind k/SIGNED) (: 1 u32) (: 2 u32))
+            (: 0 u32)))))

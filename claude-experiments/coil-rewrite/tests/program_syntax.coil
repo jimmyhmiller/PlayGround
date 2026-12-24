@@ -1,0 +1,202 @@
+(module rewrite.tests.program_syntax)
+(import "coil.reader" :as r)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "rewrite.loader" :as loader)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.imports" :as s)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(deftest whole-program-records-group-interrupted-namespaces-and-preserve-handles
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module app) (defn first [] (-> i64) 1)
+          (module dep) (defn helper [] (-> i64) 2)
+          (module app) (import \"dep\" :as dep) (export first second)
+          (defn second [] (-> i64) (dep/helper)) (transform first) (register-derive)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        root
+          (match (program/encode! (mut context) (mut source))
+            (Ok [value] value)
+            (_ (assert false) (p/cast (ptr i8) 0)))
+        (mut records)
+          (match (program/decode! (mut context) root)
+            (Ok [records] records)
+            (_ (assert false) (zeroed (ArrayList program/Record))))]
+    (assert-eq (len records) 2)
+    (match (code/text context (.name (get records 0)))
+      (Ok [name] (assert-eq name "app"))
+      (_ (assert false)))
+    (match (code/text context (.name (get records 1)))
+      (Ok [name] (assert-eq name "dep"))
+      (_ (assert false)))
+    (match (code/count! (mut context) (.forms (get records 0)))
+      (Ok [n] (assert-eq n 6))
+      (_ (assert false)))
+    (match (code/count! (mut context) (.forms (get records 1)))
+      (Ok [n] (assert-eq n 1))
+      (_ (assert false)))
+    ; First non-module authored form is handed over directly, including identity.
+    (let [tree
+            (match (.tree (get (.files (.store source)) 0))
+              (Some [tree] tree)
+              (_ (zeroed syntax/Tree)))
+          first (s/next tree (.first (s/at tree 0)))
+          expected (code/pointer context (sources/Site :file 0 :node first))]
+      (match (code/nth! (mut context) (.forms (get records 0)) 0)
+        (Ok [actual] (assert-eq actual expected))
+        (_ (assert false))))
+    (free! (mut records))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(deftest program-records-carry-imports-exports-and-unconsumed-pipeline-directives
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module dep) (defn helper [] (-> i64) 2)
+          (module app) (import \"dep\" :as dep) (export value)
+          (defn value [] (-> i64) (dep/helper)) (checker value)")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        root
+          (match (program/encode! (mut context) (mut source))
+            (Ok [value] value)
+            (_ (assert false) (p/cast (ptr i8) 0)))
+        (mut records)
+          (match (program/decode! (mut context) root)
+            (Ok [records] records)
+            (_ (assert false) (zeroed (ArrayList program/Record))))]
+    (assert-eq (len records) 2)
+    (match (code/count! (mut context) (.forms (get records 1)))
+      (Ok [n] (assert-eq n 4))
+      (_ (assert false)))
+    (free! (mut records))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(defn decoded-count [(text (slice u8))] (-> i64)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        _admit
+          (match (code/admit! (mut context) 0)
+            (Ok [_] true)
+            (_ (assert false) false))
+        tree
+          (match (.tree (get (.files (.store source)) 0))
+            (Some [tree] tree)
+            (_ (zeroed syntax/Tree)))
+        root
+          (code/pointer context
+                        (sources/Site :file 0 :node (.first (s/at tree 0))))
+        count
+          (match (program/decode! (mut context) root)
+            (Ok [records]
+                (let [(mut records) records
+                      n (len records)]
+                  (free! (mut records))
+                  n))
+            (_ -1))]
+    (code/close! (mut context))
+    (loader/free-session! (mut source))
+    count))
+
+(deftest return-protocol-accepts-plain-single-vector-and-nested-do-records
+  (assert-eq (decoded-count "()") 0)
+  (assert-eq (decoded-count "(do)") 0)
+  (assert-eq (decoded-count "[do (app) (dep)]") 1)
+  (assert-eq (decoded-count "(app (defn* value [] (-> i64) 42))") 1)
+  (assert-eq (decoded-count "[app (defn* value [] (-> i64) 42)]") 1)
+  (assert-eq (decoded-count "((app (defn* value [] (-> i64) 42)) (dep))") 2)
+  (assert-eq (decoded-count "(do (app) (do [dep] (do (third))))") 3))
+
+(deftest return-protocol-rejects-malformed-records-without-partial-results
+  (for text ["42" "(do (app) 42)" "((app) ())" "((42))" "((\"app\"))"]
+    (assert-eq (decoded-count text) -1)))
+
+(deftest nested-bundles-obey-the-invocation-budget-and-release-partial-records
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(do (app) (do (dep)))")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        _admit
+          (match (code/admit! (mut context) 0)
+            (Ok [_] true)
+            (_ (assert false) false))
+        tree
+          (match (.tree (get (.files (.store source)) 0))
+            (Some [tree] tree)
+            (_ (zeroed syntax/Tree)))
+        root
+          (code/pointer context
+                        (sources/Site :file 0 :node (.first (s/at tree 0))))]
+    (match (program/decode-limited! (mut context) root 3)
+      (Err [(program/Syntax [(code/Capacity)])] 0)
+      (Ok [records]
+          (let [(mut records) records] (free! (mut records)))
+          (assert false))
+      (_ (assert false)))
+    (match (program/decode-limited! (mut context) root 4)
+      (Ok [records]
+          (let [(mut records) records]
+            (assert-eq (len records) 2)
+            (free! (mut records))))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(deftest program-transport-retains-authored-nodes-in-a-different-store
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(module app) (defn main [] (-> i64) 42)")
+        tree
+          (match (.tree (get (.files (.store source)) 0))
+            (Some [tree] tree)
+            (_ (zeroed syntax/Tree)))
+        original
+          (p/cast (ptr i8)
+                  (p/index (.data (.nodes tree))
+                           (cast i64 (s/next tree (.first (s/at tree 0))))))
+        (mut destination) (sources/new a)
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut destination)) a)]
+    ; Force distinct file-number spaces; a source address is still immutable.
+    (match (sources/add! (mut destination)
+                         a
+                         "earlier.coil"
+                         ""
+                         (r/default-reader-config))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [root
+            (match (program/encode! (mut context) (mut source))
+              (Ok [root] root)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          (mut records)
+            (match (program/decode! (mut context) root)
+              (Ok [records] records)
+              (_ (assert false) (zeroed (ArrayList program/Record))))
+          actual
+            (match (code/nth! (mut context) (.forms (get records 0)) 0)
+              (Ok [node] node)
+              (_ (assert false) (p/cast (ptr i8) 0)))]
+      (assert-eq actual original)
+      (match (code/source-site context actual)
+        (Ok [site] (assert-eq (.file site) (: 1 u32)))
+        (_ (assert false)))
+      (loader/free-session! (mut source))
+      (match (code/nth! (mut context) actual 0)
+        (Ok [head]
+            (match (code/text context head)
+              (Ok [name] (assert-eq name "defn"))
+              (_ (assert false))))
+        (_ (assert false)))
+      (assert-eq (.references (.lease (get (.files destination) 1))) (: 1 u64))
+      (free! (mut records)))
+    (code/close! (mut context))
+    (sources/free-store! (mut destination))))

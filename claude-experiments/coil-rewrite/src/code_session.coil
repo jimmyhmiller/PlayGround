@@ -1,0 +1,162 @@
+(module rewrite.code_session)
+(import "rewrite.code" :as code)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Each snapshot owns its generated graph and source leases. Slots may move;
+; rebind the Context's Store pointer before use rather than retaining a pointer
+; into an old struct address. Empty contexts allocate no syntax storage.
+(defstruct Slot
+  [(store sources/Store) (context code/Context) (value (Option (ptr i8)))])
+
+(defstruct State
+  [(accepted Slot)
+   (staged Slot)
+   (rejected Slot)
+   (artifacts Slot)
+   (candidate-artifacts Slot)
+   (submission i64)
+   (condition i64)])
+
+(defn empty [(a (dyn Allocator))] (-> Slot)
+  (Slot
+    :store (sources/new a)
+    :context (code/new (p/cast (ptr sources/Store) 0) a)
+    :value (None [(ptr i8)])))
+
+(defn new [(a (dyn Allocator))] (-> State)
+  (State
+    :accepted (empty a)
+    :staged (empty a)
+    :rejected (empty a)
+    :artifacts (empty a)
+    :candidate-artifacts (empty a)
+    :submission 0
+    :condition 0))
+
+(defn bind! [(slot (mut Slot))] (-> void)
+  (set! (.store (.context slot))
+        (p/cast (ptr sources/Store) (mut (.store slot)))))
+
+(defn clear! [(slot (mut Slot))] (-> void)
+  (let [a (.alc (.files (.store slot)))]
+    (code/close! (mut (.context slot)))
+    (sources/free-store! (mut (.store slot)))
+    (set! slot (empty a))))
+
+(defn close! [(state (mut State))] (-> void)
+  (clear! (mut (.accepted state)))
+  (clear! (mut (.staged state)))
+  (clear! (mut (.rejected state)))
+  (clear! (mut (.artifacts state)))
+  (clear! (mut (.candidate-artifacts state))))
+
+(defn reset! [(state (mut State))] (-> void)
+  (close! (mut state))
+  (set! (.condition state) 0))
+
+(defn begin! [(state (mut State))] (-> (Result bool code/Error))
+  (try
+    (when (= (.submission state) 9223372036854775807)
+      (break :try (Err (code/Capacity))))
+    (clear! (mut (.staged state)))
+    (clear! (mut (.candidate-artifacts state)))
+    (set! (.condition state) 0)
+    (set! (.submission state) (+ (.submission state) 1))
+    (Ok true)))
+
+; Construct a candidate separately: copy failure, cycles, and restaging a value
+; read from this slot cannot corrupt the previous successful snapshot.
+(defn replace! [(slot (mut Slot)) (from (mut code/Context)) (node (ptr i8))]
+  (-> (Result bool code/Error))
+  (let [(mut next) (empty (.alc (.files (.store slot))))]
+    (bind! (mut next))
+    (match (copy/into! (mut from) (mut (.context next)) node)
+      (Err [error] (clear! (mut next)) (Err error))
+      (Ok [value]
+          (set! (.value next) (Some value))
+          (clear! (mut slot))
+          (set! slot next)
+          (Ok true)))))
+
+(defn stage! [(state (mut State)) (from (mut code/Context)) (node (ptr i8))]
+  (-> (Result bool code/Error))
+  (replace! (mut (.staged state)) (mut from) node))
+
+(defn artifacts! [(state (mut State)) (from (mut code/Context)) (node (ptr i8))]
+  (-> (Result bool code/Error))
+  (replace! (mut (.candidate-artifacts state)) (mut from) node))
+
+; Called by the compilation owner only after native publication succeeds.
+(defn commit! [(state (mut State))] (-> void)
+  (when (match (.value (.staged state)) (Some [_] true) (_ false))
+    (clear! (mut (.accepted state)))
+    (let [empty (.accepted state)]
+      (set! (.accepted state) (.staged state))
+      (set! (.staged state) empty))
+    (when (match (.value (.candidate-artifacts state))
+            (Some [_] true)
+            (_ false))
+      (clear! (mut (.artifacts state)))
+      (let [empty (.artifacts state)]
+        (set! (.artifacts state) (.candidate-artifacts state))
+        (set! (.candidate-artifacts state) empty)))
+    (clear! (mut (.rejected state)))
+    (set! (.condition state) 0)))
+
+(defn abort! [(state (mut State))] (-> void)
+  (when (match (.value (.staged state)) (Some [_] true) (_ false))
+    (clear! (mut (.rejected state)))
+    (let [empty (.rejected state)]
+      (set! (.rejected state) (.staged state))
+      (set! (.staged state) empty)))
+  (clear! (mut (.candidate-artifacts state))))
+
+(defn read! [(slot (mut Slot)) (to (mut code/Context)) (fallback (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (match (.value slot)
+    (None [] (Ok fallback))
+    (Some [value]
+          (bind! (mut slot))
+          (copy/into! (mut (.context slot)) (mut to) value))))
+
+(defn query! [(state (mut State))
+              (to (mut code/Context))
+              (op u32)
+              (node (ptr i8))
+              (argument i64)]
+  (-> (Result u64 code/Error))
+  (try (cond (= op 79)
+               (do
+                 (when (<= argument 0)
+                   (break :try (Err (code/SessionCondition))))
+                 (set! (.condition state) argument)
+                 (Ok 0))
+             (= op 77) (do (try! (stage! (mut state) (mut to) node)) (Ok 0))
+             (= op 78)
+               (let [fallback
+                       (match (storage/atom! (mut (.generated to))
+                                             (None [sources/Site])
+                                             1
+                                             "monomorph-artifacts")
+                         (Some [node] node)
+                         (_ (break :try (Err (code/Capacity)))))
+                     empty (try! (code/arguments! (mut to) [fallback]))]
+                 (Ok (p/cast u64
+                             (try! (read! (mut (.artifacts state))
+                                          (mut to)
+                                          empty)))))
+             (= op 76)
+               (Ok (p/cast u64
+                           (try! (read! (mut (.accepted state)) (mut to) node))))
+             (= op 80)
+               (Ok (p/cast u64
+                           (try! (read! (mut (.rejected state)) (mut to) node))))
+             (= op 82)
+               (Ok (p/cast u64
+                           (try! (read! (mut (.staged state)) (mut to) node))))
+             :else (Err (code/InvalidOperation)))))

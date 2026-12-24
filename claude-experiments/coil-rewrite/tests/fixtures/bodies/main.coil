@@ -1,0 +1,309 @@
+(defn main [] (-> i32)
+  (let [flag true
+        copy flag]
+    (if (and copy
+             (block-correct?)
+             (loop-correct?)
+             (nonreturning-correct?)
+             (mutable-correct?)
+             (mutable-pointer?)
+             (reference-correct?)
+             (memory-correct?)
+             (specials-correct? 129 255 -1)
+             (or false true false)
+             (not (and true false true))
+             (or true (diverge))
+             (not (and false (diverge))))
+        (let [flag false] (public-answer flag))
+        2)))
+
+(defn answer [(ready bool)] (-> i32)
+  (if ready
+      (sum (convert i32
+                    (convert f64 (plus (plus (leading 0) (trailing 0)) -88))))
+      (answer true)))
+
+(defalias public-answer answer)
+
+(defprimitive convert :cast)
+
+(defprimitive plus :iadd)
+
+(defprimitive less :icmp-lt)
+
+(defn sum [(x i32)] (-> i32)
+  (if (less x 41)
+      (plus (flip (flip x)) (convert i32 (count (swap (convert u16 768)))))
+      0))
+
+(defn diverge [] (-> bool)
+  (diverge))
+
+(defprimitive flip :inot)
+
+(defprimitive leading :clz)
+
+(defprimitive trailing :ctz)
+
+(defprimitive count :popcount)
+
+(defprimitive swap :bswap)
+
+(defprimitive rotate-left :rotl)
+
+(defprimitive rotate-right :rotr)
+
+(defprimitive high :mulhi)
+
+(defprimitive add-overflow? :iadd-overflow?)
+
+(defprimitive sub-overflow? :isub-overflow?)
+
+(defprimitive mul-overflow? :imul-overflow?)
+
+(defprimitive same :icmp-eq)
+
+(defn specials-correct? [(x u8) (y u8) (s i8)] (-> bool)
+  (and (same (rotate-left x 9) 3)
+       (same (rotate-right x 9) 192)
+       (same (high y y) 254)
+       (same (high s 2) -1)
+       (add-overflow? y 1)
+       (not (sub-overflow? y 1))
+       (mul-overflow? y 2)))
+
+(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defn memory-correct? [] (-> bool)
+  (let [p (allocate i32)
+        trace (allocate i32)]
+    (put p 36)
+    (put trace 0)
+    (let [saved (fetch p)
+          unit (put (destination p trace) (next-value trace))]
+      (and (same unit 0)
+           (same saved 36)
+           (same (fetch p) 42)
+           (same (fetch trace) 2)))))
+
+(defn destination [(p (ptr i32)) (trace (ptr i32))] (-> (ptr i32))
+  (put trace 1)
+  p)
+
+(defn next-value [(trace (ptr i32))] (-> i32)
+  (let [before (fetch trace)]
+    (put trace 2)
+    (if (same before 1) 42 -1)))
+
+(defn reference-correct? [] (-> bool)
+  (let [p (allocate i32)
+        flag (allocate bool)]
+    (put p 50)
+    (put flag true)
+    (let [aliased (read-after-write p p)
+          direct (do (put p 50) (read-after-write (fetch p) p))]
+      (put p 50)
+      (let [spilled (read-after-write (plus (fetch p) 0) p)
+            copied (copy-reference p)
+            alias (alias-reference p)
+            early (read-before-write p)]
+        (and (same aliased 61)
+             (same direct 61)
+             (same spilled 50)
+             (same copied 61)
+             (same alias 65)
+             (same early 65)
+             (same (fetch p) 66)
+             (same (read-value 42) 42)
+             (same (read-value (if true 42 43)) 42)
+             (same (fetch (read-pointer p)) 66)
+             (same (convert-reference p) 66)
+             (same (raw-forward p) 66)
+             (same (fetch (address-reference p)) 66)
+             (same (joined p 7 false) 7)
+             (same (joined p 7 true) 66)
+             (not (inverted flag)))))))
+
+(defn read-after-write [(value (ref i32)) (p (ptr i32))] (-> i32)
+  (put p 61)
+  value)
+
+(defn copy-reference [(value (mut i32))] (-> i32)
+  (let [snapshot value] (put value 64) snapshot))
+
+(defn alias-reference [(value (mut i32))] (-> i32)
+  (let [alias (mut value)] (put value 65) alias))
+
+(defn read-before-write [(value (mut i32))] (-> i32)
+  (first-value value (put value 66)))
+
+(defn first-value [(value i32) (effect i64)] (-> i32)
+  value)
+
+(defn read-value [(value (ref i32))] (-> i32)
+  value)
+
+(defn read-pointer [(value (ref (ptr i32)))] (-> (ptr i32))
+  value)
+
+(defn convert-reference [(value (ref i32))] (-> i64)
+  (convert i64 value))
+
+(defn address-reference [(value (mut i32))] (-> (ptr i32))
+  (convert (ptr i32) (mut value)))
+
+(defn joined [(value (ref i32)) (other i32) (flag bool)] (-> i32)
+  (let [result (if flag value other)] result))
+
+(defn inverted [(flag (ref bool))] (-> bool)
+  (not flag))
+
+(defn raw-forward [(value (mut i32))] (-> i32)
+  (raw-read value))
+
+(defn raw-read [(value (ptr i32))] (-> i32)
+  (fetch value))
+
+(defn mutable-correct? [] (-> bool)
+  (let [(mut original) 1
+        (mut copied) original
+        (mut alias) (mut original)
+        snapshot original
+        (mut flag) false
+        (mut fraction) 1.25]
+    (set! original 40)
+    (set! copied 42)
+    (set! alias 41)
+    (set! flag true)
+    (set! fraction 2.5)
+    (let [shadow (let [(mut original) original] (set! original 99) original)
+          p (allocate i32)]
+      (put p 50)
+      (and flag
+           (same fraction 2.5)
+           (same original 41)
+           (same copied 42)
+           (same snapshot 1)
+           (same shadow 99)
+           (same (copy-from-reference p) 42)
+           (same (fetch p) 50)
+           (same (assign-reference (mut original)) 0)
+           (same original 43)))))
+
+(defn copy-from-reference [(source (ref i32))] (-> i32)
+  (let [(mut copy) source] (set! copy 42) copy))
+
+(defn assign-reference [(value (mut i64))] (-> i64)
+  (set! value 43))
+
+(defn mutable-pointer? [] (-> bool)
+  (let [p (allocate i32)
+        q (allocate i32)
+        (mut pointer) p
+        (mut copied) pointer
+        (mut alias) (mut pointer)]
+    (put p 1)
+    (put q 42)
+    (set! copied q)
+    (let [old (fetch (fetch pointer))]
+      (coil.core.set! alias q)
+      (and (same old 1)
+           (same (fetch (fetch pointer)) 42)
+           (same (fetch (fetch copied)) 42)
+           (same (fetch p) 1)))))
+
+(defn stop-forever [] (-> never)
+  (stop-forever))
+
+(defn surviving-left [(flag bool)] (-> i64)
+  (if flag 42 (stop-forever)))
+
+(defn surviving-right [(flag bool)] (-> i64)
+  (if flag (stop-forever) 42))
+
+(defn nonreturning-correct? [] (-> bool)
+  (and (same (surviving-left true) 42) (same (surviving-right false) 42)))
+
+(defn counted-loop [] (-> i64)
+  (let [(mut n) 0]
+    (loop :again
+      (set! n (plus n 1))
+      (if (less n 42) (continue :again) (break :again n)))))
+
+(defn nested-loop [] (-> i64)
+  (loop :outer
+    (loop :outer (break :outer 1))
+    (loop :inner (break :outer 42))))
+
+(defn inferred-loop [(flag bool) (source (mut i64))] (-> i64)
+  (let [result (loop (if flag (break source) (break 42)))] result))
+
+(defn loop-correct? [] (-> bool)
+  (let [(mut source) 42]
+    (and (same (counted-loop) 42)
+         (same (fallthrough-loop) 42)
+         (same (nested-loop) 42)
+         (same (outer-continue-loop) 42)
+         (void-break-loop)
+         (same (inferred-loop true (mut source)) 42)
+         (same (inferred-loop false (mut source)) 42)
+         (same (loop (break)) 0))))
+
+(defn fallthrough-loop [] (-> i64)
+  (let [(mut n) 0]
+    (loop (if (less n 42) (set! n (plus n 1)) (break n)))))
+
+(defn outer-continue-loop [] (-> i64)
+  (let [(mut n) 0]
+    (loop :outer
+      (set! n (plus n 1))
+      (loop :inner (if (less n 42) (continue :outer) (break :outer n))))))
+
+(defn void-break-loop [] (-> bool)
+  (let [(mut n) 0]
+    (loop (break (set! n 42)))
+    (same n 42)))
+
+(defn block-answer [(flag bool)] (-> i64)
+  (block* :answer (if flag (break :answer 42) (do)) 43))
+
+(defn block-shadow [] (-> i64)
+  (block* :answer
+          (block*
+            :answer (break :answer 1))
+          42))
+
+(defn block-skip [] (-> i64)
+  (loop (block* :b (break 42))))
+
+(defn block-restart [] (-> i64)
+  (let [(mut n) 0]
+    (block* :b
+            (set! n (plus n 1))
+            (if (less n 42) (continue :b) (break :b n)))))
+
+(defn block-outer-continue [] (-> i64)
+  (let [(mut n) 0]
+    (loop (set! n (plus n 1))
+      (block* :b (if (less n 42) (continue) (break n))))))
+
+(defn block-correct? [] (-> bool)
+  (and (block-place-join?)
+       (same (block-answer true) 42)
+       (same (block-answer false) 43)
+       (same (block-shadow) 42)
+       (same (block-skip) 42)
+       (same (block-restart) 42)
+       (same (block-outer-continue) 42)))
+
+(defn block-inferred [(flag bool) (value (mut i64))] (-> i64)
+  (let [result (block* :b (if flag (break :b value) (do)) 42)] result))
+
+(defn block-place-join? [] (-> bool)
+  (let [(mut value) 42]
+    (and (same (block-inferred true (mut value)) 42)
+         (same (block-inferred false (mut value)) 42))))

@@ -1,0 +1,204 @@
+(module app)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta :use [user-forms])
+
+;; The program the transform below asks about.
+(defn leaf [(x i64)] (-> i64)
+  (+ x 1))
+
+(defalias aliased leaf)
+
+(const BASE 4)
+
+(const DERIVED (+ BASE 1))
+
+(defstruct Pair [(a i64) (b i64)])
+
+(defsum Shape (Dot) (Box [(w i64) (h i64)]))
+
+(defn middle [(x i64)] (-> i64)
+  (+ (aliased x) DERIVED))
+
+(defn add-pair [(a i64) (b i64)] (-> i64)
+  (+ a b))
+
+(defn twice [(x Code)] (-> Code)
+  `(add-pair ~x ~x))
+
+(defn top [(x i64)] (-> i64)
+  (twice (middle x)))
+
+(defn area [(s Shape)] (-> i64)
+  (match s (Box [w h] (* w h)) (Dot [] 0)))
+
+(defn ping [(x i64)] (-> i64)
+  (if (= x 0) 0 (pong (- x 1))))
+
+(defn pong [(x i64)] (-> i64)
+  (if (= x 0) 0 (ping (- x 1))))
+
+(defn local-shadow [(leaf i64)] (-> i64)
+  (+ leaf 1))
+
+; ---- the transform ------------------------------------------------------------
+(defn find-call [(f Code) (head Code)] (-> Code)
+  (block :found
+    (when (and (p/code-list? f) (> (len f) 1) (= (get f 0) head))
+      (break :found f))
+    (when (p/code-list? f)
+      (for child f
+        (let [found (find-call child head)]
+          (when (> (len found) 0) (break :found found)))))
+    `()))
+
+(defn find-in [(modules Code) (head Code)] (-> Code)
+  (block :found
+    (for form (user-forms modules)
+      (let [found (find-call form head)]
+        (when (> (len found) 0) (break :found found))))
+    `()))
+
+(defn resolution [(r p/Resolution)] (-> Code)
+  (match r
+    (p/ResolvesTo [n] `(to ~n))
+    (p/ResolvesLocal [] `local)
+    (p/ResolvesNothing [] `nothing)
+    (p/ResolutionUnknown [] `unknown)))
+
+(defn alias-use [(a p/AliasUse)] (-> Code)
+  (match a
+    (p/ThroughAlias [n] `(alias ~n))
+    (p/NoAlias [] `none)
+    (p/AliasUnknown [] `unknown)))
+
+(defn provenance [(m p/Provenance)] (-> Code)
+  (match m
+    (p/ExpandedBy [n] `(by ~n))
+    (p/Handwritten [] `handwritten)
+    (p/ProvenanceUnknown [] `unknown)))
+
+(defn decl-kind [(k p/DeclKind)] (-> Code)
+  (match k
+    (p/FunctionDecl [] `function)
+    (p/MethodDecl [] `method)
+    (p/StructDecl [] `struct)
+    (p/SumDecl [] `sum)
+    (p/VariantDecl [] `variant)
+    (p/TraitDecl [] `trait)
+    (p/ConstDecl [] `const)
+    (p/ExternDecl [] `extern)
+    (p/PrimitiveDecl [] `primitive)))
+
+(defn declaration [(d p/DeclAnswer)] (-> Code)
+  (match d
+    (p/Declared [m k n s] `(declared ~m ~(decl-kind k) ~n ~s))
+    (p/DeclUnresolved [] `unresolved)
+    (p/DeclAmbiguous [] `ambiguous)))
+
+(defn definition-kind [(k p/KindAnswer)] (-> Code)
+  (match k
+    (p/KindIs [kind]
+              (match kind
+                (p/Function [] `Function)
+                (p/Macro [] `Macro)
+                (p/Generic [] `Generic)
+                (p/Def [] `Def)
+                (p/Const [] `Const)
+                (p/Struct [] `Struct)
+                (p/Sum [] `Sum)
+                (p/Trait [] `Trait)
+                (p/Alias [] `Alias)
+                (p/Extern [] `Extern)))
+    (p/KindNotInProgram [] `not-in-program)
+    (p/KindNoProgram [] `no-program)))
+
+(defn answer [(a p/ProgramAnswer)] (-> Code)
+  (match a
+    (p/Answer [v] v)
+    (p/NotInProgram [] `not-in-program)
+    (p/NoProgram [] `no-program)))
+
+(defn type-answer [(t p/TypeAnswer)] (-> Code)
+  (match t (p/TypeIs [type] type) (p/TypeUnknown [] `unknown)))
+
+(defn report [(modules Code)] (-> Code)
+  (let [aliased-call (find-in modules `aliased)
+        middle-call (find-in modules `middle)
+        expanded (find-in modules `add-pair)
+        construction (find-in modules `Box)
+        out (p/code-list-new)]
+    (for item [`(resolve-at ~(resolution (p/resolve-at aliased-call `leaf)))
+               `(resolve-at-param ~(resolution (p/resolve-at (get aliased-call
+                                                                  1)
+                                                             `x)))
+               `(resolve-at-missing ~(resolution (p/resolve-at (get aliased-call
+                                                                    1)
+                                                               `no-such-name)))
+               `(resolve-at-fresh ~(resolution (p/resolve-at `fresh `leaf)))
+               `(resolve-at-primitive ~(resolution (p/resolve-at aliased-call
+                                                                 `iadd)))
+               `(alias-of ~(alias-use (p/code-alias-of aliased-call))
+                          ~(alias-use (p/code-alias-of middle-call))
+                          ~(alias-use (p/code-alias-of `fresh)))
+               `(macro-of ~(provenance (p/code-macro-of middle-call))
+                          ~(provenance (p/code-macro-of expanded)))
+               `(decl ~(declaration (p/code-decl middle-call)))
+               `(decl-variant ~(declaration (p/code-decl construction)))
+               `(decl-name ~(declaration (p/code-decl `app.Pair))
+                           ~(declaration (p/code-decl `nobody-defines-this)))
+               `(type-of ~(type-answer (p/type-of middle-call))
+                         ~(type-answer (p/type-of `fresh)))
+               `(kinds ~(definition-kind (meta/definition-kind `app.leaf))
+                       ~(definition-kind (meta/definition-kind `app.twice))
+                       ~(definition-kind (meta/definition-kind `app.BASE))
+                       ~(definition-kind (meta/definition-kind `app.Pair))
+                       ~(definition-kind (meta/definition-kind `app.Shape))
+                       ~(definition-kind (meta/definition-kind `app.aliased))
+                       ~(definition-kind (meta/definition-kind `app.missing)))
+               `(definitions ~(answer (meta/definitions `app))
+                             ~(answer (meta/definitions `app.no-such-module)))
+               `(source ~(answer (meta/definition-source `app.leaf))
+                        ~(answer (meta/definition-source `app.missing)))
+               `(dependencies ~(answer (meta/dependencies `app.middle))
+                              ~(answer (meta/dependencies `app.top))
+                              ~(answer (meta/dependencies `app.area))
+                              ~(answer (meta/dependencies `app.DERIVED))
+                              ~(answer (meta/dependencies `app.missing)))
+               `(dependents ~(answer (meta/dependents `app.leaf))
+                            ~(answer (meta/dependents `app.Shape)))
+               `(closures ~(answer (meta/dependent-closure `app.leaf))
+                          ~(answer (meta/dependent-closure `app.ping))
+                          ~(answer (meta/dependency-closure `app.pong)))]
+      (p/code-list-push! out item))
+    (let [text (p/code-source (p/code-list-done out))]
+      (meta/transform-result (let [rebuilt (p/code-list-new)]
+                               (for m (iter modules)
+                                 (if (= (get m 0) `app)
+                                     (let [forms (p/code-list-new)]
+                                       (for f (iter m)
+                                         (p/code-list-push! forms
+                                                            (if (and (p/code-list? f)
+                                                                     (> (len f)
+                                                                        1)
+                                                                     (= (get f
+                                                                             1)
+                                                                        `answers))
+                                                                `(defn* ~(get f
+                                                                              1) []
+                                                                   (-> (slice u8))
+                                                                   ~text)
+                                                                f)))
+                                       (p/code-list-push! rebuilt
+                                                          (p/code-list-done forms)))
+                                     (p/code-list-push! rebuilt m)))
+                               (p/code-list-done rebuilt))))))
+
+(transform-once report)
+
+;; Replaced by the transform with what it found.
+(defn answers [] (-> (slice u8))
+  "")
+
+(defn main [] (-> i64)
+  (println "{}" (answers))
+  (+ (top 1) (local-shadow 1) (area (Box 2 3)) (ping 3)))

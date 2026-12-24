@@ -1,0 +1,72 @@
+(module rewrite.tests.ownership_legality)
+(import "rewrite.ownership_legality" :as legality)
+(import "rewrite.tests.ownership_types" :as fixture)
+(import "rewrite.tests.type_fixtures" :use [environment])
+(import "coil.str" :use [StrBuf])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn analyze! [(text (slice u8))] (-> (Result bool legality/Error))
+  (let [a (malloc-allocator)
+        (mut source) (StrBuf::new a)]
+    (push-str! (mut source)
+               "(module coil.core) (deftrait Copy [Self] (copy-witness [(x (ref Self))] (-> void)))
+      (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+      (defstruct ManuallyDrop [T] [(value T)])
+      (module app) (import \"coil.core\" :use [Copy Drop] :as core) ")
+    (push-str! (mut source) text)
+    (let [(mut f) (fixture/fixture (str source))
+          result
+            (legality/check! (mut (.model f))
+                             (environment (.source f))
+                             (.traits f)
+                             (.fields f)
+                             (mut (.bound f))
+                             (.parameters f))]
+      (fixture/close! (mut f))
+      (free! (mut source))
+      result)))
+
+(deftest copy-impls-accept-plain-data-and-representations-that-do-not-own-their-pointees
+  (for text ["(defstruct Plain [(x i64)]) (impl Copy Plain (copy-witness [(x (ref Plain))] (-> void) (do)))"
+             "(defstruct Box [T] [(x T)]) (impl [(T Copy)] Copy (Box T) (copy-witness [(x (ref (Box T)))] (-> void) (do)))"
+             "(impl [T] Copy (ptr T) (copy-witness [(x (ref (ptr T)))] (-> void) (do)))"
+             "(impl [T] Copy (slice T) (copy-witness [(x (ref (slice T)))] (-> void) (do)))"
+             "(defstruct Owner []) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+               (defstruct Safe [(x (core/ManuallyDrop Owner))]) (impl Copy Safe (copy-witness [(x (ref Safe))] (-> void) (do)))"]
+    (match (analyze! text) (Ok [_] 0) (_ (assert false)))))
+
+(deftest copy-impls-cannot-skip-direct-or-contained-destructors-regardless-of-declaration-order
+  (for text ["(defstruct Owner []) (impl Copy Owner (copy-witness [(x (ref Owner))] (-> void) (do)))
+               (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))"
+             "(defstruct Owner []) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+               (defstruct Box [(x Owner)]) (impl Copy Box (copy-witness [(x (ref Box))] (-> void) (do)))"
+             "(defstruct Owner []) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+               (defsum Choice (Empty) (Full [(x Owner)])) (impl Copy Choice (copy-witness [(x (ref Choice))] (-> void) (do)))"
+             "(defstruct Owner []) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+               (impl Copy (array Owner 0) (copy-witness [(x (ref (array Owner 0)))] (-> void) (do)))"]
+    (match (analyze! text)
+      (Err [(legality/Destructor [_ _])] 0)
+      (_ (assert false)))))
+
+(deftest generic-copy-declarations-need-copy-bounds-and-may-have-no-legal-instantiations
+  (match (analyze! "(defstruct Box [T] [(x T)]) (impl [T] Copy (Box T) (copy-witness [(x (ref (Box T)))] (-> void) (do)))")
+    (Err [(legality/Bounds [_ _])] 0)
+    (_ (assert false)))
+  (match (analyze! "(defstruct Box [T] [(x T)]) (impl [(T Copy Drop)] Copy (Box T) (copy-witness [(x (ref (Box T)))] (-> void) (do)))")
+    (Ok [_] 0)
+    (_ (assert false))))
+
+(deftest copy-impl-legality-requires-the-declared-copy-bound-even-when-another-bound-requires-it
+  (match (analyze! "(deftrait Derived [Self] :requires [Copy])
+      (defstruct Box [T] [(x T)])
+      (impl [(T Derived)] Copy (Box T) (copy-witness [(x (ref (Box T)))] (-> void) (do)))")
+    (Err [(legality/Bounds [_ _])] 0)
+    (_ (assert false))))
+
+(deftest generic-copy-bounds-do-not-invent-concrete-witnesses-for-conditional-blanket-destructors
+  (match (analyze! "(deftrait Marker [Self])
+      (impl [(T Marker)] Drop T (drop [(x (mut T))] (-> void) (do)))
+      (defstruct Safe [T] [(x T)]) (impl [(T Copy)] Copy (Safe T) (copy-witness [(x (ref (Safe T)))] (-> void) (do)))
+      (defstruct Unsafe [T] [(x T)]) (impl [(T Copy Marker)] Copy (Unsafe T) (copy-witness [(x (ref (Unsafe T)))] (-> void) (do)))")
+    (Ok [_] 0)
+    (_ (assert false))))

@@ -1,0 +1,187 @@
+(module rewrite.tests.nominal_corpus)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.storage_graph" :as storage)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.loader" :as loader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr])
+
+(defn environment [(session loader/Session)] (-> resolver/Environment)
+  (resolver/Environment
+    :bindings
+      (match (.table session)
+        (Some [table] table)
+        (None [] (zeroed bindings/Table)))
+    :graph (.graph session)
+    :store (.store session)
+    :symbols (.symbols session)
+    :index (.index session)))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (block :done
+    (when (!= argc 4)
+      (println "usage: nominal-corpus ENTRY SOURCE_ROOT CORE_SOURCE")
+      (break :done 2))
+    (let [a (malloc-allocator)
+          (mut session) (loader/new a)
+          (mut model) (types/new a)
+          (mut failed) false
+          (mut pending-result) false]
+      (match (loader/discover! (mut session)
+                               (from-cstr (load (index argv 2)))
+                               ["prelude.coil"
+                                "metashim.coil"
+                                "metashim_wasm.coil"
+                                "sample.coil"])
+        (Err [_] (set! failed true))
+        (Ok [_] 0))
+      (when (not failed)
+        (match (loader/discover! (mut session)
+                                 (from-cstr (load (index argv 3)))
+                                 [])
+          (Err [_] (set! failed true))
+          (Ok [_] 0)))
+      (when (not failed)
+        (match (loader/run! (mut session)
+                            (from-cstr (load (index argv 1)))
+                            "coil.core")
+          (Err [_] (set! failed true))
+          (Ok [_] 0)))
+      (when (not failed)
+        (match (fields/build! (mut model)
+                              (mut (.symbols session))
+                              (environment session)
+                              64)
+          (Err [error]
+               (set! failed true)
+               (match error
+                 (signatures/Source [diag]
+                                    (println "field source {}:{}: {}"
+                                             (.source diag)
+                                             (.lo diag)
+                                             (.msg diag)))
+                 (signatures/Resolution [owner site _]
+                                        (println "field resolution failed: declaration {}, site {}"
+                                                 owner
+                                                 site))
+                 (_ (println "field scope or storage failure"))))
+          (Ok [table]
+              (let [(mut owned) table
+                    (mut pending) 0]
+                (for owner (.definitions owned)
+                  (match (get (.definitions owned) owner)
+                    (Some [definition]
+                          (when (.pending definition)
+                            (set! pending (+ pending 1))))
+                    (None [] (assert false))))
+                (println "nominal fields: {} definitions, {} variants, {} fields, {} definitions with pending bounds/bitfields"
+                         (len (.definitions owned))
+                         (len (.variants owned))
+                         (len (.fields owned))
+                         pending)
+                (when (> pending 0) (set! pending-result true))
+                (match (headers/build a (.index session) (.store session))
+                  (Err [_] (set! failed true))
+                  (Ok [built]
+                      (let [(mut nominal) built
+                            (mut checked) 0
+                            (mut pending-types) 0]
+                        (for field (.fields owned)
+                          (when (= (.type field) 0)
+                            (set! pending-types (+ pending-types 1))
+                            (continue))
+                          (match (headers/check-arity nominal
+                                                      model
+                                                      (.type field))
+                            (Ok [complete]
+                                (if complete
+                                    (set! checked (+ checked 1))
+                                    (set! pending-types (+ pending-types 1))))
+                            (Err [_] (set! failed true))))
+                        (println "field arity: {} checked, {} pending, failed={}"
+                                 checked
+                                 pending-types
+                                 failed)
+                        (when (> pending-types 0) (set! pending-result true))
+                        (headers/free-table! (mut nominal)))))
+                (match (kinds/build! (mut model)
+                                     (mut (.symbols session))
+                                     (environment session)
+                                     64)
+                  (Err [_] (set! failed true))
+                  (Ok [built]
+                      (let [(mut parameters) built
+                            (mut instances) (fields/new-instances a)
+                            (mut checked) 0
+                            (mut graph) (storage/new a)
+                            (mut finite) 0
+                            (mut storage-pending) 0]
+                        (for owner (.definitions owned)
+                          (match (get (.definitions owned) owner)
+                            (None [] (assert false))
+                            (Some [definition]
+                                  (when (= (.arity (.header definition)) 0)
+                                    (match (types/intern! (mut model)
+                                                          k/NOMINAL
+                                                          (cast u64 owner)
+                                                          [])
+                                      (Err [_] (set! failed true))
+                                      (Ok [root]
+                                          (match (fields/bind! (mut instances)
+                                                               owned
+                                                               (mut model)
+                                                               parameters
+                                                               root)
+                                            (Err [_] (set! failed true))
+                                            (Ok [(fields/Ready [_])]
+                                                (set! checked (+ checked 1))
+                                                (match (storage/check! (mut graph)
+                                                                       owned
+                                                                       (mut instances)
+                                                                       (mut model)
+                                                                       parameters
+                                                                       root)
+                                                  (Err [error]
+                                                       (set! failed true)
+                                                       (println "storage failure for nominal type {}"
+                                                                root)
+                                                       (match error
+                                                         (storage/Cycle [type
+                                                                         parent]
+                                                                        (println "  cycle at type {}, parent {}"
+                                                                                 type
+                                                                                 parent))
+                                                         (_ 0)))
+                                                  (Ok [complete]
+                                                      (if complete
+                                                          (set! finite
+                                                                (+ finite 1))
+                                                          (do
+                                                            (set! storage-pending
+                                                                  (+ storage-pending
+                                                                     1))
+                                                            (set! pending-result
+                                                                  true))))))
+                                            (Ok [(fields/Pending)]
+                                                (set! pending-result true)))))))))
+                        (println "field binding: {} nongeneric definitions ready, failed={}"
+                                 checked
+                                 failed)
+                        (println "finite storage: {} nongeneric roots, {} pending; {} dependency nodes; failed={}"
+                                 finite
+                                 storage-pending
+                                 (len (.order graph))
+                                 failed)
+                        (storage/free-table! (mut graph))
+                        (fields/free-instances! (mut instances))
+                        (kinds/free-table! (mut parameters)))))
+                (fields/free-table! (mut owned))))))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut session))
+      (cond failed 1 pending-result 2 :else 0))))

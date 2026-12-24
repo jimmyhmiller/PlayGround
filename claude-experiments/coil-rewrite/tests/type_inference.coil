@@ -1,0 +1,611 @@
+(module rewrite.tests.type_inference)
+(import "rewrite.type_constraints" :as c)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn matched! [(solver (mut infer/Solver)) (model types/Table) (d u32) (a u32)]
+  (-> void)
+  (match (infer/unify! (mut solver) model d a)
+    (Ok [_] 0)
+    (Err [_] (assert false))))
+
+(defn binding [(solver infer/Solver) (parameter u32)] (-> u32)
+  (match (get (.bindings solver) parameter) (Some [id] id) (None [] 0)))
+
+(deftest bindings-are-scoped-and-conflicting-types-reject
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        other (key (mut model) k/PARAMETER (declarations/key 2 0) [])
+        i32 (key (mut model) k/SIGNED 32 [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        place (key (mut model) k/MUTABLE-REFERENCE 0 [i32])]
+    (matched! (mut solver) model t place)
+    (assert-eq (binding solver t) i32)
+    (assert (infer/numeric-bound? solver model t))
+    (matched! (mut solver) model other i64)
+    (assert-eq (binding solver other) 0)
+    (match (infer/unify! (mut solver) model t i64)
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error
+             (infer/Conflict [parameter _ _] (assert-eq parameter t))
+             (_ (assert false)))))
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest arrays-slices-and-held-pointer-shapes-infer-elements-and-extents
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        n (key (mut model) k/PARAMETER (declarations/key 1 1) [])
+        i32 (key (mut model) k/SIGNED 32 [])
+        two (key (mut model) k/INTEGER-CONSTANT 2 [])
+        pattern (key (mut model) k/ARRAY 0 [t n])
+        array (key (mut model) k/ARRAY 0 [i32 two])
+        pointer (key (mut model) k/POINTER 0 [array])
+        held (key (mut model) k/MUTABLE-REFERENCE 0 [pointer])]
+    (matched! (mut solver) model (key (mut model) k/POINTER 0 [pattern]) held)
+    (assert-eq (binding solver t) i32)
+    (assert-eq (binding solver n) two)
+    (matched! (mut solver) model (key (mut model) k/SLICE 0 [t]) pointer)
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest a-reference-to-an-unbound-parameter-borrows-the-whole-pointer-value
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        i32 (key (mut model) k/SIGNED 32 [])
+        pointer (key (mut model) k/POINTER 0 [i32])
+        reference (key (mut model) k/REFERENCE 0 [t])]
+    (let [(mut solver) (infer/new a 1)]
+      (matched! (mut solver) model reference pointer)
+      (assert-eq (binding solver t) pointer)
+      (infer/free-solver! (mut solver)))
+    (let [(mut solver) (infer/new a 1)]
+      (matched! (mut solver) model t i32)
+      (matched! (mut solver) model reference pointer)
+      (assert-eq (binding solver t) i32)
+      (infer/free-solver! (mut solver)))
+    (let [(mut solver) (infer/new a 1)
+          nested
+            (key (mut model)
+                 k/REFERENCE
+                 0
+                 [(key (mut model) k/REFERENCE 0 [i32])])]
+      (matched! (mut solver) model t nested)
+      (assert (infer/numeric-bound? solver model t))
+      (infer/free-solver! (mut solver)))
+    (let [(mut solver) (infer/new a 1)]
+      (matched! (mut solver) model t t)
+      (assert (not (infer/numeric-bound? solver model t)))
+      (infer/free-solver! (mut solver)))
+    (types/free-table! (mut model))))
+
+(deftest constants-void-and-malformed-shapes-do-not-produce-valid-bindings
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        two (key (mut model) k/INTEGER-CONSTANT 2 [])
+        three (key (mut model) k/INTEGER-CONSTANT 3 [])
+        unit (key (mut model) k/VOID 0 [])
+        broken (key (mut model) k/POINTER 0 [])]
+    (match (infer/unify! (mut solver) model two three)
+      (Ok [_] (assert false))
+      (Err [error] (match error (infer/Constant [_ _] 0) (_ (assert false)))))
+    (match (infer/unify! (mut solver) model t unit)
+      (Ok [_] (assert false))
+      (Err [error] (match error (infer/Void [] 0) (_ (assert false)))))
+    (match (infer/unify! (mut solver) model broken t)
+      (Ok [_] (assert false))
+      (Err [error] (match error (infer/Invalid [_] 0) (_ (assert false)))))
+    (assert-eq (binding solver t) 0)
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest bottom-bindings-yield-to-concrete-evidence-and-function-results-can-be-void
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        r (key (mut model) k/PARAMETER (declarations/key 1 1) [])
+        never (key (mut model) k/NEVER 0 [])
+        unit (key (mut model) k/VOID 0 [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        cc (key (mut model) k/RESOLVED-CONVENTION 0 [])]
+    (matched! (mut solver) model t never)
+    (matched! (mut solver) model t i64)
+    (matched! (mut solver) model t never)
+    (assert-eq (binding solver t) i64)
+    (matched! (mut solver)
+              model
+              (key (mut model) k/FUNCTION 0 [cc t r])
+              (key (mut model) k/FUNCTION 0 [cc i64 unit]))
+    (assert-eq (binding solver r) unit)
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest deep-and-shared-type-graphs-use-iterative-memoized-matching
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        (mut pattern) t
+        (mut actual) i64]
+    (for i (range 0 10000)
+      (set! pattern (key (mut model) k/POINTER 0 [pattern]))
+      (set! actual (key (mut model) k/POINTER 0 [actual])))
+    (matched! (mut solver) model pattern actual)
+    (assert-eq (binding solver t) i64)
+    (set! pattern t)
+    (set! actual i64)
+    (for i (range 0 32)
+      (set! pattern (key (mut model) k/APPLICATION 123 [pattern pattern]))
+      (set! actual (key (mut model) k/APPLICATION 123 [actual actual])))
+    (matched! (mut solver) model pattern actual)
+    (assert-eq (binding solver t) i64)
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest exact-matching-rejects-call-coercions-and-convention-differences
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        i32 (key (mut model) k/SIGNED 32 [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        array
+          (key (mut model)
+               k/ARRAY
+               0
+               [i64 (key (mut model) k/INTEGER-CONSTANT 4 [])])
+        slice (key (mut model) k/SLICE 0 [i64])
+        pointer (key (mut model) k/POINTER 0 [i64])
+        held (key (mut model) k/MUTABLE-REFERENCE 0 [pointer])
+        c (key (mut model) k/RESOLVED-CONVENTION 0 [])
+        fast (key (mut model) k/RESOLVED-CONVENTION 8 [])]
+    (for pair [[i32 i64]
+               [slice array]
+               [pointer held]
+               [(key (mut model) k/FUNCTION 0 [c i64 i64])
+                (key (mut model) k/FUNCTION 0 [fast i64 i64])]]
+      (match (infer/exact! (mut solver) model (get pair 0) (get pair 1))
+        (Ok [same] (assert (not same)))
+        (_ (assert false))))
+    (match (infer/exact! (mut solver) model pointer pointer)
+      (Ok [same] (assert same))
+      (_ (assert false)))
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest exact-parameters-retain-references-and-do-not-relax-bottom-conflicts
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        t (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        held (key (mut model) k/REFERENCE 0 [i64])
+        never (key (mut model) k/NEVER 0 [])]
+    (let [(mut solver) (infer/new a 1)]
+      (match (infer/exact! (mut solver) model t held)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (assert-eq (binding solver t) held)
+      (infer/free-solver! (mut solver)))
+    (let [(mut solver) (infer/new a 1)]
+      (match (infer/exact! (mut solver) model t never)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (match (infer/exact! (mut solver) model t i64)
+        (Err [error]
+             (match error (infer/Conflict [_ _ _] 0) (_ (assert false))))
+        (_ (assert false)))
+      (infer/free-solver! (mut solver)))
+    (types/free-table! (mut model))))
+
+(deftest callback-pack-inference-binds-empty-and-ordered-middle-sequences
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        args (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        result (key (mut model) k/PARAMETER (declarations/key 1 1) [])
+        spread (key (mut model) k/PACK 0 [args])
+        integer (key (mut model) k/SIGNED 64 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        cc (key (mut model) k/RESOLVED-CONVENTION 0 [])
+        pattern (key (mut model) k/FUNCTION 0 [cc byte spread byte result])]
+    (for pack [(key (mut model) k/TYPE-PACK 0 [])
+               (key (mut model) k/TYPE-PACK 0 [integer])
+               (key (mut model) k/TYPE-PACK 0 [integer byte integer])]
+      (let [(mut solver) (infer/new a 1)
+            (mut children) (ArrayList::new [u32] a)]
+        (for type [cc byte] (push! (mut children) type))
+        (for type (types/arguments model pack) (push! (mut children) type))
+        (for type [byte integer] (push! (mut children) type))
+        (let [actual (key (mut model) k/FUNCTION 0 (slice children))]
+          (match (infer/exact-expanded! (mut solver) (mut model) pattern actual)
+            (Ok [same] (assert same))
+            (_ (assert false)))
+          (assert-eq (binding solver args) pack)
+          (assert-eq (binding solver result) integer))
+        (free! (mut children))
+        (infer/free-solver! (mut solver))))
+    (types/free-table! (mut model))))
+
+(deftest nested-pack-equations-retain-rigidity-and-reject-conflicting-sequences
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        args (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        caller (key (mut model) k/PARAMETER (declarations/key 2 0) [])
+        spread (key (mut model) k/PACK 0 [args])
+        integer (key (mut model) k/SIGNED 64 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        cc (key (mut model) k/RESOLVED-CONVENTION 0 [])
+        pattern
+          (key (mut model)
+               k/POINTER
+               0
+               [(key (mut model) k/FUNCTION 0 [cc spread integer])])
+        actual
+          (key (mut model)
+               k/POINTER
+               0
+               [(key (mut model) k/FUNCTION 0 [cc caller byte integer])])]
+    (match (infer/exact-expanded! (mut solver) (mut model) pattern actual)
+      (Ok [same] (assert same))
+      (_ (assert false)))
+    (assert-eq (binding solver args)
+               (key (mut model) k/TYPE-PACK 0 [caller byte]))
+    (assert-eq (binding solver caller) 0)
+    (match (infer/exact-expanded! (mut solver)
+                                  (mut model)
+                                  pattern
+                                  (key (mut model)
+                                       k/POINTER
+                                       0
+                                       [(key (mut model)
+                                             k/FUNCTION
+                                             0
+                                             [cc byte caller integer])]))
+      (Err [error] (match error (infer/Conflict [_ _ _] 0) (_ (assert false))))
+      (_ (assert false)))
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest pack-equations-check-arity-conventions-and-model-pool-growth
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut solver) (infer/new a 1)
+        args (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        spread (key (mut model) k/PACK 0 [args])
+        integer (key (mut model) k/SIGNED 64 [])
+        byte (key (mut model) k/UNSIGNED 8 [])
+        cc (key (mut model) k/RESOLVED-CONVENTION 0 [])
+        other (key (mut model) k/RESOLVED-CONVENTION 8 [])
+        pattern (key (mut model) k/FUNCTION 0 [cc byte spread byte integer])]
+    (for actual [(key (mut model) k/FUNCTION 0 [cc integer])
+                 (key (mut model) k/FUNCTION 0 [other byte byte integer])
+                 (key (mut model) k/FUNCTION 0 [cc integer byte integer])]
+      (match (infer/exact-expanded! (mut solver) (mut model) pattern actual)
+        (Ok [same] (assert (not same)))
+        (_ (assert false)))
+      (assert-eq (binding solver args) 0))
+    (let [(mut children) (ArrayList::new [u32] a)]
+      (for type [cc byte] (push! (mut children) type))
+      (for i (range 0 5000)
+        (push! (mut children) (if (= (p/iand i 1) 0) integer byte)))
+      (for type [byte integer] (push! (mut children) type))
+      (let [actual (key (mut model) k/FUNCTION 0 (slice children))]
+        (match (infer/exact-expanded! (mut solver) (mut model) pattern actual)
+          (Ok [same] (assert same))
+          (_ (assert false)))
+        (assert-eq (len (types/arguments model (binding solver args))) 5000)
+        (assert-eq (get (types/arguments model (binding solver args)) 0)
+                   integer)
+        (assert-eq (get (types/arguments model (binding solver args)) 4999)
+                   byte))
+      (free! (mut children)))
+    (infer/free-solver! (mut solver))
+    (types/free-table! (mut model))))
+
+(deftest logical-type-pack-equations-retain-fixed-suffixes-and-symbolic-spreads
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        args (key (mut model) k/PARAMETER (declarations/key 1 0) [])
+        result (key (mut model) k/PARAMETER (declarations/key 1 1) [])
+        caller (key (mut model) k/PARAMETER (declarations/key 2 0) [])
+        spread (key (mut model) k/PACK 0 [args])
+        foreign (key (mut model) k/PACK 0 [caller])
+        integer (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        pattern (key (mut model) k/TYPE-PACK 0 [spread result])]
+    (for value [(key (mut model) k/TYPE-PACK 0 [])
+                (key (mut model) k/TYPE-PACK 0 [integer boolean])
+                (key (mut model) k/TYPE-PACK 0 [foreign])]
+      (let [(mut solver) (infer/new a 1)
+            (mut elements) (ArrayList::new [u32] a)]
+        (for type (types/arguments model value) (push! (mut elements) type))
+        (push! (mut elements) integer)
+        (let [actual (key (mut model) k/TYPE-PACK 0 (slice elements))]
+          (match (infer/exact-expanded! (mut solver) (mut model) pattern actual)
+            (Ok [same] (assert same))
+            (_ (assert false)))
+          (assert-eq (binding solver args) value)
+          (assert-eq (binding solver result) integer)
+          (assert-eq (binding solver caller) 0)
+          (match (types/expand-many! (mut model) [pattern] (.bindings solver))
+            (Ok [values]
+                (let [(mut values) values]
+                  (assert-eq (get values 0) actual)
+                  (free! (mut values))))
+            (_ (assert false))))
+        (infer/free-solver! (mut solver))
+        (free! (mut elements))))
+    (let [(mut solver) (infer/new a 1)
+          cc (key (mut model) k/RESOLVED-CONVENTION 0 [])
+          self (key (mut model) k/FUNCTION 0 [cc foreign integer])
+          before (len (.nodes model))]
+      (match (infer/exact-expanded! (mut solver) (mut model) self self)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (assert-eq (len (.nodes model)) before)
+      (assert-eq (binding solver caller) 0)
+      (infer/free-solver! (mut solver)))
+    (types/free-table! (mut model))))
+
+(deftest partial-constructor-arguments-defer-literal-width-until-a-later-exit
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        e (key (mut model) k/PARAMETER (declarations/key 42 1) [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        i32 (key (mut model) k/SIGNED 32 [])]
+    (matched! (mut weak) model e i64)
+    (let [(mut args)
+            (match (infer/partial-arguments! strong
+                                             weak
+                                             (mut graph)
+                                             (mut model)
+                                             2)
+              (Ok [args] args)
+              (_ (do (assert false) (ArrayList::new [u32] a))))
+          early (key (mut model) k/APPLICATION 42 (slice args))
+          later (key (mut model) k/APPLICATION 42 [i64 i32])]
+      (match (c/complete! (mut graph) (mut model) early)
+        (Err [(c/Unbound [_])] 0)
+        (_ (assert false)))
+      (assert-eq (c/root! (mut graph) (get args 1)) (get args 1))
+      (match (c/equate! (mut graph) model early later)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (c/complete! (mut graph) (mut model) early)
+        (Ok [type] (assert-eq type later))
+        (_ (assert false)))
+      (free! (mut args)))
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))
+
+(deftest partial-constructor-arguments-preserve-rigid-caller-types-in-parallel
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        t (key (mut model) k/PARAMETER (declarations/key 42 0) [])
+        caller (key (mut model) k/PARAMETER (declarations/key 84 0) [])
+        i64 (key (mut model) k/SIGNED 64 [])]
+    (matched! (mut strong) model t caller)
+    (matched! (mut weak) model t i64)
+    (let [(mut args)
+            (match (infer/partial-arguments! strong
+                                             weak
+                                             (mut graph)
+                                             (mut model)
+                                             1)
+              (Ok [args] args)
+              (_ (do (assert false) (ArrayList::new [u32] a))))]
+      (assert-eq (get args 0) caller)
+      (assert-eq (len (.preferences graph)) 0)
+      (free! (mut args)))
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))
+
+(deftest distinct-constructor-uses-do-not-share-unbound-declaration-parameters
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        (mut left)
+          (match (infer/partial-arguments! strong
+                                           weak
+                                           (mut graph)
+                                           (mut model)
+                                           2)
+            (Ok [args] args)
+            (_ (do (assert false) (ArrayList::new [u32] a))))
+        (mut right)
+          (match (infer/partial-arguments! strong
+                                           weak
+                                           (mut graph)
+                                           (mut model)
+                                           2)
+            (Ok [args] args)
+            (_ (do (assert false) (ArrayList::new [u32] a))))
+        i64 (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        first (key (mut model) k/APPLICATION 42 (slice left))
+        second (key (mut model) k/APPLICATION 42 (slice right))
+        expected (key (mut model) k/APPLICATION 42 [i64 boolean])]
+    (for i (range 0 2) (assert (!= (get left i) (get right i))))
+    (match (c/equate! (mut graph) model first expected)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (c/resolve! (mut graph) (mut model) first)
+      (Ok [type] (assert-eq type expected))
+      (_ (assert false)))
+    (match (c/resolve! (mut graph) (mut model) second)
+      (Err [(c/Unbound [_])] 0)
+      (_ (assert false)))
+    (free! (mut left))
+    (free! (mut right))
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))
+
+(deftest partial-argument-preferences-reject-nonnumeric-weak-evidence
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        t (key (mut model) k/PARAMETER (declarations/key 42 0) [])
+        boolean (key (mut model) k/BOOL 0 [])]
+    (matched! (mut weak) model t boolean)
+    (match (infer/partial-arguments! strong weak (mut graph) (mut model) 1)
+      (Err [(c/Invalid [id])] (assert-eq id boolean))
+      (Ok [args] (let [(mut owned) args] (free! (mut owned))) (assert false))
+      (_ (assert false)))
+    (assert-eq (len (.preferences graph)) 0)
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))
+
+(deftest partial-argument-vectors-keep-pack-and-value-binders-in-their-canonical-slots
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        ts (key (mut model) k/PARAMETER (declarations/key 42 0) [])
+        n (key (mut model) k/PARAMETER (declarations/key 42 1) [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        pack (key (mut model) k/TYPE-PACK 0 [i64 boolean])
+        value (key (mut model) k/INTEGER-CONSTANT 7 [])]
+    (matched! (mut strong) model ts pack)
+    (matched! (mut strong) model n value)
+    (let [(mut args)
+            (match (infer/partial-arguments! strong
+                                             weak
+                                             (mut graph)
+                                             (mut model)
+                                             2)
+              (Ok [args] args)
+              (_ (do (assert false) (ArrayList::new [u32] a))))]
+      (assert-eq (len args) 2)
+      (assert-eq (get args 0) pack)
+      (assert-eq (get args 1) value)
+      (free! (mut args)))
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))
+
+(deftest an-open-argument-supplied-by-context-still-retains-its-weak-default
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        t (key (mut model) k/PARAMETER (declarations/key 42 0) [])
+        hole
+          (match (c/variable! (mut model))
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))
+        i64 (key (mut model) k/SIGNED 64 [])]
+    (matched! (mut strong) model t hole)
+    (matched! (mut weak) model t i64)
+    (let [(mut args)
+            (match (infer/partial-arguments! strong
+                                             weak
+                                             (mut graph)
+                                             (mut model)
+                                             1)
+              (Ok [args] args)
+              (_ (do (assert false) (ArrayList::new [u32] a))))]
+      (assert-eq (get args 0) hole)
+      (match (c/complete! (mut graph) (mut model) hole)
+        (Ok [type] (assert-eq type i64))
+        (_ (assert false)))
+      (free! (mut args)))
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))
+
+(deftest retried-source-arguments-reuse-canonical-types-and-rollback-defaults
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut strong) (infer/new a 42)
+        (mut weak) (infer/new a 42)
+        (mut graph) (c/new a)
+        e (key (mut model) k/PARAMETER (declarations/key 42 1) [])
+        i64 (key (mut model) k/SIGNED 64 [])
+        i32 (key (mut model) k/SIGNED 32 [])
+        expected (key (mut model) k/APPLICATION 42 [i64 i32])
+        (mut canonical-count) (: 0 i64)
+        (mut first) (: 0 u32)]
+    (matched! (mut weak) model e i64)
+    (for attempt (range 0 100)
+      (let [mark (c/checkpoint! (mut graph))
+            (mut args)
+              (match (infer/partial-arguments-at! strong
+                                                  weak
+                                                  (mut graph)
+                                                  (mut model)
+                                                  2
+                                                  84
+                                                  17)
+                (Ok [args] args)
+                (_ (do (assert false) (ArrayList::new [u32] a))))
+            application (key (mut model) k/APPLICATION 42 (slice args))]
+        (if (= attempt 0)
+            (set! first application)
+            (do
+              (assert-eq (len (.nodes model)) canonical-count)
+              (assert-eq application first)))
+        (match (c/complete! (mut graph) (mut model) application)
+          (Err [(c/Unbound [_])] 0)
+          (_ (assert false)))
+        (c/rollback! (mut graph) mark)
+        (if (= attempt 0)
+            (set! canonical-count (len (.nodes model)))
+            (assert-eq (len (.nodes model)) canonical-count))
+        (assert-eq (len (.preferences graph)) 0)
+        (when (= attempt 99)
+          (match (c/equate! (mut graph) model application expected)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (c/complete! (mut graph) (mut model) application)
+            (Ok [type] (assert-eq type expected))
+            (_ (assert false))))
+        (free! (mut args))))
+    (c/free! (mut graph))
+    (infer/free-solver! (mut strong))
+    (infer/free-solver! (mut weak))
+    (types/free-table! (mut model))))

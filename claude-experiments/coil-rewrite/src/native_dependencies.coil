@@ -1,0 +1,199 @@
+(module rewrite.native_dependencies)
+(import "rewrite.source_packages" :as packages)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_link" :as project-link)
+(import "rewrite.native_providers" :as providers)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :use [parse-int])
+(import "coil.primitive" :as p)
+
+; Flat entries preserve global authored order across package IDs. Names use the
+; first nonempty spelling, matching the command protocol's diagnostic lookup.
+; Values and roots borrow the command's argv/manifest storage.
+(defstruct Entry [(id i64) (kind u32) (value (slice u8))])
+
+(defstruct Registry
+  [(activation packages/State)
+   (names (HashMap i64 (slice u8)))
+   (entries (ArrayList Entry))])
+
+(defn new [(a (dyn Allocator))] (-> Registry)
+  (Registry
+    :activation (packages/new a)
+    :names (HashMap::new-scalar [i64 (slice u8)] a)
+    :entries (ArrayList::new [Entry] a)))
+
+(defn state [(registry (ptr Registry))] (-> (ptr packages/State))
+  (p/cast (ptr packages/State) (mut (.activation registry))))
+
+(defn free! [(registry (ptr Registry))] (-> void)
+  (packages/free! (state registry))
+  (free! (mut (.names registry)))
+  (free! (mut (.entries registry))))
+
+(defn argument? [(flag (slice u8))] (-> bool)
+  (or (= flag "--dep-name")
+      (= flag "--dep-package")
+      (= flag "--dep-requires")
+      (= flag "--dep-link")
+      (= flag "--dep-native-pkg")
+      (= flag "--dep-native-command")))
+
+(defn reject [(a (dyn Allocator)) (flag (slice u8)) (value (slice u8))]
+  (-> (slice u8))
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text) "{} expects <package-id>:<value>, got '{}'" flag value)
+    (let [copy (project/sconcat a (str text) "")] (free! (mut text)) copy)))
+
+(defn name! [(registry (ptr Registry)) (id i64) (value (slice u8))] (-> void)
+  (when (= (len (match (get (.names registry) id) (Some [name] name) (_ ""))) 0)
+    (set! (mut (.names registry)) id value)))
+
+(defn append! [(a (dyn Allocator))
+               (registry (ptr Registry))
+               (flag (slice u8))
+               (value (slice u8))]
+  (-> (Result bool (slice u8)))
+  (block :argument
+    (when (not (argument? flag)) (break :argument (Ok false)))
+    (let [(mut colon) (- 1)]
+      (for i (range 0 (len value))
+        (when (= (get value i) 58) (set! colon i) (break)))
+      (when (<= colon 0) (break :argument (Err (reject a flag value))))
+      (let [id
+              (match (parse-int (subslice value 0 colon))
+                (Some [id]
+                      (if (> id 0)
+                          id
+                          (break :argument (Err (reject a flag value)))))
+                (_ (break :argument (Err (reject a flag value)))))
+            payload (subslice value (+ colon 1) (len value))]
+        (cond (= flag "--dep-name") (name! registry id payload)
+              (= flag "--dep-package")
+                (push! (mut (.roots (.activation registry)))
+                       (packages/Root :id id :path payload))
+              (= flag "--dep-requires")
+                (let [target
+                        (match (parse-int payload)
+                          (Some [id] id)
+                          (_ (break :argument (Err (reject a flag value)))))]
+                  (unless (packages/require! (state registry) id target)
+                    (break
+                      :argument
+                        (Err "dependency requirement count exceeds 32-bit limit"))))
+              :else
+                (push! (mut (.entries registry))
+                       (Entry
+                         :id id
+                         :kind
+                           (cond (= flag "--dep-native-pkg") 1
+                                 (= flag "--dep-native-command") 2
+                                 :else 0)
+                         :value payload)))))
+    (Ok true)))
+
+; Query only after a successful native compile. The loader has already noted
+; namespaces, including staging resolutions, in the command-owned activation.
+(defn append-selected! [(a (dyn Allocator))
+                        (registry (ptr Registry))
+                        (flags (mut (ArrayList (slice u8))))]
+  (-> (Result bool (slice u8)))
+  (block :selected
+    (packages/close-requires! (state registry))
+    (for entry (.entries registry)
+      (when (not (contains? (.used (.activation registry)) (.id entry)))
+        (continue))
+      (if (= (.kind entry) 0)
+          (push! (mut flags) (.value entry))
+          (let [name
+                  (match (get (.names registry) (.id entry))
+                    (Some [name] name)
+                    (_ ""))
+                request
+                  (if (= (.kind entry) 1)
+                      (providers/Pkg (.value entry))
+                      (providers/Command (.value entry)))]
+            (match (providers/request! a name request (mut flags))
+              (Err [error] (break :selected (Err error)))
+              (_ 0)))))
+    (Ok true)))
+
+(defn manifest! [(a (dyn Allocator))
+                 (registry (ptr Registry))
+                 (manifest (ptr project/Manifest))]
+  (-> (Result bool (slice u8)))
+  (block :manifest
+    (for package (load (.dep-packages manifest))
+      (let [id (.id package)
+            link (.link package)
+            (mut flags) (ArrayList::new [(slice u8)] a)]
+        (name! registry id (.name package))
+        (for root (load (.roots package))
+          (push! (mut (.roots (.activation registry)))
+                 (packages/Root :id id :path root)))
+        (for required (load (.requires package))
+          (unless (packages/require! (state registry) id required)
+            (free! (mut flags))
+            (break
+              :manifest
+                (Err "dependency requirement count exceeds 32-bit limit"))))
+        (project-link/append-set! a link (mut flags))
+        (for flag flags
+          (push! (mut (.entries registry))
+                 (Entry
+                   :id id
+                   :kind 0
+                   :value flag)))
+        (free! (mut flags))
+        (for dep (load (.native-deps link))
+          (push! (mut (.entries registry))
+                 (Entry
+                   :id id
+                   :kind (if (> (len (.pkg dep)) 0) 1 2)
+                   :value
+                     (if (> (len (.pkg dep)) 0) (.pkg dep) (.flags-command dep)))))
+        (for object (load (.compiled-objects link))
+          (push! (mut (.entries registry))
+                 (Entry
+                   :id id
+                   :kind 0
+                   :value object)))))
+    (Ok true)))
+
+(defn tagged! [(a (dyn Allocator))
+               (args (mut (ArrayList (slice u8))))
+               (flag (slice u8))
+               (id i64)
+               (payload (slice u8))] (-> void)
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text) "{}:{}" id payload)
+    (push! (mut args) flag)
+    (push! (mut args) (project/sconcat a (str text) ""))
+    (free! (mut text))))
+
+(defn forward! [(a (dyn Allocator))
+                (registry (ptr Registry))
+                (args (mut (ArrayList (slice u8))))] (-> void)
+  (for id (.names registry)
+    (match (get (.names registry) id)
+      (Some [name] (tagged! a (mut args) "--dep-name" id name))
+      (_ 0)))
+  (for root (.roots (.activation registry))
+    (tagged! a (mut args) "--dep-package" (.id root) (.path root)))
+  (for edge (.requires (.activation registry))
+    (let [(mut value) (StrBuf::new a)]
+      (format! (mut value) "{}" (.id edge))
+      (tagged! a (mut args) "--dep-requires" (.owner edge) (str value))
+      (free! (mut value))))
+  (for entry (.entries registry)
+    (tagged! a
+             (mut args)
+             (cond (= (.kind entry) 1) "--dep-native-pkg"
+                   (= (.kind entry) 2) "--dep-native-command"
+                   :else "--dep-link")
+             (.id entry)
+             (.value entry))))

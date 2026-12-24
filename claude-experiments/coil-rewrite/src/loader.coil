@@ -1,0 +1,1371 @@
+(module rewrite.loader)
+(import "rewrite.source_reader" :as reader)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.source_packages" :as packages)
+(import "rewrite.language_profile" :as profile)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.files" :as files)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as imports)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.c_import" :as c-import)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.io" :use [IoError])
+(import "coil.reader" :as r)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.prebuilt_units" :as units)
+
+(defsum Failure
+  (Discovery [(error catalog/Failure)])
+  (Io [(path u32) (error IoError)])
+  (Diagnostic [(diag r/Diag)])
+  (Reader [(report reader/Report)])
+  (Missing [(namespace u32) (site sources/Site)])
+  (Unavailable [(namespace u32) (site sources/Site)])
+  ; An import naming a file path rather than a namespace.
+  (ImportPath [(site sources/Site)])
+  (Mismatch [(namespace u32) (file u32)])
+  (NoModule [(path u32) (site sources/Site)])
+  (RootConflict [(file u32) (other u32) (name u32) (implicit bool)])
+  (State [])
+  (Limit []))
+
+; One session is one cold compilation. loaded prevents duplicate parsing within
+; that compilation; no source/unit/artifact state survives a new session.
+(defstruct Session
+  [(symbols names/Names)
+   (catalog catalog/Catalog)
+   (store sources/Store)
+   (graph modules/Graph)
+   (index declarations/Index)
+   (table (Option bindings/Table))
+   (loaded (HashMap u32 u32))
+   ; Declarations whose entry invocation belongs to a later compiler phase.
+   ; Keys use stable graph module/name identities, independently of owner IDs.
+   (phase-owned (HashMap u64 bool))
+   ; Borrowed command state; snapshots share namespace activation, not buffers.
+   (packages (ptr packages/State))
+   ; The --target triple when it is not this host: a cimport :probe runs a
+   ; program here, so it cannot supply that target's C values.
+   (cross-target (slice u8))
+   ; The bundled toolchain's directories, borrowed from the command: a source
+   ; there is displayed as `<bundled NAME>`, as the original names it.
+   (bundled-libs (slice u8))
+   (bundled-sdk (slice u8))
+   (bundled-prelude (slice u8))
+   ; Borrowed command state: the prebuilt units whose interfaces stand in for
+   ; their modules (`--unit`, COIL_UNITS, prebuilt dependencies).
+   (units (ptr (ArrayList units/PrebuiltUnit)))
+   ; The text read in place of one file: `coil build-unit` compiles its entry
+   ; as the reader displays it, under the entry's own path (0: none).
+   (override-path u32)
+   (override-text (slice u8))
+   (started bool)
+   (diagnostics (ptr diagnostics/Sink))
+   (reader (ptr reader/Service))
+   ; Borrowed texts that stand in for files on disk (`coil lint`'s proposals); null for none.
+   (overlay (ptr files/Overlay))
+   ; Borrowed command state: `coil lint --lint-param KEY=VALUE` specs in
+   ; command-line order, what `(primitive/lint-param KEY DEFAULT)` answers.
+   (lint-params (slice (slice u8)))
+   ; What expansion learned about the author's macro calls, for the source view;
+   ; null unless the program registers a checker. Shared with helper forks.
+   (facts (ptr facts/Table))
+   ; The language a started session was run with; a staged phase program
+   ; compiles with the same one.
+   (language Language)
+   ; In-memory sources by path: generated modules' interfaces. Owned.
+   (virtuals (HashMap u32 (slice u8)))])
+
+(defn new [(a (dyn Allocator))] (-> Session)
+  (Session
+    :symbols (names/new a)
+    :catalog (catalog/new a)
+    :store (sources/new a)
+    :graph (modules/new a)
+    :index (declarations/new a)
+    :table (None [bindings/Table])
+    :loaded (HashMap::new-scalar [u32 u32] a)
+    :phase-owned (HashMap::new-scalar [u64 bool] a)
+    :packages (cast (ptr packages/State) 0)
+    :cross-target ""
+    :bundled-libs ""
+    :bundled-sdk ""
+    :bundled-prelude ""
+    :units (units/none)
+    :override-path 0
+    :override-text ""
+    :started false
+    :diagnostics (p/cast (ptr diagnostics/Sink) 0)
+    :reader (p/cast (ptr reader/Service) 0)
+    :overlay (p/cast (ptr files/Overlay) 0)
+    :lint-params (slice::new [(slice u8)] (p/cast (ptr (slice u8)) 0) 0)
+    :facts (p/cast (ptr facts/Table) 0)
+    :language
+      (Language
+        :prelude ""
+        :bundled false
+        :hermetic false
+        :providers [])
+    :virtuals (HashMap::new-scalar [u32 (slice u8)] a)))
+
+;;; Read every file OVERLAY holds as its text there, in discovery as in loading.
+(defn overlay! [(session (mut Session)) (overlay (ptr files/Overlay))] (-> void)
+  (set! (.overlay session) overlay)
+  (set! (.overlay (.catalog session)) overlay))
+
+; Public compilation indexes every configured root but only demands reachable
+; namespaces. Keep eager duplicate diagnostics available to inventory clients.
+(defn new-lazy [(a (dyn Allocator))] (-> Session)
+  (let [(mut session) (new a)]
+    (set! (.strict (.catalog session)) false)
+    session))
+
+; Shared by helper forks, retained independently of any particular Session.
+(defn diagnostics! [(session (mut Session))]
+  (-> (Option (ptr diagnostics/Sink)))
+  (if (!= (p/cast u64 (.diagnostics session)) 0)
+      (Some (.diagnostics session))
+      (let [a (.alc (.files (.store session)))]
+        (match (alloc/create [diagnostics/Sink] a)
+          (Some [sink]
+                (store! sink (diagnostics/new a))
+                (set! (.diagnostics session) sink)
+                (Some sink))
+          (_ (None))))))
+
+(defn free-session! [(session (mut Session))] (-> void)
+  (when (!= (p/cast u64 (.facts session)) 0)
+    (facts/release! (.facts session))
+    (set! (.facts session) (p/cast (ptr facts/Table) 0)))
+  (when (!= (p/cast u64 (.diagnostics session)) 0)
+    (diagnostics/release! (.diagnostics session))
+    (set! (.diagnostics session) (p/cast (ptr diagnostics/Sink) 0)))
+  (match (.table session)
+    (None [] 0)
+    (Some [table] (let [(mut owned) table] (bindings/free-table! (mut owned)))))
+  (declarations/free-index! (mut (.index session)))
+  (modules/free-graph! (mut (.graph session)))
+  (catalog/free-catalog! (mut (.catalog session)))
+  (free! (mut (.loaded session)))
+  (free! (mut (.phase-owned session)))
+  (for path (.virtuals session)
+    (match (get (.virtuals session) path)
+      (Some [text] (alloc/free [u8] (.alc (.virtuals session)) text))
+      (_ 0)))
+  (free! (mut (.virtuals session)))
+  (sources/free-store! (mut (.store session)))
+  (names/free-names! (mut (.symbols session)))
+  (set! (.table session) (None [bindings/Table])))
+
+(defn discover! [(session (mut Session))
+                 (root (slice u8))
+                 (exclusions (slice (slice u8)))]
+  (-> (Result i64 Failure))
+  (if (.started session)
+      (Err (State))
+      (match (catalog/discover! (mut (.catalog session))
+                                (mut (.symbols session))
+                                root
+                                exclusions)
+        (Err [e] (Err (Discovery e)))
+        (Ok [count] (Ok count)))))
+
+; Inventory already selected configured guest files. Register their marker
+; namespace with the same duplicate/admission tables as ordinary Coil sources.
+(defn discover-guest! [(session (mut Session)) (path (slice u8))]
+  (-> (Result i64 Failure))
+  (if (.started session)
+      (Err (State))
+      (match (files/canonical! (mut (.symbols session)) path)
+        (Err [error]
+             (let [raw
+                     (match (names/intern! (mut (.symbols session)) path)
+                       (Some [name] name)
+                       (_ (: 0 u32)))]
+               (Err (Io raw error))))
+        (Ok [id]
+            (match (catalog/add-source! (mut (.catalog session))
+                                        (mut (.symbols session))
+                                        id
+                                        true)
+              (Err [error] (Err (Discovery error)))
+              (Ok [count] (Ok count)))))))
+
+(defn configure-workspace! [(session (mut Session)) (text (slice u8))]
+  (-> (Result i64 Failure))
+  (if (.started session)
+      (Err (State))
+      (match (catalog/configure-workspace! (mut (.catalog session))
+                                           (mut (.symbols session))
+                                           text)
+        (Err [error] (Err (Discovery error)))
+        (Ok [count] (Ok count)))))
+
+(defn map-source! [(session (mut Session))
+                   (namespace (slice u8))
+                   (path (slice u8))]
+  (-> (Result i64 Failure))
+  (if (.started session)
+      (Err (State))
+      (match (names/intern! (mut (.symbols session)) namespace)
+        (None [] (Err (Limit)))
+        (Some [name]
+              (match (files/canonical! (mut (.symbols session)) path)
+                (Err [error]
+                     (let [raw
+                             (match (names/intern! (mut (.symbols session))
+                                                   path)
+                               (Some [name] name)
+                               (_ (: 0 u32)))]
+                       (Err (Io raw error))))
+                (Ok [id]
+                    (match (catalog/map-source! (mut (.catalog session))
+                                                name
+                                                id)
+                      (Err [error] (Err (Discovery error)))
+                      (Ok [count] (Ok count)))))))))
+
+(defn discover-library! [(session (mut Session))
+                         (root (slice u8))
+                         (exclusions (slice (slice u8)))]
+  (-> (Result i64 Failure))
+  (if (.started session)
+      (Err (State))
+      (let [(mut library) (catalog/new (.alc (.loaded session)))
+            result
+              (match (catalog/discover! (mut library)
+                                        (mut (.symbols session))
+                                        root
+                                        exclusions)
+                (Err [error] (Err [i64 Failure] (Discovery error)))
+                (Ok [count]
+                    (match (catalog/provide! (mut (.catalog session)) library)
+                      (Ok [_] (Ok [i64 Failure] count))
+                      (Err [error] (Err [i64 Failure] (Discovery error))))))]
+        (catalog/free-catalog! (mut library))
+        result)))
+
+; Extra roots form one program, but each module still belongs to one source
+; unit. Reusing an already loaded file is allowed; merging different roots with
+; the same explicit or inferred namespace is not.
+(defn root-conflict [(session Session) (file u32)] (-> (Option Failure))
+  (block
+    :conflict
+      (let [module
+              (match (get (.contexts (.graph session)) file)
+                (Some [context] (.module context))
+                (_ (break :conflict (None [Failure]))))
+            other
+              (match (get (.owners (.graph session)) (cast i64 module))
+                (Some [file] file)
+                (_ (break :conflict (None [Failure]))))]
+        (when (= other file) (break :conflict (None [Failure])))
+        (let [source (get (.files (.store session)) (cast i64 file))
+              tree
+                (match (.tree source)
+                  (Some [tree] tree)
+                  (_ (break :conflict (None [Failure]))))
+              first (.first (imports/at tree 0))
+              form (imports/at tree first)
+              head (if (= (.tag form) 5) (.first form) 0)
+              implicit
+                (!= (imports/symbol-name tree (slice (.bytes source)) head)
+                    "module")
+              name
+                (names/find (.symbols session)
+                            (modules/definition-name (.graph session)
+                                                     (.symbols session)
+                                                     (.store session)
+                                                     module
+                                                     file))]
+          (Some (RootConflict file other name implicit))))))
+
+(defn install-reader-contexts! [(session (mut Session))
+                                (contexts (slice reader/Context))]
+  (-> (Result bool Failure))
+  (block :install
+    (for context contexts
+      (let [name
+              (match (names/intern! (mut (.symbols session)) (.name context))
+                (Some [name] name)
+                (_ (break :install (Err (Limit)))))]
+        (when (contains? (.hygiene (.graph session)) name) (continue))
+        (let [module
+                (match (modules/reserve-hygiene! (mut (.graph session)) name)
+                  (Some [module] module)
+                  (_ (break :install (Err (Limit)))))]
+          (for site (.imports context)
+            (let [source (get (.files (.store session)) (cast i64 (.file site)))
+                  tree
+                    (match (.tree source)
+                      (Some [tree] tree)
+                      (_ (break :install (Err (State)))))]
+              (match (imports/parse (mut (.symbols session))
+                                    tree
+                                    (slice (.bytes source))
+                                    (.file site)
+                                    (.node site))
+                (Err [diag] (break :install (Err (Diagnostic diag))))
+                (Ok [import]
+                    (push! (mut (.hygiene-edges (.graph session)))
+                           (modules/Edge :module module :import import))
+                    (set! (mut (.hygiene-bundled (.graph session)))
+                          (.file site)
+                          (.bundled context)))))))))
+    (Ok true)))
+
+; Canonical path IDs identify loaded files. The spelling supplied for an
+; explicit root remains its diagnostic path, including parse failures.
+(defn load-path-selected! [(session (mut Session))
+                           (path u32)
+                           (display (slice u8))
+                           (entry bool)
+                           (isolated bool)
+                           (namespace u32)]
+  (-> (Result u32 Failure))
+  (match (get (.loaded session) path)
+    (Some [file] (Ok file))
+    (None []
+          (let [a (.alc (.loaded session))]
+            (if (and (!= path 0) (= path (.override-path session)))
+                (let [(mut bytes) (ArrayList::new [u8] a)]
+                  (for byte (.override-text session) (push! (mut bytes) byte))
+                  (load-bytes-selected! (mut session)
+                                        path
+                                        display
+                                        bytes
+                                        entry
+                                        isolated
+                                        namespace
+                                        false))
+                (match (match (get (.virtuals session) path)
+                         (Some [text]
+                               (let [(mut bytes) (ArrayList::new [u8] a)]
+                                 (extend! (mut bytes) (data text) (len text))
+                                 (Ok [(ArrayList u8) IoError] bytes)))
+                         (_ (files/read-overlaid a
+                                                 (.overlay session)
+                                                 (names/spelling (.symbols session)
+                                                                 path))))
+                  (Err [e] (Err (Io path e)))
+                  (Ok [bytes]
+                      (load-bytes-selected! (mut session)
+                                            path
+                                            display
+                                            bytes
+                                            entry
+                                            isolated
+                                            namespace
+                                            false))))))))
+
+;;; Read TEXT in place of the file at PATH for this session.
+(defn override! [(session (mut Session)) (path (slice u8)) (text (slice u8))]
+  (-> (Result bool Failure))
+  (let [raw
+          (match (names/intern! (mut (.symbols session)) path)
+            (Some [id] id)
+            (_ (: 0 u32)))]
+    (match (files/canonical! (mut (.symbols session)) path)
+      (Err [e] (Err (Io raw e)))
+      (Ok [id]
+          (set! (.override-path session) id)
+          (set! (.override-text session) text)
+          (Ok true)))))
+
+;;; A source whose bytes are already read: the file at PATH, or with PLAIN the
+;;; text a prebuilt unit's interface supplies, which no custom reader rewrites.
+(defn load-bytes-selected! [(session (mut Session))
+                            (path u32)
+                            (display (slice u8))
+                            (bytes (ArrayList u8))
+                            (entry bool)
+                            (isolated bool)
+                            (namespace u32)
+                            (plain bool)]
+  (-> (Result u32 Failure))
+  (let [a (.alc (.loaded session))]
+    (match (if (or plain (= (p/cast u64 (.reader session)) 0))
+               (match (sources/adopt! (mut (.store session))
+                                      a
+                                      display
+                                      bytes
+                                      (r/default-reader-config))
+                 (Ok [file]
+                     (Ok [reader/Product reader/Error]
+                         (reader/Product
+                           :file file
+                           :generated false
+                           :hygiene [])))
+                 (Err [diag]
+                      (Err [reader/Product reader/Error]
+                           (reader/Diagnostic diag))))
+               (reader/read-owned! (.reader session)
+                                   (mut (.store session))
+                                   (names/spelling (.symbols session) path)
+                                   display
+                                   bytes
+                                   entry))
+      (Err [error]
+           (Err (match error
+                  (reader/Diagnostic [diag] (Diagnostic diag))
+                  (reader/Reader [report] (Reader report)))))
+      (Ok [product]
+          (let [file (.file product)]
+            (match (install-reader-contexts! (mut session) (.hygiene product))
+              (Err [error] (Err error))
+              (Ok [_]
+                  (match (cond entry
+                                 (modules/scan-root! (mut (.graph session))
+                                                     (mut (.symbols session))
+                                                     (.store session)
+                                                     file)
+                               (and (.generated product) (!= namespace 0))
+                                 (modules/scan-generated! (mut (.graph session))
+                                                          (mut (.symbols session))
+                                                          (.store session)
+                                                          file
+                                                          namespace)
+                               :else
+                                 (modules/scan-mode! (mut (.graph session))
+                                                     (mut (.symbols session))
+                                                     (.store session)
+                                                     file
+                                                     false
+                                                     isolated))
+                    (Err [d] (Err (Diagnostic d)))
+                    (Ok [count]
+                        (match (cimports! (mut session)
+                                          file
+                                          (- (len (.forms (.graph session)))
+                                             count)
+                                          entry)
+                          (Err [error] (Err error))
+                          (Ok [_]
+                              (set! (mut (.loaded session)) path file)
+                              (Ok file))))))))))))
+
+;; ── cimport ────────────────────────────────────────────────────────────────
+;;; `(cimport "header.h" [:flags [...]] [:use [names...]] [:probe [...]] [:link [...]] [:probe-only])`
+;;; generates C bindings through clang at load time and splices them into the
+;;; current module in place of the form, as the reference loader does: the
+;;; generated `(module cbindings)` is dropped and its imports become the module's.
+(defn option-items [(tree syntax/Tree) (form u32)] (-> (ArrayList u32))
+  (let [(mut items) (ArrayList::new [u32] (.alc (.nodes tree)))
+        (mut node) (.first (imports/at tree form))]
+    (while (!= node 0)
+      (push! (mut items) node)
+      (set! node (imports/next tree node)))
+    items))
+
+(defn keyword-at? [(tree syntax/Tree)
+                   (src (slice u8))
+                   (node u32)
+                   (name (slice u8))] (-> bool)
+  (and (= (.tag (imports/at tree node)) 10)
+       (= (syntax/text tree src (imports/at tree node)) name)))
+
+(defn vector-items [(tree syntax/Tree) (vector u32)] (-> (ArrayList u32))
+  (let [(mut items) (ArrayList::new [u32] (.alc (.nodes tree)))]
+    (when (= (.tag (imports/at tree vector)) 6)
+      (let [(mut node) (.first (imports/at tree vector))]
+        (while (!= node 0)
+          (push! (mut items) node)
+          (set! node (imports/next tree node)))))
+    items))
+
+;;; The vectors following each `:KEYWORD` after the header, in order.
+(defn option-vectors [(tree syntax/Tree)
+                      (src (slice u8))
+                      (items (slice u32))
+                      (keyword (slice u8))] (-> (ArrayList u32))
+  (let [(mut out) (ArrayList::new [u32] (.alc (.nodes tree)))
+        (mut j) 2]
+    (while (< j (len items))
+      (if (and (keyword-at? tree src (get items j) keyword)
+               (< (+ j 1) (len items)))
+          (do (push! (mut out) (get items (+ j 1))) (set! j (+ j 2)))
+          (set! j (+ j 1))))
+    out))
+
+;;; A `:flags`/`:link` option's strings, each space-prefixed, as clang flags.
+(defn option-text [(a (dyn Allocator))
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (items (slice u32))
+                   (keyword (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (for vector (option-vectors tree src items keyword)
+      (for node (vector-items tree vector)
+        (when (= (.tag (imports/at tree node)) 2)
+          (push-str! (mut out) " ")
+          (push-str! (mut out) (syntax/text tree src (imports/at tree node))))))
+    (str out)))
+
+(defn option-present? [(tree syntax/Tree)
+                       (src (slice u8))
+                       (items (slice u32))
+                       (keyword (slice u8))] (-> bool)
+  (block :found
+    (for i (range 2 (len items))
+      (when (keyword-at? tree src (get items i) keyword) (break :found true)))
+    false))
+
+(defn part-text [(tree syntax/Tree)
+                 (src (slice u8))
+                 (parts (slice u32))
+                 (i i64)] (-> (slice u8))
+  (syntax/text tree src (imports/at tree (get parts i))))
+
+;;; `:probe` entries: `(name "C expression")`, or `(name :bits "struct X" "field")`
+;;; for a bitfield's position. A malformed entry is ignored.
+(defn option-probes [(a (dyn Allocator))
+                     (tree syntax/Tree)
+                     (src (slice u8))
+                     (items (slice u32))] (-> (ArrayList c-import/Probe))
+  (let [(mut out) (ArrayList::new [c-import/Probe] a)]
+    (for vector (option-vectors tree src items "probe")
+      (for entry (vector-items tree vector)
+        (when (= (.tag (imports/at tree entry)) 5)
+          (let [parts (option-items tree entry)]
+            (when (and (>= (len parts) 2)
+                       (= (.tag (imports/at tree (get parts 0))) 1))
+              (let [tag (.tag (imports/at tree (get parts 1)))]
+                (cond (or (= tag 2) (= tag 3))
+                        (push! (mut out)
+                               (c-import/Probe
+                                 :name (part-text tree src (slice parts) 0)
+                                 :kind 0
+                                 :expr (part-text tree src (slice parts) 1)
+                                 :sname ""
+                                 :fname ""))
+                      (and (keyword-at? tree src (get parts 1) "bits")
+                           (>= (len parts) 4)
+                           (= (.tag (imports/at tree (get parts 2))) 2)
+                           (= (.tag (imports/at tree (get parts 3))) 2))
+                        (push! (mut out)
+                               (c-import/Probe
+                                 :name (part-text tree src (slice parts) 0)
+                                 :kind 1
+                                 :expr ""
+                                 :sname (part-text tree src (slice parts) 2)
+                                 :fname (part-text tree src (slice parts) 3)))
+                      :else 0)))))))
+    out))
+
+(defn cimport-error [(tree syntax/Tree)
+                     (file u32)
+                     (form u32)
+                     (message (slice u8))] (-> Failure)
+  (Diagnostic (imports/diagnostic tree file form message)))
+
+;;; The generated forms replacing one cimport form, in its module.
+(defn cimport-forms! [(session (mut Session)) (form modules/Form) (entry bool)]
+  (-> (Result (ArrayList modules/Form) Failure))
+  (try (let [a (.alc (.loaded session))
+             file (.file form)
+             node (.node form)
+             source (get (.files (.store session)) (cast i64 file))
+             tree
+               (match (.tree source)
+                 (Some [tree] tree)
+                 (_ (break :try (Err (State)))))
+             src (slice (.bytes source))
+             items (option-items tree node)]
+         (when (< (len items) 2)
+           (break
+             :try
+               (Err (cimport-error tree
+                                   file
+                                   node
+                                   "cimport: expected (cimport \"header.h\")"))))
+         (when (!= (.tag (imports/at tree (get items 1))) 2)
+           (break
+             :try
+               (Err (cimport-error tree
+                                   file
+                                   node
+                                   "cimport: expected a string header path"))))
+         (let [header (syntax/text tree src (imports/at tree (get items 1)))]
+           (when (and (option-present? tree src (slice items) "probe")
+                      (> (len (.cross-target session)) 0))
+             (break
+               :try
+                 (Err (cimport-error tree
+                                     file
+                                     node
+                                     (project/sconcat3 a
+                                                       "cimport :probe runs a program on this machine, so it cannot supply C values for --target "
+                                                       (.cross-target session)
+                                                       "; select per-target values with (target-arch) and (target-os)")))))
+           (let [(mut use-names) (ArrayList::new [(slice u8)] a)]
+             (for vector (option-vectors tree src (slice items) "use")
+               (for name (vector-items tree vector)
+                 (when (= (.tag (imports/at tree name)) 1)
+                   (push! (mut use-names)
+                          (syntax/text tree src (imports/at tree name))))))
+             (let [base (c-import/dirname (slice (.path source)))
+                   probes (option-probes a tree src (slice items))
+                   request
+                     (c-import/Request
+                       :path (c-import/header-path a base header)
+                       :flags (option-text a tree src (slice items) "flags")
+                       :use-present
+                         (option-present? tree src (slice items) "use")
+                       :use-names (slice use-names)
+                       :probes (slice probes)
+                       :link (option-text a tree src (slice items) "link")
+                       :probe-only
+                         (option-present? tree src (slice items) "probe-only"))
+                   text
+                     (match (c-import/request-text a request)
+                       (Ok [text] text)
+                       (Err [message]
+                            (break
+                              :try (Err (cimport-error tree file node message)))))
+                   generated
+                     (match (sources/add! (mut (.store session))
+                                          a
+                                          (project/sconcat a "<cimport " header)
+                                          text
+                                          (r/default-reader-config))
+                       (Ok [id] id)
+                       (Err [_]
+                            (break
+                              :try
+                                (Err (cimport-error tree
+                                                    file
+                                                    node
+                                                    "cimport: generated bindings failed to parse")))))
+                   graph (.graph session)
+                   module (.module form)
+                   bindings (get (.files (.store session)) (cast i64 generated))
+                   gtree
+                     (match (.tree bindings)
+                       (Some [tree] tree)
+                       (_ (break :try (Err (State)))))
+                   gsrc (slice (.bytes bindings))
+                   (mut out) (ArrayList::new [modules/Form] a)
+                   (mut at) (.first (imports/at gtree 0))]
+               (modules/inherit-file! (mut (.graph session)) generated file)
+               (while (!= at 0)
+                 (let [head (.first (imports/at gtree at))
+                       kind
+                         (if (and (!= head 0)
+                                  (syntax/symbol? (imports/at gtree head)))
+                             (imports/symbol-name gtree gsrc head)
+                             "")]
+                   (when (!= kind "module")
+                     ; The bindings' own imports (the layouts they name) become the
+                     ; importing module's, as written.
+                     (when (= kind "import")
+                       (when (and (= (get (.modules (.graph session))
+                                          (cast i64 module))
+                                     0)
+                                  (not entry))
+                         (break
+                           :try
+                             (Err (cimport-error tree
+                                                 file
+                                                 node
+                                                 "import requires a (module …) declaration: add one (e.g. `(module app)`) at the top of the file, before any imports — otherwise imported types and functions cannot be resolved"))))
+                       (match (imports/parse (mut (.symbols session))
+                                             gtree
+                                             gsrc
+                                             generated
+                                             at)
+                         (Err [d] (break :try (Err (Diagnostic d))))
+                         (Ok [import]
+                             (push! (mut (.edges (.graph session)))
+                                    (modules/Edge :module module :import import)))))
+                     (push! (mut out)
+                            (modules/Form
+                              :file generated
+                              :node at
+                              :module module))))
+                 (set! at (imports/next gtree at)))
+               (Ok out)))))))
+
+;;; Replace every cimport form among the forms from FIRST on with its bindings.
+(defn cimports! [(session (mut Session)) (file u32) (first i64) (entry bool)]
+  (-> (Result bool Failure))
+  (try (let [(mut i) first]
+         (while (< i (len (.forms (.graph session))))
+           (let [form (get (.forms (.graph session)) i)
+                 source (get (.files (.store session)) (cast i64 (.file form)))
+                 tree
+                   (match (.tree source)
+                     (Some [tree] tree)
+                     (_ (break :try (Err (State)))))
+                 head (.first (imports/at tree (.node form)))]
+             (if (and (= (.file form) file)
+                      (= (.tag (imports/at tree (.node form))) 5)
+                      (!= head 0)
+                      (= (.tag (imports/at tree head)) 1)
+                      (= (imports/symbol-name tree (slice (.bytes source)) head)
+                         "cimport"))
+                 (let [generated
+                         (try! (cimport-forms! (mut session) form entry))
+                       a (.alc (.forms (.graph session)))
+                       (mut forms) (ArrayList::new [modules/Form] a)]
+                   (for k (range 0 i)
+                     (push! (mut forms) (get (.forms (.graph session)) k)))
+                   (for g generated (push! (mut forms) g))
+                   (for k (range (+ i 1) (len (.forms (.graph session))))
+                     (push! (mut forms) (get (.forms (.graph session)) k)))
+                   (free! (mut (.forms (.graph session))))
+                   (set! (.forms (.graph session)) forms)
+                   (set! i (+ i (len generated))))
+                 (set! i (+ i 1)))))
+         (Ok true))))
+
+;; Make NAME importable from TEXT, an interface no file holds. False when
+;; NAME is already a source of this session.
+(defn add-virtual! [(session (mut Session)) (name (slice u8)) (text (slice u8))]
+  (-> bool)
+  (let [a (.alc (.virtuals session))
+        (mut display) (StrBuf::new a)]
+    (push-str! (mut display) "<generated-interface:")
+    (push-str! (mut display) name)
+    (push-str! (mut display) ">")
+    (let [namespace (names/intern! (mut (.symbols session)) name)
+          path (names/intern! (mut (.symbols session)) (str display))]
+      (free! (mut display))
+      (match namespace
+        (Some [namespace]
+              (match path
+                (Some [path]
+                      (if (or (!= (catalog/lookup (.catalog session) namespace)
+                                  0)
+                              (contains? (.virtuals session) path))
+                          false
+                          (match (alloc/alloc [u8] a (len text))
+                            (Some [owned]
+                                  (for i (range 0 (len text))
+                                    (store! (p/index (data owned) i)
+                                            (get text i)))
+                                  (set! (mut (.virtuals session)) path owned)
+                                  (set! (mut (.by-name (.catalog session)))
+                                        namespace
+                                        path)
+                                  true)
+                            (_ false))))
+                (_ false)))
+        (_ false)))))
+
+(defn load-path-context-named! [(session (mut Session))
+                                (path u32)
+                                (display (slice u8))
+                                (entry bool)
+                                (isolated bool)]
+  (-> (Result u32 Failure))
+  (load-path-selected! (mut session) path display entry isolated 0))
+
+(defn load-path-context! [(session (mut Session))
+                          (path u32)
+                          (entry bool)
+                          (isolated bool)]
+  (-> (Result u32 Failure))
+  (let [display (names/spelling (.symbols session) path)]
+    (load-path-context-named! (mut session) path display entry isolated)))
+
+(defn load-path-mode! [(session (mut Session)) (path u32) (entry bool)]
+  (-> (Result u32 Failure))
+  (load-path-context! (mut session) path entry (not entry)))
+
+(defn load-path! [(session (mut Session)) (path u32)] (-> (Result u32 Failure))
+  (load-path-mode! (mut session) path false))
+
+;; Whether PATH names a file inside directory ROOT.
+(defn under-root? [(path (slice u8)) (root (slice u8))] (-> bool)
+  (and (> (len root) 0)
+       (> (len path) (+ (len root) 1))
+       (= (subslice path 0 (len root)) root)
+       (= (get path (len root)) 47)))
+
+;; PATH as the original displays it: `<bundled NAME>` for a bundled standard
+;; library or compiler SDK source (NAME as its manifest spells it), `<prelude>`
+;; for the bundled prelude, else PATH.
+(defn display-path [(session Session) (a (dyn Allocator)) (path (slice u8))]
+  (-> (slice u8))
+  (do
+    (cond (and (> (len (.bundled-prelude session)) 0)
+               (= path (.bundled-prelude session)))
+            "<prelude>"
+          (under-root? path (.bundled-libs session))
+            (let [(mut text) (StrBuf::new a)]
+              (format! (mut text)
+                       "<bundled {}>"
+                       (subslice path
+                                 (+ (len (.bundled-libs session)) 1)
+                                 (len path)))
+              (str text))
+          (under-root? path (.bundled-sdk session))
+            (let [(mut text) (StrBuf::new a)]
+              (format! (mut text)
+                       "<bundled compiler/{}>"
+                       (subslice path
+                                 (+ (len (.bundled-sdk session)) 1)
+                                 (len path)))
+              (str text))
+          :else path)))
+
+(defn bundled-site? [(session Session) (site sources/Site)] (-> bool)
+  (match (get (.contexts (.graph session))
+              (modules/logical-file (.source-files (.graph session))
+                                    (.file site)))
+    (Some [context] (.bundled context))
+    (_ (match (get (.hygiene-bundled (.graph session)) (.file site))
+         (Some [bundled] bundled)
+         (_ false)))))
+
+(defn need-mode! [(session (mut Session))
+                  (namespace u32)
+                  (site sources/Site)
+                  (implicit bool)]
+  (-> (Result i64 Failure))
+  ; Already admitted namespaces remain visible, as in the reference loader.
+  (if (!= (modules/lookup (.graph session) namespace) 0)
+      (Ok 0)
+      (if (and (.hermetic (.graph session))
+               (not implicit)
+               (not (bundled-site? (load session) site))
+               (profile/forbidden? (names/spelling (.symbols session) namespace)))
+          (Err (Unavailable namespace site))
+          ; Only compiler-owned embedded text may name a file; user source imports a
+          ; declared namespace.
+          (if (and (not implicit)
+                   (not (bundled-site? (load session) site))
+                   (let [text (names/spelling (.symbols session) namespace)]
+                     (or (block :slash
+                           (for byte text
+                             (when (= byte 47) (break :slash true)))
+                           false)
+                         (project/d-ends-with? text ".coil"))))
+              (Err (ImportPath site))
+              (let [unit
+                      (units/find (.units session)
+                                  (names/spelling (.symbols session) namespace))]
+                (if (>= unit 0)
+                    (load-unit! (mut session) unit namespace site)
+                    (match (catalog/resolve (.catalog session) namespace)
+                      (Err [error] (Err (Discovery error)))
+                      (Ok [path]
+                          (if (= path 0)
+                              (Err (Missing namespace site))
+                              (let [admitted (contains? (.loaded session) path)]
+                                (when (!= (cast u64 (.packages session)) 0)
+                                  (packages/note-path! (.packages session)
+                                                       (names/spelling (.symbols session)
+                                                                       path)))
+                                (match (load-path-selected! (mut session)
+                                                            path
+                                                            (names/spelling (.symbols session)
+                                                                            path)
+                                                            false
+                                                            true
+                                                            namespace)
+                                  (Err [error] (Err error))
+                                  (Ok [file]
+                                      ; The first admission owns the source's role. An explicitly
+                                      ; supplied real file stays user source; newly loaded library
+                                      ; providers are marked before any source buffers are shared.
+                                      (when (and (not admitted)
+                                                 (contains? (.providers (.catalog session))
+                                                            namespace))
+                                        (set! (.user (elem (mut (.files (.store session)))
+                                                           (cast i64 file)))
+                                              false))
+                                      (when (contains? (.providers (.catalog session))
+                                                       namespace)
+                                        (match (get (.contexts (.graph session))
+                                                    file)
+                                          (Some [context]
+                                                (let [(mut context) context]
+                                                  (set! (.bundled context) true)
+                                                  (set! (mut (.contexts (.graph session)))
+                                                        file
+                                                        context)))
+                                          (_ 0)))
+                                      (when (contains? (.mapped (.catalog session))
+                                                       path)
+                                        (match (get (.contexts (.graph session))
+                                                    file)
+                                          (Some [context]
+                                                (let [module (.declared context)]
+                                                  (when (!= (get (.modules (.graph session))
+                                                                 (cast i64
+                                                                       module))
+                                                            0)
+                                                    (set! (mut (.aliases (.graph session)))
+                                                          namespace
+                                                          module))))
+                                          (_ 0)))
+                                      (if (= (modules/import-target (.graph session)
+                                                                    namespace)
+                                             0)
+                                          (if (contains? (.mapped (.catalog session))
+                                                         path)
+                                              (Err (NoModule path site))
+                                              (Err (Mismatch namespace file)))
+                                          (Ok 1))))))))))))))
+
+;;; A prebuilt unit's interface stands in for its module's source: the module is
+;;; read from the interface text, never from its own source, and the unit's
+;;; object is linked because something imports it. The sources the unit was
+;;; built from tie it to its package for native link selection.
+(defn load-unit! [(session (mut Session))
+                  (unit i64)
+                  (namespace u32)
+                  (site sources/Site)] (-> (Result i64 Failure))
+  (let [entry (get (load (.units session)) unit)
+        a (.alc (.loaded session))
+        display (.disp (.source entry))
+        text (.text (.source entry))]
+    (match (names/intern! (mut (.symbols session)) display)
+      (None [] (Err (Limit)))
+      (Some [path]
+            (units/mark-used! (.units session) unit)
+            (when (!= (cast u64 (.packages session)) 0)
+              (for source (units/recorded-sources a entry)
+                (packages/note-path! (.packages session) source)))
+            (let [(mut bytes) (ArrayList::new [u8] a)]
+              (for byte text (push! (mut bytes) byte))
+              (match (load-bytes-selected! (mut session)
+                                           path
+                                           display
+                                           bytes
+                                           false
+                                           true
+                                           namespace
+                                           true)
+                (Err [error] (Err error))
+                (Ok [file]
+                    (if (= (modules/import-target (.graph session) namespace) 0)
+                        (Err (Mismatch namespace file))
+                        (Ok 1)))))))))
+
+(defn need! [(session (mut Session)) (namespace u32) (site sources/Site)]
+  (-> (Result i64 Failure))
+  (need-mode! (mut session) namespace site false))
+
+(defn load-imports! [(session (mut Session)) (first i64)]
+  (-> (Result bool Failure))
+  (block :imports
+    (let [(mut edge) first]
+      ; Lexical metadata maps existing target namespaces. It never admits the
+      ; producer's dependency functions into the consumer's program.
+      (while (< edge (len (.edges (.graph session))))
+        (let [import (.import (get (.edges (.graph session)) edge))]
+          (match (need! (mut session)
+                        (.target import)
+                        (sources/Site :file (.file import) :node (.node import)))
+            (Err [error] (break :imports (Err error)))
+            (_ 0)))
+        (set! edge (+ edge 1))))
+    (Ok true)))
+
+(defstruct Language
+  [(prelude (slice u8))
+   (bundled bool)
+   (hermetic bool)
+   (providers (slice (slice u8)))])
+
+;;; Discover roots before starting. core is the namespace to preload (normally coil.core), or the
+;;; empty string for an explicitly core-free input. Dependency traversal uses a
+;;; growing edge worklist, handling diamonds and cycles without native recursion.
+; CLI metaprograms are actual import forms in the entry's lexical context.
+; Their retained synthetic source keeps user-file bytes and spans unchanged,
+; and the forms survive ordinary staging rebuilds just like explicit imports.
+(defn append-use-forms! [(session (mut Session))
+                         (entry u32)
+                         (module u32)
+                         (uses (slice (slice u8)))
+                         (forms (mut (ArrayList modules/Form)))]
+  (-> (Result bool Failure))
+  (if (= (len uses) 0)
+      (Ok true)
+      (let [a (.alc (.loaded session))
+            (mut text) (StrBuf::new a)]
+        (for namespace uses
+          (push-str! (mut text) "(import \"")
+          (for byte namespace
+            (when (or (= byte 34) (= byte 92)) (push! (mut text) (: 92 u8)))
+            (push! (mut text) byte))
+          (push-str! (mut text) "\" :use *)\n"))
+        (let [parsed
+                (sources/add! (mut (.store session))
+                              a
+                              "<cli-use>"
+                              (str text)
+                              (r/default-reader-config))]
+          (free! (mut text))
+          (match parsed
+            (Err [error] (Err (Diagnostic error)))
+            (Ok [file]
+                (modules/inherit-file! (mut (.graph session)) file entry)
+                (let [source (get (.files (.store session)) (cast i64 file))
+                      tree
+                        (match (.tree source)
+                          (Some [tree] tree)
+                          (_ (zeroed syntax/Tree)))
+                      (mut node) (.first (imports/at tree 0))
+                      (mut failure) (None [Failure])]
+                  (loop (when (= node 0) (break))
+                    (match (imports/parse (mut (.symbols session))
+                                          tree
+                                          (slice (.bytes source))
+                                          file
+                                          node)
+                      (Err [error]
+                           (set! failure (Some (Diagnostic error)))
+                           (break))
+                      (Ok [import]
+                          (push! (mut (.edges (.graph session)))
+                                 (modules/Edge :module module :import import))
+                          (push! (mut forms)
+                                 (modules/Form
+                                   :module module
+                                   :file file
+                                   :node node))))
+                    (set! node (imports/next tree node)))
+                  (match failure (Some [error] (Err error)) (_ (Ok true))))))))))
+
+(defn apply-root-uses! [(session (mut Session))
+                        (selected (slice u32))
+                        (uses (slice (slice u8)))]
+  (-> (Result bool Failure))
+  (if (= (len uses) 0)
+      (Ok true)
+      (let [a (.alc (.loaded session))
+            (mut seen) (HashMap::new-scalar [u32 bool] a)
+            (mut forms) (ArrayList::new [modules/Form] a)
+            (mut failure) (None [Failure])]
+        (for file selected
+          (when (contains? seen file) (continue))
+          (set! (mut seen) file true)
+          (let [module
+                  (match (get (.contexts (.graph session)) file)
+                    (Some [context] (.module context))
+                    (_ (: 0 u32)))]
+            (match (append-use-forms! (mut session)
+                                      file
+                                      module
+                                      uses
+                                      (mut forms))
+              (Err [error] (set! failure (Some error)) (break))
+              (_ 0))))
+        (free! (mut seen))
+        (match failure
+          (Some [error] (free! (mut forms)) (Err error))
+          (_ (for form (.forms (.graph session)) (push! (mut forms) form))
+             (free! (mut (.forms (.graph session))))
+             (modules/group-forms! (mut forms)
+                                   (.source-files (.graph session))
+                                   (len (.files (.store session))))
+             (set! (.forms (.graph session)) forms)
+             (Ok true))))))
+
+;;; One load: its cimports share each header's clang work (c-import/load-begin!).
+(defn run-language-input! [(session (mut Session))
+                           (entry (slice u8))
+                           (language Language)
+                           (roots (slice (slice u8)))
+                           (uses (slice (slice u8)))
+                           (supplied (Option u32))]
+  (-> (Result u32 Failure))
+  (c-import/load-begin!)
+  (let [result
+          (run-language-load! (mut session) entry language roots uses supplied)]
+    (c-import/load-end!)
+    result))
+
+(defn run-language-load! [(session (mut Session))
+                          (entry (slice u8))
+                          (language Language)
+                          (roots (slice (slice u8)))
+                          (uses (slice (slice u8)))
+                          (supplied (Option u32))]
+  (-> (Result u32 Failure))
+  (if (.started session)
+      (Err (State))
+      (do
+        (set! (.started session) true)
+        (set! (.language session) language)
+        (set! (.hermetic (.graph session)) (.hermetic language))
+        (let [core (.prelude language)
+              core-name
+                (if (= (len core) 0)
+                    (: 0 u32)
+                    (match (names/intern! (mut (.symbols session)) core)
+                      (Some [name] name)
+                      (_ (: 0 u32))))
+              _prelude (set! (.prelude (.graph session)) (Some core-name))
+              (mut failure) (None [Failure])
+              (mut entry-file) (: 0 u32)
+              (mut language-edges) (: 0 i64)
+              (mut selected) (ArrayList::new [u32] (.alc (.loaded session)))]
+          (match supplied
+            (Some [file]
+                  (match (match (modules/scan-root! (mut (.graph session))
+                                                    (mut (.symbols session))
+                                                    (.store session)
+                                                    file)
+                           (Err [diag] (Err [bool Failure] (Diagnostic diag)))
+                           (Ok [count]
+                               (cimports! (mut session)
+                                          file
+                                          (- (len (.forms (.graph session)))
+                                             count)
+                                          true)))
+                    (Err [error] (set! failure (Some error)))
+                    (Ok [_]
+                        (set! entry-file file)
+                        (match (names/intern! (mut (.symbols session)) entry)
+                          (Some [path] (set! (mut (.loaded session)) path file))
+                          (_ (set! failure (Some (Limit))))))))
+            (None []
+                  (match (names/intern! (mut (.symbols session)) entry)
+                    (None [] (set! failure (Some (Limit))))
+                    (Some [raw]
+                          (match (files/canonical! (mut (.symbols session))
+                                                   entry)
+                            (Err [e] (set! failure (Some (Io raw e))))
+                            (Ok [path]
+                                (match (load-path-context-named! (mut session)
+                                                                 path
+                                                                 entry
+                                                                 true
+                                                                 false)
+                                  (Err [e] (set! failure (Some e)))
+                                  (Ok [file] (set! entry-file file)))))))))
+          (set! language-edges (len (.edges (.graph session))))
+          (push! (mut selected) entry-file)
+          (when (and (> (len core) 0)
+                     (match failure (None [] true) (Some [_] false)))
+            (match (names/intern! (mut (.symbols session)) core)
+              (None [] (set! failure (Some (Limit))))
+              (Some [namespace]
+                    (match (need-mode! (mut session)
+                                       namespace
+                                       (sources/Site :file entry-file :node 0)
+                                       true)
+                      (Err [e] (set! failure (Some e)))
+                      (Ok [_] 0)))))
+          ; Built-ins are selected by the frozen language universe. Root additions
+          ; follow them so their explicit contribution lists override built-ins.
+          (when (and (.bundled language)
+                     (match failure (None [] true) (_ false)))
+            (for provider ["coil.derive"
+                           "coil.iter"
+                           (if (.hermetic language)
+                               "coil.assert.hermetic"
+                               "coil.print")
+                           (if (.hermetic language) "" "coil.fmt")
+                           (if (.hermetic language) "" "coil.assert")
+                           (if (.hermetic language) "" "coil.panic")]
+              (when (= (len provider) 0) (continue))
+              (let [name
+                      (match (names/intern! (mut (.symbols session)) provider)
+                        (Some [name] name)
+                        (_ (set! failure (Some (Limit))) (break)))]
+                (match (need-mode! (mut session)
+                                   name
+                                   (sources/Site :file entry-file :node 0)
+                                   true)
+                  (Ok [_]
+                      (modules/activate-core! (mut (.graph session))
+                                              (modules/import-target (.graph session)
+                                                                     name)))
+                  (Err [error] (set! failure (Some error)) (break))))))
+          (when (match failure (None [] true) (_ false))
+            (for provider (.providers language)
+              (let [name
+                      (match (names/intern! (mut (.symbols session)) provider)
+                        (Some [name] name)
+                        (_ (set! failure (Some (Limit))) (break)))]
+                (match (need! (mut session)
+                              name
+                              (sources/Site :file entry-file :node 0))
+                  (Ok [_]
+                      (modules/activate-core! (mut (.graph session))
+                                              (modules/import-target (.graph session)
+                                                                     name)))
+                  (Err [error] (set! failure (Some error)) (break))))))
+          ; The language closure is admitted before user imports. A later user
+          ; import can refer to a module that the bundled prelude already loaded.
+          (when (match failure (None [] true) (_ false))
+            (match (load-imports! (mut session) language-edges)
+              (Err [error] (set! failure (Some error)))
+              (_ 0)))
+          (when (match failure (None [] true) (_ false))
+            (for root roots
+              (let [raw
+                      (match (names/intern! (mut (.symbols session)) root)
+                        (Some [id] id)
+                        (_ (set! failure (Some (Limit))) (break)))]
+                (match (files/canonical! (mut (.symbols session)) root)
+                  (Err [error] (set! failure (Some (Io raw error))) (break))
+                  (Ok [path]
+                      (match (load-path-context-named! (mut session)
+                                                       path
+                                                       root
+                                                       true
+                                                       true)
+                        (Err [error] (set! failure (Some error)) (break))
+                        (Ok [file]
+                            (match (root-conflict (load session) file)
+                              (Some [error] (set! failure (Some error)) (break))
+                              (_ (push! (mut selected) file))))))))))
+          (when (match failure (None [] true) (_ false))
+            (match (apply-root-uses! (mut session) (slice selected) uses)
+              (Err [error] (set! failure (Some error)))
+              (_ 0)))
+          (free! (mut selected))
+          (when (match failure (None [] true) (_ false))
+            (match (load-imports! (mut session) 0)
+              (Err [error] (set! failure (Some error)))
+              (_ 0)))
+          (when (match failure (None [] true) (Some [_] false))
+            (match (frontend/collect! (mut (.index session))
+                                      (mut (.symbols session))
+                                      (.graph session)
+                                      (.store session))
+              (Err [d] (set! failure (Some (Diagnostic d))))
+              (Ok [_]
+                  (match (bindings/build (.alc (.loaded session))
+                                         (mut (.symbols session))
+                                         (.graph session)
+                                         (.store session))
+                    (Err [d] (set! failure (Some (Diagnostic d))))
+                    (Ok [table] (set! (.table session) (Some table)))))))
+          (match failure (Some [e] (Err e)) (None [] (Ok entry-file)))))))
+
+(defn run-language-roots! [(session (mut Session))
+                           (entry (slice u8))
+                           (language Language)
+                           (roots (slice (slice u8)))
+                           (uses (slice (slice u8)))]
+  (-> (Result u32 Failure))
+  (run-language-input! (mut session) entry language roots uses (None [u32])))
+
+; The file is already owned by the session. No temporary file, fake canonical
+; path or alternate checking pipeline is required for a compiler-created unit.
+(defn run-language-source! [(session (mut Session))
+                            (file u32)
+                            (language Language)]
+  (-> (Result u32 Failure))
+  (if (>= (cast i64 file) (len (.files (.store session))))
+      (Err (State))
+      (let [entry
+              (slice (.path (get (.files (.store session)) (cast i64 file))))]
+        (run-language-input! (mut session) entry language [] [] (Some file)))))
+
+(defn run-used-roots! [(session (mut Session))
+                       (entry (slice u8))
+                       (core (slice u8))
+                       (roots (slice (slice u8)))
+                       (uses (slice (slice u8)))]
+  (-> (Result u32 Failure))
+  (run-language-roots! (mut session)
+                       entry
+                       (Language
+                         :prelude core
+                         :bundled (= core "coil.core")
+                         :hermetic false
+                         :providers [])
+                       roots
+                       uses))
+
+(defn run-roots! [(session (mut Session))
+                  (entry (slice u8))
+                  (core (slice u8))
+                  (roots (slice (slice u8)))]
+  (-> (Result u32 Failure))
+  (run-used-roots! (mut session) entry core roots []))
+
+(defn run! [(session (mut Session)) (entry (slice u8)) (core (slice u8))]
+  (-> (Result u32 Failure))
+  (run-roots! (mut session) entry core []))
+
+; Add an implicit language dependency before staging begins. Existing owner,
+; module and file IDs remain stable. A failure is fatal to this compilation.
+(defn require! [(session (mut Session)) (namespace u32) (site sources/Site)]
+  (-> (Result i64 Failure))
+  (c-import/load-begin!)
+  (let [result (require-load! (mut session) namespace site)]
+    (c-import/load-end!)
+    result))
+
+(defn require-load! [(session (mut Session))
+                     (namespace u32)
+                     (site sources/Site)]
+  (-> (Result i64 Failure))
+  (let [first (len (.forms (.graph session)))
+        before (len (.files (.store session)))
+        (mut edge) (len (.edges (.graph session)))
+        (mut failure) (None [Failure])]
+    (match (need-mode! (mut session) namespace site true)
+      (Err [error] (set! failure (Some error)))
+      (_ 0))
+    (when (match failure (None [] true) (_ false))
+      (match (load-imports! (mut session) edge)
+        (Err [error] (set! failure (Some error)))
+        (_ 0)))
+    (when (and (> (len (.forms (.graph session))) first)
+               (match failure (None [] true) (_ false)))
+      (for module (range 1 (len (.modules (.graph session))))
+        (when (= (get (.modules (.graph session)) module) 0)
+          (set! (mut (.namespaces (.index session)))
+                (cast u32 module)
+                (: 0 u32))))
+      (for i (range first (len (.forms (.graph session))))
+        (let [form (get (.forms (.graph session)) i)
+              file (get (.files (.store session)) (cast i64 (.file form)))
+              tree
+                (match (.tree file)
+                  (Some [tree] tree)
+                  (_ (set! failure (Some (State))) (break)))]
+          (match (declarations/collect-form! (mut (.index session))
+                                             (mut (.symbols session))
+                                             (.module form)
+                                             (.file form)
+                                             tree
+                                             (slice (.bytes file))
+                                             (.node form))
+            (Err [message]
+                 (set! failure
+                       (Some (Diagnostic (imports/diagnostic tree
+                                                             (.file form)
+                                                             (.node form)
+                                                             message))))
+                 (break))
+            (_ 0))))
+      (when (match failure (None [] true) (_ false))
+        (match (bindings/build (.alc (.loaded session))
+                               (mut (.symbols session))
+                               (.graph session)
+                               (.store session))
+          (Err [diag] (set! failure (Some (Diagnostic diag))))
+          (Ok [table]
+              (match (.table session)
+                (Some [old]
+                      (let [(mut old) old] (bindings/free-table! (mut old))))
+                (_ 0))
+              (set! (.table session) (Some table))))))
+    (match failure
+      (Some [error] (Err error))
+      (_ (Ok (- (len (.files (.store session))) before))))))

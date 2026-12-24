@@ -1,0 +1,105 @@
+(defprimitive raw :llvm-ir)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive plus :iadd)
+
+(extern reserve :as "malloc" [usize] (-> (ptr u8)))
+
+(extern release :as "free" [(ptr u8)] (-> void))
+
+(defn size [(s (slice u8))] (-> i64)
+  (raw i64 [s] "%n = extractvalue $t0 $0, 1\nret i64 %n"))
+
+(defn read-size [(s (ref (slice u8)))] (-> i64)
+  (size s))
+
+(defn replace [(s (mut (slice u8))) (value (slice u8))] (-> i64)
+  (set! s value))
+
+(defn observe [(s (slice u8)) (ignored i64)] (-> i64)
+  (size s))
+
+(defn observe-ref [(s (ref (slice u8))) (ignored i64)] (-> i64)
+  (size s))
+
+(defn same-place [(s (ref (slice u8))) (p (ptr (slice u8)))] (-> bool)
+  (raw bool [s p] "%same = icmp eq ptr $0, $1\nret i1 %same"))
+
+(defn vector [(n i32)] (-> (vec i32 2))
+  (raw (vec i32 2)
+       [n]
+       "%v0 = insertelement $ret undef, i32 $0, i32 0\n%v1 = insertelement $ret %v0, i32 2, i32 1\nret $ret %v1"))
+
+(defn vector-sum [(v (vec i32 2))] (-> i64)
+  (raw i64
+       [v]
+       "%x = extractelement $t0 $0, i32 0\n%y = extractelement $t0 $0, i32 1\n%s = add i32 %x, %y\n%r = sext i32 %s to i64\nret i64 %r"))
+
+(defn change-vector [(v (mut (vec i32 2)))] (-> i64)
+  (set! v (vector 40)))
+
+(defn vector-read [(v (ref (vec i32 2)))] (-> i64)
+  (vector-sum v))
+
+(defn churn [] (-> i64)
+  (let [(mut index) 0
+        (mut total) 0]
+    (loop (let [(mut current) (if (same index 0) "ab" "four")]
+            (set! total (plus total (size current)))
+            (set! current "s"))
+      (set! index (plus index 1))
+      (if (same index 3) (break total) 0))))
+
+(defn main [] (-> i64)
+  (let [(mut value) "abc"
+        (mut copy) value
+        alias (mut value)
+        (mut writable) (mut value)
+        slot (allocate (slice u8))
+        vslot (allocate (vec i32 2))
+        (mut v) (vector 1)
+        buffer (reserve 64)
+        unaligned
+          (raw (ptr (slice u8))
+               [buffer]
+               "%p = getelementptr i8, ptr $0, i64 1\nret ptr %p")
+        unaligned-vector
+          (raw (ptr (vec i32 2))
+               [buffer]
+               "%p = getelementptr i8, ptr $0, i64 19\nret ptr %p")]
+    (set! copy "different")
+    (replace (mut writable) "12345")
+    (put slot "abcd")
+    (put vslot (vector 40))
+    (change-vector (mut v))
+    (put unaligned "unaligned")
+    (put unaligned-vector (vector 40))
+    (let [answer
+            (if (and (same (size copy) 9)
+                     (same (size value) 5)
+                     (same (read-size alias) 5)
+                     (same (read-size "abc") 3)
+                     (same (vector-sum v) 42)
+                     (same (vector-read v) 42)
+                     (same (vector-read (vector 40)) 42)
+                     (same (churn) 10)
+                     (same (size (fetch unaligned)) 9)
+                     (same (vector-sum (fetch unaligned-vector)) 42)
+                     (same (vector-sum (fetch vslot)) 42)
+                     (same (observe (fetch slot) (put slot "longer")) 4)
+                     (same (observe-ref (fetch slot) (put slot "x")) 1)
+                     (same-place (fetch slot) slot)
+                     (same (size (if true value "else")) 5)
+                     (same (size (loop (if true (break value) (break "else"))))
+                           5))
+                42
+                1)]
+      (release buffer)
+      answer)))

@@ -1,0 +1,234 @@
+(module rewrite.names)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; IDs survive growth. Entries and hash slots contain offsets/IDs, never pointers
+; into movable byte storage. ID zero is reserved for absence; the empty name is
+; a normal nonzero ID. Strings are copied once, not once per hash-table rebuild.
+(defstruct Entry [(hash u64) (offset u32) (size u32)])
+
+; Scoped IDs share spelling storage, but never enter the ordinary spelling
+; table. Allocate this index only when generated identifiers require it.
+(defstruct Identity [(scope u64) (module u32) (base u32) (previous u32)])
+
+(defstruct Scoped
+  [(identities (HashMap u32 Identity)) (heads (HashMap u64 u32))])
+
+(defstruct Names
+  [(entries (ArrayList Entry))
+   (bytes (ArrayList u8))
+   (slots (ArrayList u32))
+   (scoped (ptr Scoped))])
+
+(defn new [(a (dyn Allocator))] (-> Names)
+  (let [(mut entries) (ArrayList::new [Entry] a)]
+    (push! (mut entries) (zeroed Entry))
+    (Names
+      :entries entries
+      :scoped (p/cast (ptr Scoped) 0)
+      :bytes (ArrayList::new [u8] a)
+      :slots (ArrayList::new [u32] a))))
+
+(defn free-names! [(names (mut Names))] (-> void)
+  (when (!= (p/cast u64 (.scoped names)) 0)
+    (free! (mut (.identities (.scoped names))))
+    (free! (mut (.heads (.scoped names))))
+    (alloc/destroy [Scoped] (.alc (.entries names)) (.scoped names))
+    (set! (.scoped names) (p/cast (ptr Scoped) 0)))
+  (free! (mut (.entries names)))
+  (free! (mut (.bytes names)))
+  (free! (mut (.slots names))))
+
+(defn identity [(names Names) (id u32)] (-> (Option Identity))
+  (if (= (p/cast u64 (.scoped names)) 0)
+      (None)
+      (get (.identities (.scoped names)) id)))
+
+(defn ordinary-count [(names Names)] (-> i64)
+  (- (len (.entries names))
+     (if (= (p/cast u64 (.scoped names)) 0)
+         0
+         (len (.identities (.scoped names))))))
+
+(defn spelling [(names Names) (id u32)] (-> (slice u8))
+  (let [entry (get (.entries names) (cast i64 id))]
+    (subslice (slice (.bytes names))
+              (cast i64 (.offset entry))
+              (+ (cast i64 (.offset entry)) (cast i64 (.size entry))))))
+
+; A namespace delimiter must have both a prefix and a member. In particular,
+; / and /= are ordinary symbols, while math// qualifies the member /.
+(defn slash-position [(text (slice u8))] (-> i64)
+  (block :position
+    (for i (range 1 (- (len text) 1))
+      (when (= (get text i) 47) (break :position i)))
+    (: -1 i64)))
+
+(defn qualification-position [(text (slice u8))] (-> i64)
+  (let [slash (slash-position text)
+        (mut dot) (: -1 i64)]
+    (if (>= slash 0)
+        slash
+        (do
+          (for i (range 1 (- (len text) 1))
+            (when (= (get text i) 46) (set! dot i)))
+          dot))))
+
+(defn hash-name [(name (slice u8))] (-> u64)
+  (let [(mut hash) (: 14695981039346656037 u64)]
+    (for byte name
+      (set! hash (p/imul (p/ixor hash (cast u64 byte)) (: 1099511628211 u64))))
+    hash))
+
+(defn bucket [(hash u64) (capacity i64)] (-> i64)
+  (cast i64 (p/iand hash (cast u64 (- capacity 1)))))
+
+; A full table cannot occur: insertion grows before reaching 75% occupancy.
+(defn slot-for [(names Names) (name (slice u8)) (hash u64)] (-> i64)
+  (let [capacity (len (.slots names))
+        (mut slot) (bucket hash capacity)]
+    (loop (let [id (get (.slots names) slot)]
+            (when (= id 0) (break))
+            (let [entry (get (.entries names) (cast i64 id))]
+              (when (and (= (.hash entry) hash) (= (spelling names id) name))
+                (break))))
+      (set! slot (bucket (cast u64 (+ slot 1)) capacity)))
+    slot))
+
+(defn find [(names Names) (name (slice u8))] (-> u32)
+  (if (= (len (.slots names)) 0)
+      0
+      (get (.slots names) (slot-for names name (hash-name name)))))
+
+(defn grow! [(names (mut Names))] (-> void)
+  (let [capacity (if (= (len (.slots names)) 0) 16 (* (len (.slots names)) 2))
+        (mut slots) (ArrayList::new [u32] (.alc (.slots names)))]
+    (reserve! (mut slots) capacity)
+    (for i (range 0 capacity) (push! (mut slots) (: 0 u32)))
+    (for i (range 1 (len (.entries names)))
+      (when (match (identity names (cast u32 i)) (Some [_] false) (_ true))
+        (let [entry (get (.entries names) i)
+              (mut slot) (bucket (.hash entry) capacity)]
+          (loop (when (= (get slots slot) 0) (break))
+            (set! slot (bucket (cast u64 (+ slot 1)) capacity)))
+          (set! (mut slots) slot (cast u32 i)))))
+    (free! (mut (.slots names)))
+    (set! (.slots names) slots)))
+
+(defn fits? [(entries i64) (bytes i64) (added i64)] (-> bool)
+  (and (> entries 0)
+       (<= entries 4294967295)
+       (>= bytes 0)
+       (>= added 0)
+       (<= added 4294967295)
+       (<= bytes (- 4294967295 added))))
+
+;;; None is an explicit 32-bit ID/byte-pool limit, never a truncated name.
+(defn intern! [(names (mut Names)) (name (slice u8))] (-> (Option u32))
+  (let [existing (find names name)]
+    (if (!= existing 0)
+        (Some existing)
+        (if (not (fits? (len (.entries names)) (len (.bytes names)) (len name)))
+            (None [u32])
+            (do
+              (when (>= (* (ordinary-count names) 4) (* (len (.slots names)) 3))
+                (grow! (mut names)))
+              (let [hash (hash-name name)
+                    slot (slot-for names name hash)
+                    id (cast u32 (len (.entries names)))
+                    offset (cast u32 (len (.bytes names)))
+                    size (len name)
+                    relative
+                      (p/isub (p/cast u64 (data name))
+                              (p/cast u64 (.data (.bytes names))))
+                    borrowed
+                      (and (<= relative (cast u64 (len (.bytes names))))
+                           (<= (cast u64 size)
+                               (p/isub (cast u64 (len (.bytes names))) relative)))]
+                ; Reserve once and reconstruct an internal slice by offset after
+                ; relocation. This supports interning qualified-name substrings.
+                (reserve! (mut (.bytes names)) (+ (len (.bytes names)) size))
+                (let [value
+                        (if borrowed
+                            (subslice (slice (.bytes names))
+                                      (cast i64 relative)
+                                      (+ (cast i64 relative) size))
+                            name)]
+                  (for byte value (push! (mut (.bytes names)) byte)))
+                (push! (mut (.entries names))
+                       (Entry
+                         :hash hash
+                         :offset offset
+                         :size (cast u32 size)))
+                (set! (mut (.slots names)) slot id)
+                (Some id)))))))
+
+(defn identity-hash [(base u32) (scope u64) (module u32)] (-> u64)
+  (p/imul (p/ixor scope (p/ior (p/ishl (cast u64 module) 32) (cast u64 base)))
+          (: 1099511628211 u64)))
+
+(defn find-scoped [(names Names) (base u32) (scope u64) (module u32)] (-> u32)
+  (if (= scope 0)
+      base
+      (if (= (p/cast u64 (.scoped names)) 0)
+          0
+          (let [(mut id)
+                  (match (get (.heads (.scoped names))
+                              (identity-hash base scope module))
+                    (Some [value] value)
+                    (_ (: 0 u32)))]
+            (loop (when (= id 0) (break))
+              (match (identity names id)
+                (Some [value]
+                      (if (and (= (.base value) base)
+                               (= (.scope value) scope)
+                               (= (.module value) module))
+                          (break)
+                          (set! id (.previous value))))
+                (_ (do (assert false) (break)))))
+            id))))
+
+; base and module are ordinary interned IDs (module zero denotes no definition
+; module). IDs, rather than borrowed slices, remain valid across pool growth.
+(defn intern-scoped! [(names (mut Names)) (base u32) (scope u64) (module u32)]
+  (-> (Option u32))
+  (block :intern
+    (assert (and (> base 0) (< (cast i64 base) (len (.entries names)))))
+    (assert (< (cast i64 module) (len (.entries names))))
+    (assert (match (identity names base) (None [] true) (_ false)))
+    (assert (match (identity names module) (None [] true) (_ false)))
+    (let [existing (find-scoped names base scope module)]
+      (when (!= existing 0) (break :intern (Some existing))))
+    (when (not (fits? (len (.entries names)) (len (.bytes names)) 0))
+      (break :intern (None)))
+    (when (= (p/cast u64 (.scoped names)) 0)
+      (let [a (.alc (.entries names))
+            table
+              (match (alloc/create [Scoped] a)
+                (Some [value] value)
+                (_ (break :intern (None))))]
+        (store! table
+                (Scoped
+                  :identities (HashMap::new-scalar [u32 Identity] a)
+                  :heads (HashMap::new-scalar [u64 u32] a)))
+        (set! (.scoped names) table)))
+    (let [hash (identity-hash base scope module)
+          previous
+            (match (get (.heads (.scoped names)) hash)
+              (Some [id] id)
+              (_ (: 0 u32)))
+          id (cast u32 (len (.entries names)))
+          entry (get (.entries names) (cast i64 base))]
+      (push! (mut (.entries names)) entry)
+      (set! (mut (.identities (.scoped names)))
+            id
+            (Identity
+              :scope scope
+              :module module
+              :base base
+              :previous previous))
+      (set! (mut (.heads (.scoped names))) hash id)
+      (Some id))))

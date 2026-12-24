@@ -1,0 +1,109 @@
+(module rewrite.tests.code_fields)
+(import "rewrite.code_fields" :as fields)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(deftest header-reflection-does-not-require-resolved-generic-field-types
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module model) (defstruct Header [T] [(payload (Future T)) (tag i64)])")
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        target
+          (match (storage/atom! (mut (.generated context))
+                                (None [sources/Site])
+                                1
+                                "model.Header")
+            (Some [node] node)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        request
+          (match (fields/request! (mut context)
+                                  (p/cast (ptr loader/Session) (mut source))
+                                  target
+                                  0)
+            (Ok [request] request)
+            (_ (do (assert false) (zeroed fields/Request))))]
+    (assert-eq (.count request) (: 2 u32))
+    (for i (range 0 1000)
+      (match (fields/request! (mut context)
+                              (p/cast (ptr loader/Session) (mut source))
+                              target
+                              0)
+        (Ok [again] (assert-eq (.count again) (: 2 u32)))
+        (_ (assert false))))
+    (assert-eq (len (.children context)) 2)
+    (assert-eq (len (.indices context)) 1)
+    (for item [["0" "payload"] ["1" "tag"]]
+      (let [at (if (= (get item 0) "0") 0 1)
+            name
+              (match (fields/name! (mut context)
+                                   (p/cast (ptr loader/Session) (mut source))
+                                   request
+                                   at)
+                (Ok [node] node)
+                (_ (do (assert false) target)))]
+        (match (code/text context name)
+          (Ok [text] (assert-eq text (get item 1)))
+          (_ (assert false)))
+        (let [identity (code/effective-identity context name)]
+          (assert (not (.datum identity))))
+        (match (code/origin-of context name)
+          (Ok [(None [])] 0)
+          (_ (assert false)))))
+    (for at [(: -1 i64) 2 9223372036854775807]
+      (match (fields/name! (mut context)
+                           (p/cast (ptr loader/Session) (mut source))
+                           request
+                           at)
+        (Err [(code/ReflectionIndex [index count])]
+             (assert-eq index at)
+             (assert-eq count (: 2 u32)))
+        (_ (assert false))))
+    (match (fields/request! (mut context)
+                            (p/cast (ptr loader/Session) 0)
+                            target
+                            0)
+      (Err [(code/MissingEnvironment [])] 0)
+      (_ (assert false)))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))
+
+(deftest field-names-outlive-the-borrowed-declaration-store
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module model) (defstruct Point [(x i64) (y i64)])")
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        target
+          (match (storage/atom! (mut (.generated context))
+                                (None [sources/Site])
+                                1
+                                "model.Point")
+            (Some [node] node)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))
+        request
+          (match (fields/request! (mut context)
+                                  (p/cast (ptr loader/Session) (mut source))
+                                  target
+                                  0)
+            (Ok [request] request)
+            (_ (do (assert false) (zeroed fields/Request))))
+        name
+          (match (fields/name! (mut context)
+                               (p/cast (ptr loader/Session) (mut source))
+                               request
+                               1)
+            (Ok [node] node)
+            (_ (do (assert false) target)))]
+    (assert-eq (len (.indices context)) 0)
+    (loader/free-session! (mut source))
+    (match (code/text context name)
+      (Ok [text] (assert-eq text "y"))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))

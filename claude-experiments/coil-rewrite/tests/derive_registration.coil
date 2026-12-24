@@ -1,0 +1,125 @@
+(module rewrite.tests.derive_registration)
+(import "rewrite.derive_registration" :as registry)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.signatures" :as signatures)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest registration-selects-explicit-code-arms-and-rejects-duplicates
+  (for input ["(deftrait Show [Self]) (defn build [(T Code)] (-> Code) T) (register-derive Show :struct build :sum build)"
+              "(deftrait Show [Self]) (defn build [(T Code)] (-> Code) T) (register-derive Show :struct build) (register-derive Show :sum build)"
+              "(deftrait Show [Self]) (defn build [(T i64)] (-> i64) T) (register-derive Show :struct build)"
+              "(deftrait Show [Self]) (register-derive Show :struct missing)"
+              "(deftrait Show [Self]) (register-derive Show)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source input)
+          (mut model) (types/new a)
+          (mut functions)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut table) (HashMap::new-scalar [u32 registry/Entry] a)
+          expected
+            (= input
+               "(deftrait Show [Self]) (defn build [(T Code)] (-> Code) T) (register-derive Show :struct build :sum build)")]
+      (match (registry/collect! (mut table)
+                                (environment source)
+                                model
+                                functions
+                                true)
+        (Ok [_] (assert expected) (assert-eq (len table) 1))
+        (Err [_] (assert (not expected))))
+      (free! (mut table))
+      (signatures/free-table! (mut functions))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest pending-trait-registration-is-rejected-only-at-final-validation
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defn build [(T Code)] (-> Code) T) (register-derive Future :struct build)")
+        (mut model) (types/new a)
+        (mut functions)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut table) (HashMap::new-scalar [u32 registry/Entry] a)]
+    (match (registry/collect! (mut table)
+                              (environment source)
+                              model
+                              functions
+                              false)
+      (Ok [_] (assert-eq (len table) 0))
+      (_ (assert false)))
+    (match (registry/collect! (mut table)
+                              (environment source)
+                              model
+                              functions
+                              true)
+      (Err [_] 0)
+      (_ (assert false)))
+    (free! (mut table))
+    (signatures/free-table! (mut functions))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest registered-shape-selection-requires-explicit-generic-targets
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(deftrait Show [Self]) (defstruct Record []) (defsum Choice (Empty)) (defstruct Box [T] [(value T)])
+          (defn record [(T Code)] (-> Code) T) (defn choice [(T Code)] (-> Code) T)
+          (register-derive Show :struct record :sum choice)")
+        (mut model) (types/new a)
+        (mut functions)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut table) (HashMap::new-scalar [u32 registry/Entry] a)
+        env (environment source)
+        trait
+          (declarations/lookup (.index source)
+                               0
+                               (names/find (.symbols source) "Show"))
+        target
+          (declarations/lookup (.index source)
+                               0
+                               (names/find (.symbols source) "Box"))]
+    (match (registry/collect! (mut table) env model functions true)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [entry
+            (match (get table trait)
+              (Some [entry] entry)
+              (_ (do (assert false) (zeroed registry/Entry))))]
+      (for name ["Record" "Choice" "Box"]
+        (let [owner
+                (declarations/lookup (.index source)
+                                     0
+                                     (names/find (.symbols source) name))]
+          (match (registry/select table env trait owner false (.site entry))
+            (Ok [arm]
+                (assert-eq arm
+                           (if (= name "Choice")
+                               (.sum-arm entry)
+                               (.struct-arm entry))))
+            (_ (assert false)))))
+      (match (registry/select table env trait target true (.site entry))
+        (Err [_] 0)
+        (_ (assert false))))
+    (free! (mut table))
+    (signatures/free-table! (mut functions))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

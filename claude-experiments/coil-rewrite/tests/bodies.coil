@@ -1,0 +1,3351 @@
+(module rewrite.tests.bodies)
+(import "rewrite.type_constraints" :as constraints)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.constant_values" :as constant-values)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.parameter_kinds" :as parameter-kinds)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf format!])
+
+(defn collect [(model (mut types/Table)) (s (mut loader/Session))]
+  (-> signatures/Table)
+  (match (signatures/build! (mut model) (mut (.symbols s)) (environment s) 64)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed signatures/Table)))))
+
+(defn main-id [(s loader/Session)] (-> u32)
+  (declarations/lookup (.index s)
+                       (modules/lookup (.graph s)
+                                       (names/find (.symbols s) "bodyTest"))
+                       (names/find (.symbols s) "main")))
+
+(defn checked [(model (mut types/Table))
+               (s (mut loader/Session))
+               (signatures signatures/Table)]
+  (-> bodies/Body)
+  (match (bodies/check! (mut model)
+                        (mut (.symbols s))
+                        (environment s)
+                        signatures
+                        (main-id s)
+                        64)
+    (Ok [body] body)
+    (Err [_] (do (assert false) (zeroed bodies/Body)))))
+
+(defn graph-valid! [(body bodies/Body) (model types/Table)] (-> void)
+  (assert (!= (.root body) 0))
+  (for id (range 1 (len (.nodes body)))
+    (let [node (get (.nodes body) id)]
+      (assert (!= (.type node) 0))
+      (assert (< (cast i64 (.type node)) (len (.nodes model))))
+      (for i (range 0 (cast i64 (.count node)))
+        (let [child (get (.operands body) (+ (cast i64 (.start node)) i))]
+          (assert (!= child 0))
+          (assert (< (cast i64 child) id)))))))
+
+(deftest typed-conditions-parameters-and-contextual-literals
+  (for condition ["flag" "2"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text)
+                 "(module bodyTest) (defn main [(flag bool) (:positional value i7)] (-> i7) (if ")
+      (push-str! (mut text) condition)
+      (push-str! (mut text) " value 63))")
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut signatures) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) signatures)]
+        (graph-valid! body model)
+        (assert-eq (.kind (get (.nodes body) (cast i64 (.root body))))
+                   bodies/SEQUENCE)
+        (let [(mut branches) 0]
+          (for node (.nodes body)
+            (when (= (.kind node) bodies/CONDITIONAL)
+              (set! branches (+ branches 1))
+              (assert-eq (.identity (get (.nodes model) (cast i64 (.type node))))
+                         7)))
+          (assert-eq branches 1))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest void-context-discards-values-without-erasing-evaluation
+  (let [(mut s)
+          (from-source "(module bodyTest)
+          (defn main [(flag bool)] (-> void) (do (if flag 1 true) 4))")
+        (mut model) (types/new (malloc-allocator))
+        (mut signatures) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) signatures)
+        (mut discards) 0]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/DISCARD)
+        (set! discards (+ discards 1))
+        (assert-eq (.count node) 1)
+        (assert-eq (.kind (get (.nodes model) (cast i64 (.type node)))) k/VOID)))
+    (assert-eq discards 3)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest failures-distinguish-source-errors-conversions-and-unsupported-forms
+  (for source ["(defn main [] (-> i7) 64)"
+               "(defn main [(p (ptr i64))] (-> i64) (if p unknown 0))"
+               "(defn main [] (-> i64) (if true 0))"
+               "(defn main [] (-> i64) true)"
+               "(defn main [] (-> i64) 1.25)"
+               "(defn main [] (-> i64))"
+               "(defn main [] (-> i64) (unknown 42))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut signatures) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              signatures
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [diag]
+                                (assert-eq (.source diag) 0)
+                                (assert (> (.hi diag) (.lo diag))))
+                 (bodies/Conversion [owner site _ _]
+                                    (assert-eq owner (main-id s))
+                                    (assert (!= site 0)))
+                 (bodies/Unsupported [owner site]
+                                     (assert-eq owner (main-id s))
+                                     (assert (!= site 0)))
+                 ; `unknown` names nothing at all
+                 (bodies/Unresolved [owner site head function]
+                                    (assert-eq owner (main-id s))
+                                    (assert (!= site 0))
+                                    (assert (!= head 0))
+                                    (assert-eq function "main"))
+                 (_ (assert false)))))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest deeply-nested-body-checking-does-not-use-native-recursion
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module bodyTest) (defn main [] (-> i64) ")
+    (for _ (range 0 10000) (push-str! (mut text) "(do "))
+    (push-str! (mut text) "42")
+    (for _ (range 0 10000) (push-str! (mut text) ")"))
+    (push-str! (mut text) ")")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut signatures) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) signatures)]
+      (assert-eq (len (.nodes body)) 10003)
+      (graph-valid! body model)
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut signatures))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest reference-conditions-load-the-scalar-value
+  (let [(mut s)
+          (from-source "(module bodyTest)
+          (defn main [(flag (ref bool))] (-> i64) (if flag 1 0))")
+        (mut model) (types/new (malloc-allocator))
+        (mut signatures) (collect (mut model) (mut s))]
+    (let [(mut body) (checked (mut model) (mut s) signatures)
+          (mut loads) 0]
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/LOAD) (set! loads (+ loads 1))))
+      (assert-eq loads 1)
+      (bodies/free-body! (mut body)))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest immutable-bindings-are-sequential-and-shadowing-is-lexical
+  (for source ["(module bodyTest) (defn main [(value i64)] (-> i64)
+                  (let [value value same value] (do (let [value 1] value) same)))"
+               "(module bodyTest) (defn main [(flag bool)] (-> i64)
+                  (let [value 42] (if flag (let [value 7] value) value)))"]
+    (let [(mut s) (from-source source)
+          (mut model) (types/new (malloc-allocator))
+          (mut signatures) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) signatures)
+          (mut reads) 0]
+      (graph-valid! body model)
+      (for id (range 1 (len (.nodes body)))
+        (let [node (get (.nodes body) id)]
+          (when (= (.kind node) bodies/LOCAL)
+            (set! reads (+ reads 1))
+            (assert (< (cast i64 (.payload node)) id))
+            (assert-eq (.type node)
+                       (.type (get (.nodes body) (cast i64 (.payload node))))))))
+      (assert (> reads 0))
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut signatures))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest invalid-bindings-and-out-of-scope-names-are-rejected
+  (for source ["(defn main [] (-> i64) (let [value] 0))"
+               "(defn main [] (-> i64) (let value 0))"
+               "(defn main [] (-> i64) (let [value 0]))"
+               "(defn main [] (-> i64) (let [value (do)] 0))"
+               "(defn main [] (-> i64) (do (let [value 42] value) value))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut signatures) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              signatures
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] (assert true))
+                 (bodies/Unsupported [_ _] (assert true))
+                 ; a name used out of its binding's scope
+                 (bodies/Unresolved [_ site head _] (assert-eq site head))
+                 (_ (assert false)))))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest many-bindings-grow-without-interning-local-names
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module bodyTest) (defn main [] (-> i64) (let [")
+    (for i (range 0 1000) (format! (mut text) "value{} {} " i i))
+    (push-str! (mut text) "] value999))")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut signatures) (collect (mut model) (mut s))
+          names-before (len (.entries (.symbols s)))
+          (mut body) (checked (mut model) (mut s) signatures)]
+      (graph-valid! body model)
+      (assert-eq (len (.entries (.symbols s))) names-before)
+      (let [(mut reads) 0]
+        (for node (.nodes body)
+          (when (= (.kind node) bodies/LOCAL)
+            (let [definition (get (.nodes body) (cast i64 (.payload node)))]
+              (assert-eq (.kind definition) bodies/INTEGER)
+              (assert-eq (.identity (get (.nodes model)
+                                         (cast i64 (.payload definition))))
+                         999))
+            (set! reads (+ reads 1))))
+        (assert-eq reads 1))
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut signatures))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest direct-calls-use-resolved-aliases-and-contextual-argument-types
+  (let [(mut s)
+          (from-source "(module origin) (export public)
+          (defn target [(value i7)] (-> i7) value) (defalias public target)
+          (module facade) (import \"origin\" :rename [[public renamed]] :reexport)
+          (module bodyTest) (import \"facade\" :as f :use [renamed])
+          (defn main [] (-> i7)
+            (let [value (renamed 63) next (f/renamed value)] (origin.target next)))")
+        (mut model) (types/new (malloc-allocator))
+        (mut signatures) (collect (mut model) (mut s))
+        names-before (len (.entries (.symbols s)))
+        (mut body) (checked (mut model) (mut s) signatures)
+        target
+          (declarations/lookup (.index s)
+                               (modules/lookup (.graph s)
+                                               (names/find (.symbols s)
+                                                           "origin"))
+                               (names/find (.symbols s) "target"))
+        (mut calls) 0]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/CALL)
+        (set! calls (+ calls 1))
+        (assert-eq (.payload node) target)
+        (assert-eq (.count node) 1)
+        (assert-eq (.identity (get (.nodes model) (cast i64 (.type node)))) 7)))
+    (assert-eq calls 3)
+    (assert-eq (len (.entries (.symbols s))) names-before)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest calls-defer-generic-named-indirect-and-method-fallback-cases
+  (for expression ["(helper)"
+                   "(helper [i64] 1)"
+                   "(generic 1)"
+                   "(let [helper true] (helper 1))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text)
+                 "(module bodyTest) (defn helper [(value i64)] (-> i64) value)
+        (defn generic [T] [(value T)] (-> T) value) (defn main [] (-> i64) ")
+      (push-str! (mut text) expression)
+      (push-str! (mut text) ")")
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut signatures) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              signatures
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          ; A known function called with the wrong count is refused in the
+          ; reference's words; the others defer.
+          (Err [error]
+               (match error
+                 (bodies/Source [diag]
+                                (assert-eq expression "(helper)")
+                                (assert-eq (.msg diag)
+                                           "in 'bodyTest.main': 'bodyTest.helper' expects 1 args, got 0"))
+                 (bodies/Unsupported [_ _] (assert (!= expression "(helper)")))
+                 (_ (assert false)))))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest float-literals-preserve-source-bits-and-contextual-width
+  (for result ["f32" "f64"]
+    (let [a (malloc-allocator)
+          (mut source) (StrBuf::new a)]
+      (format! (mut source)
+               "(module bodyTest) (defn main [] (-> {}) -0.0)"
+               result)
+      (let [(mut s) (from-source (str source))
+            (mut model) (types/new a)
+            (mut signatures) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) signatures)
+            (mut literals) 0]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (= (.kind node) bodies/FLOAT)
+            (set! literals (+ literals 1))
+            (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                       k/FLOAT)
+            (assert-eq (.identity (get (.nodes model) (cast i64 (.type node))))
+                       (if (= result "f32") 32 64))
+            (let [value (get (.nodes model) (cast i64 (.payload node)))]
+              (assert-eq (.kind value) k/FLOAT-CONSTANT)
+              (assert-eq (.identity value) (: 9223372036854775808 u64)))))
+        (assert-eq literals 1)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut source)))))
+
+(deftest ascriptions-use-generic-and-imported-type-contexts
+  (for source ["(module bodyTest) (defn main [] (-> i7) (: 63 i7))"
+               "(module bodyTest) (defn main [T] [(value T)] (-> T) (: value T))"
+               "(module origin) (export Token) (defstruct Token [])
+                (module bodyTest) (import \"origin\" :as o)
+                (defn main [(value (ref origin.Token))] (-> (ref origin.Token)) (: value (ref o/Token)))"
+               "(module bodyTest) (defn main [(value (ptr i32))] (-> (ptr i32)) (: value (ptr i32)))"
+               "(module bodyTest) (defn main [] (-> void) (: 42 void))"]
+    (let [(mut s) (from-source source)
+          (mut model) (types/new (malloc-allocator))
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)
+          (mut count) 0]
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/ASCRIPTION)
+          (set! count (+ count 1))
+          (assert-eq (.count node) 1)
+          (assert-eq (.type node)
+                     (.type (get (.nodes body)
+                                 (cast i64
+                                       (get (.operands body)
+                                            (cast i64 (.start node)))))))))
+      (assert-eq count 1)
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest ascriptions-use-the-requested-target-word-size
+  (let [(mut s)
+          (from-source "(module bodyTest) (defn main [] (-> i32) (: 2147483647 isize))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs) (collect (mut model) (mut s))]
+    (match (bodies/check! (mut model)
+                          (mut (.symbols s))
+                          (environment s)
+                          sigs
+                          (main-id s)
+                          32)
+      (Ok [body]
+          (let [(mut owned) body]
+            (graph-valid! owned model)
+            (bodies/free-body! (mut owned))))
+      (Err [_] (assert false)))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest invalid-ascriptions-preserve-error-categories
+  (for source ["(defn main [] (-> i64) (: 0))"
+               "(defn main [] (-> i64) (: 0 i64 extra))"
+               "(defn main [] (-> i7) (: 64 i7))"
+               "(defn main [] (-> i64) (: true i64))"
+               "(defn main [] (-> i64) (: 0 Missing))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (bodies/Annotation [_] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest annotation-name-growth-keeps-later-call-resolution-valid
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text)
+               "(module origin) (export Token) (defstruct Token []) (module bodyTest) ")
+    (for i (range 0 1000)
+      (format! (mut text) "(import \"origin\" :as alias{}) " i))
+    (push-str! (mut text) "(defn main [(value origin.Token)] (-> i64) (do ")
+    (for i (range 0 1000)
+      (format! (mut text) "(: value (ref alias{}/Token)) " i))
+    (push-str! (mut text) "(answer))) (defn answer [] (-> i64) 42)")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut s))
+          before (len (.entries (.symbols s)))
+          (mut body) (checked (mut model) (mut s) sigs)
+          (mut calls) 0]
+      (assert (>= (len (.entries (.symbols s))) (+ before 1000)))
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/CALL) (set! calls (+ calls 1))))
+      (assert-eq calls 1)
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest cast-primitives-follow-imports-renames-and-opcodes
+  (let [(mut s)
+          (from-source "(module prim) (export convert) (defprimitive convert :cast)
+          (module facade) (import \"prim\" :rename [[convert narrow]] :reexport)
+          (module bodyTest) (import \"facade\" :as p :use [narrow])
+          (defn main [(value i64)] (-> u8) (narrow u8 (p/narrow i32 value)))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut count) 0]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/CAST) (set! count (+ count 1))))
+    (assert-eq count 2)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest ordinary-functions-named-cast-remain-calls
+  (let [(mut s)
+          (from-source "(module bodyTest)
+          (defn cast [(x i64)] (-> i64) x) (defn main [] (-> i64) (cast 42))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut count) 0]
+    (for node (.nodes body)
+      (assert (!= (.kind node) bodies/CAST))
+      (when (= (.kind node) bodies/CALL) (set! count (+ count 1))))
+    (assert-eq count 1)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest casts-check-arity-and-defer-unsupported-sources
+  (for form ["(convert i32)"
+             "(convert i32 1 2)"
+             "(convert i32 true)"
+             "(convert (ptr i8) 1.0)"
+             "(convert bool 1)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text)
+                 "(module bodyTest) (defprimitive convert :cast) (defn main [] (-> i32) ")
+      (push-str! (mut text) form)
+      (push-str! (mut text) ")")
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Unsupported [_ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest binary-primitives-unify-literals-in-both-positions
+  (for expression ["(add value 1)"
+                   "(add 1 value)"
+                   "(add (: 1 i64) value)"
+                   "(add (add 1 2) value)"
+                   "(add value (if true 1 2))"
+                   "(add (let [x true] 3) value)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive add :iadd) (defn main [(value i7)] (-> i7) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)]
+        (graph-valid! body model)
+        (assert-eq (.identity (get (.nodes model)
+                                   (cast i64
+                                         (.type (get (.nodes body)
+                                                     (cast i64 (.root body)))))))
+                   7)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest numeric-mismatches-and-literal-range-errors-are-not-accepted
+  (for params ["[(x i7) (y i8)]" "[(x i7) (y u7)]" "[(x i7) (y f64)]"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive add :iadd) (defn main {} (-> i7) (add x y))"
+               params)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [diag]
+                                (assert-eq (.msg diag)
+                                           (cond (= params "[(x i7) (y i8)]")
+                                                   "in 'bodyTest.main': arithmetic on mixed widths (7 and 8 bits)"
+                                                 (= params "[(x i7) (y u7)]")
+                                                   "in 'bodyTest.main': arithmetic on mixed signedness (i7 and u7)"
+                                                 :else
+                                                   "in 'bodyTest.main': arithmetic on different types (i7 vs f64)")))
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text))))
+  (let [(mut s)
+          (from-source "(module bodyTest) (defprimitive add :iadd) (defn main [(x i7)] (-> i7) (add 64 x))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs) (collect (mut model) (mut s))]
+    (match (bodies/check! (mut model)
+                          (mut (.symbols s))
+                          (environment s)
+                          sigs
+                          (main-id s)
+                          64)
+      (Ok [body]
+          (let [(mut owned) body] (bodies/free-body! (mut owned)))
+          (assert false))
+      (Err [error] (match error (bodies/Source [_] 0) (_ (assert false)))))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest logical-forms-preserve-identities-singletons-and-void-contexts
+  (for expression ["(and)"
+                   "(or)"
+                   "(not 0)"
+                   "(and 1 2 true)"
+                   "(or 0 false true)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defn main [] (-> bool) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)]
+        (graph-valid! body model)
+        (for node (.nodes body) (assert (!= (.kind node) bodies/LOGIC)))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text))))
+  (for source ["(module bodyTest) (defn main [] (-> i64) (and 42))"
+               "(module bodyTest) (defn main [] (-> i64) (or 42))"
+               "(module bodyTest) (defn main [] (-> void) (and true 42))"
+               "(module bodyTest) (defn main [] (-> void) (or false 42))"]
+    (let [(mut s) (from-source source)
+          (mut model) (types/new (malloc-allocator))
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)]
+      (graph-valid! body model)
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest logical-forms-retain-type-arity-and-scope-errors
+  (for expression ["(not)"
+                   "(not true false)"
+                   "(and 1.0 true)"
+                   "(or false 42)"
+                   "(and (let [x true] x) x)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defn main [] (-> bool) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (bodies/Unsupported [_ _] 0)
+                 (bodies/Unresolved [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest wide-logical-forms-use-linear-explicit-suffix-frames
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module bodyTest) (defn main [] (-> bool) (or ")
+    (for _ (range 0 10000) (push-str! (mut text) "false "))
+    (push-str! (mut text) "true))")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)
+          (mut conditions) 0]
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (assert (!= (.kind node) bodies/LOGIC))
+        (when (= (.kind node) bodies/CONDITIONAL)
+          (set! conditions (+ conditions 1))))
+      (assert-eq conditions 10000)
+      (assert (< (len (.nodes body)) 40010))
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest unary-primitives-use-resolved-opcodes-and-preserve-integer-width
+  (for opcode ["inot" "clz" "ctz" "popcount" "bswap"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module prim) (export calculate) (defprimitive calculate :{})
+        (module bodyTest) (import \"prim\" :rename [[calculate renamed]] :use [calculate])
+        (defn main [(x u32)] (-> u32) (renamed x))"
+               opcode)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut count) 0]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (= (.kind node) bodies/UNARY)
+            (set! count (+ count 1))
+            (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                       k/UNSIGNED)
+            (assert-eq (.identity (get (.nodes model) (cast i64 (.type node))))
+                       32)))
+        (assert-eq count 1)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest unary-primitives-reject-arity-types-and-invalid-byte-swap-widths
+  (for source ["(defprimitive unary :clz) (defn main [] (-> i64) (unary))"
+               "(defprimitive unary :clz) (defn main [] (-> i64) (unary 1 2))"
+               "(defprimitive unary :clz) (defn main [] (-> f64) (unary 1.0))"
+               "(defprimitive unary :bswap) (defn main [(x i7)] (-> i7) (unary x))"
+               "(defprimitive unary :inot) (defn main [] (-> i7) (unary 0))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest integer-special-primitives-preserve-width-or-return-bool
+  (for opcode ["rotl"
+               "rotr"
+               "mulhi"
+               "iadd-overflow?"
+               "isub-overflow?"
+               "imul-overflow?"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)
+          boolean
+            (match (find opcode "overflow") (Some [_] true) (None [] false))]
+      (format! (mut text)
+               "(module prim) (export calculate) (defprimitive calculate :{})
+        (module bodyTest) (import \"prim\" :rename [[calculate renamed]] :use [calculate])
+        (defn main [(x u8) (y u8)] (-> {}) (renamed x y))"
+               opcode
+               (if boolean "bool" "u8"))
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)]
+        (graph-valid! body model)
+        (let [shape
+                (get (.nodes model)
+                     (cast i64
+                           (.type (get (.nodes body) (cast i64 (.root body))))))]
+          (assert-eq (.kind shape) (if boolean k/BOOL k/UNSIGNED)))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest integer-special-primitives-reject-floats
+  (for opcode ["rotl"
+               "rotr"
+               "mulhi"
+               "iadd-overflow?"
+               "isub-overflow?"
+               "imul-overflow?"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive special :{})
+        (defn main [] (-> void) (special 1.0 2.0))"
+               opcode)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error] (match error (bodies/Source [_] 0) (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest scalar-memory-primitives-check-types-and-canonical-store-result
+  (for source ["(module bodyTest)
+      (defprimitive allocate [T] (-> (ptr T)) :alloc-stack) (defprimitive fetch :load) (defprimitive put :store!)
+      (defn main [] (-> i64) (let [p (allocate i7) result (put p 63)] (fetch p) result))"
+               "(module bodyTest) (defprimitive fetch :load) (defn main [(p (ref i32))] (-> i32) (fetch p))"
+               "(module bodyTest) (defprimitive put :store!) (defn main [(p (mut bool))] (-> i64) (put p true))"]
+    (let [(mut s) (from-source source)
+          (mut model) (types/new (malloc-allocator))
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)]
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/STORE)
+          (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                     k/SIGNED)
+          (assert-eq (.identity (get (.nodes model) (cast i64 (.type node))))
+                     64)))
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest scalar-memory-primitives-reject-invalid-places-values-and-metadata
+  (for source ["(defn main [] (-> i64) (fetch 1))"
+               "(defn main [] (-> i64) (put 1 true))"
+               "(defn main [(p (ref i32))] (-> i64) (put p unknown))"
+               "(defn main [(p (ptr i7))] (-> i64) (put p 64))"
+               "(defn main [(p (ptr i7))] (-> i64) (put p true))"
+               "(defn main [] (-> i64) (fetch))"
+               "(defn main [] (-> i64) (allocate i32 i64))"
+               "(defprimitive bad [] (-> i64) :load) (defn main [(p (ptr i64))] (-> i64) (bad p))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text)
+                 "(module bodyTest) (defprimitive fetch :load) (defprimitive put :store!)
+        (defprimitive allocate [T] (-> (ptr T)) :alloc-stack) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest scalar-reference-reads-and-borrowed-call-arguments
+  (for source ["(defn main [(x (ref i32))] (-> i32) x)"
+               "(defprimitive fetch :load) (defn read [(p (ptr i32))] (-> i32) (fetch p))
+                (defn main [(p (mut i32))] (-> i32) (read p))"
+               "(defprimitive add :iadd) (defn main [(x (ref i32))] (-> i32) (add x 1))"
+               "(defprimitive convert :cast) (defn main [(x (ref i32))] (-> i64) (convert i64 x))"
+               "(defn main [(x (ref i32))] (-> i32) (let [copy x] copy))"
+               "(defn read [(x (ref i32))] (-> i32) x) (defn main [] (-> i32) (read 42))"
+               "(defn read [(x (ref i32))] (-> i32) x) (defn main [] (-> i32) (read (if true 42 43)))"
+               "(defn read [(x (ref bool))] (-> bool) x) (defn main [] (-> bool) (read (not false)))"
+               "(defn read [(x (ref i32))] (-> i32) x) (defn main [(p (ptr i32))] (-> i32) (read p))"
+               "(defn write [(x (mut i32))] (-> i32) x) (defn main [(p (mut i32))] (-> i32) (write (mut p)))"
+               "(defn main [(p (ptr i32))] (-> i32) (let [alias (mut p)] alias))"
+               "(defn read [(x (ref (ptr i32)))] (-> (ptr i32)) x)
+                (defn main [(p (ptr i32))] (-> (ptr i32)) (read p))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)]
+        (graph-valid! body model)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest mutable-borrows-require-writable-places-and-explicit-intent
+  (for expression ["(write p)"
+                   "(write 42)"
+                   "(write (mut readonly))"
+                   "(mut 42)"
+                   "(raw readonly)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defn write [(x (mut i32))] (-> i32) x)
+        (defn raw [(x (ptr i32))] (-> i32) 0)
+        (defn main [(p (mut i32)) (readonly (ref i32))] (-> i32) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest mutable-scalar-bindings-copy-alias-and-shadow-correctly
+  (for source ["(defn main [] (-> i64) (let [(mut value) 1] (set! value 42) value))"
+               "(defprimitive set! :iadd) (defn main [] (-> i64) (set! 1 41))"
+               "(defn main [(source (ref i32))] (-> i32) (let [(mut copy) source] (set! copy 42) copy))"
+               "(defn main [] (-> i64) (let [(mut original) 1 (mut alias) (mut original)] (set! alias 42) original))"
+               "(defn main [] (-> i64) (let [(mut x) 1] (let [(mut x) x] (set! x 2)) x))"
+               "(defn main [] (-> i64) (let [(mut value) 1] (coil.core.set! value 42) value))"
+               "(defn set! [(a i64) (b i64) (c i64)] (-> i64) b) (defn main [] (-> i64) (set! 1 42 3))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)]
+        (graph-valid! body model)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest mutable-bindings-and-assignment-preserve-permission-and-type-errors
+  (for source ["(defn main [] (-> i64) (let [x 1] (set! x 2)))"
+               "(defn main [] (-> i64) (let [(mut x) (do)] 0))"
+               "(defn main [] (-> i64) (let [(mut x) 1] (set! x true)))"
+               "(defn main [(x (ref i32))] (-> i32) (let [(mut alias) (mut x)] alias))"
+               "(defn main [] (-> i64) (let [(mut x) 1 alias (mut x)] (set! alias 2)))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest nonreturning-results-preserve-unreachable-source-checking
+  (for source ["(defn stop [] (-> never) (stop)) (defn main [] (-> never) 42)"
+               "(defn stop [] (-> never) (stop)) (defn main [] (-> i64) (do (stop) true))"
+               "(defn stop [] (-> never) (stop)) (defn read [(x (ref i32))] (-> i32) x)
+                (defn main [] (-> i32) (read (stop)))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          ; A never function that can return, and a never argument where a
+          ; reference is expected, are refused in the reference's words.
+          (Err [error]
+               (match error
+                 (bodies/Source [diag]
+                                (assert-eq (.msg diag)
+                                           (if (= source
+                                                  "(defn stop [] (-> never) (stop)) (defn main [] (-> never) 42)")
+                                               "function 'bodyTest.main' is declared (-> never) but can return: its body ends in a value of type i64; end it with a call that does not return, such as (panic …)"
+                                               "in 'bodyTest.main': argument 1 to 'bodyTest.read' expects a reference to i32, got never")))
+                 (bodies/Conversion [_ _ _ _]
+                                    (assert (= source
+                                               "(defn stop [] (-> never) (stop)) (defn main [] (-> i64) (do (stop) true))")))
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest loops-reject-invalid-targets-and-incompatible-exits
+  (for expression ["(break)"
+                   "(continue)"
+                   "(loop)"
+                   "(loop :x)"
+                   "(loop (break :missing 42))"
+                   "(loop (continue :missing))"
+                   "(loop (continue 1))"
+                   "(loop (break 1 2))"
+                   "(loop (break true))"
+                   "(let [x (loop (if true (break 42) (break (: 42 i32))))] 42)"
+                   "(let [x (loop (if true (break 42) (break false)))] 42)"
+                   "(loop :x (break 42)) (break :x 42)"
+                   "(loop :x (loop :x (break :x 1)) (continue :missing))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defn main [] (-> i64) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest deep-loop-label-shadowing-and-inferred-exits-use-explicit-stacks
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text)
+               "(module bodyTest) (defn main [] (-> i64) (let [result ")
+    (for _ (range 0 3000) (push-str! (mut text) "(loop :same "))
+    (push-str! (mut text) "(break :same 42)")
+    (for _ (range 0 3000) (push-str! (mut text) ")"))
+    (push-str! (mut text) "] 42))")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)]
+      (graph-valid! body model)
+      (assert-eq (len (.targets body)) 3001)
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest blocks-reject-invalid-labels-unlabelled-exits-and-tail-types
+  (for expression ["(block*)"
+                   "(block* 42)"
+                   "(block* :b)"
+                   "(block* :b (break))"
+                   "(block* :b (continue))"
+                   "(loop :b (block* :b (break 42)))"
+                   "(loop :b (block* :b (continue)))"
+                   "(block* :b (break :missing 42))"
+                   "(block* :b (break :b 42) true)"
+                   "(let [x (block* :b (break :b 42) (: 42 i32))] 42)"
+                   "(block* :b 42) (break :b 42)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defn main [] (-> i64) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest deep-block-shadowing-normalizes-with-backward-structural-operands
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module bodyTest) (defn main [] (-> i64) ")
+    (for _ (range 0 3000) (push-str! (mut text) "(block* :same "))
+    (push-str! (mut text) "42")
+    (for _ (range 0 3000) (push-str! (mut text) ")"))
+    (push-str! (mut text) ")")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)]
+      (graph-valid! body model)
+      (assert-eq (len (.targets body)) 3001)
+      (for node (.nodes body) (assert (!= (.kind node) bodies/BLOCK)))
+      (for target (range 1 (len (.targets body)))
+        (let [node (get (.nodes body) (cast i64 (get (.targets body) target)))]
+          (assert-eq (.kind node) bodies/LOOP)
+          (assert-eq (.count node) (: 1 u32))
+          (assert-eq (.kind (get (.nodes body)
+                                 (cast i64
+                                       (get (.operands body)
+                                            (cast i64 (.start node))))))
+                     bodies/BREAK)))
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest text-literals-borrow-decoded-pools-and-have-concrete-types
+  (for expression ["c\"a\\0b\"" "\"a\\0b\""]
+    (let [a (malloc-allocator)
+          (mut source) (StrBuf::new a)]
+      (format! (mut source)
+               "(module bodyTest) (defn main [] (-> {}) {})"
+               (if (= expression "c\"a\\0b\"") "(ptr i8)" "(slice u8)")
+               expression)
+      (let [(mut s) (from-source (str source))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut literals) 0]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (or (= (.kind node) bodies/CSTRING)
+                    (= (.kind node) bodies/STRING))
+            (set! literals (+ literals 1))
+            (assert (bodies/text-type? model
+                                       (.type node)
+                                       (= (.kind node) bodies/CSTRING)))
+            (assert-eq (.size (get (.texts body) (cast i64 (.payload node))))
+                       (: 3 u32))))
+        (assert-eq literals 1)
+        (assert-eq (len (.bytes body)) 3)
+        (match (.tree (get (.files (.store s)) 0))
+          (Some [tree]
+                (assert-eq (p/cast u64 (data (.bytes body)))
+                           (p/cast u64 (data (slice (.bytes tree)))))
+                (assert-eq (p/cast u64 (data (.texts body)))
+                           (p/cast u64 (data (slice (.texts tree))))))
+          (None [] (assert false)))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut source)))))
+
+(deftest string-descriptors-pass-through-immutable-bindings-branches-and-calls
+  (for source ["(defn main [] (-> (slice u8)) (let [first \"hello\" second first] second))"
+               "(defn take [(value (slice u8))] (-> (slice u8)) value)
+                (defn main [] (-> (slice u8)) (take (if true \"hello\" \"other\")))"
+               "(defn main [] (-> (slice u8)) (block* :b (break :b \"hello\")))"
+               "(defn main [] (-> (slice u8)) (do \"discarded\" \"kept\"))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)]
+        (graph-valid! body model)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest text-types-do-not-implicitly-decay-to-pointers-or-change-elements
+  (for source ["(defn main [] (-> (ptr i8)) \"hi\")"
+               "(defn main [] (-> (slice u8)) c\"hi\")"
+               "(defn main [] (-> (slice i8)) \"hi\")"
+               "(extern puts [(ptr i8)] (-> i32)) (defn main [] (-> i64) (puts \"hi\") 42)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [diag]
+                                (assert-eq (.msg diag)
+                                           (cond (= source
+                                                    "(defn main [] (-> (ptr i8)) \"hi\")")
+                                                   "function 'bodyTest.main': body has type (slice u8) but the declared return type is (ptr i8)"
+                                                 (= source
+                                                    "(defn main [] (-> (slice u8)) c\"hi\")")
+                                                   "function 'bodyTest.main': body has type (ptr i8) but the declared return type is (slice u8)"
+                                                 (= source
+                                                    "(defn main [] (-> (slice i8)) \"hi\")")
+                                                   "function 'bodyTest.main': body has type (slice u8) but the declared return type is (slice i8)"
+                                                 :else
+                                                   "in 'bodyTest.main': argument 1 to 'bodyTest.puts' has type (slice u8) but expected (ptr i8)")))
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest llvm-ir-preserves-reference-operands-and-borrows-template-text
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest) (defprimitive raw :llvm-ir)
+          (defn main [] (-> i64) (let [(mut v) 40]
+            (raw i64 [v (mut v) 2] \"store i64 42, $t0 $0\nret i64 $2\")))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut found) false]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/LLVM-IR)
+        (set! found true)
+        (assert-eq (.count node) (: 3 u32))
+        ; The template is a decoded text of the source tree, borrowed as is.
+        (let [range (get (.texts body) (cast i64 (.payload node)))]
+          (assert (= (subslice (.bytes body)
+                               (cast i64 (.offset range))
+                               (+ (cast i64 (.offset range))
+                                  (cast i64 (.size range))))
+                     "store i64 42, $t0 $0\nret i64 $2")))
+        (for i (range 0 3)
+          (let [operand
+                  (get (.nodes body)
+                       (cast i64
+                             (get (.operands body)
+                                  (+ (cast i64 (.start node)) i))))]
+            (assert-eq (.kind (get (.nodes model) (cast i64 (.type operand))))
+                       (if (< i 2) k/MUTABLE-REFERENCE k/SIGNED))))))
+    (assert found)
+    (match (.tree (get (.files (.store s)) 0))
+      (Some [tree]
+            (assert-eq (p/cast u64 (data (.bytes body)))
+                       (p/cast u64 (data (slice (.bytes tree))))))
+      (None [] (assert false)))
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest llvm-ir-rejects-invalid-shapes-void-operands-and-return-only-types
+  (for expression ["(raw)"
+                   "(raw i64 [])"
+                   "(raw i64 [] \"ret i64 0\" 1)"
+                   "(raw i64 1 \"ret i64 0\")"
+                   "(raw i64 [] c\"ret i64 0\")"
+                   "(raw void [] \"ret void\")"
+                   "(raw never [] \"unreachable\")"
+                   "(raw i64 [(nothing)] \"ret i64 0\")"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive raw :llvm-ir)
+        (defn nothing [] (-> void)) (defn main [] (-> i64) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error] (match error (bodies/Source [_] 0) (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest llvm-ir-dispatch-follows-renamed-imports-and-keeps-ordinary-functions
+  (let [(mut s)
+          (from-source "(module prim) (export render) (defprimitive render :llvm-ir)
+          (module facade) (import \"prim\" :rename [[render build]] :reexport)
+          (module bodyTest) (import \"facade\" :as p :use [build])
+          (defn llvm-ir [(v i64)] (-> i64) v)
+          (defn main [] (-> i64) (llvm-ir (build i64 [(p/build i64 [] \"ret i64 42\")] \"ret $ret $0\")))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut templates) 0
+        (mut calls) 0]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/LLVM-IR) (set! templates (+ templates 1)))
+      (when (= (.kind node) bodies/CALL) (set! calls (+ calls 1))))
+    (assert-eq templates 2)
+    (assert-eq calls 1)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest slice-and-vector-places-check-loads-copies-aliases-and-borrows
+  (for shape ["(slice u8)" "(vec i32 2)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive fetch :load) (defprimitive put :store!)
+        (defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+        (defn read [(v (ref {}))] (-> {}) v)
+        (defn write [(v (mut {})) (new {})] (-> i64) (set! v new))
+        (defn main [(input {})] (-> {})
+          (let [(mut original) input (mut copy) original alias (mut original)
+                (mut writable) (mut original) pointer (allocate {})]
+            (put pointer input) (write (mut writable) (fetch pointer)) (read alias)
+            (set! copy original) copy))"
+               shape
+               shape
+               shape
+               shape
+               shape
+               shape
+               shape)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut slots) 0
+            (mut loads) 0
+            (mut stores) 0
+            (mut views) 0]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (= (.kind node) bodies/LOAD) (set! loads (+ loads 1)))
+          (when (= (.kind node) bodies/STORE) (set! stores (+ stores 1)))
+          (when (= (.kind node) bodies/BORROW)
+            (if (= (.payload node) 3)
+                (set! slots (+ slots 1))
+                (set! views (+ views 1)))))
+        (assert-eq slots 2)
+        (assert (>= loads 4))
+        (assert-eq stores 2)
+        (assert (>= views 4))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest slice-and-vector-places-preserve-write-permissions-and-exact-types
+  (for source ["(defn main [(v (ref (slice u8)))] (-> i64) (set! v \"x\"))"
+               "(defn main [(v (ref (slice u8)))] (-> i64) (let [(mut alias) (mut v)] 42))"
+               "(defn edit [(v (mut (slice u8)))] (-> i64) 42)
+                (defn main [] (-> i64) (let [(mut v) \"x\"] (edit v)))"
+               "(defn edit [(v (mut (slice u8)))] (-> i64) 42)
+                (defn main [] (-> i64) (edit (mut \"x\")))"
+               "(defn main [(p (ptr (slice u8)))] (-> i64) (put p c\"x\"))"
+               "(defn main [(v (mut (vec i32 2))) (new (vec i32 4))] (-> i64) (set! v new))"
+               "(defn main [(v (ref (vec i32 2))) (new (vec i32 2))] (-> i64) (put v new))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive put :store!) {}"
+               source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest array-signatures-stay-values-while-parameters-and-immutable-bindings-are-views
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest)
+          (defn main [(input (array i64 2))] (-> (array i64 2))
+            (let [view input (mut independent) input] (set! independent input) view))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        owner (main-id s)
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))
+        declared (.type (get (.parameters sigs) (cast i64 (.start sig))))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut copies) 0
+        (mut views) 0
+        (mut params) 0]
+    (assert (bodies/array? model declared))
+    (assert-eq (.type (get (.parameters sigs) (cast i64 (.start sig))))
+               declared)
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/PARAMETER)
+        (set! params (+ params 1))
+        (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                   k/REFERENCE)
+        (assert-eq (bodies/pointee model (.type node)) declared))
+      (when (= (.kind node) bodies/BORROW)
+        (when (= (.payload node) 0) (set! views (+ views 1)))
+        (when (= (.payload node) 3) (set! copies (+ copies 1)))))
+    (assert (> params 0))
+    (assert-eq copies 1)
+    (assert-eq views 1)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest plain-array-parameters-borrow-places-and-temporary-values
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest) (defprimitive raw :llvm-ir)
+          (defn take [(input (array i64 2))] (-> i64) 42)
+          (defn make [] (-> (array i64 2)) (raw (array i64 2) [] \"ret $ret zeroinitializer\"))
+          (defn main [(input (array i64 2))] (-> i64) (take input) (take (make)))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut spills) 0]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/BORROW)
+        (when (= (.payload node) 1) (set! spills (+ spills 1))))
+      (when (and (= (.kind node) bodies/CALL) (= (.count node) 1))
+        (let [argument
+                (get (.nodes body)
+                     (cast i64 (get (.operands body) (cast i64 (.start node)))))]
+          (assert-eq (.kind (get (.nodes model) (cast i64 (.type argument))))
+                     k/REFERENCE)
+          (assert (bodies/array? model (bodies/pointee model (.type argument)))))))
+    (assert-eq spills 1)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest array-places-preserve-readonly-permissions-and-extents
+  (for source ["(defn main [(input (array i64 2))] (-> i64) (set! input input))"
+               "(defn main [(input (array i64 2))] (-> i64) (let [(mut alias) (mut input)] 42))"
+               "(defn main [(input (array i64 2))] (-> i64)
+                  (let [(mut independent) input view independent] (set! view input)))"
+               "(defn take [(input (array i64 3))] (-> i64) 42)
+                (defn main [(input (array i64 2))] (-> i64) (take input))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text) "(module bodyTest) {}" source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest array-literals-infer-values-and-use-contextual-elements-and-empty-types
+  (for source ["(defn main [] (-> (array i32 2)) [40 2])"
+               "(defn main [] (-> (slice i32)) [40 2])"
+               "(defn main [] (-> (array i64 0)) [])"
+               "(defn main [] (-> (slice i64)) [])"
+               "(defn main [(v (mut i64))] (-> (array i64 2)) [v 2])"
+               "(defn main [] (-> (array (array i32 2) 2)) [[1 2] [3 4]])"
+               "(defn main [(v (ref i64))] (-> (array (ref i64) 1)) [v])"
+               "(defn take [(v (array i32 2))] (-> i64) 42)
+                (defn main [] (-> i64) (take [40 2]))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text) "(module bodyTest) {}" source)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut literals) 0]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (or (= (.kind node) bodies/ARRAY)
+                    (= (.kind node) bodies/EMPTY-SLICE))
+            (set! literals (+ literals 1))
+            (assert-eq (.payload node) (: 0 u32))))
+        (assert (> literals 0))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest array-literals-reject-missing-context-extents-and-incompatible-elements
+  (for expression ["[]"
+                   "(: [] i64)"
+                   "(: [] (array i64 1))"
+                   "(: [1 2] (array i64 1))"
+                   "[1 true]"
+                   "[true 1]"
+                   "[1 (: 2 i32)]"
+                   "[(nothing)]"
+                   "(: [128] (array i8 1))"
+                   "(: [1] (slice bool))"
+                   "(: [] (array void 0))"
+                   "(: [] (array never 0))"
+                   "(: [(mut v)] (array (ref i64) 1))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defn nothing [] (-> void))
+        (defn main [(v (mut i64))] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error]
+               (match error
+                 (bodies/Source [_] 0)
+                 (bodies/Conversion [_ _ _ _] 0)
+                 (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest array-to-slice-borrows-pointer-reference-and-explicit-load-addresses
+  (for expression ["p" "(fetch p)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive fetch :load)
+        (defn main [(p (ptr (array i64 2)))] (-> (slice i64)) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut slices) 0]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (assert (!= (.kind node) bodies/LOAD))
+          (when (= (.kind node) bodies/ARRAY-SLICE)
+            (set! slices (+ slices 1))
+            (let [child
+                    (get (.nodes body)
+                         (cast i64
+                               (get (.operands body) (cast i64 (.start node)))))]
+              (assert-eq (.kind child) bodies/PARAMETER))))
+        (assert-eq slices 1)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest deep-and-wide-array-literals-check-with-explicit-linear-frames
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(module bodyTest) (defn main [] (-> i64) ")
+    (for i (range 0 2000) (push-str! (mut text) "["))
+    (push-str! (mut text) "1")
+    (for i (range 0 2000) (push-str! (mut text) "]"))
+    (push-str! (mut text) " [")
+    (for i (range 0 2000) (format! (mut text) "{} " i))
+    (push-str! (mut text) "] 42)")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut s))
+          (mut body) (checked (mut model) (mut s) sigs)
+          (mut arrays) 0]
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (when (= (.kind node) bodies/ARRAY) (set! arrays (+ arrays 1))))
+      (assert-eq arrays 2001)
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+; The literal's length is compared with the dependent extent as written, as
+; the reference does, rather than guessed.
+(deftest array-literal-dependent-extents-are-refused-without-guessing-a-length
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest)
+          (defn main [(const N i64)] [] (-> (array i64 N)) [1])")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))]
+    (match (bodies/check! (mut model)
+                          (mut (.symbols s))
+                          (environment s)
+                          sigs
+                          (main-id s)
+                          64)
+      (Ok [body]
+          (let [(mut owned) body] (bodies/free-body! (mut owned)))
+          (assert false))
+      (Err [error]
+           (match error
+             (bodies/Source [diag]
+                            (assert-eq (.msg diag)
+                                       "in 'bodyTest.main': array literal has 1 elements but expected N"))
+             (_ (assert false)))))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest index-primitives-preserve-place-permissions-and-read-held-pointers
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest) (defprimitive at :index)
+          (defn main [(p (ref (ptr i64))) (a (mut (array i64 2))) (r (ref (array i64 2)))]
+            (-> (ptr i64)) (at a 0) (at r 1) (at p 1))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut pointers) 0
+        (mut mutable) 0
+        (mut readonly) 0]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/INDEX)
+        (let [kind (.kind (get (.nodes model) (cast i64 (.type node))))]
+          (cond (= kind k/POINTER)
+                  (do
+                    (set! pointers (+ pointers 1))
+                    (assert-eq (.payload node) (: 0 u32))
+                    (assert-eq (.kind (get (.nodes body)
+                                           (cast i64
+                                                 (get (.operands body)
+                                                      (cast i64 (.start node))))))
+                               bodies/LOAD))
+                (= kind k/MUTABLE-REFERENCE) (set! mutable (+ mutable 1))
+                (= kind k/REFERENCE) (set! readonly (+ readonly 1))
+                :else (assert false)))))
+    (assert-eq pointers 1)
+    (assert-eq mutable 1)
+    (assert-eq readonly 1)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest index-rejects-wrong-arity-types-and-readonly-writes
+  (for expression ["(at)"
+                   "(at p)"
+                   "(at p 0 1)"
+                   "(at 42 0)"
+                   "(at [1 2] 0)"
+                   "(at \"text\" 0)"
+                   "(at p true)"
+                   "(at p 1.0)"
+                   "(at p narrow)"
+                   "(set! (at r 0) 42)"
+                   "(mut (at r 0))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive at :index)
+        (defn main [(p (ptr i64)) (r (ref (array i64 2))) (narrow u32)] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (let [(mut owned) body] (bodies/free-body! (mut owned)))
+              (assert false))
+          (Err [error] (match error (bodies/Source [_] 0) (_ (assert false)))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest generic-index-checking-pins-whole-element-stride
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest) (defprimitive at :index)
+          (defn main [T] [(p (ptr T))] (-> (ptr T)) (at p 1))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut found) false]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/INDEX)
+        (set! found true)
+        (assert-eq (.payload node) (: 0 u32))
+        (assert-eq (.kind (get (.nodes model)
+                               (cast i64 (bodies/pointee model (.type node)))))
+                   k/PARAMETER)))
+    (assert found)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest deferred-arguments-publish-no-holes-or-discarded-attempt-nodes
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest)
+          (defprimitive raw :llvm-ir) (defprimitive convert :cast)
+          (defn marker [] (-> i64) 0)
+          (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+          (defn second [T] [(x T) (y T)] (-> T) y)
+          (defn main [] (-> i64) (let [typed (: 42 i32)
+            value (second (do (marker) (loop (break 0)) (zero)) typed)] (convert i64 value)))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut registry) (instances/new a)
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols s))
+                                         (environment s)
+                                         64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed parameter-kinds/Table))))]
+    ; Source-fact rollback adds one length word, without enlarging expression frames.
+    (assert-eq (sizeof bodies/Frame) 44)
+    (assert-eq (sizeof bodies/Checkpoint) 40)
+    (match (bodies/check-instances! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    sigs
+                                    (main-id s)
+                                    64
+                                    (p/cast (ptr instances/Table)
+                                            (mut registry))
+                                    parameters)
+      (Err [_] (assert false))
+      (Ok [checked]
+          (let [(mut owned) checked
+                (mut uses) (ArrayList::new [u32] a)
+                (mut calls) 0]
+            (graph-valid! owned model)
+            (for _ (.nodes owned) (push! (mut uses) (: 0 u32)))
+            (for node (.nodes owned)
+              (assert (!= (.kind node) bodies/INFER-CALL))
+              (assert (!= (.kind node) bodies/RETRY-CALL))
+              (when (= (.kind node) bodies/CALL) (set! calls (+ calls 1)))
+              (for i (range 0 (cast i64 (.count node)))
+                (let [id (get (.operands owned) (+ (cast i64 (.start node)) i))]
+                  (set! (mut uses) (cast i64 id) (+ (get uses (cast i64 id)) 1)))))
+            (assert-eq calls 1)
+            (assert-eq (len (.targets owned)) 2)
+            (for i (range 1 (len (.nodes owned)))
+              (assert-eq (get uses i)
+                         (if (= (cast u32 i) (.root owned)) (: 0 u32) (: 1 u32))))
+            (free! (mut uses))
+            (bodies/free-body! (mut owned)))))
+    (instances/free-table! (mut registry))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest code-calls-request-expansion-at-the-call-that-fails
+  (let [a (malloc-allocator)]
+    (for expression ["(take x)"
+                     "(literal 17)"
+                     "(literal missing)"
+                     "(literal (number x))"
+                     "(literal (literal 17))"
+                     "(literal (take x))"
+                     "(pair (literal missing) 17)"
+                     "(literal (do missing))"]
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text)
+                   "(module bodyTest)
+          (defn take [(head Code) & (tail Code)] (-> Code) head)
+          (defn literal [(x Code)] (-> Code) x)
+          (defn pair [(x Code) (y Code)] (-> Code) x)
+          (defn number [(x Code)] (-> i64) 42)
+          (defn main [(x Code)] (-> Code) ")
+        (push-str! (mut text) expression)
+        (push-str! (mut text) ")")
+        (let [(mut s) (from-source (str text))
+              (mut model) (types/new a)
+              (mut sigs) (collect (mut model) (mut s))]
+          (match (bodies/check! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                sigs
+                                (main-id s)
+                                64)
+            (Ok [body]
+                (let [(mut owned) body] (bodies/free-body! (mut owned)))
+                (assert false))
+            (Err [error]
+                 (if (= expression "(literal (do missing))")
+                     (match error
+                       (bodies/Unresolved [_ site head _] (assert-eq site head))
+                       (_ (assert false)))
+                     (match error
+                       (bodies/MacroCall [owner site callee]
+                                         (assert-eq owner (main-id s))
+                                         (assert (!= site 0))
+                                         (let [name
+                                                 (if (or (= expression
+                                                            "(take x)")
+                                                         (= expression
+                                                            "(literal (take x))"))
+                                                     "take"
+                                                     (if (= expression
+                                                            "(pair (literal missing) 17)")
+                                                         "pair"
+                                                         "literal"))]
+                                           (assert-eq callee
+                                                      (declarations/lookup (.index s)
+                                                                           (modules/lookup (.graph s)
+                                                                                           (names/find (.symbols s)
+                                                                                                       "bodyTest"))
+                                                                           (names/find (.symbols s)
+                                                                                       name)))))
+                       (_ (assert false))))))
+          (signatures/free-table! (mut sigs))
+          (types/free-table! (mut model))
+          (loader/free-session! (mut s)))
+        (free! (mut text))))))
+
+(deftest zero-argument-code-calls-expand-only-when-the-result-needs-syntax
+  (for scalar [false true]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text)
+                 "(module bodyTest) (defn literal [] (-> Code) '42) (defn main [] (-> ")
+      (push-str! (mut text) (if scalar "i64" "Code"))
+      (push-str! (mut text) ") (literal))")
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Ok [body]
+              (assert (not scalar))
+              (let [(mut owned) body] (bodies/free-body! (mut owned))))
+          (Err [(bodies/MacroCall [owner site callee])]
+               (assert scalar)
+               (assert-eq owner (main-id s))
+               (assert (!= site 0))
+               (assert (!= callee 0)))
+          (_ (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(defn constant-body! [(model (mut types/Table))
+                      (s (mut loader/Session))
+                      (sigs signatures/Table)]
+  (-> (Result bodies/Body bodies/Error))
+  (bodies/check-constant! (mut model)
+                          (mut (.symbols s))
+                          (environment s)
+                          sigs
+                          (declarations/lookup (.index s)
+                                               (modules/lookup (.graph s)
+                                                               (names/find (.symbols s)
+                                                                           "bodyTest"))
+                                               (names/find (.symbols s) "VALUE"))
+                          64
+                          (p/cast (ptr instances/Table) 0)
+                          (zeroed parameter-kinds/Table)
+                          (zeroed fields/Table)
+                          (p/cast (ptr fields/Instances) 0)
+                          (p/cast (ptr traits/Context) 0)))
+
+(deftest constant-initializers-share-expression-typing-and-declared-width-checks
+  (let [a (malloc-allocator)
+        values
+          ["(const VALUE (: 1 u8))"
+           "(const VALUE u16 65535)"
+           "(const VALUE (let [x (: 7 i8)] (if true x (: 9 i8))))"
+           "(defprimitive add :iadd) (const VALUE (add (: 40 i32) 2))"
+           "(defn make [] (-> i16) 42) (const VALUE (make))"
+           "(const VALUE f32 1.5)"]
+        widths [(: 8 u64) 16 8 32 16 32]]
+    (for i (range 0 (len values))
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text) "(module bodyTest) ")
+        (push-str! (mut text) (get values i))
+        (let [(mut s) (from-source (str text))
+              (mut model) (types/new a)
+              (mut sigs) (collect (mut model) (mut s))
+              (mut body)
+                (match (constant-body! (mut model) (mut s) sigs)
+                  (Ok [body] body)
+                  (_ (do (assert false) (zeroed bodies/Body))))]
+          (graph-valid! body model)
+          (assert-eq (.identity (get (.nodes model)
+                                     (cast i64
+                                           (.type (get (.nodes body)
+                                                       (cast i64 (.root body)))))))
+                     (get widths i))
+          (bodies/free-body! (mut body))
+          (signatures/free-table! (mut sigs))
+          (types/free-table! (mut model))
+          (loader/free-session! (mut s)))
+        (free! (mut text))))))
+
+(deftest constant-initializers-reject-bad-shapes-ranges-and-escaping-locals
+  (let [a (malloc-allocator)]
+    (for value ["(const VALUE)"
+                "(const VALUE i8 128)"
+                "(const VALUE u8 -1)"
+                "(const VALUE i64 true)"
+                "(const VALUE (do (let [x 7] 0) x))"
+                "(const VALUE i64 1 2)"]
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text) "(module bodyTest) ")
+        (push-str! (mut text) value)
+        (let [(mut s) (from-source (str text))
+              (mut model) (types/new a)
+              (mut sigs) (collect (mut model) (mut s))]
+          (match (constant-body! (mut model) (mut s) sigs)
+            (Err [_] 0)
+            (Ok [body]
+                (let [(mut body) body] (bodies/free-body! (mut body)))
+                (assert false)))
+          (signatures/free-table! (mut sigs))
+          (types/free-table! (mut model))
+          (loader/free-session! (mut s)))
+        (free! (mut text))))))
+
+; The same checker backs functions and constant initializers. Resume must retain
+; lexical/control state and the postorder prefix even if its owner array moves.
+(defn advance-simple! [(model (mut types/Table))
+                       (s (mut loader/Session))
+                       (sigs signatures/Table)
+                       (check (mut bodies/Check))]
+  (-> (Result bool bodies/Error))
+  (bodies/advance-check! (mut model)
+                         (mut check)
+                         (mut (.symbols s))
+                         (environment s)
+                         sigs
+                         64
+                         (p/cast (ptr instances/Table) 0)
+                         (zeroed parameter-kinds/Table)
+                         (zeroed fields/Table)
+                         (p/cast (ptr fields/Instances) 0)
+                         (p/cast (ptr traits/Context) 0)))
+
+(deftest constant-dependency-resumes-retained-prefix-after-owner-moves
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest)
+          (const A 1) (const B 2) (const C 3)
+          (defn main [] (-> i64)
+            (let [prefix 17] (block* :done (do prefix A prefix B prefix (break :done C)))))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut values) (constant-values/new a)
+        owner (main-id s)
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (_ (do (assert false) (zeroed signatures/Signature))))
+        (mut checks) (ArrayList::new [bodies/Check] a)
+        state
+          (match (bodies/start-signature! (mut model)
+                                          (mut (.symbols s))
+                                          (environment s)
+                                          sigs
+                                          sig
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table) 0)
+                                          (zeroed parameter-kinds/Table)
+                                          (zeroed fields/Table)
+                                          (p/cast (ptr fields/Instances) 0)
+                                          (p/cast (ptr traits/Context) 0))
+            (Ok [state] state)
+            (_ (do (assert false) (zeroed bodies/Check))))
+        (mut previous) (: 0 i64)]
+    (set! (.constants model) (p/cast (ptr constant-values/Table) (mut values)))
+    (push! (mut checks) state)
+    (for name ["A" "B" "C"]
+      (let [dependency
+              (declarations/lookup (.index s)
+                                   (modules/lookup (.graph s)
+                                                   (names/find (.symbols s)
+                                                               "bodyTest"))
+                                   (names/find (.symbols s) name))
+            result
+              (advance-simple! (mut model) (mut s) sigs (elem (mut checks) 0))
+            count (len (.nodes (.body (get checks 0))))
+            work (len (.work (get checks 0)))
+            controls (len (.controls (get checks 0)))]
+        (match result
+          (Err [(bodies/ConstantDependency [actual site target])]
+               (assert-eq actual owner)
+               (assert (!= site 0))
+               (assert-eq target dependency))
+          (_ (assert false)))
+        (assert (> count previous))
+        (set! previous count)
+        (assert (not (.done (get checks 0))))
+        ; No publication means the identical child stays suspended, with no new
+        ; IR, control scopes, argument transactions or parent preprocessing.
+        (match (advance-simple! (mut model) (mut s) sigs (elem (mut checks) 0))
+          (Err [(bodies/ConstantDependency [_ _ target])]
+               (assert-eq target dependency))
+          (_ (assert false)))
+        (assert-eq (len (.nodes (.body (get checks 0)))) count)
+        (assert-eq (len (.work (get checks 0))) work)
+        (assert-eq (len (.controls (get checks 0))) controls)
+        (reserve! (mut checks) (+ (len checks) (* 64 (cast i64 dependency))))
+        (let [type (.integer (get checks 0))]
+          (match (constant-values/publish! (mut values)
+                                           dependency
+                                           (constant-values/Value
+                                             :low 42
+                                             :high 0
+                                             :type type
+                                             :flags constant-values/LITERAL))
+            (Ok [_] 0)
+            (_ (assert false))))))
+    (match (advance-simple! (mut model) (mut s) sigs (elem (mut checks) 0))
+      (Ok [done] (assert done))
+      (_ (assert false)))
+    (let [(mut body) (bodies/take-check-body! (elem (mut checks) 0))]
+      (graph-valid! body model)
+      (assert (> (len (.nodes body)) previous))
+      (bodies/free-body! (mut body)))
+    (bodies/free-check! (elem (mut checks) 0))
+    (free! (mut checks))
+    (set! (.constants model) (p/cast (ptr constant-values/Table) 0))
+    (constant-values/free-table! (mut values))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest suspended-inference-argument-retains-one-transaction-and-can-retry
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest)
+          (const A 1) (defprimitive raw :llvm-ir)
+          (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+          (defn second [T] [(x T) (y T)] (-> i32) 42)
+          (defn main [] (-> i32) (second (do A (zero)) (: 42 i32)))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut registry) (instances/new a)
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols s))
+                                         (environment s)
+                                         64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed parameter-kinds/Table))))
+        (mut values) (constant-values/new a)
+        owner (main-id s)
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (_ (do (assert false) (zeroed signatures/Signature))))
+        (mut check)
+          (match (bodies/start-signature! (mut model)
+                                          (mut (.symbols s))
+                                          (environment s)
+                                          sigs
+                                          sig
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table)
+                                                  (mut registry))
+                                          parameters
+                                          (zeroed fields/Table)
+                                          (p/cast (ptr fields/Instances) 0)
+                                          (p/cast (ptr traits/Context) 0))
+            (Ok [state] state)
+            (_ (do (assert false) (zeroed bodies/Check))))
+        (mut observed) (ArrayList::new [bodies/SyntaxType] a)
+        (mut observation-count) (: -1 i64)
+        (mut dependency) (: 0 u32)
+        (mut checks) (ArrayList::new [bodies/Check] a)]
+    (set! (.observed check)
+          (p/cast (ptr (ArrayList bodies/SyntaxType)) (mut observed)))
+    (set! (.constants model) (p/cast (ptr constant-values/Table) (mut values)))
+    (for _ (range 0 3)
+      (match (bodies/advance-check! (mut model)
+                                    (mut check)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    sigs
+                                    64
+                                    (p/cast (ptr instances/Table)
+                                            (mut registry))
+                                    parameters
+                                    (zeroed fields/Table)
+                                    (p/cast (ptr fields/Instances) 0)
+                                    (p/cast (ptr traits/Context) 0))
+        (Err [(bodies/ConstantDependency [_ _ target])]
+             (set! dependency target))
+        (_ (assert false)))
+      (assert-eq (len (.transactions check)) 1)
+      (if (< observation-count 0)
+          (set! observation-count (len observed))
+          (assert-eq (len observed) observation-count)))
+    (assert-eq (p/cast u64 (.constraints check)) 0)
+    (let [ctx
+            (bodies/check-context (mut check)
+                                  (mut (.symbols s))
+                                  (environment s)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  (zeroed fields/Table)
+                                  (p/cast (ptr fields/Instances) 0)
+                                  (p/cast (ptr traits/Context) 0))
+          graph
+            (match (bodies/ensure-constraints! ctx)
+              (Ok [state] state)
+              (_ (do (assert false) (p/cast (ptr constraints/Graph) 0))))
+          hole
+            (match (constraints/variable! (mut model))
+              (Ok [id] id)
+              (_ (do (assert false) (: 0 u32))))]
+      (assert-eq (len (.marks graph)) 1)
+      (match (constraints/equate! graph model hole (.integer check))
+        (Ok [_] 0)
+        (_ (assert false))))
+    (push! (mut checks) check)
+    (for _ (range 0 40) (push! (mut checks) (zeroed bodies/Check)))
+    (match (constant-values/publish! (mut values)
+                                     dependency
+                                     (constant-values/Value
+                                       :low 1
+                                       :high 0
+                                       :type (.integer check)
+                                       :flags constant-values/LITERAL))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (bodies/advance-check! (mut model)
+                                  (elem (mut checks) 0)
+                                  (mut (.symbols s))
+                                  (environment s)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  (zeroed fields/Table)
+                                  (p/cast (ptr fields/Instances) 0)
+                                  (p/cast (ptr traits/Context) 0))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (len (.transactions (get checks 0))) 0)
+    (assert-eq (len (.marks (.constraints (get checks 0)))) 0)
+    (assert-eq (len (.changes (.constraints (get checks 0)))) 0)
+    (assert-eq (len (.links (.constraints (get checks 0)))) 0)
+    ; The argument containing (zero) is retried after the sibling supplies T.
+    ; A rolled-back attempt must not leak source facts or unresolved variables.
+    (assert (> (len observed) 0))
+    (for i (range 0 (len observed))
+      (let [fact (get observed i)]
+        (for j (range 0 i) (assert (!= (.site fact) (.site (get observed j)))))
+        (match (constraints/resolve! (.constraints (get checks 0))
+                                     (mut model)
+                                     (.type fact))
+          (Ok [_] 0)
+          (_ (assert false)))))
+    (let [(mut body) (bodies/take-check-body! (elem (mut checks) 0))]
+      (graph-valid! body model)
+      (for node (.nodes body)
+        (assert (!= (.kind node) bodies/INFER-CALL))
+        (assert (!= (.kind node) bodies/RETRY-CALL)))
+      (bodies/free-body! (mut body)))
+    (bodies/free-check! (elem (mut checks) 0))
+    (free! (mut checks))
+    (free! (mut observed))
+    (set! (.constants model) (p/cast (ptr constant-values/Table) 0))
+    (constant-values/free-table! (mut values))
+    (instances/free-table! (mut registry))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest associated-inherent-calls-share-generic-instantiation-and-result-context
+  (for program ["(defstruct Box []) (impl Box (new [] (-> i64) 42))
+                 (defn main [] (-> i64) (Box::new))"
+                "(impl i64 (answer [] (-> i64) 42)) (defn main [] (-> i64) (i64::answer))"
+                "(defstruct Box [T] [(value T)])
+                 (impl [T] (Box T) (new [(value T)] (-> (Box T)) (Box :value value)))
+                 (defn main [] (-> i64) (.value (Box::new [i64] 42)))"
+                "(defstruct Box [T] [(value T)])
+                 (impl [T] (Box T) (new [(value T)] (-> (Box T)) (Box :value value)))
+                 (defn main [] (-> i64) (.value (Box::new 42)))"
+                "(defprimitive blank :zeroed) (defstruct Box [T] [(value T)])
+                 (impl [T] (Box T) (new [] (-> (Box T)) (blank (Box T))))
+                 (defn main [] (-> (Box i64)) (Box::new))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(module bodyTest) ")
+      (push-str! (mut text) program)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut parameters)
+              (match (parameter-kinds/build! (mut model)
+                                             (mut (.symbols s))
+                                             (environment s)
+                                             64)
+                (Ok [table] table)
+                (_ (do (assert false) (zeroed parameter-kinds/Table))))
+            (mut nominals)
+              (match (fields/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+                (Ok [table] table)
+                (_ (do (assert false) (fields/new a))))
+            (mut bound) (fields/new-instances a)
+            (mut context)
+              (match (traits/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    sigs
+                                    64)
+                (Ok [context] context)
+                (_ (do (assert false) (zeroed traits/Context))))
+            (mut registry) (instances/new a)]
+        (set! (.traits registry) (p/cast (ptr traits/Context) (mut context)))
+        (match (bodies/check-traits! (mut model)
+                                     (mut (.symbols s))
+                                     (environment s)
+                                     sigs
+                                     (main-id s)
+                                     64
+                                     (p/cast (ptr instances/Table)
+                                             (mut registry))
+                                     parameters
+                                     nominals
+                                     (p/cast (ptr fields/Instances) (mut bound))
+                                     (p/cast (ptr traits/Context) (mut context)))
+          (Ok [body]
+              (let [(mut body) body]
+                (graph-valid! body model)
+                (bodies/free-body! (mut body))))
+          (Err [_] (assert false)))
+        (instances/free-table! (mut registry))
+        (traits/free-context! (mut context))
+        (fields/free-instances! (mut bound))
+        (fields/free-table! (mut nominals))
+        (parameter-kinds/free-table! (mut parameters))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest dynamic-stack-bytes-checks-u64-count-and-byte-pointer-result
+  (for expression ["(bytes (: 0 u64))"
+                   "(bytes (: 17 u64))"
+                   "(bytes n)"
+                   "(bytes (do n))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive bytes :alloc-stack-bytes)
+        (defn main [(n u64)] (-> (ptr u8)) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut found) false]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (= (.kind node) bodies/ALLOC)
+            (set! found true)
+            (assert-eq (.count node) (: 1 u32))
+            (let [operand
+                    (get (.nodes body)
+                         (cast i64
+                               (get (.operands body) (cast i64 (.start node)))))
+                  count (get (.nodes model) (cast i64 (.type operand)))
+                  byte
+                    (get (.nodes model)
+                         (cast i64 (bodies/pointee model (.type node))))]
+              (assert-eq (.kind count) k/UNSIGNED)
+              (assert-eq (.identity count) (: 64 u64))
+              (assert-eq (.kind byte) k/UNSIGNED)
+              (assert-eq (.identity byte) (: 8 u64)))))
+        (assert found)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest dynamic-stack-bytes-rejects-wrong-count-types-and-arity
+  (for expression ["(bytes)"
+                   "(bytes 1 2)"
+                   "(bytes true)"
+                   "(bytes -1)"
+                   "(bytes 1.5)"
+                   "(bytes 17)"
+                   "(bytes (: 1 i64))"
+                   "(bytes (: 1 u32))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive bytes :alloc-stack-bytes)
+        (defn main [] (-> (ptr u8)) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Err [_] 0)
+          (Ok [body]
+              (let [(mut body) body] (bodies/free-body! (mut body)))
+              (println "accepted invalid byte count: {}" expression)
+              (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest static-allocation-checks-storage-type-and-publishes-distinct-provenance
+  (for expression ["(cell i64)" "(cell (array i64 3))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive cell :alloc-static) (defn main [] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut checked) (checked (mut model) (mut s) sigs)
+            (mut found) false]
+        (for node (.nodes checked)
+          (when (= (.kind node) bodies/STATIC)
+            (set! found true)
+            (assert-eq (.count node) (: 0 u32))
+            (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                       k/POINTER)))
+        (assert found)
+        (bodies/free-body! (mut checked))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest heap-allocation-checks-storage-type-and-publishes-nonstack-provenance
+  (for expression ["(cell i64)" "(cell (array i64 3))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive cell :alloc-heap) (defn main [] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut checked) (checked (mut model) (mut s) sigs)
+            (mut found) false]
+        (for node (.nodes checked)
+          (when (= (.kind node) bodies/HEAP)
+            (set! found true)
+            (assert-eq (.count node) (: 0 u32))
+            (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                       k/POINTER)))
+        (assert found)
+        (bodies/free-body! (mut checked))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest free-rejects-nonpointer-values-and-invalid-arity
+  (for expression ["(release)"
+                   "(release 1 2)"
+                   "(release 1)"
+                   "(release true)"
+                   "(release 1.5)"
+                   "(let [(mut p) (convert (ptr i8) 0)] (release p))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive release :free) (defprimitive convert :cast) (defn main [] (-> i64) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Err [(bodies/Source [_])] 0)
+          (Ok [body]
+              (let [(mut body) body] (bodies/free-body! (mut body)))
+              (assert false))
+          (_ (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest volatile-memory-checking-keeps-result-and-store-value-types-independent-of-the-address
+  (for expression ["(read u16 p)" "(write p (: 42 u32))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive read :volatile-load) (defprimitive write :volatile-store!)
+        (defn main [(p (ptr u8))] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))
+            (mut body) (checked (mut model) (mut s) sigs)
+            (mut found) false]
+        (graph-valid! body model)
+        (for node (.nodes body)
+          (when (or (= (.kind node) bodies/VOLATILE-LOAD)
+                    (= (.kind node) bodies/VOLATILE-STORE))
+            (set! found true)
+            (let [type (get (.nodes model) (cast i64 (.type node)))]
+              (assert-eq (.identity type)
+                         (if (= (.kind node) bodies/VOLATILE-LOAD)
+                             (: 16 u64)
+                             64)))
+            (when (= (.kind node) bodies/VOLATILE-STORE)
+              (let [value (get (.operands body) (+ (cast i64 (.start node)) 1))
+                    type
+                      (get (.nodes model)
+                           (cast i64
+                                 (.type (get (.nodes body) (cast i64 value)))))]
+                (assert-eq (.kind type) k/UNSIGNED)
+                (assert-eq (.identity type) (: 32 u64))))))
+        (assert found)
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest volatile-memory-rejects-invalid-arity-addresses-and-void-values
+  (for expression ["(read)"
+                   "(read i64)"
+                   "(read i64 p p)"
+                   "(read i64 7)"
+                   "(write p)"
+                   "(write p 1 2)"
+                   "(write 7 1)"
+                   "(write p (nothing))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive read :volatile-load) (defprimitive write :volatile-store!)
+        (defn nothing [] (-> void) (do)) (defn main [(p (ptr u8))] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Err [_] 0)
+          (Ok [body]
+              (let [(mut body) body] (bodies/free-body! (mut body)))
+              (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest fence-rejects-any-runtime-or-type-argument
+  (for expression ["(barrier 1)" "(barrier i64)" "(barrier 1 2)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive barrier :fence!) (defn main [] (-> i64) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Err [(bodies/Source [_])] 0)
+          (_ (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest linker-address-rejects-invalid-symbol-literals-and-arity
+  (for expression ["(symbol)"
+                   "(symbol 1)"
+                   "(symbol \"\")"
+                   "(symbol \"a\\0b\")"
+                   "(symbol c\"labs\")"
+                   "(symbol (do \"labs\"))"
+                   "(symbol labs labs)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive symbol :linker-address) (defn main [] (-> i64) {})"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Err [(bodies/Source [_])] 0)
+          (_ (assert false)))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest field-reflection-preserves-computed-operands-and-canonical-type-payloads
+  (let [(mut s)
+          (from-source "(module prim) (export name kind typename index)
+          (defprimitive name :field-name) (defprimitive kind :field-type-kind)
+          (defprimitive typename :field-type-name) (defprimitive index :field-index)
+          (module bodyTest) (import \"prim\" :as reflection)
+          (defprimitive add :iadd) (defstruct Pair [(left i64) (right u8)])
+          (defn main [(i i32) (name (slice u8))] (-> i64)
+            (reflection/name Pair (add i 1))
+            (reflection/kind Pair i)
+            (reflection/typename Pair i)
+            (reflection/index Pair name))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs) (collect (mut model) (mut s))
+        (mut body) (checked (mut model) (mut s) sigs)
+        (mut count) 0
+        (mut adds) 0
+        (mut type) (: 0 u32)]
+    (graph-valid! body model)
+    (for node (.nodes body)
+      (when (= (.kind node) bodies/BINARY) (set! adds (+ adds 1)))
+      (when (bodies/field-query? (.kind node))
+        (assert-eq (.count node) (: 1 u32))
+        (assert (bodies/typed-query? (.kind node)))
+        (if (= type 0)
+            (set! type (.payload node))
+            (assert-eq type (.payload node)))
+        (assert-eq (.kind (get (.nodes model) (cast i64 (.payload node))))
+                   k/NOMINAL)
+        (if (or (= (.kind node) (+ bodies/FIELD-QUERY 1))
+                (= (.kind node) (+ bodies/FIELD-QUERY 3)))
+            (assert-eq (.kind (get (.nodes model) (cast i64 (.type node))))
+                       k/SIGNED)
+            (assert (bodies/text-type? model (.type node) false)))
+        (set! count (+ count 1))))
+    (assert-eq count 4)
+    (assert-eq adds 1)
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest field-reflection-rejects-invalid-arity-and-operand-types
+  (for expression ["(name Pair)"
+                   "(name Pair 0 1)"
+                   "(name Pair true)"
+                   "(name Pair 1.0)"
+                   "(name Pair \"left\")"
+                   "(index Pair 0)"
+                   "(name 3 0)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module bodyTest) (defprimitive name :field-name) (defprimitive index :field-index)
+        (defstruct Pair [(left i64)]) (defn main [] (-> i64) {} 0)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (collect (mut model) (mut s))]
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (main-id s)
+                              64)
+          (Err [_] 0)
+          (Ok [body]
+              (let [(mut body) body]
+                (bodies/free-body! (mut body))
+                (assert false))))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest embedded-declaration-expressions-exclude-siblings-and-runtime-parameters
+  (for expression ["false"
+                   "(predicate)"
+                   "(if true false true)"
+                   "value"
+                   "\"wrong\""]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)
+          _text
+            (format! (mut text)
+                     "(module bodyTest) (defannotation :flag bool)
+            (defn predicate [] (-> bool) true)
+            (defn main :flag {} [(value bool)] (-> i64) 42)"
+                     expression)
+          (mut source) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut source))
+          owner (main-id source)
+          decl (get (.declarations (.index source)) (cast i64 owner))
+          file (get (.files (.store source)) (cast i64 (.file decl)))
+          tree
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))
+          name (s/next tree (.first (s/at tree (.node decl))))
+          value (s/next tree (s/next tree name))
+          schema
+            (match (get (.annotations (.index source))
+                        (names/find (.symbols source) "flag"))
+              (Some [schema] schema)
+              (_ (do (assert false) (: 0 u32))))
+          boolean
+            (match (types/intern! (mut model) k/BOOL 0 [])
+              (Ok [id] id)
+              (_ (do (assert false) (: 0 u32))))
+          expected (and (!= expression "value") (!= expression "\"wrong\""))]
+      (match (bodies/check-annotation! (mut model)
+                                       (mut (.symbols source))
+                                       (environment source)
+                                       sigs
+                                       owner
+                                       value
+                                       schema
+                                       0
+                                       64
+                                       (p/cast (ptr instances/Table) 0)
+                                       (zeroed parameter-kinds/Table)
+                                       (zeroed fields/Table)
+                                       (p/cast (ptr fields/Instances) 0)
+                                       (p/cast (ptr traits/Context) 0))
+        (Ok [body]
+            (assert expected)
+            (let [(mut owned) body
+                  root (get (.nodes body) (cast i64 (.root body)))]
+              (graph-valid! body model)
+              (assert-eq (.type root) boolean)
+              (assert-eq (.count root) (: 1 u32))
+              (bodies/free-body! (mut owned))))
+        (Err [_] (assert (not expected))))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source))
+      (free! (mut text)))))
+
+(deftest annotation-schema-types-and-values-keep-distinct-module-contexts
+  (for expression ["(convert (ptr schema.Flag) 0)"
+                   "(convert (ptr bodyTest.Flag) 0)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)
+          _text
+            (format! (mut text)
+                     "(module schema) (defstruct Flag []) (defannotation :flag (ptr Flag))
+            (module bodyTest) (defstruct Flag []) (defprimitive convert :cast)
+            (defn main :flag {} [(value bool)] (-> i64) 42)"
+                     expression)
+          (mut source) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut source))
+          owner (main-id source)
+          decl (get (.declarations (.index source)) (cast i64 owner))
+          file (get (.files (.store source)) (cast i64 (.file decl)))
+          tree
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))
+          name (s/next tree (.first (s/at tree (.node decl))))
+          value (s/next tree (s/next tree name))
+          schema
+            (match (get (.annotations (.index source))
+                        (names/find (.symbols source) "flag"))
+              (Some [schema] schema)
+              (_ (do (assert false) (: 0 u32))))
+          expected (= expression "(convert (ptr schema.Flag) 0)")]
+      (match (bodies/check-annotation! (mut model)
+                                       (mut (.symbols source))
+                                       (environment source)
+                                       sigs
+                                       owner
+                                       value
+                                       schema
+                                       0
+                                       64
+                                       (p/cast (ptr instances/Table) 0)
+                                       (zeroed parameter-kinds/Table)
+                                       (zeroed fields/Table)
+                                       (p/cast (ptr fields/Instances) 0)
+                                       (p/cast (ptr traits/Context) 0))
+        (Ok [body]
+            (assert expected)
+            (let [(mut owned) body
+                  root (get (.nodes body) (cast i64 (.root body)))]
+              (graph-valid! body model)
+              (assert-eq (.kind (get (.nodes model) (cast i64 (.type root))))
+                         k/POINTER)
+              (assert-eq (.count root) (: 1 u32))
+              (bodies/free-body! (mut owned))))
+        (Err [_] (assert (not expected))))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source))
+      (free! (mut text)))))
+
+(deftest failed-pending-constructor-publication-preserves-the-original-body
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module bodyTest)
+          (defsum Answer [T E] (Yes [(value T)]) (No [(first E) (second E)]))
+          (defn main [] (-> i64)
+            (let [r (No [i64 i64] 42 256)] 42))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut source))
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols source))
+                                         (environment source)
+                                         64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed parameter-kinds/Table))))
+        (mut nominals)
+          (match (fields/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (fields/new a))))
+        (mut bound) (fields/new-instances a)
+        (mut context)
+          (match (traits/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                sigs
+                                64)
+            (Ok [context] context)
+            (_ (do (assert false) (zeroed traits/Context))))
+        (mut registry) (instances/new a)
+        owner (main-id source)
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (_ (do (assert false) (zeroed signatures/Signature))))
+        (mut check)
+          (match (bodies/start-signature! (mut model)
+                                          (mut (.symbols source))
+                                          (environment source)
+                                          sigs
+                                          sig
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table)
+                                                  (mut registry))
+                                          parameters
+                                          nominals
+                                          (p/cast (ptr fields/Instances)
+                                                  (mut bound))
+                                          (p/cast (ptr traits/Context)
+                                                  (mut context)))
+            (Ok [check] check)
+            (_ (do (assert false) (zeroed bodies/Check))))]
+    (set! (.traits registry) (p/cast (ptr traits/Context) (mut context)))
+    (match (bodies/advance-check! (mut model)
+                                  (mut check)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  nominals
+                                  (p/cast (ptr fields/Instances) (mut bound))
+                                  (p/cast (ptr traits/Context) (mut context)))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [ctx
+            (bodies/check-context (mut check)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  nominals
+                                  (p/cast (ptr fields/Instances) (mut bound))
+                                  (p/cast (ptr traits/Context) (mut context)))]
+      (match (bodies/ensure-constraints! ctx) (Ok [_] 0) (_ (assert false))))
+    ; Build the pending state directly: its first field needs a valid cast;
+    ; the second field fails range checking after that cast was staged.
+    (for i (range 1 (len (.nodes (.body check))))
+      (let [node (elem (mut (.nodes (.body check))) i)]
+        (when (= (.kind node) bodies/SUM)
+          (let [old (.type node)
+                owner (.identity (get (.nodes model) (cast i64 old)))
+                first (get (types/arguments model old) 0)
+                byte
+                  (match (types/intern! (mut model) k/UNSIGNED 8 [])
+                    (Ok [id] id)
+                    (_ (do (assert false) (: 0 u32))))
+                pending
+                  (match (types/intern! (mut model)
+                                        k/APPLICATION
+                                        owner
+                                        [first byte])
+                    (Ok [id] id)
+                    (_ (do (assert false) (: 0 u32))))]
+            (set! (.kind node) bodies/PENDING-SUM)
+            (set! (.type node) pending))
+          (break))))
+    (let [(mut before) (bodies/copy-body (.body check))
+          ctx
+            (bodies/check-context (mut check)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  nominals
+                                  (p/cast (ptr fields/Instances) (mut bound))
+                                  (p/cast (ptr traits/Context) (mut context)))
+          (mut pending) 0]
+      (for node (.nodes before)
+        (when (= (.kind node) bodies/PENDING-SUM) (set! pending (+ pending 1))))
+      (assert (> pending 0))
+      (match (bodies/finalize-constraints! (mut model)
+                                           ctx
+                                           (mut (.body check))
+                                           (mut (.flags check)))
+        (Err [(bodies/Source [_])] 0)
+        (_ (assert false)))
+      (assert-eq (.root before) (.root (.body check)))
+      (assert-eq (len (.nodes before)) (len (.nodes (.body check))))
+      (assert-eq (len (.operands before)) (len (.operands (.body check))))
+      (assert-eq (len (.targets before)) (len (.targets (.body check))))
+      (for i (range 0 (len (.nodes before)))
+        (let [old (get (.nodes before) i)
+              now (get (.nodes (.body check)) i)]
+          (assert-eq (.kind old) (.kind now))
+          (assert-eq (.type old) (.type now))
+          (assert-eq (.site old) (.site now))
+          (assert-eq (.start old) (.start now))
+          (assert-eq (.count old) (.count now))
+          (assert-eq (.payload old) (.payload now))))
+      (for i (range 0 (len (.operands before)))
+        (assert-eq (get (.operands before) i) (get (.operands (.body check)) i)))
+      (for i (range 0 (len (.targets before)))
+        (assert-eq (get (.targets before) i) (get (.targets (.body check)) i)))
+      (bodies/free-body! (mut before)))
+    (bodies/free-check! (mut check))
+    (instances/free-table! (mut registry))
+    (traits/free-context! (mut context))
+    (fields/free-instances! (mut bound))
+    (fields/free-table! (mut nominals))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest failed-ordinary-coercion-does-not-retain-a-generic-instance
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module bodyTest)
+          (defn choose [T] [(x (mut T)) (y i64)] (-> i64) 7)
+          (impl i64 (choose [(x i64) (y i64)] (-> i64) 42))
+          (defn main [] (-> i64) (choose 1 2))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut s))
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols s))
+                                         (environment s)
+                                         64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed parameter-kinds/Table))))
+        (mut nominals)
+          (match (fields/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (fields/new a))))
+        (mut bound) (fields/new-instances a)
+        (mut context)
+          (match (traits/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                sigs
+                                64)
+            (Ok [context] context)
+            (_ (do (assert false) (zeroed traits/Context))))
+        (mut registry) (instances/new a)]
+    (set! (.traits registry) (p/cast (ptr traits/Context) (mut context)))
+    (match (bodies/check-traits! (mut model)
+                                 (mut (.symbols s))
+                                 (environment s)
+                                 sigs
+                                 (main-id s)
+                                 64
+                                 (p/cast (ptr instances/Table) (mut registry))
+                                 parameters
+                                 nominals
+                                 (p/cast (ptr fields/Instances) (mut bound))
+                                 (p/cast (ptr traits/Context) (mut context)))
+      (Ok [body]
+          (let [(mut body) body]
+            (graph-valid! body model)
+            (for node (.nodes body)
+              (assert (not (bodies/candidate-call? (.kind node))))
+              (assert (not (bodies/retry-call? (.kind node)))))
+            (bodies/free-body! (mut body))))
+      (Err [_] (assert false)))
+    ; Only the selected inherent method may be queued. The ordinary source
+    ; declaration and its instance signature must remain separate namespaces.
+    (assert-eq (len (.instances registry)) 2)
+    (assert-eq (len (.functions (.signatures registry))) 1)
+    (let [entry (get (.instances registry) 1)
+          decl (get (.declarations (.index s)) (cast i64 (.owner entry)))]
+      (assert-eq (.kind decl) (: 17 u32)))
+    (instances/free-table! (mut registry))
+    (traits/free-context! (mut context))
+    (fields/free-instances! (mut bound))
+    (fields/free-table! (mut nominals))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest failed-candidate-restores-nominal-equations-and-the-checked-body
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module bodyTest)
+          (defsum Answer [T E] (Yes [(value T)]) (No [(first E) (second E)]))
+          (defn choose [(x (Answer bool i64)) (y bool)] (-> i64) 7)
+          (defn main [] (-> i64)
+            (let [r (No [i64 i64] 42 256)] 42))")
+        (mut model) (types/new a)
+        (mut sigs) (collect (mut model) (mut source))
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols source))
+                                         (environment source)
+                                         64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed parameter-kinds/Table))))
+        (mut nominals)
+          (match (fields/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (fields/new a))))
+        (mut bound) (fields/new-instances a)
+        (mut context)
+          (match (traits/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                sigs
+                                64)
+            (Ok [context] context)
+            (_ (do (assert false) (zeroed traits/Context))))
+        (mut registry) (instances/new a)
+        owner (main-id source)
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (_ (do (assert false) (zeroed signatures/Signature))))
+        (mut check)
+          (match (bodies/start-signature! (mut model)
+                                          (mut (.symbols source))
+                                          (environment source)
+                                          sigs
+                                          sig
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table)
+                                                  (mut registry))
+                                          parameters
+                                          nominals
+                                          (p/cast (ptr fields/Instances)
+                                                  (mut bound))
+                                          (p/cast (ptr traits/Context)
+                                                  (mut context)))
+            (Ok [check] check)
+            (_ (do (assert false) (zeroed bodies/Check))))]
+    (set! (.traits registry) (p/cast (ptr traits/Context) (mut context)))
+    (match (bodies/advance-check! (mut model)
+                                  (mut check)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  nominals
+                                  (p/cast (ptr fields/Instances) (mut bound))
+                                  (p/cast (ptr traits/Context) (mut context)))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [ctx
+            (bodies/check-context (mut check)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  sigs
+                                  64
+                                  (p/cast (ptr instances/Table) (mut registry))
+                                  parameters
+                                  nominals
+                                  (p/cast (ptr fields/Instances) (mut bound))
+                                  (p/cast (ptr traits/Context) (mut context)))
+          graph
+            (match (bodies/ensure-constraints! ctx)
+              (Ok [graph] graph)
+              (_ (do (assert false) (p/cast (ptr constraints/Graph) 0))))
+          hole
+            (match (constraints/variable! (mut model))
+              (Ok [id] id)
+              (_ (do (assert false) (: 0 u32))))
+          target
+            (declarations/lookup (.index source)
+                                 (.module (get (.declarations (.index source))
+                                               (cast i64 owner)))
+                                 (names/find (.symbols source) "choose"))
+          (mut value) (: 0 u32)]
+      (for i (range 1 (len (.nodes (.body check))))
+        (let [node (get (.nodes (.body check)) i)]
+          (when (= (.kind node) bodies/SUM)
+            (let [old (.type node)
+                  declaration (.identity (get (.nodes model) (cast i64 old)))
+                  error (get (types/arguments model old) 1)
+                  pending
+                    (match (types/intern! (mut model)
+                                          k/APPLICATION
+                                          declaration
+                                          [hole error])
+                      (Ok [id] id)
+                      (_ (do (assert false) (: 0 u32))))]
+              (set! (.kind (elem (mut (.nodes (.body check))) i))
+                    bodies/PENDING-SUM)
+              (set! (.type (elem (mut (.nodes (.body check))) i)) pending)
+              (set! value (cast u32 i)))
+            (break))))
+      (assert (!= value 0))
+      (let [start (cast u32 (len (.operands (.body check))))
+            _first (push! (mut (.operands (.body check))) value)
+            _second
+              (push! (mut (.operands (.body check))) (.root (.body check)))
+            node
+              (bodies/Node
+                :kind bodies/CALL
+                :type (.result sig)
+                :site 0
+                :start start
+                :count 2
+                :payload target)
+            (mut before) (bodies/copy-body (.body check))]
+        (match (bodies/candidate-attempt! (mut model)
+                                          ctx
+                                          (mut (.body check))
+                                          (mut (.flags check))
+                                          node
+                                          0)
+          (Err [(bodies/Source [diag])]
+               (assert-eq (.msg diag)
+                          "in 'bodyTest.main': argument 2 to 'bodyTest.choose' has type i64 but expected bool"))
+          (_ (assert false)))
+        (match (constraints/resolve! graph (mut model) hole)
+          (Err [(constraints/Unbound [id])] (assert-eq id hole))
+          (_ (assert false)))
+        (assert-eq (len (.marks graph)) 0)
+        (assert-eq (len (.links graph)) 0)
+        (assert-eq (len (.nodes before)) (len (.nodes (.body check))))
+        (assert-eq (len (.flags check)) (len (.nodes before)))
+        (assert-eq (len (.operands before)) (len (.operands (.body check))))
+        (for i (range 0 (len (.nodes before)))
+          (let [old (get (.nodes before) i)
+                now (get (.nodes (.body check)) i)]
+            (assert-eq (.kind old) (.kind now))
+            (assert-eq (.type old) (.type now))
+            (assert-eq (.site old) (.site now))
+            (assert-eq (.start old) (.start now))
+            (assert-eq (.count old) (.count now))
+            (assert-eq (.payload old) (.payload now))))
+        (for i (range 0 (len (.operands before)))
+          (assert-eq (get (.operands before) i)
+                     (get (.operands (.body check)) i)))
+        (bodies/free-body! (mut before))))
+    (bodies/free-check! (mut check))
+    (instances/free-table! (mut registry))
+    (traits/free-context! (mut context))
+    (fields/free-instances! (mut bound))
+    (fields/free-table! (mut nominals))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest source-type-observation-precedes-discard-and-retains-generic-types
+  (for mode (range 0 5)
+    (let [a (malloc-allocator)
+          source
+            (cond (= mode 0) "(module bodyTest) (defn main [] (-> i64) 17 42)"
+                  (= mode 1)
+                    "(module bodyTest) (defn getf [] (-> f64) 1.25) (defn main [] (-> i64) (getf) 42)"
+                  (= mode 2)
+                    "(module bodyTest) (defn main [T] [(x T)] (-> T) (do x))"
+                  (= mode 3) "(module bodyTest) (defn main [] (-> u8) 17)"
+                  :else "(module bodyTest) (defn main [] (-> f32) 1.25)")
+          needle
+            (cond (or (= mode 0) (= mode 3)) "17"
+                  (= mode 1) "(getf)"
+                  (= mode 2) "(do x)"
+                  :else "1.25")
+          (mut s) (from-source source)
+          (mut model) (types/new a)
+          (mut sigs) (collect (mut model) (mut s))
+          owner (main-id s)
+          sig
+            (match (get (.functions sigs) owner)
+              (Some [sig] sig)
+              (_ (do (assert false) (zeroed signatures/Signature))))
+          (mut observed) (ArrayList::new [bodies/SyntaxType] a)
+          (mut check)
+            (match (bodies/start-signature! (mut model)
+                                            (mut (.symbols s))
+                                            (environment s)
+                                            sigs
+                                            sig
+                                            owner
+                                            64
+                                            (p/cast (ptr instances/Table) 0)
+                                            (zeroed parameter-kinds/Table)
+                                            (zeroed fields/Table)
+                                            (p/cast (ptr fields/Instances) 0)
+                                            (p/cast (ptr traits/Context) 0))
+              (Ok [check] check)
+              (_ (do (assert false) (zeroed bodies/Check))))]
+      (set! (.observed check)
+            (p/cast (ptr (ArrayList bodies/SyntaxType)) (mut observed)))
+      (match (advance-simple! (mut model) (mut s) sigs (mut check))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [decl (get (.declarations (.index s)) (cast i64 owner))
+            file (get (.files (.store s)) (cast i64 (.file decl)))
+            tree
+              (match (.tree file)
+                (Some [tree] tree)
+                (_ (do (assert false) (zeroed syntax/Tree))))
+            (mut found) 0]
+        (assert (> (len observed) 0))
+        (for fact observed
+          (assert (!= (.site fact) (.node decl)))
+          (assert (> (.type fact) 0))
+          (assert (< (cast i64 (.type fact)) (len (.nodes model))))
+          (when (= (syntax/text tree
+                                (slice (.bytes file))
+                                (get (.nodes tree) (cast i64 (.site fact))))
+                   needle)
+            (set! found (+ found 1))
+            (let [type (get (.nodes model) (cast i64 (.type fact)))]
+              (assert-eq (.kind type)
+                         (cond (or (= mode 0) (= mode 3)) k/SIGNED
+                               (= mode 2) k/PARAMETER
+                               :else k/FLOAT))
+              (when (!= mode 2) (assert-eq (.identity type) (: 64 u64))))))
+        (assert-eq found 1))
+      (when (>= mode 3)
+        (let [type
+                (get (.nodes model)
+                     (cast i64
+                           (.type (get (.nodes (.body check))
+                                       (cast i64 (.root (.body check)))))))]
+          (assert-eq (.kind type) (if (= mode 3) k/UNSIGNED k/FLOAT))
+          (assert-eq (.identity type) (if (= mode 3) (: 8 u64) 32))))
+      (bodies/free-check! (mut check))
+      (free! (mut observed))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))

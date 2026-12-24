@@ -1,0 +1,3 @@
+(module g2.lib)
+(defstruct Buf [T (const N i64)] [(xs (array T N))])
+(defn make [T (const N i64)] [(x T)] (-> i64) N)

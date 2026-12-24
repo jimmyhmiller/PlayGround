@@ -1,0 +1,125 @@
+(module rewrite.tests.cli_tools)
+(import "rewrite.balance" :as balance)
+(import "rewrite.formedit" :as edit)
+(import "rewrite.cli_balance" :as command)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf])
+(import "coil.io" :use [Writer])
+(import "coil.reader" :as reader)
+(import "coil.temp" :as temp)
+
+(deftest balance-preserves-clean-regions-and-repairs-only-damaged-regions
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)]
+    (for clean ["" "; comment\n" "(a [b c])\r\n" "(a\n(b))\n"]
+      (match (balance/balance-src a clean false)
+        (balance/BClean [] 0)
+        (_ (assert false))))
+    (match (balance/balance-src a "(a\n  (b)\n(c)\n" true)
+      (balance/BFixed [text inserted deleted guessed line]
+                      (assert-eq text "(a\n  (b))\n(c)\n")
+                      (assert-eq inserted 1)
+                      (assert-eq deleted 0)
+                      (assert-eq guessed 0)
+                      (match (reader/read-all a text 0)
+                        (Ok [forms] (assert-eq (len (load forms)) 2))
+                        (_ (assert false))))
+      (_ (assert false)))
+    (ScratchArena::close! arena)))
+
+(deftest balance-refuses-ambiguous-and-strict-boundaries
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)]
+    (match (balance/balance-src a "(a [b))\n" false)
+      (balance/BRefused [code why line column]
+                        (assert-eq code "mismatch")
+                        (assert-eq line 1)
+                        (assert-eq column 6))
+      (_ (assert false)))
+    (match (balance/balance-src a "(a [b c]\n" true)
+      (balance/BRefused [code why line column] (assert-eq code "inside-line"))
+      (_ (assert false)))
+    (match (balance/balance-src a "(a [b c]\n" false)
+      (balance/BFixed [text inserted deleted guessed line]
+                      (assert-eq text "(a [b c])\n")
+                      (assert-eq guessed 1))
+      (_ (assert false)))
+    (ScratchArena::close! arena)))
+
+(deftest form-edits-resolve-structured-nesting-without-touching-neighbors
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        (mut inside) (ArrayList::new [(slice u8)] a)
+        source
+          "(impl [T] Show (Box T) (show [] 1) (other [] 2))\n(defn untouched [] 3)\n"]
+    (push! (mut inside) "impl [T]\n Show (Box   T)")
+    (match (edit/edit-src a source inside "show" edit/OP-REPLACE "(show [] 42)")
+      (edit/EText [text]
+                  (assert-eq text
+                             "(impl [T] Show (Box T) (show [] 42) (other [] 2))\n(defn untouched [] 3)\n"))
+      (_ (assert false)))
+    (for content ["" "; empty\n" "(show [] 42"]
+      (match (edit/edit-src a source inside "show" edit/OP-REPLACE content)
+        (edit/EBadInput [_] 0)
+        (_ (assert false))))
+    (ScratchArena::close! arena)))
+
+(deftest form-edits-report-ambiguous-and-missing-addresses
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        inside (ArrayList::new [(slice u8)] a)
+        source "(defn f [] 1)\n(defn g [] 2)\n"]
+    (match (edit/edit-src a source inside "defn" edit/OP-SHOW "")
+      (edit/EAmbiguous [listing count] (assert-eq count 2))
+      (_ (assert false)))
+    (match (edit/edit-src a source inside "defn absent" edit/OP-SHOW "")
+      (edit/ENotFound [_] 0)
+      (_ (assert false)))
+    (ScratchArena::close! arena)))
+
+(deftest balance-statistics-escapes-paths-and-control-bytes
+  (let [a (malloc-allocator)
+        (mut b) (StrBuf::new a)]
+    (command/json-str! (mut b) "quote\"backslash\\newline\n")
+    (assert-eq (str b) "\"quote\\\"backslash\\\\newline \"")
+    (free! (mut b))))
+
+(deftest balance-statistics-render-historical-causes
+  (let [a (malloc-allocator)
+        (mut out) (StrBuf::new a)
+        (mut writer) (zeroed Writer)
+        sink (StrBuf::writer (mut writer) (mut out))
+        log
+          "{\"t\":1,\"outcome\":\"clean\",\"cause\":\"\"}\n{\"t\":2,\"outcome\":\"repaired\",\"cause\":\"derived\"}\n{\"t\":3,\"outcome\":\"refused\",\"cause\":\"mismatch\"}\n"]
+    (assert-eq (command/stats-report! a sink "fixture-log" log) 0)
+    (assert-eq (str out)
+               "coil balance — 3 runs recorded in fixture-log\n\n  already balanced      1  (33%)\n  repaired              1  (33%)\n  refused               1  (33%)\n\nof the 2 damaged files, how each was decided:\n  derived               1  (50%)\n\nwhy the refusals happened:\n  mismatch              1  (100%)\n")
+    (free! (mut out))))
+
+(deftest balance-log-failure-does-not-fail-a-repair
+  (let [a (malloc-allocator)
+        missing
+          (match (temp/path "missing-log-parent")
+            (Ok [path] path)
+            (_ (do (assert false) "")))
+        (mut path) (StrBuf::new a)]
+    (push-str! (mut path) missing)
+    (push-str! (mut path) "/log.jsonl")
+    (assert-eq (command/stats-log-to! a
+                                      (str path)
+                                      "source.coil"
+                                      "repaired"
+                                      "derived"
+                                      0
+                                      0
+                                      0
+                                      false)
+               0)
+    (free! (mut path))
+    (temp/free missing)))

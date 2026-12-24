@@ -1,0 +1,42 @@
+(defprimitive raw-ir :llvm-ir)
+
+(defprimitive fetch :load)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive at :index)
+
+(defstruct Pair [(x i64) (y i64)])
+
+(defstruct Outer [(pair Pair) (items (array Pair 2))])
+
+(defstruct Empty [])
+
+(defsum Choice (Empty) (Value [(x i64)]))
+
+(defn zero [T] [] (-> T)
+  (raw-ir T [] "ret $ret zeroinitializer"))
+
+(defn identity [T] [(x T)] (-> T)
+  (raw-ir T [x] "ret $ret $0"))
+
+(defn main [] (-> i64)
+  (let [(mut p) (zero [Pair])
+        (mut outer) (zero [Outer])]
+    (set! (.x p) 42)
+    (set! (.x (.pair outer)) 42)
+    (let [q (identity [Pair] p)
+          copied (identity [Outer] outer)
+          a (identity [(array Pair 2)] [q q])
+          e (identity [Empty] (zero [Empty]))
+          s (identity [Choice] (zero [Choice]))]
+      (if (and (same (.x q) 42)
+               (same (.x (.pair copied)) 42)
+               (same (.x (at a 1)) 42)
+               (same (raw-ir i64 [(fetch e)] "ret i64 42") 42)
+               (same (raw-ir i32
+                             [(fetch s)]
+                             "%t = extractvalue $t0 $0, 0\nret i32 %t")
+                     0))
+          42
+          1))))

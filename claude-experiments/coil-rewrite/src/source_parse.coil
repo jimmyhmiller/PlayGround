@@ -1,0 +1,2874 @@
+(module rewrite.source_parse)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.vector_ops" :as vector-ops)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.mem" :use [bits->f64])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as prim)
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "coil.cc" :as cc)
+
+; The reference parses every expanded top-level form before it checks any of
+; them, and its first parse error is the program's only diagnostic. This pass
+; reads the expanded forms as that parser does and answers its first error,
+; with the parser's wording and place. It builds nothing: every later phase
+; reads the same syntax itself.
+;
+; A located error names its own node, as the parser's derr-at does, and keeps
+; no expansion context. An unlocated one takes the innermost expression, type
+; or form around it, as the parser's dwspan does, with that node's context.
+(defstruct Failure [(site u32) (located bool) (message (slice u8))])
+
+(defn fail-at [(site u32) (message (slice u8))] (-> Failure)
+  (Failure
+    :site site
+    :located true
+    :message message))
+
+(defn fail [(message (slice u8))] (-> Failure)
+  (Failure
+    :site 0
+    :located false
+    :message message))
+
+(defn attach [(failure Failure) (site u32)] (-> Failure)
+  (if (= (.site failure) 0)
+      (Failure
+        :site site
+        :located (.located failure)
+        :message (.message failure))
+      failure))
+
+;; UNEXPANDED reads the program before its macros have run: a form whose head
+;; is no core declaration is a macro call, still to expand, and is skipped.
+(defstruct Input
+  [(env resolver/Environment)
+   (tree syntax/Tree)
+   (text (slice u8))
+   (file u32)
+   (module u32)
+   (a (dyn Allocator))
+   (unexpanded bool)])
+
+; The loops, blocks, function bodies and defer cleanups around the expression
+; being read, for where an unlabeled break or continue goes.
+(const SCOPE-LOOP (: 0 u32))
+
+(const SCOPE-BLOCK (: 1 u32))
+
+(const SCOPE-FUNCTION (: 2 u32))
+
+(const SCOPE-CLEANUP (: 3 u32))
+
+(defstruct Scope [(kind u32) (labeled bool) (label (slice u8))])
+
+(defstruct State [(in Input) (scopes (ArrayList Scope)) (depth i64)])
+
+; What a written type reads as, as far as a parse error needs to know.
+(const SHAPE-OTHER (: 0 u32))
+
+(const SHAPE-NOMINAL (: 1 u32))
+
+(const SHAPE-INT (: 2 u32))
+
+(const SHAPE-BOOL (: 3 u32))
+
+(const SHAPE-FLOAT (: 4 u32))
+
+(const SHAPE-SLICE (: 5 u32))
+
+(const SHAPE-PTR (: 6 u32))
+
+(const SHAPE-ARRAY (: 7 u32))
+
+(const SHAPE-VEC (: 8 u32))
+
+(const SHAPE-FN (: 9 u32))
+
+(const SHAPE-CODE (: 10 u32))
+
+(const SHAPE-PACK (: 11 u32))
+
+; ---- syntax access ----------------------------------------------------------
+(defn tag [(in Input) (id u32)] (-> u32)
+  (if (= id 0) (: 0 u32) (.tag (s/at (.tree in) id))))
+
+(defn first-child [(in Input) (id u32)] (-> u32)
+  (.first (s/at (.tree in) id)))
+
+(defn after [(in Input) (id u32)] (-> u32)
+  (if (= id 0) (: 0 u32) (s/next (.tree in) id)))
+
+(defn sym? [(in Input) (id u32)] (-> bool)
+  (and (!= id 0) (syntax/symbol? (s/at (.tree in) id))))
+
+(defn list? [(in Input) (id u32)] (-> bool)
+  (= (tag in id) 5))
+
+(defn vec? [(in Input) (id u32)] (-> bool)
+  (= (tag in id) 6))
+
+(defn kw? [(in Input) (id u32)] (-> bool)
+  (= (tag in id) 10))
+
+(defn int? [(in Input) (id u32)] (-> bool)
+  (= (tag in id) 8))
+
+(defn string? [(in Input) (id u32)] (-> bool)
+  (= (tag in id) 2))
+
+(defn text [(in Input) (id u32)] (-> (slice u8))
+  (syntax/text (.tree in) (.text in) (s/at (.tree in) id)))
+
+(defn number [(in Input) (id u32)] (-> i64)
+  (syntax/number (.tree in) (s/at (.tree in) id)))
+
+(defn sym-is? [(in Input) (id u32) (name (slice u8))] (-> bool)
+  (and (sym? in id) (= (text in id) name)))
+
+(defn kw-is? [(in Input) (id u32) (name (slice u8))] (-> bool)
+  (and (kw? in id) (= (text in id) name)))
+
+; Siblings from FIRST: how many, and the Ith (0 when there is none).
+(defn count-from [(in Input) (first u32)] (-> i64)
+  (let [(mut n) 0
+        (mut at) first]
+    (loop (when (= at 0) (break)) (set! n (+ n 1)) (set! at (after in at)))
+    n))
+
+(defn nth-from [(in Input) (first u32) (i i64)] (-> u32)
+  (let [(mut at) first
+        (mut k) 0]
+    (loop (when (or (= at 0) (= k i)) (break))
+      (set! at (after in at))
+      (set! k (+ k 1)))
+    at))
+
+(defn items [(in Input) (id u32)] (-> u32)
+  (first-child in id))
+
+(defn count [(in Input) (id u32)] (-> i64)
+  (count-from in (items in id)))
+
+(defn item [(in Input) (id u32) (i i64)] (-> u32)
+  (nth-from in (items in id) i))
+
+(defn starts-with? [(name (slice u8)) (prefix (slice u8))] (-> bool)
+  (and (>= (len name) (len prefix)) (= (subslice name 0 (len prefix)) prefix)))
+
+(defn ends-with? [(name (slice u8)) (suffix (slice u8))] (-> bool)
+  (and (>= (len name) (len suffix))
+       (= (subslice name (- (len name) (len suffix)) (len name)) suffix)))
+
+; ---- messages -----------------------------------------------------------------
+(defn escape! [(out (mut StrBuf)) (bytes (slice u8))] (-> void)
+  (for i (range 0 (len bytes))
+    (let [byte (get bytes i)]
+      (cond (= byte 34) (push-str! (mut out) "\\\"")
+            (= byte 92) (push-str! (mut out) "\\\\")
+            (= byte 10) (push-str! (mut out) "\\n")
+            (= byte 13) (push-str! (mut out) "\\r")
+            (= byte 9) (push-str! (mut out) "\\t")
+            (= byte 0) (push-str! (mut out) "\\0")
+            (or (< byte 32) (= byte 127))
+              (format! (mut out) "\\u{{{:x}}}" (cast u64 byte))
+            :else (push! (mut (.bytes out)) byte)))))
+
+;; Syntax as the reference's sexp-display writes it into a message.
+(defn display! [(in Input) (out (mut StrBuf)) (id u32)] (-> void)
+  (let [t (tag in id)]
+    (cond (= t 8) (format! (mut out) "{}" (number in id))
+          (= t 9) (format! (mut out) "{}" (bits->f64 (number in id)))
+          (= t 10)
+            (do (push-str! (mut out) ":") (push-str! (mut out) (text in id)))
+          (= t 2)
+            (do
+              (push-str! (mut out) "\"")
+              (escape! (mut out) (text in id))
+              (push-str! (mut out) "\""))
+          (= t 3)
+            (do
+              (push-str! (mut out) "c\"")
+              (escape! (mut out) (text in id))
+              (push-str! (mut out) "\""))
+          (or (= t 5) (= t 6))
+            (do
+              (push-str! (mut out) (if (= t 5) "(" "["))
+              (let [(mut at) (items in id)
+                    (mut first) true]
+                (loop (when (= at 0) (break))
+                  (when (not first) (push-str! (mut out) " "))
+                  (set! first false)
+                  (display! in (mut out) at)
+                  (set! at (after in at))))
+              (push-str! (mut out) (if (= t 5) ")" "]")))
+          :else (push-str! (mut out) (text in id)))))
+
+(defn concat [(in Input) (parts (slice (slice u8)))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a in))]
+    (for part parts (push-str! (mut out) part))
+    (str out)))
+
+(defn shown [(in Input) (lead (slice u8)) (id u32) (tail (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a in))]
+    (push-str! (mut out) lead)
+    (display! in (mut out) id)
+    (push-str! (mut out) tail)
+    (str out)))
+
+; ---- matchers -------------------------------------------------------------------
+(defn need [(id u32) (message (slice u8))] (-> (Result u32 Failure))
+  (if (= id 0) (Err (fail message)) (Ok id)))
+
+(defn as-list [(in Input) (id u32) (message (slice u8))]
+  (-> (Result u32 Failure))
+  (if (list? in id) (Ok id) (Err (fail-at id message))))
+
+(defn need-vec [(in Input) (id u32) (message (slice u8))]
+  (-> (Result u32 Failure))
+  (if (vec? in id) (Ok id) (Err (fail message))))
+
+;; The head symbol of LIST.
+(defn head-sym [(in Input) (list u32)] (-> (Result (slice u8) Failure))
+  (let [head (items in list)]
+    (cond (= head 0) (Err (fail "empty list"))
+          (sym? in head) (Ok (text in head))
+          :else
+            (Err (fail-at head
+                          (shown in "expected a symbol head, got " head ""))))))
+
+(defn sym-of [(in Input) (id u32) (what (slice u8))]
+  (-> (Result (slice u8) Failure))
+  (if (sym? in id)
+      (Ok (text in id))
+      (Err (fail-at id
+                    (shown in
+                           (concat in [what ": expected symbol, got "])
+                           id
+                           "")))))
+
+(defn kw-of [(in Input) (id u32) (what (slice u8))]
+  (-> (Result (slice u8) Failure))
+  (if (kw? in id)
+      (Ok (text in id))
+      (Err (fail-at id
+                    (shown in
+                           (concat in [what ": expected keyword, got "])
+                           id
+                           "")))))
+
+(defn int-val [(in Input) (id u32) (what (slice u8))] (-> (Result i64 Failure))
+  (if (int? in id)
+      (Ok (number in id))
+      (Err (fail-at id
+                    (shown in
+                           (concat in [what ": expected an integer, got "])
+                           id
+                           "")))))
+
+(defn sym-vec [(in Input) (id u32) (what (slice u8))] (-> (Result bool Failure))
+  (try
+    (when (not (vec? in id))
+      (break
+        :try
+          (Err (fail-at id
+                        (shown in
+                               (concat in [what ": expected vector, got "])
+                               id
+                               "")))))
+    (let [(mut at) (items in id)]
+      (loop (when (= at 0) (break))
+        (try! (sym-of in at what))
+        (set! at (after in at))))
+    (Ok true)))
+
+(defn pos-int? [(in Input) (id u32)] (-> bool)
+  (and (int? in id) (> (number in id) 0)))
+
+(defn need-two [(in Input) (first u32) (head (slice u8))]
+  (-> (Result bool Failure))
+  (if (!= (count-from in first) 2)
+      (Err (fail (concat in [head ": expects exactly 2 arguments"])))
+      (Ok true)))
+
+; ---- heads ------------------------------------------------------------------------
+;; The opcode the primitive declaration ID lowers to: its final keyword.
+(defn declaration-opcode [(env resolver/Environment) (id u32)] (-> (slice u8))
+  (let [decl (get (.declarations (.index env)) (cast i64 id))]
+    (if (!= (.kind decl) 13)
+        ""
+        (let [file (get (.files (.store env)) (cast i64 (.file decl)))]
+          (match (.tree file)
+            (Some [tree]
+                  (let [(mut at) (.first (s/at tree (.node decl)))]
+                    (loop (when (or (= at 0) (= (s/next tree at) 0)) (break))
+                      (set! at (s/next tree at)))
+                    (if (and (!= at 0) (= (.tag (s/at tree at)) 10))
+                        (syntax/text tree (slice (.bytes file)) (s/at tree at))
+                        "")))
+            (_ ""))))))
+
+;; The primitive the head symbol SITE names, as the reference's
+;; primitive-dispatch-head answers it, or "".
+(defn site-opcode [(in Input) (site u32)] (-> (slice u8))
+  (let [found
+          (resolver/lookup-site (.env in)
+                                (.module in)
+                                (.tree in)
+                                (.text in)
+                                site
+                                (: 8192 u32))]
+    (if (or (= (.first found) 0) (!= (.second found) 0))
+        ""
+        (declaration-opcode (.env in) (.first found)))))
+
+;; The primitive an unscoped NAME names in the form's module, or "".
+(defn plain-opcode [(in Input) (name (slice u8))] (-> (slice u8))
+  (let [found (resolver/lookup-text (.env in) (.module in) name (: 8192 u32))]
+    (if (or (= (.first found) 0) (!= (.second found) 0))
+        ""
+        (declaration-opcode (.env in) (.first found)))))
+
+(defn retirement-name-kind [(h (slice u8))] (-> i64)
+  (cond (= h "retire-alias") 0
+        (= h "retire-trait") 1
+        (= h "retire-defn") 4
+        (= h "retire-struct") 5
+        (= h "retire-sum") 6
+        (= h "retire-def") 7
+        (= h "retire-const") 8
+        :else -1))
+
+(defn retire-definition-kind? [(h (slice u8))] (-> bool)
+  (>= (retirement-name-kind h) 4))
+
+(defn toplevel-only-head? [(h (slice u8))] (-> bool)
+  (or (= h "defn*")
+      (= h "defalias")
+      (= h "retire-alias")
+      (= h "retire-trait")
+      (= h "retire-impl")
+      (= h "retire-inherent")
+      (retire-definition-kind? h)
+      (= h "declare")
+      (= h "defstruct")
+      (= h "defsum")
+      (= h "defcc")
+      (= h "extern")
+      (= h "export-c")
+      (= h "const")
+      (= h "deftrait")
+      (= h "impl")
+      (= h "static-assert")
+      (= h "meta")
+      (= h "module")
+      (= h "import")
+      (= h "export")
+      (= h "cimport")
+      (= h "reader-provider")))
+
+(defn core-syntax-head? [(h (slice u8))] (-> bool)
+  (or (= h "and")
+      (= h "or")
+      (= h "not")
+      (= h "if")
+      (= h "do")
+      (= h "defer*")
+      (= h "fn*")
+      (= h "comptime")
+      (= h "let*")
+      (= h "call")
+      (= h "mut")
+      (= h "match")
+      (= h "quote")
+      (= h "quasiquote")
+      (= h "unquote")
+      (= h "loop")
+      (= h "block*")
+      (= h "break")
+      (= h "continue")))
+
+(defn dot-field-head? [(h (slice u8))] (-> bool)
+  (and (> (len h) 1) (= (get h 0) 46) (!= (get h 1) 46)))
+
+(defn head-leaf-is-set? [(h (slice u8))] (-> bool)
+  (let [(mut cut) 0]
+    (for i (range 0 (len h)) (when (= (get h i) 46) (set! cut (+ i 1))))
+    (= (subslice h cut (len h)) "set!")))
+
+(defn binop? [(h (slice u8))] (-> bool)
+  (or (= h "iadd")
+      (= h "isub")
+      (= h "imul")
+      (= h "idiv")
+      (= h "irem")
+      (= h "udiv")
+      (= h "urem")
+      (= h "iand")
+      (= h "ior")
+      (= h "ixor")
+      (= h "ishl")
+      (= h "ishr")
+      (= h "rotl")
+      (= h "rotr")
+      (= h "mulhi")
+      (= h "iadd-overflow?")
+      (= h "isub-overflow?")
+      (= h "imul-overflow?")
+      (= h "fadd")
+      (= h "fsub")
+      (= h "fmul")
+      (= h "fdiv")
+      (= h "frem")))
+
+(defn cmpop? [(h (slice u8))] (-> bool)
+  (or (= h "fcmp-lt")
+      (= h "fcmp-le")
+      (= h "fcmp-gt")
+      (= h "fcmp-ge")
+      (= h "fcmp-eq")
+      (= h "fcmp-ne")
+      (= h "icmp-lt")
+      (= h "icmp-le")
+      (= h "icmp-gt")
+      (= h "icmp-ge")
+      (= h "icmp-eq")
+      (= h "icmp-ne")))
+
+(defn unary? [(h (slice u8))] (-> bool)
+  (or (= h "inot") (= h "clz") (= h "ctz") (= h "popcount") (= h "bswap")))
+
+(defn typequery? [(h (slice u8))] (-> bool)
+  (or (= h "field-count")
+      (= h "variant-count")
+      (= h "struct?")
+      (= h "sum?")
+      (= h "int?")
+      (= h "float?")
+      (= h "ptr?")
+      (= h "array?")))
+
+(defn fieldmeta? [(h (slice u8))] (-> bool)
+  (or (= h "field-name") (= h "field-type-kind") (= h "field-type-name")))
+
+(defn pattern-projection? [(h (slice u8))] (-> bool)
+  (or (= h "pattern-view")
+      (= h "pattern-prefix")
+      (= h "pattern-project")
+      (= h "pattern-nth")
+      (= h "pattern-rest")))
+
+;; The Code operations the reference reads as plain operand lists (codeop-of).
+(defn codeop? [(h (slice u8))] (-> bool)
+  (or (= h "code-source-imports")
+      (= h "code-qualify-import")
+      (= h "code-suggest-edits")
+      (= h "code-source-modules")
+      (= h "code-source-references")
+      (= h "code-source-binding")
+      (= h "code-dependencies")
+      (= h "code-module-uses")
+      (= h "code-module-references")
+      (= h "code-import-references")
+      (= h "code-references-to")
+      (= h "code-module-binders")
+      (= h "code-module-imports")
+      (= h "code-reference-form")
+      (= h "code-definition-form")
+      (= h "code-resolved-uses")
+      (= h "code-field-uses")
+      (= h "code-cast-structs")
+      (= h "code-path")
+      (= h "code-module-forms")
+      (= h "code-source")
+      (= h "program-modules")
+      (= h "code-call-site")
+      (= h "module-definitions")
+      (= h "definition-kind")
+      (= h "definitions-of-kind")
+      (= h "definition-declaration")
+      (= h "definition-annotations")
+      (= h "definition-source")
+      (= h "module-header")
+      (= h "module-impls")
+      (= h "program-toolchain")
+      (= h "code-dependents")
+      (= h "code-dependency-closure")
+      (= h "code-dependent-closure")
+      (= h "code-list?")
+      (= h "code-sym?")
+      (= h "code-int?")
+      (= h "code-count")
+      (= h "code-nth")
+      (= h "code-sym")
+      (= h "code-keyword-name")
+      (= h "code-int")
+      (= h "code-rest")
+      (= h "code-eq")
+      (= h "code-keyword?")
+      (= h "code-symbol")
+      (= h "code-str")
+      (= h "code-field-count")
+      (= h "code-field-name")
+      (= h "code-field-kind")
+      (= h "code-field-type")
+      (= h "code-field-qtype")
+      (= h "code-type-shape")
+      (= h "code-type-traits")
+      (= h "code-session-state")
+      (= h "code-session-active?")
+      (= h "code-session-submission")
+      (= h "code-session-stage!")
+      (= h "code-session-monomorphs")
+      (= h "code-session-condition!")
+      (= h "code-session-rejected-state")
+      (= h "code-session-staged-state")
+      (= h "check-error")
+      (= h "model-status")
+      (= h "code-deriver")
+      (= h "code-vector?")
+      (= h "code-float?")
+      (= h "code-float-bits")
+      (= h "code-exported?")
+      (= h "code-read")
+      (= h "code-list-new")
+      (= h "code-list-push!")
+      (= h "code-list-done")
+      (= h "code-list-like")
+      (= h "code-slice")
+      (= h "code-copy")
+      (= h "code-concat")
+      (= h "fresh-identifier")
+      (= h "datum->syntax")
+      (= h "syntax->datum")
+      (= h "free-identifier=?")
+      (= h "bound-identifier=?")
+      (= h "code-opaque")
+      (= h "code-from-opaque")
+      (= h "code-string?")
+      (= h "code-variant-sum")
+      (= h "code-variant-ref")
+      (= h "code-type-ref")
+      (= h "code-variant-count")
+      (= h "code-variant-name")
+      (= h "code-variant-fields")
+      (= h "code-variant-qname")
+      (= h "code-variant-field-name")
+      (= h "code-variant-field-type")
+      (= h "code-trait-method-count")
+      (= h "code-trait-method-name")
+      (= h "code-trait-arity")
+      (= h "code-trait-param-name")
+      (= h "code-trait-param-type")
+      (= h "code-trait-ret-type")
+      (= h "str-bytes")
+      (= h "bytes->str")
+      (= h "int->str")))
+
+;; Code operations with a fixed operand count, and the message for any other.
+(defn fixed-code-arity [(h (slice u8))] (-> i64)
+  (cond (or (= h "gensym")
+            (= h "target-arch")
+            (= h "target-os")
+            (= h "debug-checks?")
+            (= h "suggest-transaction"))
+          0
+        (or (= h "error")
+            (= h "code-file")
+            (= h "code-line")
+            (= h "code-src")
+            (= h "code-col")
+            (= h "code-doc")
+            (= h "code-from-user?")
+            (= h "code-macro?")
+            (= h "code-macro-call?")
+            (= h "code-macro-of")
+            (= h "code-alias-of")
+            (= h "code-decl")
+            (= h "type-of")
+            (= h "binding-of"))
+          1
+        (or (= h "lint-param")
+            (= h "report")
+            (= h "warn")
+            (= h "delete")
+            (= h "resolve-at"))
+          2
+        (= h "suggest") 3
+        :else -1))
+
+(defn fixed-code-message [(in Input) (h (slice u8))] (-> (slice u8))
+  (cond (= h "lint-param")
+          "lint-param: expects (primitive/lint-param KEY DEFAULT)"
+        (= h "error") "error: expects (primitive/error MSG)"
+        (= h "report") "report: expects (primitive/report NODE MSG)"
+        (= h "warn") "warn: expects (primitive/warn NODE MSG)"
+        (= h "delete") "delete: expects (primitive/delete NODE MSG)"
+        (= h "suggest")
+          "suggest: expects (primitive/suggest NODE MSG REPLACEMENT)"
+        (= h "resolve-at")
+          "resolve-at: expects (primitive/resolve-at NODE NAME)"
+        (or (= h "code-from-user?")
+            (= h "code-macro?")
+            (= h "code-macro-call?")
+            (= h "code-macro-of")
+            (= h "code-alias-of"))
+          (concat in [h ": expects one Code node"])
+        (or (= h "code-file")
+            (= h "code-line")
+            (= h "code-src")
+            (= h "code-col")
+            (= h "code-doc")
+            (= h "code-decl")
+            (= h "type-of")
+            (= h "binding-of"))
+          (concat in [h ": expects (primitive/" h " NODE)"])
+        :else (concat in [h ": expects (primitive/" h ")"])))
+
+;; Does the list reader give OPCODE a form of its own, rather than reading
+;; it as an ordinary call?
+(defn dispatched-opcode? [(h (slice u8))] (-> bool)
+  (and (> (len h) 0)
+       (or (binop? h)
+           (cmpop? h)
+           (unary? h)
+           (= h "pattern-fail")
+           (= h "pattern-default")
+           (pattern-projection? h)
+           (= h "zeroed")
+           (= h "alloc-stack")
+           (= h "alloc-static")
+           (= h "alloc-heap")
+           (= h "field")
+           (= h "bit-get")
+           (= h "bit-set!")
+           (= h "fnptr-of")
+           (= h "call-ptr")
+           (= h "load")
+           (= h "store!")
+           (= h "free")
+           (= h "make-dyn")
+           (= h "index")
+           (= h "cast")
+           (= h "sizeof")
+           (= h "alignof")
+           (= h "offsetof")
+           (= h "alloc-stack-bytes")
+           (= h "linker-address")
+           (= h "volatile-load")
+           (= h "volatile-store!")
+           (= h "alias-load")
+           (= h "alias-store!")
+           (= h "fence!")
+           (= h "machine-code")
+           (starts-with? h "vector-")
+           (typequery? h)
+           (fieldmeta? h)
+           (= h "field-index")
+           (>= (fixed-code-arity h) 0)
+           (codeop? h)
+           (= h "llvm-ir"))))
+
+;; Would `(NAME x)` be read as anything but a call of NAME? Such a NAME can
+;; never be called, so no function may take it (the reference's builtin-form-head?).
+(defn builtin-form-head? [(in Input) (name (slice u8))] (-> bool)
+  (or (toplevel-only-head? name)
+      (core-syntax-head? name)
+      (dot-field-head? name)
+      (dispatched-opcode? (plain-opcode in name))))
+
+; ---- types --------------------------------------------------------------------------
+(defn int-type? [(name (slice u8))] (-> bool)
+  (let [n (len name)]
+    (and (> n 1)
+         (or (= (get name 0) 105) (= (get name 0) 117))
+         (block
+           :int
+             (let [(mut bits) 0]
+               (for i (range 1 n)
+                 (let [c (cast i64 (get name i))]
+                   (when (or (< c 48) (> c 57)) (break :int false))
+                   (set! bits (+ (* bits 10) (- c 48)))
+                   (when (> bits 4294967295) (break :int false))))
+               (and (> bits 0) (<= bits 65535)))))))
+
+(defn symbol-shape [(name (slice u8))] (-> u32)
+  (cond (or (= name "true") (= name "false")) SHAPE-OTHER
+        (ends-with? name "...") SHAPE-PACK
+        (or (= name "Code") (= name "CodeBuilder")) SHAPE-CODE
+        (or (= name "f32") (= name "f64")) SHAPE-FLOAT
+        (= name "bool") SHAPE-BOOL
+        (or (= name "void") (= name "never") (= name "externref")) SHAPE-OTHER
+        (or (= name "usize") (= name "isize") (int-type? name)) SHAPE-INT
+        :else SHAPE-NOMINAL))
+
+;; Is NAME, as a definition's name, a built-in type no definition may take?
+(defn builtin-type-name? [(name (slice u8))] (-> bool)
+  (or (= name "Code")
+      (= name "CodeBuilder")
+      (= name "f32")
+      (= name "f64")
+      (= name "bool")
+      (= name "void")
+      (= name "never")
+      (= name "externref")
+      (= name "usize")
+      (= name "isize")
+      (int-type? name)))
+
+(defn definition-type-name [(in Input) (id u32) (what (slice u8))]
+  (-> (Result (slice u8) Failure))
+  (try (let [name (try! (sym-of in id (concat in [what " name"])))]
+         (if (builtin-type-name? name)
+             (Err (fail-at id
+                           (concat in
+                                   ["'"
+                                    name
+                                    "' is a built-in type, so a "
+                                    what
+                                    " can't take its name; choose another"])))
+             (Ok name)))))
+
+(defn types! [(st (mut State)) (first u32)] (-> (Result bool Failure))
+  (try
+    (let [(mut at) first]
+      (loop (when (= at 0) (break))
+        (try! (type! (mut st) at))
+        (set! at (after (.in st) at))))
+    (Ok true)))
+
+(defn type! [(st (mut State)) (id u32)] (-> (Result u32 Failure))
+  (match (type-inner! (mut st) id)
+    (Err [failure] (Err (attach failure id)))
+    (Ok [shape] (Ok shape))))
+
+(defn type-inner! [(st (mut State)) (id u32)] (-> (Result u32 Failure))
+  (let [in (.in st)
+        t (tag in id)]
+    (cond (or (= t 8) (= t 10)) (Ok SHAPE-OTHER)
+          (sym? in id) (Ok (symbol-shape (text in id)))
+          (= t 5) (type-list! (mut st) id)
+          :else (Err (fail-at id (shown in "unsupported type: " id ""))))))
+
+(defn const-argument-message [] (-> (slice u8))
+  "constant generic argument expects (const VALUE) with an integer, true, false, a keyword or a constant's name")
+
+(defn type-list! [(st (mut State)) (id u32)] (-> (Result u32 Failure))
+  (try (let [in (.in st)
+             head (try! (head-sym in id))
+             a1 (item in id 1)
+             a2 (item in id 2)]
+         (cond (= head "const")
+                 (if (and (= (count in id) 2)
+                          (or (int? in a1) (kw? in a1) (sym? in a1)))
+                     (Ok SHAPE-OTHER)
+                     (Err (fail (const-argument-message))))
+               (= head "mask")
+                 (do
+                   (try! (need a1 "mask type: missing lane count"))
+                   (if (or (pos-int? in a1) (sym? in a1))
+                       (Ok SHAPE-VEC)
+                       (Err (fail "mask type requires a positive width or generic parameter"))))
+               (= head "mut")
+                 (do
+                   (try! (type! (mut st)
+                                (try! (need a1 "mut: expects (mut TYPE)"))))
+                   (Ok SHAPE-OTHER))
+               (= head "ref")
+                 (do
+                   (try! (type! (mut st)
+                                (try! (need a1 "ref: expects (ref TYPE)"))))
+                   (Ok SHAPE-OTHER))
+               (= head "ptr")
+                 (do (when (!= a1 0) (try! (type! (mut st) a1))) (Ok SHAPE-PTR))
+               (= head "array")
+                 (do
+                   (try! (type! (mut st)
+                                (try! (need a1
+                                            "array type: missing element type"))))
+                   (cond (= a2 0)
+                           (Err (fail "array type: missing length; write (array T N) with N a non-negative integer, an integer constant or an integer value parameter"))
+                         (int? in a2)
+                           (if (< (number in a2) 0)
+                               (Err (fail "array type: a length cannot be negative"))
+                               (Ok SHAPE-ARRAY))
+                         (sym? in a2) (Ok SHAPE-ARRAY)
+                         :else
+                           (Err (fail "array length must be a non-negative integer, an integer constant or an integer value parameter"))))
+               (= head "slice")
+                 (do
+                   (try! (type! (mut st)
+                                (try! (need a1
+                                            "slice type: missing element type"))))
+                   (Ok SHAPE-SLICE))
+               (= head "vec")
+                 (do
+                   (try! (type! (mut st)
+                                (try! (need a1 "vec type: missing element type"))))
+                   (try! (need a2 "vec type: missing lane count"))
+                   (if (or (pos-int? in a2) (sym? in a2))
+                       (Ok SHAPE-VEC)
+                       (Err (fail "vec type: expected a positive lane count or generic width parameter"))))
+               (= head "struct")
+                 (do
+                   (try! (sym-of in
+                                 (try! (need a1 "struct type: missing name"))
+                                 "struct name"))
+                   (Ok SHAPE-NOMINAL))
+               (= head "dyn")
+                 (do
+                   (try! (sym-of in
+                                 (try! (need a1
+                                             "dyn type: expected (dyn Trait)"))
+                                 "dyn trait name"))
+                   (Ok SHAPE-NOMINAL))
+               (= head "fnptr")
+                 (do
+                   (try! (cc-ref in
+                                 (try! (need a1
+                                             "fnptr type: missing convention"))
+                                 "fnptr type"))
+                   (try! (types! (mut st)
+                                 (items in
+                                        (try! (need-vec in
+                                                        a2
+                                                        "fnptr type: expected a vector of parameter types")))))
+                   (try! (type! (mut st)
+                                (try! (need (item in id 3)
+                                            "fnptr type: missing return type"))))
+                   (Ok SHAPE-FN))
+               :else (do (try! (types! (mut st) a1)) (Ok SHAPE-NOMINAL))))))
+
+;; A calling convention as written: a coil.cc.NativeCc constructor, `(cc/C)`,
+;; or a defcc's name. WHAT names the position.
+(defn cc-ref [(in Input) (id u32) (what (slice u8))] (-> (Result bool Failure))
+  (if (or (sym? in id)
+          (and (list? in id) (= (count in id) 1) (sym? in (items in id))))
+      (Ok true)
+      (Err (fail-at id
+                    (concat in
+                            [what
+                             ": a calling convention is a coil.cc.NativeCc value, such as (cc/C), or the name of a defcc"])))))
+
+;; Does the type written at ID mention NAME as a nominal reference, as the
+;; reference's type-mentions-name reads the parsed type?
+(defn mentions? [(in Input) (id u32) (name (slice u8))] (-> bool)
+  (cond (sym? in id)
+          (let [written (text in id)
+                shape (symbol-shape written)]
+            (cond (= shape SHAPE-NOMINAL) (= written name)
+                  (= shape SHAPE-PACK)
+                    (or (= name "$pack-var") (= written name))
+                  :else false))
+        (list? in id)
+          (let [head (items in id)
+                a1 (item in id 1)
+                a2 (item in id 2)
+                h (if (sym? in head) (text in head) "")]
+            (cond (not (sym? in head)) false
+                  (= h "const") false
+                  (= h "mask") (and (sym? in a1) (= (text in a1) name))
+                  (or (= h "mut") (= h "ref") (= h "slice"))
+                    (mentions? in a1 name)
+                  (= h "ptr") (and (!= a1 0) (mentions? in a1 name))
+                  (or (= h "array") (= h "vec"))
+                    (or (and (sym? in a2) (= (text in a2) name))
+                        (mentions? in a1 name))
+                  (= h "struct") (= (text in a1) name)
+                  (= h "dyn") (= (concat in [(text in a1) "-dyn"]) name)
+                  (= h "fnptr")
+                    (or (block :params
+                          (let [(mut at) (items in a2)]
+                            (loop (when (= at 0) (break))
+                              (when (mentions? in at name) (break :params true))
+                              (set! at (after in at))))
+                          false)
+                        (mentions? in (item in id 3) name))
+                  :else
+                    (or (= h name)
+                        (block :arguments
+                          (let [(mut at) a1]
+                            (loop (when (= at 0) (break))
+                              (when (mentions? in at name)
+                                (break :arguments true))
+                              (set! at (after in at))))
+                          false))))
+        :else false))
+
+;; One type-parameter entry: `T`, `(T Trait…)` or `(const N T)`. Its name's
+;; node, for the impl's own check.
+(defn tparam-entry! [(st (mut State)) (entry u32)] (-> (Result u32 Failure))
+  (try (let [in (.in st)]
+         (cond (and (list? in entry)
+                    (= (count in entry) 3)
+                    (sym-is? in (items in entry) "const"))
+                 (let [name (item in entry 1)]
+                   (try! (sym-of in name "value parameter"))
+                   (try! (type! (mut st) (item in entry 2)))
+                   (Ok name))
+               (sym? in entry) (Ok entry)
+               (list? in entry)
+                 (let [name
+                         (try! (need (items in entry)
+                                     "type parameter: empty () bound"))]
+                   (try! (sym-of in name "type parameter"))
+                   (let [(mut raw) (after in name)]
+                     (loop (when (= raw 0) (break))
+                       (cond (sym? in raw) 0
+                             (list? in raw)
+                               (let [trait
+                                       (try! (need (items in raw)
+                                                   "bound trait: empty application"))]
+                                 (try! (sym-of in trait "bound trait"))
+                                 (try! (types! (mut st) (after in trait))))
+                             :else
+                               (break
+                                 :try
+                                   (Err (fail-at raw
+                                                 "bound trait must be a name or (Trait AssociatedType…)"))))
+                       (set! raw (after in raw))))
+                   (Ok name))
+               :else
+                 (Err (fail-at entry
+                               "type parameter must be a name, (name Trait…) or (const name Type)"))))))
+
+;; `[T …] [params]` at AT: Some entry count when the type-parameter vector is there.
+(defn type-params! [(st (mut State)) (at u32)] (-> (Result i64 Failure))
+  (try (let [in (.in st)]
+         (if (and (vec? in at) (vec? in (after in at)))
+             (let [(mut entry) (items in at)
+                   (mut n) 0]
+               (loop (when (= entry 0) (break))
+                 (try! (tparam-entry! (mut st) entry))
+                 (set! n (+ n 1))
+                 (set! entry (after in entry)))
+               (Ok n))
+             (Ok -1)))))
+
+; ---- loop scopes ------------------------------------------------------------------------
+(defn push-scope! [(st (mut State)) (kind u32) (label u32)] (-> void)
+  (push! (mut (.scopes st))
+         (Scope
+           :kind kind
+           :labeled (!= label 0)
+           :label (if (= label 0) "" (text (.in st) label)))))
+
+(defn pop-scope! [(st (mut State))] (-> void)
+  (pop! (mut (.scopes st))))
+
+(defn cleanup-escape [(in Input) (what (slice u8)) (site u32)] (-> Failure)
+  (fail-at site
+           (concat in
+                   [what
+                    " cannot leave a (defer …) cleanup; a cleanup runs on the way out and must finish"])))
+
+(defn label-leaves-cleanup? [(st (mut State)) (label (slice u8))] (-> bool)
+  (let [(mut i) (- (len (.scopes st)) 1)
+        (mut leaves) false]
+    (loop (when (< i 0) (break))
+      (let [scope (get (.scopes st) i)]
+        (cond (= (.kind scope) SCOPE-CLEANUP) (do (set! leaves true) (break))
+              (= (.kind scope) SCOPE-FUNCTION) (break)
+              (and (.labeled scope) (= (.label scope) label)) (break)
+              :else (set! i (- i 1)))))
+    leaves))
+
+;; Where an unlabeled break or continue at this point goes, as an error when
+;; it cannot go anywhere.
+(defn unlabeled-target [(st (mut State)) (what (slice u8)) (site u32)]
+  (-> (Result bool Failure))
+  (let [in (.in st)
+        n (len (.scopes st))]
+    (if (or (= n 0) (!= (.kind (get (.scopes st) (- n 1))) SCOPE-BLOCK))
+        (if (and (> n 0) (= (.kind (get (.scopes st) (- n 1))) SCOPE-CLEANUP))
+            (Err (cleanup-escape in what site))
+            (Ok true))
+        (let [(mut i) (- n 1)]
+          (loop (when (or (< i 0) (!= (.kind (get (.scopes st) i)) SCOPE-BLOCK))
+                  (break))
+            (set! i (- i 1)))
+          (cond (or (< i 0) (!= (.kind (get (.scopes st) i)) SCOPE-LOOP))
+                  (if (and (>= i 0)
+                           (= (.kind (get (.scopes st) i)) SCOPE-CLEANUP))
+                      (Err (cleanup-escape in what site))
+                      (Err (fail-at site
+                                    (concat in
+                                            [what
+                                             " inside a block has no enclosing loop; leave the block with (return-from :label value)"]))))
+                (.labeled (get (.scopes st) i))
+                  (let [label (.label (get (.scopes st) i))
+                        shadowed
+                          (block :between
+                            (for k (range (+ i 1) n)
+                              (let [scope (get (.scopes st) k)]
+                                (when (and (.labeled scope)
+                                           (= (.label scope) label))
+                                  (break :between true))))
+                            false)]
+                    (if shadowed
+                        (Err (fail-at site
+                                      (concat in
+                                              [what
+                                               " inside a block labelled :"
+                                               label
+                                               " cannot reach the enclosing loop with the same label; rename one"])))
+                        (Ok true)))
+                :else (Ok true))))))
+
+; ---- expressions ------------------------------------------------------------------------
+(defn exprs! [(st (mut State)) (first u32)] (-> (Result bool Failure))
+  (try
+    (let [(mut at) first]
+      (loop (when (= at 0) (break))
+        (try! (expr! (mut st) at))
+        (set! at (after (.in st) at))))
+    (Ok true)))
+
+(defn expr! [(st (mut State)) (id u32)] (-> (Result bool Failure))
+  (if (>= (.depth st) 2000)
+      (Err (fail-at id
+                    "expression nests more than 2000 levels deep — the parser recurses per level and would run out of stack. If this came from a macro, emit a flatter form (e.g. a jump table or a loop over a data table) instead of one deeply nested expression."))
+      (do
+        (set! (.depth st) (+ (.depth st) 1))
+        (let [result (expr-inner! (mut st) id)]
+          (set! (.depth st) (- (.depth st) 1))
+          (match result
+            (Err [failure] (Err (attach failure id)))
+            (Ok [_] (Ok true)))))))
+
+(defn expr-inner! [(st (mut State)) (id u32)] (-> (Result bool Failure))
+  (let [in (.in st)
+        t (tag in id)]
+    (cond (= t 6) (exprs! (mut st) (items in id))
+          (= t 5) (list-expr! (mut st) id)
+          (sym? in id)
+            (match (syntax/character (text in id))
+              (Some [value]
+                    (if (< value 0)
+                        (Err (fail-at id "unknown character literal"))
+                        (Ok true)))
+              (_ (Ok true)))
+          :else (Ok true))))
+
+;; A place: `.field` reads its receiver as a place, not a loaded value.
+(defn place! [(st (mut State)) (id u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (if (list? in id)
+             (let [head (try! (head-sym in id))]
+               (if (dot-field-head? head)
+                   (if (!= (count in id) 2)
+                       (Err (fail-at id
+                                     ".field access expects exactly one receiver"))
+                       (place! (mut st) (item in id 1)))
+                   (expr! (mut st) id)))
+             (expr! (mut st) id)))))
+
+(defn defer-form? [(in Input) (id u32)] (-> bool)
+  (and (list? in id) (sym-is? in (items in id) "defer*")))
+
+;; The forms of a body, from FIRST: a defer guards the forms after it.
+(defn body! [(st (mut State)) (first u32)] (-> (Result bool Failure))
+  (try
+    (let [in (.in st)
+          (mut at) first]
+      (loop (when (= at 0) (break))
+        (if (defer-form? in at)
+            (do
+              (when (= (after in at) 0)
+                (break
+                  :try
+                    (Err (fail-at at
+                                  "defer: nothing follows it to guard; (defer cleanup) runs cleanup when control leaves the forms after it, so as the last form of a body it would run at once"))))
+              (when (!= (count in at) 2)
+                (break
+                  :try
+                    (Err (fail-at at
+                                  "defer: expects exactly one cleanup form, (defer cleanup)"))))
+              (push-scope! (mut st) SCOPE-CLEANUP 0)
+              (let [cleanup (expr! (mut st) (item in at 1))]
+                (pop-scope! (mut st))
+                (try! cleanup)))
+            (try! (expr! (mut st) at)))
+        (set! at (after in at))))
+    (Ok true)))
+
+(defn function-body! [(st (mut State)) (first u32)] (-> (Result bool Failure))
+  (push-scope! (mut st) SCOPE-FUNCTION 0)
+  (let [result (body! (mut st) first)] (pop-scope! (mut st)) result))
+
+;; `:name value` pairs throughout.
+(defn named-call-shape? [(in Input) (first u32)] (-> bool)
+  (let [n (count-from in first)]
+    (and (> n 0)
+         (= (% n 2) 0)
+         (block :shape
+           (let [(mut at) first]
+             (loop (when (= at 0) (break))
+               (when (not (kw? in at)) (break :shape false))
+               (set! at (after in (after in at)))))
+           true))))
+
+(defn call-kind! [(st (mut State)) (first u32)] (-> (Result bool Failure))
+  (if (named-call-shape? (.in st) first)
+      (try
+        (let [(mut at) first]
+          (loop (when (= at 0) (break))
+            (try! (expr! (mut st) (after (.in st) at)))
+            (set! at (after (.in st) (after (.in st) at)))))
+        (Ok true))
+      (exprs! (mut st) first)))
+
+(defn bool-literal? [(in Input) (id u32)] (-> bool)
+  (or (sym-is? in id "true") (sym-is? in id "false")))
+
+(defn call-type-forms? [(in Input) (first u32)] (-> bool)
+  (block :all
+    (let [(mut at) first]
+      (loop (when (= at 0) (break))
+        (when (not (call-type-form? in at)) (break :all false))
+        (set! at (after in at))))
+    true))
+
+(defn call-type-list? [(in Input) (id u32)] (-> bool)
+  (let [head (items in id)
+        n (count in id)
+        a1 (item in id 1)]
+    (cond (or (= n 0) (not (sym? in head))) false
+          (let [h (text in head)]
+            (or (= h "quasiquote")
+                (= h "quote")
+                (= h "unquote")
+                (= h "unquote-splicing")))
+            false
+          (and (sym-is? in head "const") (= n 2))
+            (or (int? in a1) (sym? in a1) (kw? in a1))
+          (and (sym-is? in head "mask") (= n 2)) (or (int? in a1) (sym? in a1))
+          (and (or (sym-is? in head "array") (sym-is? in head "vec")) (= n 3))
+            (and (call-type-form? in a1)
+                 (or (int? in (item in id 2)) (sym? in (item in id 2))))
+          :else (call-type-forms? in (after in head)))))
+
+(defn call-type-form? [(in Input) (id u32)] (-> bool)
+  (cond (sym? in id) (not (bool-literal? in id))
+        (list? in id) (call-type-list? in id)
+        (vec? in id) (call-type-forms? in (items in id))
+        :else false))
+
+(defn call-vector-type-args? [(in Input) (id u32)] (-> bool)
+  (block
+    :answer
+      (let [(mut at) (items in id)
+            (mut typed) false]
+        (when (= at 0) (break :answer false))
+        (loop (when (= at 0) (break))
+          (cond (or (int? in at) (kw? in at) (bool-literal? in at)) 0
+                (call-type-form? in at) (set! typed true)
+                :else (break :answer false))
+          (set! at (after in at)))
+        typed)))
+
+;; `(f [X…] rest…)` whose bracket has type-argument shape. A bracket that does
+;; not read as types is an array value; one that reads as both keeps both.
+(defn bracket-call! [(st (mut State)) (bracket u32)] (-> (Result bool Failure))
+  (let [in (.in st)
+        rest (after in bracket)]
+    (match (types! (mut st) (items in bracket))
+      (Err [_] (call-kind! (mut st) bracket))
+      (Ok [_]
+          (if (named-call-shape? in rest)
+              (call-kind! (mut st) rest)
+              (match (expr! (mut st) bracket)
+                (Err [_] (call-kind! (mut st) rest))
+                (Ok [_] (exprs! (mut st) rest))))))))
+
+(defn let! [(st (mut State)) (id u32) (args u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (when (not (vec? in args))
+           (break :try (Err (fail-at id "let: expected binding vector"))))
+         (when (!= (% (count in args) 2) 0)
+           (break
+             :try (Err (fail-at id "let: bindings must be name/value pairs"))))
+         (let [(mut name) (items in args)]
+           (loop (when (= name 0) (break))
+             (let [value (after in name)]
+               (cond (sym? in name) 0
+                     (and (list? in name)
+                          (= (count in name) 2)
+                          (= (try! (head-sym in name)) "mut"))
+                       (try! (sym-of in (item in name 1) "let binding name"))
+                     :else
+                       (break
+                         :try
+                           (Err (fail-at name
+                                         (shown in
+                                                "let binding name must be `name` or `(mut name)`, got "
+                                                name
+                                                "")))))
+               (try! (expr! (mut st) value))
+               (set! name (after in value)))))
+         (when (= (after in args) 0)
+           (break :try (Err (fail-at id "let: empty body"))))
+         (body! (mut st) (after in args)))))
+
+(defn anon-fn! [(st (mut State)) (id u32) (args u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             params (try! (need-vec in args "fn: expected parameter vector"))]
+         (let [(mut p) (items in params)]
+           (loop (when (= p 0) (break))
+             (let [raw (try! (sym-of in p "fn parameter"))]
+               (when (= raw "...")
+                 (break
+                   :try
+                     (Err (fail-at p
+                                   "fn: variadic parameters are not supported"))))
+               (let [(mut q) (items in params)]
+                 (loop (when (= q p) (break))
+                   (when (= (text in q) raw)
+                     (break
+                       :try
+                         (Err (fail-at p
+                                       (concat in
+                                               ["fn: duplicate parameter '"
+                                                raw
+                                                "'"])))))
+                   (set! q (after in q)))))
+             (set! p (after in p))))
+         (when (= (after in args) 0)
+           (break :try (Err (fail-at id "fn: empty body"))))
+         (function-body! (mut st) (after in args)))))
+
+(defn match! [(st (mut State)) (args u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (try! (expr! (mut st) (try! (need args "match: missing scrutinee"))))
+         (let [(mut arm) (after in args)]
+           (loop (when (= arm 0) (break))
+             (try! (as-list in arm "match arm must be (Variant [binds] body)"))
+             (let [variant (try! (need (items in arm) "arm: missing variant"))
+                   name (try! (sym-of in variant "variant"))
+                   wild (= name "_")
+                   binds (after in variant)]
+               (when (and wild (!= (after in arm) 0))
+                 (break
+                   :try (Err (fail-at arm "match: the `_` arm must come last"))))
+               (when (and (not wild) (not (vec? in binds)))
+                 (break
+                   :try
+                     (Err (fail-at arm
+                                   (concat in
+                                           ["arm '"
+                                            name
+                                            "': expected a bind vector"])))))
+               (when (not wild)
+                 (let [(mut bind) (items in binds)]
+                   (loop (when (= bind 0) (break))
+                     (try! (sym-of in bind "bind"))
+                     (set! bind (after in bind)))))
+               (try! (body! (mut st) (if wild binds (after in binds)))))
+             (set! arm (after in arm))))
+         (Ok true))))
+
+(defn quasi! [(st (mut State)) (id u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (cond (list? in id)
+                 (let [head (items in id)]
+                   (if (and (= (count in id) 2)
+                            (or (sym-is? in head "unquote")
+                                (sym-is? in head "unquote-splicing")))
+                       (try! (expr! (mut st) (after in head)))
+                       (let [(mut at) head]
+                         (loop (when (= at 0) (break))
+                           (try! (quasi! (mut st) at))
+                           (set! at (after in at))))))
+               (vec? in id)
+                 (let [(mut at) (items in id)]
+                   (loop (when (= at 0) (break))
+                     (try! (quasi! (mut st) at))
+                     (set! at (after in at))))
+               :else 0)
+         (Ok true))))
+
+(defn linker-symbol [(in Input) (id u32)] (-> (Result bool Failure))
+  (try (let [symbol
+               (if (string? in id)
+                   (text in id)
+                   (try! (sym-of in id "linker symbol")))
+             valid
+               (and (> (len symbol) 0)
+                    (block :nul
+                      (for i (range 0 (len symbol))
+                        (when (= (get symbol i) 0) (break :nul false)))
+                      true))]
+         (if valid
+             (Ok true)
+             (Err (fail "linker symbol must be nonempty and contain no NUL byte"))))))
+
+(defn static-elements! [(st (mut State)) (id u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             entries
+               (try! (need-vec in
+                               id
+                               "alloc-static :elements expects an entry vector"))
+             (mut entry) (items in entries)]
+         (loop (when (= entry 0) (break))
+           (when (or (not (list? in entry)) (!= (count in entry) 2))
+             (break
+               :try
+                 (Err (fail "alloc-static :elements expects (INDEX VALUE) entries"))))
+           (try! (int-val in (items in entry) "static element index"))
+           (let [value (item in entry 1)]
+             (if (and (list? in value) (kw-is? in (items in value) "elements"))
+                 (if (= (count in value) 2)
+                     (try! (static-elements! (mut st) (item in value 1)))
+                     (break
+                       :try
+                         (Err (fail "nested :elements expects exactly one entry vector"))))
+                 (try! (expr! (mut st) value))))
+           (set! entry (after in entry)))
+         (Ok true))))
+
+(defn alloc-form! [(st (mut State)) (args u32) (static bool)]
+  (-> (Result bool Failure))
+  (try (let [in (.in st)
+             n (count-from in args)]
+         (when (not (and (>= n 1) (or static (= n 1))))
+           (break
+             :try
+               (Err (fail "alloc: expects TYPE; only alloc-static accepts an initializer or :as linker name"))))
+         (try! (type! (mut st) args))
+         (let [(mut at) (after in args)
+               (mut named) false
+               (mut initialized) false]
+           (loop (when (= at 0) (break))
+             (if (kw? in at)
+                 (let [keyword (text in at)
+                       value (after in at)]
+                   (when (= value 0)
+                     (break
+                       :try (Err (fail "alloc-static: option requires a value"))))
+                   (cond (= keyword "as")
+                           (do
+                             (when named
+                               (break
+                                 :try (Err (fail "alloc-static: duplicate :as"))))
+                             (when (not (string? in value))
+                               (break
+                                 :try
+                                   (Err (fail "alloc-static :as requires a literal linker-name string"))))
+                             (let [name (text in value)]
+                               (when (= (len name) 0)
+                                 (break
+                                   :try
+                                     (Err (fail "alloc-static :as requires a nonempty linker name"))))
+                               (for i (range 0 (len name))
+                                 (when (< (get name i) 32)
+                                   (break
+                                     :try
+                                       (Err (fail "alloc-static :as linker name contains a control byte"))))))
+                             (set! named true))
+                         (= keyword "elements")
+                           (do
+                             (when initialized
+                               (break
+                                 :try
+                                   (Err (fail "alloc-static: duplicate initializer"))))
+                             (try! (static-elements! (mut st) value))
+                             (set! initialized true))
+                         :else
+                           (break
+                             :try
+                               (Err (fail "alloc-static: expected :as or :elements"))))
+                   (set! at (after in value)))
+                 (do
+                   (when initialized
+                     (break
+                       :try (Err (fail "alloc-static: duplicate initializer"))))
+                   (try! (expr! (mut st) at))
+                   (set! initialized true)
+                   (set! at (after in at))))))
+         (Ok true))))
+
+(defn machine-code! [(st (mut State)) (id u32) (args u32)]
+  (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (when (< (count-from in args) 2)
+           (break
+             :try
+               (Err (fail-at id
+                             "machine-code: expects an architecture and at least one byte"))))
+         (try! (expr! (mut st) args))
+         (let [(mut byte) (after in args)]
+           (loop (when (= byte 0) (break))
+             (when (not (and (int? in byte)
+                             (>= (number in byte) 0)
+                             (<= (number in byte) 255)))
+               (break
+                 :try
+                   (Err (fail-at byte
+                                 "machine-code: each byte must be an integer literal from 0 to 255"))))
+             (set! byte (after in byte))))
+         (Ok true))))
+
+(defn vector-op! [(st (mut State)) (head (slice u8)) (args u32)]
+  (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (when (= (vector-ops/read head) 0)
+           (break :try (Err (fail "unknown vector primitive"))))
+         (if (and (vec? in args) (call-vector-type-args? in args))
+             (do
+               (when (!= (count in args) 1)
+                 (break
+                   :try
+                     (Err (fail "vector primitive expects one result type: [(vec T N)]"))))
+               (try! (type! (mut st) (items in args)))
+               (exprs! (mut st) (after in args)))
+             (exprs! (mut st) args)))))
+
+(defn llvm-ir! [(st (mut State)) (id u32) (args u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (when (!= (count-from in args) 3)
+           (break
+             :try
+               (Err (fail-at id
+                             "llvm-ir: expects (primitive/llvm-ir RESULT-TYPE [operands...] \"BODY\")"))))
+         (try! (type! (mut st) args))
+         (let [operands (after in args)
+               body (after in operands)]
+           (when (not (vec? in operands))
+             (break
+               :try
+                 (Err (fail-at operands
+                               "llvm-ir: expected a [operand...] vector"))))
+           (try! (exprs! (mut st) (items in operands)))
+           (when (not (string? in body))
+             (break
+               :try
+                 (Err (fail-at body "llvm-ir: body must be a string literal")))))
+         (Ok true))))
+
+(defn nested-toplevel [(in Input) (head (slice u8)) (args u32) (id u32)]
+  (-> Failure)
+  (fail-at id
+           (concat in
+                   [(if (sym? in args)
+                        (concat in ["'" head " " (text in args) "'"])
+                        (concat in ["'" head "'"]))
+                    " is a top-level definition, but it appears inside an expression — an enclosing form is missing a ')'"])))
+
+(defn exactly [(in Input) (args u32) (n i64) (id u32) (message (slice u8))]
+  (-> (Result bool Failure))
+  (if (!= (count-from in args) n) (Err (fail-at id message)) (Ok true)))
+
+(defn list-expr! [(st (mut State)) (id u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             head-node (items in id)]
+         (when (= head-node 0)
+           (break
+             :try
+               (Err (fail-at id
+                             "`()` is not an expression: a list form needs a head"))))
+         ; A bare `:` heads the ascription `(: value type)`.
+         (when (and (kw? in head-node) (= (len (text in head-node)) 0))
+           (when (!= (count in id) 3)
+             (break
+               :try (Err (fail-at id "type ascription: expects (: value type)"))))
+           (try! (type! (mut st) (item in id 2)))
+           (break :try (expr! (mut st) (item in id 1))))
+         (let [source (try! (head-sym in id))
+               head (site-opcode in head-node)
+               args (after in head-node)
+               nargs (count-from in args)
+               a1 (after in args)
+               a2 (after in a1)]
+           (cond (toplevel-only-head? source)
+                   (Err (nested-toplevel in source args id))
+                 (or (binop? head) (cmpop? head))
+                   (do (try! (need-two in args head)) (exprs! (mut st) args))
+                 (unary? head)
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    (concat in
+                                            [head
+                                             ": expects exactly one argument"])))
+                     (expr! (mut st) args))
+                 (or (= source "and") (= source "or")) (exprs! (mut st) args)
+                 (= source "not")
+                   (do
+                     (try! (exactly in args 1 id "not: expects (not x)"))
+                     (expr! (mut st) args))
+                 (= source "if")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    3
+                                    id
+                                    "if: expects (if cond then else)"))
+                     (exprs! (mut st) args))
+                 (= source "do") (body! (mut st) args)
+                 (= source "defer*")
+                   (Err (fail-at id
+                                 "defer: (defer cleanup) is a form of a body -- a function, let, do, loop, block or match-arm body -- where it guards the forms after it; it cannot stand in a value position"))
+                 (= source "fn*") (anon-fn! (mut st) id args)
+                 (= source "comptime")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "comptime: expects (comptime expr)"))
+                     (expr! (mut st) args))
+                 (= source "let*") (let! (mut st) id args)
+                 (= source "call")
+                   (do
+                     (try! (sym-of in
+                                   (try! (need args "call: missing function"))
+                                   "call target"))
+                     (call-kind! (mut st) a1))
+                 (= head "pattern-fail")
+                   (exactly in args 0 id "pattern-fail takes no arguments")
+                 (= head "pattern-default")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "pattern-default takes one body"))
+                     (expr! (mut st) args))
+                 (pattern-projection? head)
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "pattern projection expects two arguments"))
+                     (if (= head "pattern-view")
+                         (do (try! (type! (mut st) args)) (expr! (mut st) a1))
+                         (do
+                           (try! (expr! (mut st) args))
+                           (try! (int-val in a1 "pattern index"))
+                           (Ok true))))
+                 (= head "zeroed")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "zeroed: expects (primitive/zeroed TYPE)"))
+                     (try! (type! (mut st) args))
+                     (Ok true))
+                 (= source "mut")
+                   (do
+                     (try! (exactly in args 1 id "mut: expects (mut PLACE)"))
+                     (place! (mut st) args))
+                 (dot-field-head? source)
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    ".field access expects exactly one receiver"))
+                     (place! (mut st) args))
+                 (and (head-leaf-is-set? source) (= nargs 2))
+                   (do (try! (place! (mut st) args)) (expr! (mut st) a1))
+                 (= head "alloc-stack") (alloc-form! (mut st) args false)
+                 (= head "alloc-static") (alloc-form! (mut st) args true)
+                 (= head "alloc-heap") (alloc-form! (mut st) args false)
+                 (= head "field")
+                   (do
+                     (try! (expr! (mut st)
+                                  (try! (need args "field: missing pointer"))))
+                     (try! (sym-of in
+                                   (try! (need a1 "field: missing field name"))
+                                   "field name"))
+                     (Ok true))
+                 (= head "bit-get")
+                   (do
+                     (try! (expr! (mut st)
+                                  (try! (need args "get: missing pointer"))))
+                     (try! (sym-of in
+                                   (try! (need a1 "get: missing field name"))
+                                   "field name"))
+                     (Ok true))
+                 (= head "bit-set!")
+                   (do
+                     (try! (expr! (mut st)
+                                  (try! (need args "set!: missing pointer"))))
+                     (try! (sym-of in
+                                   (try! (need a1 "set!: missing field name"))
+                                   "field name"))
+                     (expr! (mut st) (try! (need a2 "set!: missing value"))))
+                 (= head "fnptr-of")
+                   (do
+                     (when (or (< nargs 1)
+                               (> nargs 2)
+                               (and (= nargs 2) (not (vec? in a1))))
+                       (break
+                         :try
+                           (Err (fail-at id
+                                         "fnptr-of: expects (primitive/fnptr-of name) or, for a generic function, (primitive/fnptr-of name [T…])"))))
+                     (try! (sym-of in args "function name"))
+                     (if (= nargs 2) (types! (mut st) (items in a1)) (Ok true)))
+                 (= head "call-ptr")
+                   (do
+                     (try! (expr! (mut st)
+                                  (try! (need args
+                                              "call-ptr: missing function pointer"))))
+                     (exprs! (mut st) a1))
+                 (= head "load")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "load: expects (primitive/load ptr)"))
+                     (expr! (mut st) args))
+                 (= head "store!")
+                   (do
+                     (try! (need-two in args "store!"))
+                     (exprs! (mut st) args))
+                 (= head "free")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "free: expects (primitive/free ptr)"))
+                     (expr! (mut st) args))
+                 (= head "make-dyn")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "make-dyn: expects (primitive/make-dyn Trait expr)"))
+                     (try! (sym-of in args "make-dyn trait name"))
+                     (expr! (mut st) a1))
+                 (= head "index")
+                   (do (try! (need-two in args "index")) (exprs! (mut st) args))
+                 (= head "cast")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "cast: expects (primitive/cast :type expr)"))
+                     (try! (type! (mut st) args))
+                     (expr! (mut st) a1))
+                 (= source "match") (match! (mut st) args)
+                 (= head "sizeof")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "sizeof: expects (primitive/sizeof TYPE)"))
+                     (try! (type! (mut st) args))
+                     (Ok true))
+                 (= head "alignof")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "alignof: expects (primitive/alignof TYPE)"))
+                     (try! (type! (mut st) args))
+                     (Ok true))
+                 (= head "offsetof")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "offsetof: expects (primitive/offsetof TYPE field)"))
+                     (try! (type! (mut st) args))
+                     (try! (sym-of in a1 "field"))
+                     (Ok true))
+                 (= head "alloc-stack-bytes")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "alloc-stack-bytes: expects one u64 byte count"))
+                     (expr! (mut st) args))
+                 (= head "linker-address")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "linker-address: expects one linker symbol"))
+                     (linker-symbol in args))
+                 (= head "volatile-load")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "volatile-load: expects a type and pointer"))
+                     (try! (expr! (mut st) a1))
+                     (try! (type! (mut st) args))
+                     (Ok true))
+                 (= head "volatile-store!")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "volatile-store!: expects a pointer and value"))
+                     (exprs! (mut st) args))
+                 (= head "alias-load")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "alias-load: expects a type and pointer"))
+                     (try! (expr! (mut st) a1))
+                     (try! (type! (mut st) args))
+                     (Ok true))
+                 (= head "alias-store!")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "alias-store!: expects a pointer and value"))
+                     (exprs! (mut st) args))
+                 (= head "fence!")
+                   (exactly in args 0 id "fence!: expects no arguments")
+                 (= head "machine-code") (machine-code! (mut st) id args)
+                 (starts-with? head "vector-") (vector-op! (mut st) head args)
+                 (typequery? head)
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    (concat in
+                                            [head ": expects (" head " TYPE)"])))
+                     (try! (type! (mut st) args))
+                     (Ok true))
+                 (fieldmeta? head)
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    (concat in
+                                            [head
+                                             ": expects ("
+                                             head
+                                             " TYPE index)"])))
+                     (try! (type! (mut st) args))
+                     (expr! (mut st) a1))
+                 (= head "field-index")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    2
+                                    id
+                                    "field-index: expects (primitive/field-index TYPE name)"))
+                     (try! (type! (mut st) args))
+                     (expr! (mut st) a1))
+                 (= source "quote")
+                   (exactly in args 1 id "quote: expects (quote FORM)")
+                 (= source "quasiquote")
+                   (do
+                     (try! (exactly in
+                                    args
+                                    1
+                                    id
+                                    "quasiquote: expects one template"))
+                     (quasi! (mut st) args))
+                 (= source "unquote")
+                   (Err (fail-at id
+                                 "unquote (~) is only valid inside a quasiquote (`)"))
+                 (and (> (len head) 0) (>= (fixed-code-arity head) 0))
+                   (do
+                     (try! (exactly in
+                                    args
+                                    (fixed-code-arity head)
+                                    id
+                                    (fixed-code-message in head)))
+                     (exprs! (mut st) args))
+                 (codeop? head) (exprs! (mut st) args)
+                 (= source "loop")
+                   (let [label (if (kw? in args) args (: 0 u32))
+                         body (if (= label 0) args (after in args))]
+                     (push-scope! (mut st) SCOPE-LOOP label)
+                     (let [result (body! (mut st) body)]
+                       (pop-scope! (mut st))
+                       (try! result)
+                       (if (= body 0)
+                           (Err (fail-at id
+                                         "loop: expects (loop [:label] body...)"))
+                           (Ok true))))
+                 (= source "block*")
+                   (if (not (kw? in args))
+                       (Err (fail-at id
+                                     "block*: expects (block* :label body...)"))
+                       (do
+                         (push-scope! (mut st) SCOPE-BLOCK args)
+                         (let [result (body! (mut st) a1)]
+                           (pop-scope! (mut st))
+                           result)))
+                 (= source "break")
+                   (let [label (if (kw? in args) args (: 0 u32))
+                         rest (if (= label 0) args (after in args))]
+                     (when (> (count-from in rest) 1)
+                       (break
+                         :try
+                           (Err (fail-at id
+                                         "break: expects (break [:label] [value])"))))
+                     (if (!= label 0)
+                         (when (label-leaves-cleanup? (mut st) (text in label))
+                           (break :try (Err (cleanup-escape in "break" id))))
+                         (try! (unlabeled-target (mut st) "break" id)))
+                     (if (= rest 0) (Ok true) (expr! (mut st) rest)))
+                 (= source "continue")
+                   (let [label (if (kw? in args) args (: 0 u32))
+                         rest (if (= label 0) args (after in args))]
+                     (when (!= rest 0)
+                       (break
+                         :try
+                           (Err (fail-at id
+                                         "continue: expects (continue [:label])"))))
+                     (if (!= label 0)
+                         (if (label-leaves-cleanup? (mut st) (text in label))
+                             (Err (cleanup-escape in "continue" id))
+                             (Ok true))
+                         (unlabeled-target (mut st) "continue" id)))
+                 (= head "llvm-ir") (llvm-ir! (mut st) id args)
+                 (and (vec? in args) (call-vector-type-args? in args))
+                   (bracket-call! (mut st) args)
+                 :else (call-kind! (mut st) args))))))
+
+; ---- declarations -------------------------------------------------------------------------
+;; The leading `:key value` annotation pairs from AT; with a positive RESERVE a
+;; pair is taken only while that many forms remain after it. The node after them.
+(defn annotation-pairs! [(st (mut State))
+                         (at u32)
+                         (reserve i64)
+                         (owner (slice u8))] (-> (Result u32 Failure))
+  (try (let [in (.in st)
+             (mut i) at]
+         (loop (when (or (not (kw? in i))
+                         (and (> reserve 0) (< (count-from in i) (+ 2 reserve))))
+                 (break))
+           (try! (expr! (mut st)
+                        (try! (need (after in i)
+                                    (concat in
+                                            [owner ": annotation missing value"])))))
+           (set! i (after in (after in i))))
+         (Ok i))))
+
+;; The type parameters of a `defn` still to expand: its name, :cc and
+;; annotation pairs, then `[T …]` when a parameter vector follows it.
+(defn defn-type-params! [(st (mut State)) (first u32)]
+  (-> (Result bool Failure))
+  (try (let [in (.in st)
+             (mut at) (after in first)]
+         (when (not (sym? in first)) (break :try (Ok true)))
+         (when (kw-is? in at "cc") (set! at (after in (after in at))))
+         (loop (when (not (kw? in at)) (break))
+           (set! at (after in (after in at))))
+         (try! (type-params! (mut st) at))
+         (Ok true))))
+
+(defstruct Defn
+  [(name (slice u8)) (generic bool) (parameters u32) (result u32) (body u32)])
+
+(defn parameter-type [(in Input) (parameter u32)] (-> u32)
+  (let [positional
+          (and (= (count in parameter) 3)
+               (kw-is? in (items in parameter) "positional"))]
+    (item in parameter (if positional 2 1))))
+
+;; A function head and body from NAME on: defn*, declare, or an impl method,
+;; whose name may be `call` when CALL is set.
+(defn defn! [(st (mut State)) (first u32) (call bool)]
+  (-> (Result Defn Failure))
+  (try (let [in (.in st)
+             name-node (try! (need first "defn: missing name"))
+             name (try! (sym-of in name-node "defn name"))]
+         (when (and (builtin-form-head? in name)
+                    (not (and call (= name "call"))))
+           (break
+             :try
+               (Err (fail-at name-node
+                             (concat in
+                                     ["cannot define '"
+                                      name
+                                      "': it is a built-in form and can never be called as ("
+                                      name
+                                      " …); rename the function"])))))
+         (let [(mut at) (after in name-node)]
+           ; :cc is the convention only as the first option; anywhere else it is
+           ; an ordinary annotation.
+           (when (kw-is? in at "cc")
+             (try! (cc-ref in
+                           (try! (need (after in at)
+                                       "defn: ':cc' missing its convention"))
+                           "defn :cc"))
+             (set! at (after in (after in at))))
+           (set! at
+                 (try! (annotation-pairs! (mut st)
+                                          at
+                                          0
+                                          (concat in ["defn '" name "'"]))))
+           (let [entries (try! (type-params! (mut st) at))]
+             (when (>= entries 0) (set! at (after in at)))
+             (let [vector
+                     (try! (need-vec in
+                                     at
+                                     (concat in
+                                             ["defn '"
+                                              name
+                                              "': expected parameter vector"])))
+                   np (count in vector)]
+               (when (and (= name "set!") (= np 2))
+                 (break
+                   :try
+                     (Err (fail-at name-node
+                                   "cannot define two-argument 'set!': that arity is reserved for place assignment"))))
+               (let [(mut p) (items in vector)]
+                 (loop (when (= p 0) (break))
+                   (when (not (sym-is? in p "&"))
+                     (try! (as-list in p "parameter must be (name :type)"))
+                     ; The reference reads past the end of an empty `()` and
+                     ; accepts it; signature collection reports it instead.
+                     (when (> (count in p) 0)
+                       (let [positional
+                               (and (= (count in p) 3)
+                                    (kw-is? in (items in p) "positional"))
+                             pname (item in p (if positional 1 0))]
+                         (try! (sym-of in pname "param name"))
+                         (let [shape
+                                 (try! (type! (mut st)
+                                              (try! (need (item in
+                                                                p
+                                                                (if positional
+                                                                    2
+                                                                    1))
+                                                          "param missing type"))))]
+                           (when (= shape SHAPE-PACK)
+                             (if (sym-is? in (after in p) "...")
+                                 (set! p (after in p))
+                                 (break
+                                   :try
+                                     (Err (fail-at p
+                                                   "a pack-typed parameter must be followed by ...")))))))))
+                   (set! p (after in p))))
+               (let [returns
+                       (try! (as-list in
+                                      (try! (need (after in vector)
+                                                  "defn: missing (-> :type)"))
+                                      "expected (-> :type)"))]
+                 (when (!= (try! (head-sym in returns)) "->")
+                   (break
+                     :try (Err (fail "defn: expected (-> :type) after params"))))
+                 (let [result
+                         (try! (need (item in returns 1) "(-> ) missing type"))]
+                   (try! (type! (mut st) result))
+                   (try! (function-body! (mut st) (after in returns)))
+                   (Ok (Defn
+                         :name name
+                         :generic (> entries 0)
+                         :parameters vector
+                         :result result
+                         :body (after in returns)))))))))))
+
+(defn struct-field! [(st (mut State)) (f u32)] (-> (Result u32 Failure))
+  (try (let [in (.in st)]
+         ; A field's kind: 1 a bitfield, 2 one with :at, 0 another.
+         (if (and (list? in f)
+                  (>= (count in f) 2)
+                  (kw-is? in (item in f 1) "bits"))
+             (let [fname
+                     (try! (sym-of in
+                                   (try! (need (items in f)
+                                               "bitfield must be (name :bits N|iN|uN): `()` names nothing"))
+                                   "field name"))
+                   spec
+                     (try! (need (item in f 2) "bitfield missing width/type"))
+                   shape
+                     (if (pos-int? in spec)
+                         SHAPE-INT
+                         (try! (type! (mut st) spec)))]
+               (if (!= shape SHAPE-INT)
+                   (Err (fail-at f
+                                 (concat in
+                                         ["field '"
+                                          fname
+                                          "' must be (name :bits N|iN|uN)"])))
+                   (Ok 1)))
+             (do
+               (try! (as-list in f "field must be (name :type [:at N])"))
+               (when (= (count in f) 0)
+                 (break
+                   :try
+                     (Err (fail-at f
+                                   "field must be (name type): `()` names nothing"))))
+               (try! (sym-of in (items in f) "field name"))
+               (try! (type! (mut st)
+                            (try! (need (item in f 1) "field missing type"))))
+               (let [(mut option) (item in f 2)
+                     (mut placed) false]
+                 (loop (when (= option 0) (break))
+                   (if (kw-is? in option "at")
+                       (do
+                         (try! (int-val in
+                                        (try! (need (after in option)
+                                                    ":at missing value"))
+                                        "at"))
+                         (set! placed true)
+                         (set! option (after in (after in option))))
+                       (break
+                         :try
+                           (Err (fail-at option
+                                         (shown in
+                                                "unknown field option "
+                                                option
+                                                ""))))))
+                 (Ok (if placed 2 0))))))))
+
+(defn layout-old-spelling? [(in Input) (v u32)] (-> bool)
+  (or (and (sym? in v)
+           (let [t (text in v)]
+             (or (= t "c") (= t "packed") (= t "explicit") (= t "bits"))))
+      (and (list? in v) (sym-is? in (items in v) "align"))))
+
+(defn defstruct! [(st (mut State)) (rest u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             name-node (try! (need rest "defstruct: missing name"))
+             name (try! (definition-type-name in name-node "struct"))
+             (mut at) (after in name-node)
+             (mut layout) false
+             (mut sized) false
+             (mut aligned) false
+             (mut backing) false]
+         (loop (when (not (kw? in at)) (break))
+           (let [key (text in at)
+                 value
+                   (try! (need (after in at)
+                               (concat in
+                                       ["defstruct: ':" key "' missing value"])))]
+             (cond (= key "layout")
+                     (do
+                       (when (layout-old-spelling? in value)
+                         (break
+                           :try
+                             (Err (fail-at value
+                                           (shown in
+                                                  ":layout "
+                                                  value
+                                                  " is now a coil.layout.Layout value, such as :layout (layout/Packed) or :layout (layout/Align 16), with (import \"coil.layout\" :as layout)")))))
+                       (try! (expr! (mut st) value))
+                       (set! layout true))
+                   (= key "size")
+                     (do (try! (int-val in value "size")) (set! sized true))
+                   (= key "align")
+                     (do
+                       (when (not (and (int? in value)
+                                       (> (number in value) 0)
+                                       (= (prim/iand (number in value)
+                                                     (- (number in value) 1))
+                                          0)))
+                         (break
+                           :try
+                             (Err (fail "alignment must be a positive power of two"))))
+                       (set! aligned true))
+                   (= key "backing")
+                     (do
+                       (when (!= (try! (type! (mut st) value)) SHAPE-INT)
+                         (break
+                           :try
+                             (Err (fail-at value
+                                           ":backing must be an integer type"))))
+                       (set! backing true))
+                   :else (try! (expr! (mut st) value)))
+             (set! at (after in value))))
+         (let [entries (try! (type-params! (mut st) at))]
+           (when (>= entries 0) (set! at (after in at))))
+         (when (not (vec? in at))
+           (break
+             :try
+               (Err (fail (concat in
+                                  ["defstruct '"
+                                   name
+                                   "': expected a field vector"])))))
+         (let [(mut field) (items in at)
+               (mut bitfield) (: 0 u32)
+               (mut placed) false
+               (mut unplaced) false]
+           (loop (when (= field 0) (break))
+             (let [kind (try! (struct-field! (mut st) field))]
+               (when (and (= kind 1) (= bitfield 0)) (set! bitfield field))
+               (if (= kind 2) (set! placed true) (set! unplaced true)))
+             (set! field (after in field)))
+           ; A struct naming no :layout is C, or explicit when its fields give
+           ; :at offsets; one that names a layout is checked with its value.
+           (when (not layout)
+             (let [lead (concat in ["defstruct '" name "': "])]
+               (when (!= bitfield 0)
+                 (break
+                   :try
+                     (Err (fail (concat in
+                                        [lead
+                                         "field '"
+                                         (text in (items in bitfield))
+                                         "' is a bitfield, and only a (layout/Bits) struct has them"])))))
+               (when backing
+                 (break
+                   :try
+                     (Err (fail (concat in
+                                        [lead
+                                         ":backing applies to a (layout/Bits) struct"])))))
+               (when (and (not placed) (or sized aligned))
+                 (break
+                   :try
+                     (Err (fail (concat in
+                                        [lead
+                                         ":size and :align apply to a (layout/Explicit) struct"])))))
+               (when (and placed unplaced)
+                 (break
+                   :try
+                     (Err (fail (concat in
+                                        [lead
+                                         "explicit layout needs :at on every field"]))))))))
+         (Ok true))))
+
+(defn fields! [(st (mut State)) (vector u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             (mut f) (items in vector)]
+         (loop (when (= f 0) (break))
+           (try! (as-list in f "field must be (name :type)"))
+           (try! (sym-of in
+                         (try! (need (items in f)
+                                     "field must be (name type): `()` names nothing"))
+                         "field name"))
+           (try! (type! (mut st) (try! (need (item in f 1) "field type"))))
+           (set! f (after in f)))
+         (Ok true))))
+
+(defn defsum! [(st (mut State)) (rest u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             name-node (try! (need rest "defsum: missing name"))
+             _name (try! (definition-type-name in name-node "sum"))
+             (mut at)
+               (try! (annotation-pairs! (mut st)
+                                        (after in name-node)
+                                        0
+                                        "defsum"))]
+         (when (vec? in at)
+           (let [(mut entry) (items in at)]
+             (loop (when (= entry 0) (break))
+               (try! (tparam-entry! (mut st) entry))
+               (set! entry (after in entry))))
+           (set! at (after in at)))
+         (loop (when (= at 0) (break))
+           (try! (as-list in at "variant must be (Name [fields])"))
+           (let [vname
+                   (try! (sym-of in
+                                 (try! (need (items in at)
+                                             "variant: missing name"))
+                                 "variant name"))
+                 fields (item in at 1)]
+             (cond (vec? in fields) (try! (fields! (mut st) fields))
+                   (!= fields 0)
+                     (break
+                       :try
+                         (Err (fail-at at
+                                       (concat in
+                                               ["variant '"
+                                                vname
+                                                "': fields must be a vector"]))))
+                   :else 0))
+           (set! at (after in at)))
+         (Ok true))))
+
+(defn extern! [(st (mut State)) (rest u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             name-node (try! (need rest "extern: missing name"))
+             name (try! (sym-of in name-node "extern name"))
+             (mut at) (after in name-node)
+             (mut cc) false
+             (mut symbol) false]
+         (loop (when (not (kw? in at)) (break))
+           (let [value
+                   (try! (need (after in at) "extern: option missing value"))
+                 key (text in at)]
+             (cond (= key "cc")
+                     (do
+                       (when cc
+                         (break :try (Err (fail "extern: duplicate :cc"))))
+                       (set! cc true)
+                       (try! (cc-ref in value "extern :cc")))
+                   (= key "as")
+                     (do
+                       (when symbol
+                         (break :try (Err (fail "extern: duplicate :as"))))
+                       (when (not (string? in value))
+                         (break
+                           :try
+                             (Err (fail "extern: :as expects a linker-symbol string"))))
+                       (set! symbol true)
+                       (try! (linker-symbol in value)))
+                   :else (break :try (Err (fail "extern: expected :cc or :as"))))
+             (set! at (after in value))))
+         (let [vector
+                 (try! (need-vec in
+                                 at
+                                 (concat in
+                                         ["extern '"
+                                          name
+                                          "': expected a vector of parameter types"])))
+               (mut p) (items in vector)]
+           (loop (when (= p 0) (break))
+             (when (not (and (= (after in p) 0) (sym-is? in p "...")))
+               (try! (type! (mut st) p)))
+             (set! p (after in p)))
+           (let [returns
+                   (try! (as-list in
+                                  (try! (need (after in vector)
+                                              "extern: missing (-> :type)"))
+                                  "expected (-> :type)"))]
+             (when (!= (try! (head-sym in returns)) "->")
+               (break
+                 :try
+                   (Err (fail (concat in
+                                      ["extern '" name "': expected (-> :type)"])))))
+             (when (not (and (= (count in returns) 2) (= (after in returns) 0)))
+               (break :try (Err (fail "extern: unexpected trailing forms"))))
+             (try! (type! (mut st)
+                          (try! (need (item in returns 1) "(-> ) missing type"))))))
+         (Ok true))))
+
+(defn defcc! [(st (mut State)) (rest u32)] (-> (Result (slice u8) Failure))
+  (try (let [in (.in st)
+             name
+               (try! (sym-of in
+                             (try! (need rest "defcc: missing name"))
+                             "defcc name"))
+             (mut at) (after in rest)
+             (mut lower) false]
+         (loop (when (= at 0) (break))
+           (let [key (try! (kw-of in at "defcc option"))
+                 value
+                   (try! (need (after in at)
+                               (concat in
+                                       ["defcc: option ':"
+                                        key
+                                        "' missing value"])))]
+             (cond (or (= key "params") (= key "clobber") (= key "preserve"))
+                     (try! (sym-vec in value key))
+                   (= key "ret") (try! (sym-of in value "ret"))
+                   (= key "lower")
+                     (do (try! (expr! (mut st) value)) (set! lower true))
+                   :else
+                     (break
+                       :try
+                         (Err (fail-at at
+                                       (concat in
+                                               ["defcc: unknown option ':"
+                                                key
+                                                "'; the options are :params, :ret, :clobber, :preserve and :lower, whose value is a coil.cc.Lowering"])))))
+             (set! at (after in value))))
+         (if lower
+             (Ok name)
+             (Err (fail (concat in
+                                ["defcc '"
+                                 name
+                                 "': needs a :lower value, (cc/Shim) or (cc/Reset) under (import \"coil.cc\" :as cc); a convention LLVM implements needs no defcc: write :cc (cc/Fast)"])))))))
+
+(defn defalias! [(st (mut State)) (rest u32)] (-> (Result (slice u8) Failure))
+  (try (let [in (.in st)]
+         (when (!= (count-from in rest) 2)
+           (break :try (Err (fail "defalias: expected (defalias Name Target)"))))
+         (let [name (try! (sym-of in rest "alias name"))
+               target (try! (sym-of in (after in rest) "alias target"))]
+           (if (= name target)
+               (Err (fail (concat in
+                                  ["defalias: '" name "' cannot alias itself"])))
+               (Ok name))))))
+
+(defn retirement! [(st (mut State)) (head (slice u8)) (rest u32)]
+  (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (if (>= (retirement-name-kind head) 0)
+             (do
+               (when (!= (count-from in rest) 1)
+                 (break
+                   :try
+                     (Err (fail (concat in
+                                        [head
+                                         ": expected exactly one declaration name"])))))
+               (try! (sym-of in rest "declaration name"))
+               (Ok true))
+             (let [generic (vec? in rest)
+                   inherent (= head "retire-inherent")
+                   base (if generic (after in rest) rest)]
+               (when (!= (count-from in rest)
+                         (+ (if generic 1 0) (if inherent 1 2)))
+                 (break
+                   :try
+                     (Err (fail (if inherent
+                                    "retire-inherent: expected (retire-inherent [T…] Type)"
+                                    "retire-impl: expected (retire-impl [T…] Trait Type)")))))
+               (when generic
+                 (let [(mut entry) (items in rest)]
+                   (loop (when (= entry 0) (break))
+                     (try! (tparam-entry! (mut st) entry))
+                     (set! entry (after in entry)))))
+               (when (not inherent) (try! (sym-of in base "trait name")))
+               (try! (type! (mut st) (if inherent base (after in base))))
+               (Ok true))))))
+
+(defn trait-method! [(st (mut State)) (m u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         (try! (as-list in m "trait method must be (name [params] (-> ret))"))
+         (let [name
+                 (try! (sym-of in
+                               (try! (need (items in m)
+                                           "trait method: missing name"))
+                               "method name"))
+               (mut at) (after in (items in m))]
+           (loop (when (not (kw? in at)) (break))
+             (try! (expr! (mut st)
+                          (try! (need (after in at)
+                                      (concat in
+                                              ["trait method '"
+                                               name
+                                               "': annotation missing value"])))))
+             (set! at (after in (after in at))))
+           (when (= at 0)
+             (break
+               :try
+                 (Err (fail-at m
+                               (concat in
+                                       ["trait method '"
+                                        name
+                                        "': missing typed signature"])))))
+           (when (not (vec? in at))
+             (break
+               :try
+                 (Err (fail-at m
+                               (concat in
+                                       ["trait method '"
+                                        name
+                                        "': expected a param vector"])))))
+           (let [(mut p) (items in at)]
+             (loop (when (= p 0) (break))
+               (try! (as-list in p "method param must be (name :type)"))
+               ; As for a defn, an empty `()` is the trait checker's to report.
+               (when (> (count in p) 0)
+                 (try! (sym-of in (items in p) "param name"))
+                 (when (= (try! (type! (mut st)
+                                       (try! (need (item in p 1)
+                                                   "method param missing type"))))
+                          SHAPE-PACK)
+                   (if (sym-is? in (after in p) "...")
+                       (set! p (after in p))
+                       (break
+                         :try
+                           (Err (fail-at m
+                                         "a pack-typed method parameter must be followed by ..."))))))
+               (set! p (after in p))))
+           (let [returns
+                   (try! (as-list in
+                                  (try! (need (after in at)
+                                              "trait method: missing (-> ret)"))
+                                  "expected (-> ret)"))]
+             (when (!= (try! (head-sym in returns)) "->")
+               (break
+                 :try
+                   (Err (fail-at m
+                                 (concat in
+                                         ["trait method '"
+                                          name
+                                          "': expected (-> ret)"])))))
+             (try! (type! (mut st)
+                          (try! (need (item in returns 1) "(-> ) missing type")))))
+           (Ok true)))))
+
+(defn deftrait! [(st (mut State)) (rest u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             name-node (try! (need rest "deftrait: missing name"))
+             _name (try! (definition-type-name in name-node "trait"))
+             parameters (after in name-node)]
+         (when (not (and (vec? in parameters) (> (count in parameters) 0)))
+           (break
+             :try (Err (fail "deftrait: expected [Self …] after the name"))))
+         (let [(mut p) (items in parameters)]
+           (loop (when (= p 0) (break))
+             (try! (sym-of in p "trait type parameter"))
+             (set! p (after in p))))
+         (let [(mut at) (after in parameters)]
+           (when (kw-is? in at "requires")
+             (let [bases
+                     (try! (need (after in at)
+                                 "deftrait: ':requires' needs a [Base …] vector"))]
+               (when (not (vec? in bases))
+                 (break
+                   :try
+                     (Err (fail-at bases
+                                   "deftrait: ':requires' needs a [Base …] vector"))))
+               (let [(mut base) (items in bases)]
+                 (loop (when (= base 0) (break))
+                   (try! (sym-of in base "supertrait name"))
+                   (set! base (after in base))))
+               (set! at (after in bases))))
+           (loop (when (= at 0) (break))
+             (try! (trait-method! (mut st) at))
+             (set! at (after in at))))
+         (Ok true))))
+
+(defn impl-method-form? [(in Input) (id u32)] (-> bool)
+  (and (list? in id)
+       (>= (count in id) 3)
+       (vec? in (item in id 1))
+       (let [returns (item in id 2)]
+         (and (list? in returns) (sym-is? in (items in returns) "->")))))
+
+(defn impl! [(st (mut State)) (form u32) (rest u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             generic (vec? in rest)
+             base (if generic (after in rest) rest)]
+         (when generic
+           (when (= (count in rest) 0)
+             (break
+               :try
+                 (Err (fail "impl: the type-parameter vector may not be empty"))))
+           (let [(mut entry) (items in rest)]
+             (loop (when (= entry 0) (break))
+               (try! (tparam-entry! (mut st) entry))
+               (set! entry (after in entry)))))
+         (let [inherent (impl-method-form? in (after in base))]
+           (when (not inherent)
+             (try! (sym-of in
+                           (try! (need base "impl: missing trait name"))
+                           "trait name")))
+           (let [target
+                   (try! (need (if inherent base (after in base))
+                               "impl: missing implementing type"))
+                 shape (try! (type! (mut st) target))
+                 first-method (after in target)]
+             (when (= shape SHAPE-OTHER)
+               (break
+                 :try
+                   (Err (fail-at target
+                                 "impl: this type can't carry an impl (name a struct, sum, scalar, generic instance, (slice T), (ptr T), array, vector, or fn type)"))))
+             (when (and inherent (= first-method 0))
+               (break
+                 :try
+                   (Err (fail-at form
+                                 "inherent impl must define at least one method"))))
+             (let [(mut m) first-method]
+               (loop (when (= m 0) (break))
+                 (try! (as-list in
+                                m
+                                "impl method must be (name [params] (-> ret) body…)"))
+                 (let [method
+                         (try! (defn! (mut st) (items in m) (not inherent)))]
+                   (when (.generic method)
+                     (break
+                       :try
+                         (Err (fail-at m
+                                       (concat in
+                                               ["impl method '"
+                                                (.name method)
+                                                "': declare type parameters on the impl, not the method"]))))))
+                 (set! m (after in m))))
+             ; Every type parameter is inferable from the receiver or, for a trait
+             ; impl, from a method signature.
+             (when generic
+               (let [(mut entry) (items in rest)]
+                 (loop (when (= entry 0) (break))
+                   (let [pname
+                           (text in
+                                 (cond (sym? in entry) entry
+                                       (and (= (count in entry) 3)
+                                            (sym-is? in
+                                                     (items in entry)
+                                                     "const"))
+                                         (item in entry 1)
+                                       :else (items in entry)))
+                         found
+                           (or (mentions? in target pname)
+                               (and (not inherent)
+                                    (block :methods
+                                      (let [(mut m) first-method]
+                                        (loop (when (= m 0) (break))
+                                          (when (method-mentions? in
+                                                                  (items in m)
+                                                                  pname)
+                                            (break :methods true))
+                                          (set! m (after in m))))
+                                      false)))]
+                     (when (not found)
+                       (break
+                         :try
+                           (Err (fail-at target
+                                         (concat in
+                                                 ["impl: type parameter '"
+                                                  pname
+                                                  (if inherent
+                                                      "' must appear in the implementing type"
+                                                      "' must appear in the implementing type or a trait method signature")]))))))
+                   (set! entry (after in entry)))))
+             (Ok true))))))
+
+;; Does the method defined from NAME on mention PNAME in a parameter or its result?
+(defn method-mentions? [(in Input) (name u32) (pname (slice u8))] (-> bool)
+  (let [(mut at) (after in name)]
+    (when (kw-is? in at "cc") (set! at (after in (after in at))))
+    (loop (when (not (kw? in at)) (break)) (set! at (after in (after in at))))
+    (when (and (vec? in at) (vec? in (after in at))) (set! at (after in at)))
+    (or (block :parameters
+          (let [(mut p) (items in at)]
+            (loop (when (= p 0) (break))
+              (when (and (list? in p)
+                         (mentions? in (parameter-type in p) pname))
+                (break :parameters true))
+              (set! p (after in p))))
+          false)
+        (mentions? in (item in (after in at) 1) pname))))
+
+(defn export-c! [(st (mut State)) (rest u32)] (-> (Result bool Failure))
+  (try (let [in (.in st)
+             (mut entry) rest]
+         (loop (when (= entry 0) (break))
+           (cond (sym? in entry) 0
+                 (vec? in entry)
+                   (when (not (and (sym? in (items in entry))
+                                   (kw-is? in (item in entry 1) "as")
+                                   (string? in (item in entry 2))))
+                     (break
+                       :try
+                         (Err (fail-at entry
+                                       "export-c: expected [name :as \"symbol\"]"))))
+                 :else
+                   (break
+                     :try
+                       (Err (fail-at entry
+                                     "export-c: each entry is a function name or [name :as \"symbol\"]"))))
+           (set! entry (after in entry)))
+         (Ok true))))
+
+;; The heads the parser reads as declarations, rather than macro calls.
+(defn core-declaration-head? [(head (slice u8))] (-> bool)
+  (or (= head "defcc")
+      (= head "defalias")
+      (= head "retire-alias")
+      (= head "retire-trait")
+      (= head "retire-impl")
+      (= head "retire-inherent")
+      (retire-definition-kind? head)
+      (= head "defannotation")
+      (= head "defstruct")
+      (= head "defsum")
+      (= head "declare")
+      (= head "defn*")
+      (= head "extern")
+      (= head "export-c")
+      (= head "static-assert")
+      (= head "const")
+      (= head "def")
+      (= head "deftrait")
+      (= head "defdyn-marker")
+      (= head "import")
+      (= head "export")
+      (= head "reader-provider")
+      (= head "register-derive")
+      (= head "impl")
+      (= head "meta")))
+
+;; Names defined so far by one top-level form's declaration bundle.
+(defstruct Bundle
+  [(functions (ArrayList (slice u8)))
+   (aliases (ArrayList (slice u8)))
+   (conventions (ArrayList (slice u8)))])
+
+(defn seen? [(names (ArrayList (slice u8))) (name (slice u8))] (-> bool)
+  (block :seen
+    (for i (range 0 (len names))
+      (when (= (get names i) name) (break :seen true)))
+    false))
+
+(defn declaration! [(st (mut State)) (bundle (mut Bundle)) (form u32)]
+  (-> (Result bool Failure))
+  (try (let [in (.in st)]
+         ; A top-level atom is reported by the declaration checks, after the
+         ; program's layouts, as the reference orders it.
+         (when (not (list? in form)) (break :try (Ok true)))
+         (let [head (try! (head-sym in form))
+               rest (after in (items in form))]
+           (cond ; The loader consumes these before the program is parsed.
+                 (or (= head "module")
+                     (= head "provide-core")
+                     (= head "defprimitive")
+                     (= head "cimport"))
+                   0
+                 ; coil.binding's defn passes its type parameters to defn* as written.
+                 (and (.unexpanded in) (= head "defn"))
+                   (try! (defn-type-params! (mut st) rest))
+                 (and (.unexpanded in) (not (core-declaration-head? head))) 0
+                 (= head "defcc")
+                   (let [name (try! (defcc! (mut st) rest))]
+                     (when (seen? (.conventions bundle) name)
+                       (break
+                         :try
+                           (Err (fail (concat in
+                                              ["convention '"
+                                               name
+                                               "' defined twice"])))))
+                     (push! (mut (.conventions bundle)) name))
+                 (= head "defalias")
+                   (let [name (try! (defalias! (mut st) rest))]
+                     (when (seen? (.aliases bundle) name)
+                       (break
+                         :try
+                           (Err (fail (concat in
+                                              ["alias '" name "' defined twice"])))))
+                     (push! (mut (.aliases bundle)) name))
+                 (or (= head "retire-alias")
+                     (= head "retire-trait")
+                     (= head "retire-impl")
+                     (= head "retire-inherent")
+                     (retire-definition-kind? head))
+                   (try! (retirement! (mut st) head rest))
+                 (= head "defannotation")
+                   (do
+                     (when (!= (count-from in rest) 2)
+                       (break
+                         :try
+                           (Err (fail "defannotation: expected (defannotation :key ValueType)"))))
+                     (try! (kw-of in rest "defannotation key"))
+                     (try! (type! (mut st) (after in rest))))
+                 (= head "defstruct") (try! (defstruct! (mut st) rest))
+                 (= head "defsum") (try! (defsum! (mut st) rest))
+                 (and (= head "declare") (= (count-from in rest) 2))
+                   (do
+                     (try! (sym-of in rest "declare name"))
+                     (try! (type! (mut st) (after in rest))))
+                 ; A session prepared without expansion keeps coil.binding's `defn`,
+                 ; which expands to `defn*` with the same head.
+                 (or (= head "defn*") (= head "defn") (= head "declare"))
+                   (let [f (try! (defn! (mut st) rest false))]
+                     (when (= head "declare")
+                       (when (.generic f)
+                         (break
+                           :try
+                             (Err (fail (concat in
+                                                ["declare '"
+                                                 (.name f)
+                                                 "': a declared function cannot be generic; a generic is instantiated wherever it is used, so there is no single definition to link"])))))
+                       (when (!= (.body f) 0)
+                         (break
+                           :try
+                             (Err (fail (concat in
+                                                ["declare '"
+                                                 (.name f)
+                                                 "': a declaration has no body; use defn to define the function here"]))))))
+                     (when (seen? (.functions bundle) (.name f))
+                       (break
+                         :try
+                           (Err (fail (concat in
+                                              ["function '"
+                                               (.name f)
+                                               "' defined twice"])))))
+                     (push! (mut (.functions bundle)) (.name f)))
+                 (= head "extern") (try! (extern! (mut st) rest))
+                 (= head "export-c") (try! (export-c! (mut st) rest))
+                 (= head "static-assert")
+                   (do
+                     (try! (expr! (mut st)
+                                  (try! (need rest
+                                              "static-assert: missing condition"))))
+                     (let [message (after in rest)]
+                       (when (and (!= message 0) (not (string? in message)))
+                         (break
+                           :try
+                             (Err (fail "static-assert: message must be a string"))))))
+                 (= head "const")
+                   (do
+                     (try! (sym-of in
+                                   (try! (need rest "const: missing name"))
+                                   "const name"))
+                     (let [n (count-from in rest)]
+                       (cond (= n 2) (try! (expr! (mut st) (after in rest)))
+                             (= n 3)
+                               (do
+                                 (try! (type! (mut st) (after in rest)))
+                                 (try! (expr! (mut st)
+                                              (after in (after in rest)))))
+                             :else
+                               (break
+                                 :try
+                                   (Err (fail "const: expected (const NAME VALUE) or (const NAME TYPE VALUE)"))))))
+                 (= head "def")
+                   (let [name
+                           (try! (sym-of in
+                                         (try! (need rest "def: missing name"))
+                                         "def name"))
+                         value
+                           (try! (annotation-pairs! (mut st)
+                                                    (after in rest)
+                                                    1
+                                                    (concat in
+                                                            ["def '" name "'"])))
+                         n (count-from in value)]
+                     (cond (= n 1) (try! (expr! (mut st) value))
+                           (= n 2)
+                             (do
+                               (try! (type! (mut st) value))
+                               (try! (expr! (mut st) (after in value))))
+                           :else
+                             (break
+                               :try
+                                 (Err (fail "def: expected (def NAME [:key value …] [TYPE] VALUE)")))))
+                 (= head "deftrait") (try! (deftrait! (mut st) rest))
+                 (or (= head "defdyn-marker")
+                     (= head "import")
+                     (= head "export")
+                     (= head "reader-provider")
+                     (= head "register-derive"))
+                   0
+                 (= head "impl") (try! (impl! (mut st) form rest))
+                 (= head "meta")
+                   (do
+                     (when (!= (count in form) 2)
+                       (break :try (Err (fail "meta: expected (meta EXPR)"))))
+                     (try! (expr! (mut st) rest)))
+                 :else
+                   (break
+                     :try
+                       (Err (fail (concat in
+                                          ["unknown top-level form '" head "'"]))))))
+         (Ok true))))
+
+;; One top-level form, with every declaration a `do` bundle holds, in order.
+(defn form! [(st (mut State)) (bundle (mut Bundle)) (form u32)]
+  (-> (Result bool Failure))
+  (let [in (.in st)]
+    (if (and (list? in form) (sym-is? in (items in form) "do"))
+        (try
+          (let [(mut at) (after in (items in form))]
+            (loop (when (= at 0) (break))
+              (try! (form! (mut st) (mut bundle) at))
+              (set! at (after in at))))
+          (Ok true))
+        (match (declaration! (mut st) (mut bundle) form)
+          (Err [failure] (Err (attach failure form)))
+          (Ok [_] (Ok true))))))
+
+;; The program's first parse error, as the reference parser reports it.
+(defn first-error [(env resolver/Environment)] (-> (Option r/Diag))
+  (first-error-mode env false))
+
+;; The first parse error of a program whose macros have not all run, among the
+;; declarations already written in core form.
+(defn first-unexpanded-error [(env resolver/Environment)] (-> (Option r/Diag))
+  (first-error-mode env true))
+
+;; The parse recurses per nesting level, as the reference's does, so it runs on
+;; a stack as large as the one the reference gives its pipeline: deep input
+;; meets the 2000-level diagnostic rather than the main thread's stack limit.
+(defn parse-stack-size [] (-> i64)
+  268435456)
+
+(defstruct Job
+  [(env resolver/Environment) (unexpanded bool) (found (Option r/Diag))])
+
+(defn job-entry :cc (cc/C) [(raw (ptr i8))] (-> (ptr i8))
+  (let [job (prim/cast (ptr Job) raw)]
+    (store! (field job found)
+            (first-error-here (load (field job env))
+                              (load (field job unexpanded))))
+    (prim/cast (ptr i8) 0)))
+
+(defn first-error-mode [(env resolver/Environment) (unexpanded bool)]
+  (-> (Option r/Diag))
+  (let [(mut job)
+          (Job
+            :env env
+            :unexpanded unexpanded
+            :found (None [r/Diag]))
+        (mut worker) (Thread :handle (prim/cast (ptr i8) 0))
+        status
+          (Thread::spawn-configured (prim/cast (ptr Thread) (mut worker))
+                                    (prim/fnptr-of job-entry)
+                                    (prim/cast (ptr i8)
+                                               (prim/cast (ptr Job) (mut job)))
+                                    (ThreadConfig::new (parse-stack-size) 0))]
+    ; Without a thread the parse runs here, on the stack the caller has.
+    (if (!= status 0)
+        (first-error-here env unexpanded)
+        (do (Thread::join (prim/cast (ptr Thread) (mut worker))) (.found job)))))
+
+(defn first-error-here [(env resolver/Environment) (unexpanded bool)]
+  (-> (Option r/Diag))
+  (let [a (.alc (.files (.store env)))
+        (mut scopes) (ArrayList::new [Scope] a)
+        (mut bundle)
+          (Bundle
+            :functions (ArrayList::new [(slice u8)] a)
+            :aliases (ArrayList::new [(slice u8)] a)
+            :conventions (ArrayList::new [(slice u8)] a))
+        found
+          (block :found
+            (for form (.forms (.graph env))
+              (let [file (get (.files (.store env)) (cast i64 (.file form)))]
+                (match (.tree file)
+                  (Some [tree]
+                        (let [(mut st)
+                                (State
+                                  :in
+                                    (Input
+                                      :env env
+                                      :tree tree
+                                      :text (slice (.bytes file))
+                                      :file (.file form)
+                                      :module (.module form)
+                                      :a a
+                                      :unexpanded unexpanded)
+                                  :scopes scopes
+                                  :depth 0)]
+                          (clear! (mut (.functions bundle)))
+                          (clear! (mut (.aliases bundle)))
+                          (clear! (mut (.conventions bundle)))
+                          (clear! (mut (.scopes st)))
+                          (let [result
+                                  (form! (mut st) (mut bundle) (.node form))]
+                            (set! scopes (.scopes st))
+                            (match result
+                              (Err [failure]
+                                   (break
+                                     :found
+                                       (Some (if (.located failure)
+                                                 (s/plain-diagnostic tree
+                                                                     (.file form)
+                                                                     (.site failure)
+                                                                     (.message failure))
+                                                 (s/diagnostic tree
+                                                               (.file form)
+                                                               (.site failure)
+                                                               (.message failure))))))
+                              (_ 0)))))
+                  (_ 0))))
+            (None [r/Diag]))]
+    (free! (mut scopes))
+    (free! (mut (.functions bundle)))
+    (free! (mut (.aliases bundle)))
+    (free! (mut (.conventions bundle)))
+    found))

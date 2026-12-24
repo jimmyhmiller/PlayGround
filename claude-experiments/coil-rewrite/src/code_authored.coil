@@ -1,0 +1,87 @@
+(module rewrite.code_authored)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.primitive" :as p)
+
+;; Which Code is the author's own text. Expanded syntax keeps an origin in the
+;; authored file for its diagnostics, so the origin alone does not say whether a
+;; node IS the occurrence the author wrote or something an expansion made there.
+;; Did a macro expansion synthesize NODE? Such a node is located at the call
+;; that produced it, which is no text of its own (the original's ctxt != 0).
+(defn synthesized? [(context (ref code/Context)) (node (ptr i8))] (-> bool)
+  (if (contains? (.expansions context) (p/cast u64 node))
+      true
+      (match (code/source-site context node)
+        (Ok [site]
+            (let [table (.context (code/tree context (.file site)))]
+              (and (!= (p/cast u64 table) 0)
+                   (> (len (lexical/expansion table (.node site))) 0))))
+        (_ false))))
+
+;; Is NODE the author's own syntax: a reader node, or one quasiquote transported
+;; out of the program (identity flag bit 0), with no lexical scope a template or a
+;; fresh identifier gave it and no expansion that synthesized it?
+(defn authored? [(context (ref code/Context)) (node (ptr i8))] (-> bool)
+  (let [reader (match (code/source-site context node) (Ok [_] true) (_ false))
+        id (code/effective-identity context node)]
+    (and (or reader (!= (p/iand (.flags id) (: 1 u8)) 0))
+         (= (.scope id) 0)
+         (not (.datum id))
+         (not (or (= (.origin id) code/FRESH)
+                  (= (.origin id) code/DERIVED)
+                  (= (.origin id) code/STRIPPED)))
+         (not (synthesized? context node)))))
+
+;; The site NODE was written at in a file the user wrote, or None.
+(defn user-site [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Option sources/Site))
+  (match (code/origin-of context node)
+    (Ok [(Some [site])]
+        (let [store (.store context)]
+          (if (and (< (cast i64 (.file site)) (len (.files store)))
+                   (.user (get (.files store) (cast i64 (.file site)))))
+              (Some site)
+              (None))))
+    (_ (None))))
+
+(defstruct Extent [(lo i64) (hi i64)])
+
+(defn span [(context (ref code/Context)) (site sources/Site)]
+  (-> (Option Extent))
+  (match (sources/node (load (.store context)) site)
+    (Some [node]
+          (Some (Extent :lo (cast i64 (.lo node)) :hi (cast i64 (.hi node)))))
+    (_ (None))))
+
+(defn file-text [(context (ref code/Context)) (file u32)] (-> (slice u8))
+  (let [store (.store context)]
+    (if (>= (cast i64 file) (len (.files store)))
+        ""
+        (slice (.bytes (get (.files store) (cast i64 file)))))))
+
+;; The 0-based column of byte OFF in TEXT: how far it sits past the last newline.
+(defn column-at [(text (slice u8)) (off i64)] (-> i64)
+  (let [(mut i) (if (> off (len text)) (len text) off)
+        (mut c) 0]
+    (loop (when (or (<= i 0) (= (get text (- i 1)) 10)) (break))
+      (set! c (+ c 1))
+      (set! i (- i 1)))
+    c))
+
+;; The authored occurrence NODE is, as the address of the reader node written at
+;; its site: the same in every store that shares the file, since sharing never
+;; copies a tree. 0 when NODE is not the author's own syntax in a user file.
+(defn key [(context (ref code/Context)) (node (ptr i8))] (-> u64)
+  (if (not (authored? context node))
+      0
+      (match (user-site context node)
+        (Some [site]
+              (let [file (get (.files (.store context)) (cast i64 (.file site)))]
+                (match (.tree file)
+                  (Some [tree]
+                        (if (>= (cast i64 (.node site)) (len (.nodes tree)))
+                            0
+                            (p/cast u64 (code/pointer context site))))
+                  (_ 0))))
+        (_ 0))))

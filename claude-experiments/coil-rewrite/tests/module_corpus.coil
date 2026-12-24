@@ -1,0 +1,108 @@
+(module rewrite.tests.module_corpus)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.str" :use [from-cstr])
+(import "coil.reader" :as reader)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (<= argc 1)
+      (do (println "usage: module-corpus FILE.coil ...") 2)
+      (let [a (malloc-allocator)
+            (mut store) (sources/new a)
+            (mut symbols) (names/new a)
+            (mut graph) (modules/new a)
+            (mut failures) 0]
+        (for i (range 1 (cast i64 argc))
+          (let [path (from-cstr (load (index argv i)))]
+            (match (fs/read-file a path)
+              (Err [_]
+                   (println "cannot read {}" path)
+                   (set! failures (+ failures 1)))
+              (Ok [src]
+                  (let [result
+                          (sources/add! (mut store)
+                                        a
+                                        path
+                                        src
+                                        (reader/default-reader-config))]
+                    (alloc/free [u8] a src)
+                    (match result
+                      (Err [d]
+                           (println "reader: {}: {}" path (.msg d))
+                           (set! failures (+ failures 1)))
+                      (Ok [file]
+                          (match (modules/scan! (mut graph)
+                                                (mut symbols)
+                                                store
+                                                file)
+                            (Ok [_] 0)
+                            (Err [d]
+                                 (println "module: {}: {}" path (.msg d))
+                                 (set! failures (+ failures 1)))))))))))
+        (let [(mut index) (declarations/new a)]
+          (match (frontend/collect! (mut index) (mut symbols) graph store)
+            (Err [d]
+                 (println "declaration collection: {}" (.msg d))
+                 (set! failures (+ failures 1)))
+            (Ok [count]
+                (println "declarations: {} direct, {} deferred, {} graph forms"
+                         count
+                         (len (.deferred index))
+                         (len (.forms graph)))))
+          (match (bindings/build a (mut symbols) graph store)
+            (Err [d]
+                 (println "binding table: {}" (.msg d))
+                 (set! failures (+ failures 1)))
+            (Ok [table]
+                (println "binding table: {} explicit exported names, {} qualified aliases"
+                         (len (.exports table))
+                         (len (.aliases table)))
+                (let [parser
+                        (modules/lookup graph
+                                        (names/find symbols
+                                                    "coil.compiler.parser"))
+                      reader
+                        (modules/lookup graph
+                                        (names/find symbols "coil.reader"))
+                      name (names/find symbols "read-all")]
+                  (when (and (!= parser 0) (!= reader 0) (!= name 0))
+                    (let [result
+                            (bindings/unqualified a
+                                                  table
+                                                  graph
+                                                  store
+                                                  symbols
+                                                  index
+                                                  parser
+                                                  name
+                                                  0)
+                          expected (declarations/lookup index reader name)]
+                      (when (or (= expected 0)
+                                (!= (.first result) expected)
+                                (!= (.second result) 0))
+                        (println "parser read-all binding differs from reader declaration")
+                        (set! failures (+ failures 1))))))
+                (let [(mut owned) table] (bindings/free-table! (mut owned)))))
+          (declarations/free-index! (mut index)))
+        (let [(mut missing) 0]
+          (for edge (.edges graph)
+            (when (= (modules/lookup graph (.target (.import edge))) 0)
+              (set! missing (+ missing 1))))
+          (println "module corpus: {} files, {} failures, {} named modules, {} imports, {} unresolved edges"
+                   (- (cast i64 argc) 1)
+                   failures
+                   (- (len (.modules graph)) 1)
+                   (len (.edges graph))
+                   missing))
+        ; Missing edges may name namespaces outside the supplied source set.
+        ; This tool validates discovery/metadata, not complete dependency loading.
+        (modules/free-graph! (mut graph))
+        (names/free-names! (mut symbols))
+        (sources/free-store! (mut store))
+        (if (= failures 0) 0 1))))

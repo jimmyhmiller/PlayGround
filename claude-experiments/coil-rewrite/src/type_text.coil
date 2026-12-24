@@ -1,0 +1,188 @@
+(module rewrite.type_text)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.names" :as names)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+(import "coil.slice" :use [subslice])
+
+;; A type parameter as written. One a bare bound's trait supplies, the K of
+;; (C Get), reads as the reference renders it, <C as Get>::K, the trait as a
+;; diagnostic names it.
+(defn parameter! [(out (mut StrBuf)) (env resolver/Environment) (identity u64)]
+  (-> (Result bool artifact-names/Error))
+  (let [owner (cast u32 (p/udiv identity 4294967296))
+        raw (cast u32 identity)]
+    (if (< raw (: 65536 u32))
+        (artifact-names/binder-name! (mut out) env identity)
+        (try (let [hidden (- raw (: 65536 u32))
+                   position (p/udiv hidden (: 1024 u32))
+                   ordinal
+                     (p/udiv (- hidden (* position (: 1024 u32))) (: 32 u32))
+                   index
+                     (- hidden
+                        (+ (* position (: 1024 u32)) (* ordinal (: 32 u32))))
+                   trait
+                     (try! (artifact-names/bound-trait env
+                                                       owner
+                                                       position
+                                                       ordinal))]
+               (push-str! (mut out) "<")
+               (try! (artifact-names/parameter! (mut out)
+                                                env
+                                                (p/ior (p/ishl (cast u64 owner)
+                                                               32)
+                                                       (cast u64 position))))
+               (push-str! (mut out) " as ")
+               (let [mark (len (.bytes out))]
+                 (try! (artifact-names/qualified! (mut out) env trait))
+                 (when (and (> (- (len (.bytes out)) mark) 10)
+                            (= (subslice (str out) mark (+ mark 10))
+                               "coil.core."))
+                   (for i (range mark (- (len (.bytes out)) 10))
+                     (set! (mut (.bytes out)) i (get (.bytes out) (+ i 10))))
+                   (set! (.len (.bytes out)) (- (len (.bytes out)) 10))))
+               (push-str! (mut out) ">::")
+               (try! (artifact-names/parameter! (mut out)
+                                                env
+                                                (p/ior (p/ishl (cast u64 trait)
+                                                               32)
+                                                       (cast u64 index))))
+               (Ok true))))))
+
+; Diagnostic spelling of a canonical type, as the reference compiler prints
+; it: source syntax with fully qualified nominal names.
+(defn write! [(out (mut StrBuf))
+              (model types/Table)
+              (env resolver/Environment)
+              (type u32)] (-> (Result bool artifact-names/Error))
+  (try
+    (when (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      (break :try (Err (artifact-names/Type type))))
+    (let [node (get (.nodes model) (cast i64 type))
+          kind (.kind node)
+          args (types/arguments model type)]
+      (cond (= kind k/SIGNED) (format! (mut out) "i{}" (.identity node))
+            (= kind k/UNSIGNED) (format! (mut out) "u{}" (.identity node))
+            (= kind k/FLOAT) (format! (mut out) "f{}" (.identity node))
+            (= kind k/BOOL) (push-str! (mut out) "bool")
+            (= kind k/VOID) (push-str! (mut out) "void")
+            (= kind k/NEVER) (push-str! (mut out) "never")
+            (= kind k/CODE) (push-str! (mut out) "code")
+            (= kind k/CODE-BUILDER) (push-str! (mut out) "codebuilder")
+            (= kind k/EXTERNREF) (push-str! (mut out) "externref")
+            (= kind k/INTEGER-CONSTANT)
+              (format! (mut out) "{}" (p/cast i64 (.identity node)))
+            (= kind k/BOOLEAN-CONSTANT)
+              (push-str! (mut out) (if (= (.identity node) 0) "false" "true"))
+            (= kind k/KEYWORD-CONSTANT)
+              (format! (mut out)
+                       ":{}"
+                       (names/spelling (.symbols env)
+                                       (cast u32 (.identity node))))
+            (or (= kind k/POINTER)
+                (= kind k/REFERENCE)
+                (= kind k/MUTABLE-REFERENCE)
+                (= kind k/SLICE))
+              (do
+                (push-str! (mut out)
+                           (cond (= kind k/POINTER) "(ptr "
+                                 (= kind k/REFERENCE) "(ref "
+                                 (= kind k/MUTABLE-REFERENCE) "(mut "
+                                 :else "(slice "))
+                (try! (write! (mut out) model env (get args 0)))
+                (push-str! (mut out) ")"))
+            (or (= kind k/ARRAY) (= kind k/VECTOR))
+              (do
+                (push-str! (mut out) (if (= kind k/ARRAY) "(array " "(vec "))
+                (try! (write! (mut out) model env (get args 0)))
+                (push-str! (mut out) " ")
+                (try! (write! (mut out) model env (get args 1)))
+                (push-str! (mut out) ")"))
+            (= kind k/FUNCTION)
+              (do
+                (push-str! (mut out) "(fnptr (")
+                (try! (artifact-names/convention! (mut out)
+                                                  model
+                                                  env
+                                                  (get args 0)))
+                (push-str! (mut out) ") [")
+                (for i (range 1 (- (len args) 1))
+                  (when (> i 1) (push-str! (mut out) " "))
+                  (try! (write! (mut out) model env (get args i))))
+                (push-str! (mut out) "] ")
+                (try! (write! (mut out) model env (get args (- (len args) 1))))
+                (push-str! (mut out) ")"))
+            (= kind k/DYNAMIC-TRAIT)
+              ; The reference's dyn struct: Trait-dyn.
+              (do
+                (try! (artifact-names/qualified! (mut out)
+                                                 env
+                                                 (cast u32 (.identity node))))
+                (push-str! (mut out) "-dyn"))
+            (= kind k/NOMINAL)
+              (try! (artifact-names/qualified! (mut out)
+                                               env
+                                               (cast u32 (.identity node))))
+            (= kind k/PARAMETER)
+              (try! (parameter! (mut out) env (.identity node)))
+            (= kind k/APPLICATION)
+              (do
+                (push-str! (mut out) "(")
+                (try! (artifact-names/qualified! (mut out)
+                                                 env
+                                                 (cast u32 (.identity node))))
+                (for arg args
+                  (push-str! (mut out) " ")
+                  (try! (write! (mut out) model env arg)))
+                (push-str! (mut out) ")"))
+            :else (break :try (Err (artifact-names/Type type))))
+      (Ok true))))
+
+;; The reference's validate-type message for an fnptr whose convention names
+;; no defcc: a written convention name resolution left as written. It is found where validate-type looks, through pointers,
+;; references, slices, arrays, vectors and a function's parameters and result.
+;; Writes the message and answers true when TYPE has one.
+(defn unknown-convention! [(out (mut StrBuf))
+                           (model types/Table)
+                           (env resolver/Environment)
+                           (type u32)] (-> bool)
+  (if (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      false
+      (let [kind (.kind (get (.nodes model) (cast i64 type)))
+            args (types/arguments model type)]
+        (cond (or (= kind k/POINTER)
+                  (= kind k/REFERENCE)
+                  (= kind k/MUTABLE-REFERENCE)
+                  (= kind k/SLICE)
+                  (= kind k/ARRAY)
+                  (= kind k/VECTOR))
+                (unknown-convention! (mut out) model env (get args 0))
+              (= kind k/FUNCTION)
+                (let [cc (get (.nodes model) (cast i64 (get args 0)))]
+                  ; A written value that names no native convention is the
+                  ; resolver's error, before any type is validated.
+                  (if (= (.kind cc) k/WRITTEN-CONVENTION-NAME)
+                      (let [name
+                              (names/spelling (.symbols env)
+                                              (cast u32 (.identity cc)))]
+                        (push-str! (mut out) "fnptr type: unknown convention '")
+                        (push-str! (mut out) name)
+                        ; Coil once spelled the C convention `c`.
+                        (push-str! (mut out)
+                                   (if (= name "c")
+                                       "'; the C convention is (cc/C), with (import \"coil.cc\" :as cc)"
+                                       "'"))
+                        true)
+                      (block :found
+                        (for i (range 1 (len args))
+                          (when (unknown-convention! (mut out)
+                                                     model
+                                                     env
+                                                     (get args i))
+                            (break :found true)))
+                        false)))
+              :else false))))

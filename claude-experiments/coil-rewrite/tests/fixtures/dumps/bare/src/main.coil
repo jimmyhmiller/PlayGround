@@ -1,0 +1,15 @@
+(module bare.main)
+
+(defstruct Pair [(a i64) (b i64)])
+
+(defsum Choice (Left [(v i64)]) (Right))
+
+(defn first [T] [(x T) (y T)] (-> T)
+  x)
+
+(defn main [] (-> i64)
+  (let [p (Pair :a 1 :b 2)
+        x 3]
+    (match (Left (.a p))
+      (Left [v] (first (twice x) (pick v (.b p))))
+      (Right [] 0))))

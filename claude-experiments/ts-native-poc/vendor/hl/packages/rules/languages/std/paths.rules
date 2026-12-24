@@ -1,0 +1,38 @@
+# The rules language's standard library: paths, as `/`-separated text, beyond what the runtime
+# gives (`dir-of`, `path-base`, `path-ext`, `path-normalize`, ... in the prelude). Nothing here
+# reads the file system. Every `.rules` and `.attrs` file calls these by name; a module's own
+# function by the same name comes first.
+rules hl.paths
+
+# The way from directory `from` to `to`: a `..` for each of `from`'s names past what the two share,
+# then the rest of `to`'s; "" when they are the same. Neither is normalized first (see
+# `path-normalize`), and empty names (`a//b`, a `/` at an end) are skipped.
+fn relative-path(from: Text, to: Text) -> Text = join([".." for i in common..len(a)] ++ b[common..len(b)], "/")
+  where a = split-nonempty(from, "/"), b = split-nonempty(to, "/"),
+        common = len([i for i in 0..min(len(a), len(b)) while a[i] == b[i]])
+
+# `rel` after `base`, with one `/` between: `rel` itself when it is absolute, and when `base` is
+# empty. Not normalized.
+fn path-join(base: Text, rel: Text) -> Text = match rel {
+  "/" ++ _ => rel
+  _ => match base {
+    "" => rel
+    _ if ends-with(base, "/") => base ++ rel
+    _ => base ++ "/" ++ rel
+  }
+}
+
+# Whether `path` is `dir` or in it ("" is every relative path's directory), and what is left of
+# `path` past `dir` ("" for `dir` itself).
+fn inside?(path: Text, dir: Text) -> Bool = match dir {
+  "" => true
+  "/" => starts-with(path, "/")
+  _ => path == dir or starts-with(path, dir ++ "/")
+}
+fn path-below(path: Text, dir: Text) -> Text = match dir {
+  _ if not inside?(path, dir) => panic "path-below: {} is not in {}", path, dir
+  "" => path
+  "/" => path[1..len(path)]
+  _ if path == dir => ""
+  _ => path[len(dir) + 1..len(path)]
+}

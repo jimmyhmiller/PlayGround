@@ -1,0 +1,87 @@
+(module rewrite.toolchain_layout)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [from-cstr to-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+(extern getenv [(ptr i8)] (-> (ptr i8)))
+
+(extern access [(ptr i8) i32] (-> i32))
+
+; Command-owned paths, resolved before project redirects change cwd. A loose
+; binary must not adopt another installation's lib directory by coincidence.
+(defstruct Layout
+  [(command (slice u8)) (libs (slice u8)) (sdk (slice u8)) (prelude (slice u8))])
+
+(defn dirname [(path (slice u8))] (-> (slice u8))
+  (let [(mut last) -1]
+    (for i (range 0 (len path)) (when (= (get path i) 47) (set! last i)))
+    (cond (< last 0) "." (= last 0) "/" :else (subslice path 0 last))))
+
+(defn resolve-command [(a (dyn Allocator)) (name (slice u8))] (-> (slice u8))
+  (block
+    :resolved
+      (match (project/m-realpath a name)
+        (Some [path] path)
+        (_ (let [(mut slash) false]
+             (for byte name (when (= byte 47) (set! slash true)))
+             (when (not slash)
+               (let [env (getenv c"PATH")
+                     text (if (= (p/cast u64 env) 0) "" (from-cstr env))
+                     (mut start) 0]
+                 (for i (range 0 (+ (len text) 1))
+                   (when (or (= i (len text)) (= (get text i) 58))
+                     (let [dir (if (= start i) "." (subslice text start i))
+                           path (project/path-join a dir name)]
+                       (when (= (access (to-cstr a path) 4) 0)
+                         (match (project/m-realpath a path)
+                           (Some [path] (break :resolved path))
+                           (_ (break :resolved path))))
+                       (set! start (+ i 1)))))))
+             name)))))
+
+(defn search [(a (dyn Allocator)) (command (slice u8)) (start (slice u8))]
+  (-> (Option Layout))
+  (block
+    :search
+      (let [(mut dir) start]
+        (loop (let [libs (project/path-join a dir "lib/coil/stdlib")
+                    checkout (project/path-join a dir "src/stdlib")]
+                (when (and (= (dirname command) (project/path-join a dir "bin"))
+                           (project/dir? (to-cstr a libs)))
+                  (break
+                    :search
+                      (Some (Layout
+                              :command command
+                              :libs libs
+                              :sdk (project/path-join a dir "lib/coil/compiler")
+                              :prelude
+                                (project/path-join a
+                                                   dir
+                                                   "lib/coil/prelude.coil")))))
+                (when (and (project/dir? (to-cstr a checkout))
+                           (project/dir? (to-cstr a
+                                                  (project/path-join a
+                                                                     dir
+                                                                     "src/compiler"))))
+                  (break
+                    :search
+                      (Some (Layout
+                              :command command
+                              :libs checkout
+                              :sdk (project/path-join a dir "src/compiler")
+                              :prelude
+                                (project/path-join a
+                                                   dir
+                                                   "src/compiler/prelude.coil"))))))
+          (let [up (dirname dir)]
+            (when (or (= up dir) (<= (len dir) 1)) (break))
+            (set! dir up)))
+        (None))))
+
+(defn find [(a (dyn Allocator)) (command (slice u8))] (-> (Option Layout))
+  (let [resolved (resolve-command a command)]
+    (match (search a resolved (dirname resolved))
+      (Some [layout] (Some layout))
+      (_ (search a resolved (project/cwd-slice a))))))

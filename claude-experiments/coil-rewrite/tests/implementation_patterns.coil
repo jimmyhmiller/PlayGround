@@ -1,0 +1,154 @@
+(module rewrite.tests.implementation_patterns)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.loader" :as loader)
+(import "rewrite.type_inference" :as infer)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (_ (do (assert false) 0))))
+
+(deftest canonical-implementation-patterns-preserve-all-structural-candidates
+  (let [(mut s)
+          (from-source "(module origin) (export Box Trait Bound)
+           (defstruct Box [T] [(item T)]) (deftrait Trait [Self]) (deftrait Bound [Self])
+           (module app) (import \"origin\" :as api)
+           (impl [T] api/Trait (api/Box T))
+           (impl [(T api/Bound)] api/Trait (ptr T))
+           (impl api/Trait i64)
+           (impl [T U] api/Trait (api/Box T) (read [(x (api/Box T))] (-> U)))
+           (impl (slice i64) (peek [(x (slice i64))] (-> i64) 42))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table)
+          (match (impl/build! (mut model) (mut (.symbols s)) (environment s) 64)
+            (Ok [table] table)
+            (_ (do (assert false) (impl/new (malloc-allocator)))))
+        origin (modules/lookup (.graph s) (names/find (.symbols s) "origin"))
+        trait
+          (declarations/lookup (.index s)
+                               origin
+                               (names/find (.symbols s) "Trait"))
+        box
+          (declarations/lookup (.index s)
+                               origin
+                               (names/find (.symbols s) "Box"))
+        integer (key (mut model) k/SIGNED 64 [])
+        boxed (key (mut model) k/APPLICATION (cast u64 box) [integer])
+        pointer (key (mut model) k/POINTER 0 [integer])
+        (mut count) (: 0 u32)
+        (mut at)
+          (match (get (.first table) trait)
+            (Some [id] id)
+            (_ (do (assert false) 0)))]
+    (assert-eq (len (.definitions table)) 6)
+    (loop (when (= at 0) (break))
+      (let [definition (get (.definitions table) (cast i64 at))
+            actual
+              (if (.bounded definition)
+                  pointer
+                  (if (= (.arity definition) 0) integer boxed))]
+        (assert-eq (.trait definition) trait)
+        (match (impl/match! model definition actual)
+          (Ok [matched]
+              (match matched
+                (impl/Candidate [arguments pending]
+                                (let [(mut owned) arguments]
+                                  (assert-eq (len owned)
+                                             (cast i64 (.arity definition)))
+                                  (when (> (len owned) 0)
+                                    (assert-eq (get owned 0) integer))
+                                  (assert-eq pending
+                                             (or (.bounded definition)
+                                                 (= (.arity definition) 2)))
+                                  (when (= (len owned) 2)
+                                    (assert-eq (get owned 1) (: 0 u32)))
+                                  (free! (mut owned))))
+                (_ (assert false))))
+          (_ (assert false)))
+        (set! count (+ count 1))
+        (set! at (.next definition))))
+    (assert-eq count (: 4 u32))
+    (let [inherent
+            (get (.definitions table)
+                 (cast i64
+                       (match (get (.first table) (: 0 u32))
+                         (Some [id] id)
+                         (_ (do (assert false) 0)))))]
+      (match (impl/match! model inherent pointer)
+        (Ok [matched] (match matched (impl/No [] 0) (_ (assert false))))
+        (_ (assert false)))
+      (match (impl/match! model inherent 0)
+        (Err [error] (match error (infer/Invalid [_] 0) (_ (assert false))))
+        (_ (assert false))))
+    (impl/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest repeated-parameters-and-distinct-nominal-identities-do-not-overmatch
+  (let [(mut s)
+          (from-source "(module app) (defstruct Pair [A B] []) (defstruct Other [A B] [])
+           (deftrait Equal [Self]) (impl [T] Equal (Pair T T))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table)
+          (match (impl/build! (mut model) (mut (.symbols s)) (environment s) 64)
+            (Ok [table] table)
+            (_ (do (assert false) (impl/new (malloc-allocator)))))
+        module (modules/lookup (.graph s) (names/find (.symbols s) "app"))
+        pair
+          (declarations/lookup (.index s)
+                               module
+                               (names/find (.symbols s) "Pair"))
+        other
+          (declarations/lookup (.index s)
+                               module
+                               (names/find (.symbols s) "Other"))
+        i64 (key (mut model) k/SIGNED 64 [])
+        i32 (key (mut model) k/SIGNED 32 [])
+        definition (get (.definitions table) 1)]
+    (for actual [(key (mut model) k/APPLICATION (cast u64 pair) [i32 i64])
+                 (key (mut model) k/APPLICATION (cast u64 other) [i64 i64])]
+      (match (impl/match! model definition actual)
+        (Ok [matched] (match matched (impl/No [] 0) (_ (assert false))))
+        (_ (assert false))))
+    (match (impl/match! model
+                        definition
+                        (key (mut model)
+                             k/APPLICATION
+                             (cast u64 pair)
+                             [i64 i64]))
+      (Ok [matched]
+          (match matched
+            (impl/Candidate [arguments pending]
+                            (let [(mut owned) arguments]
+                              (assert (not pending))
+                              (assert-eq (len owned) 1)
+                              (assert-eq (get owned 0) i64)
+                              (free! (mut owned))))
+            (_ (assert false))))
+      (_ (assert false)))
+    (impl/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest wrong-kind-and-missing-traits-reject-pattern-table-construction
+  (for text ["(module app) (defn Wrong [] (-> i64) 0) (impl Wrong i64)"
+             "(module app) (deftrait Good [Self]) (impl Good i64) (impl Missing i64)"]
+    (let [(mut s) (from-source text)
+          (mut model) (types/new (malloc-allocator))]
+      (match (impl/build! (mut model) (mut (.symbols s)) (environment s) 64)
+        (Err [_] 0)
+        (Ok [table]
+            (let [(mut owned) table] (impl/free-table! (mut owned)))
+            (assert false)))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))

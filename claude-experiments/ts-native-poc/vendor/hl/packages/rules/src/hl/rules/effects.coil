@@ -1,0 +1,1127 @@
+;;; What `.rules` code does to state shared between threads, and what it reads: worked out from the
+;;; sources of every `.rules` and `.attrs` module a program's manifest names. A write is an
+;;; assignment to a `state` (not a `task state`, which each thread has its own of), an `assert` into
+;;; a relation held in one, or a `mut` argument that is one. A call of a function value is a call of
+;;; any function the program names as a value (a program is all its manifest names), so a hook a
+;;; caller hands in is checked like the rest. A grammar or a rewrite is pure by construction; a
+;;; `.facts` or `.scopes` call may change what it is given.
+;;;
+;;; The rules compiler asks it what a kept function reads (`reads-of`, `param-paths`), and whether a
+;;; pipeline's stages may run on many threads (hl.rules.plans).
+(module hl.rules.effects)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "hl.rt" :as rt)
+(import "hl.dsl" :as dsl)
+(import "hl.grammars.rules" :as gr)
+(import "coil.cc" :as cc)
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn texts [] (-> (ArrayList (slice u8)))
+  (ArrayList::new [(slice u8)] (rt/value-allocator)))
+
+(defn has? [(xs (ArrayList (slice u8))) (s (slice u8))] (-> bool)
+  (let [(mut hit) false]
+    (for x xs (when (= x s) (set! hit true)))
+    hit))
+
+(defn add-unique! [(xs (mut (ArrayList (slice u8)))) (s (slice u8))] (-> void)
+  (unless (has? xs s) (push! (mut xs) s)))
+
+;; ---------------------------------------------------------------- what a module declares
+
+(defsum Kind (KindRules) (KindPure) (KindMutating) (KindForeign))
+
+(derive Eq Kind)
+
+(defstruct Fun
+  [(name (slice u8))
+   (body gr/Node)
+   (params (ArrayList (slice u8)))
+   (muts (ArrayList bool))])
+
+(defstruct Info
+  [(name (slice u8))
+   (kind Kind)
+   (shared (ArrayList (slice u8)))
+   (task (ArrayList (slice u8)))
+   (consts (ArrayList (slice u8)))
+   (alias-names (ArrayList (slice u8)))
+   (alias-modules (ArrayList (slice u8)))
+   (funs (ArrayList Fun))
+   ;; States whose type is a module's record, and the alias of that module: a database's queries
+   ;; read it.
+   (typed-names (ArrayList (slice u8)))
+   (typed-aliases (ArrayList (slice u8)))
+   (facts bool)
+   ;; Its settings: what a function reads of them is what binding one again may change.
+   (settings (ArrayList (slice u8)))])
+
+(defn info-new [(name (slice u8)) (kind Kind)] (-> Info)
+  (Info
+    :name name
+    :kind kind
+    :shared (texts)
+    :task (texts)
+    :consts (texts)
+    :alias-names (texts)
+    :alias-modules (texts)
+    :funs (ArrayList::new [Fun] (rt/value-allocator))
+    :typed-names (texts)
+    :typed-aliases (texts)
+    :facts false
+    :settings (texts)))
+
+;;; A state declared with a type `alias.Record`: remember which module it comes from.
+(defn note-typed! [(info (mut Info)) (d gr/Node)] (-> void)
+  (let [ty (kid d 1)]
+    (when (= (.kind ty) (gr/KTQual))
+      (push! (mut (.typed-names info)) (.text (kid d 0)))
+      (push! (mut (.typed-aliases info)) (.text (kid ty 0))))
+    0))
+
+(defn kid [(n gr/Node) (i i64)] (-> gr/Node)
+  (get (.kids n) i))
+
+(defn params-of [(list gr/Node)] (-> Fun)
+  (let [(mut names) (texts)
+        (mut muts) (ArrayList::new [bool] (rt/value-allocator))]
+    (for p (.kids list)
+      (push! (mut names) (.text (kid p 0)))
+      (push! (mut muts) (= (.kind (kid p 1)) (gr/KTMut))))
+    (Fun
+      :name ""
+      :body list
+      :params names
+      :muts muts)))
+
+(defn alias-of [(info Info) (name (slice u8))] (-> (Option (slice u8)))
+  (let [(mut out) (None [(slice u8)])]
+    (for i (range 0 (len (.alias-names info)))
+      (when (= (get (.alias-names info) i) name)
+        (set! out (Some (get (.alias-modules info) i)))))
+    out))
+
+(defn fun-of [(info Info) (name (slice u8))] (-> (Option Fun))
+  (let [(mut out) (None [Fun])]
+    (for f (.funs info) (when (= (.name f) name) (set! out (Some f))))
+    out))
+
+(defn parse-rules [(src (slice u8)) (path (slice u8))] (-> gr/Node)
+  (match (gr/parse-result src path 0)
+    (Ok [t] t)
+    (Err [e]
+         (dsl/fail-at path (.line e) (.col e) (dsl/join2 "expected " (.want e))))))
+
+(defn prelude-text [] (-> (slice u8))
+  (include-str "../../../languages/rules_prelude.rules"))
+
+;;; The standard library of the rules language, in order: modules written in `.rules`, each
+;;; seeing those before it, whose functions every `.rules` and `.attrs` file calls by bare name
+;;; after its own (hl-rules lists their files under [modules]).
+(defn std-modules [] (-> (ArrayList (slice u8)))
+  (let [(mut out) (texts)]
+    (push! (mut out) "hl.chars")
+    (push! (mut out) "hl.numbers")
+    (push! (mut out) "hl.text")
+    (push! (mut out) "hl.paths")
+    out))
+
+;;; The module of the standard library whose function a bare `name` calls, as the rules compiler
+;;; has it (`std-home` there): the first that has one.
+(defn std-home [(c (mut Checker)) (name (slice u8))] (-> (Option (slice u8)))
+  (let [(mut home) (None [(slice u8)])]
+    (for m (std-modules)
+      (match home
+        (Some [_] 0)
+        (None []
+              (match (file-of (mut c) m)
+                (Some [_]
+                      (match (fun-of (info-of (mut c) m) name)
+                        (Some [_] (set! home (Some m)))
+                        (None [] 0)))
+                (None [] 0)))))
+    home))
+
+;;; The foreign modules every `.rules` file can call: `rt.f` and bare `f` are hl.rt, `sym.f` is
+;;; hl.symtab. What they change is what their `mut` parameters say.
+(defn foreign-infos [] (-> (ArrayList Info))
+  (let [tree (parse-rules (prelude-text) "rules_prelude.rules")
+        (mut out) (ArrayList::new [Info] (rt/value-allocator))]
+    (for d (.kids (kid tree 2))
+      (when (= (.kind d) (gr/KForeign))
+        (let [(mut info) (info-new (.text (kid d 0)) (KindForeign))]
+          (for item (.kids (kid d 2))
+            (when (= (.kind item) (gr/KFFn))
+              (let [ps (params-of (kid item 2))]
+                (push! (mut (.funs info))
+                       (Fun
+                         :name (.text (kid item 0))
+                         :body item
+                         :params (.params ps)
+                         :muts (.muts ps))))))
+          (push! (mut out) info))))
+    out))
+
+(defn rules-info [(name (slice u8)) (src (slice u8)) (path (slice u8))]
+  (-> Info)
+  (let [tree (parse-rules src path)
+        (mut info) (info-new name (KindRules))]
+    (push! (mut (.alias-names info)) "rt")
+    (push! (mut (.alias-modules info)) "hl.rt")
+    (push! (mut (.alias-names info)) "sym")
+    (push! (mut (.alias-modules info)) "hl.symtab")
+    (for d (.kids (kid tree 2))
+      (match (.kind d)
+        (gr/KUse []
+                 (push! (mut (.alias-names info)) (.text (kid d 1)))
+                 (push! (mut (.alias-modules info)) (.text (kid d 0))))
+        (gr/KState []
+                   (do
+                     (push! (mut (.shared info)) (.text (kid d 0)))
+                     (note-typed! (mut info) d)))
+        (gr/KTaskState []
+                       (do
+                         (push! (mut (.task info)) (.text (kid d 0)))
+                         (note-typed! (mut info) d)))
+        ;; A setting is given by `with`, and only read: a database in one is queried.
+        (gr/KSetting []
+                     (do
+                       (push! (mut (.settings info)) (.text (kid d 0)))
+                       (note-typed! (mut info) d)))
+        (gr/KContext [] (push! (mut (.task info)) (.text (kid d 0))))
+        ;; An attribute grammar's attributes live in its task state, one copy to a worker.
+        (gr/KInh [] (push! (mut (.task info)) (.text (kid d 0))))
+        (gr/KGiven [] (push! (mut (.task info)) (.text (kid d 0))))
+        (gr/KInput [] (push! (mut (.task info)) (.text (kid d 0))))
+        (gr/KCollect [] (push! (mut (.task info)) (.text (kid d 0))))
+        (gr/KConst [] (push! (mut (.consts info)) (.text (kid d 0))))
+        (gr/KSized [] (push! (mut (.consts info)) (.text (kid d 0))))
+        ;; A memo's caching is invisible: what it does is what its body does.
+        (gr/KMemoFn []
+                    (let [ps (params-of (kid d 1))]
+                      (push! (mut (.funs info))
+                             (Fun
+                               :name (.text (kid d 0))
+                               :body (kid d 3)
+                               :params (.params ps)
+                               :muts (.muts ps)))))
+        ;; An everywhere function's walk into the children only calls itself.
+        (gr/KEverywhereFn []
+                          (let [ps (params-of (kid d 1))]
+                            (push! (mut (.funs info))
+                                   (Fun
+                                     :name (.text (kid d 0))
+                                     :body (kid d 3)
+                                     :params (.params ps)
+                                     :muts (.muts ps)))))
+        (gr/KFn []
+                (let [ps (params-of (kid d 1))]
+                  (push! (mut (.funs info))
+                         (Fun
+                           :name (.text (kid d 0))
+                           :body (kid d 3)
+                           :params (.params ps)
+                           :muts (.muts ps)))))
+        (_ 0)))
+    ;; Its `run` does what its `on` blocks and rewrites do.
+    (when (= (.kind tree) (gr/KAttrsFile))
+      (let [(mut rules) (gr/new-kids)]
+        (for d (.kids (kid tree 2))
+          (when (or (= (.kind d) (gr/KOn)) (= (.kind d) (gr/KRewrite)))
+            (push! (mut rules) d)))
+        (push! (mut (.funs info))
+               (Fun
+                 :name "run"
+                 :body (gr/mk (gr/KList) rules 0 0)
+                 :params (texts)
+                 :muts (ArrayList::new [bool] (rt/value-allocator))))))
+    info))
+
+;; ---------------------------------------------------------------- effects
+
+;;; A write to shared state: which, and the function that does it.
+(defstruct Write [(what (slice u8)) (where (slice u8))])
+
+(defstruct Effect
+  [(writes (ArrayList Write))
+   (muts (ArrayList i64))  ; parameters of this function it changes
+   (hooks (ArrayList (slice u8)))  ; function values it calls
+   ;; Settings it reads, as `module.name`, through anything it calls. A function value adds none: a
+   ;; function a build is given is a function of its arguments.
+   (reads (ArrayList (slice u8)))
+   ;; Functions a stage makes that it asks for, which it only reads (see `makes`).
+   (made (ArrayList (slice u8)))])
+
+(defn effect-new [] (-> Effect)
+  (Effect
+    :writes (ArrayList::new [Write] (rt/value-allocator))
+    :muts (ArrayList::new [i64] (rt/value-allocator))
+    :hooks (texts)
+    :reads (texts)
+    :made (texts)))
+
+;;; A function named as a value somewhere in the program: where a function value is called, it
+;;; may be this one.
+(defstruct Value [(module (slice u8)) (name (slice u8)) (arity i64)])
+
+(defstruct Checker
+  [(entries (ArrayList dsl/Entry))
+   (infos (ArrayList Info))
+   (memo-keys (ArrayList (slice u8)))
+   (memo (ArrayList Effect))
+   (visiting (ArrayList (slice u8)))
+   (depends (ArrayList (slice u8)))
+   ;; Functions some stage makes: asked for by another stage, each is only read. What a stage makes
+   ;; is kept, as if the pipeline said so: the stages after it read what it made.
+   (made (ArrayList (slice u8)))
+   ;; Every function the program names as a value (see `values-of`), once it has looked.
+   (values (ArrayList Value))
+   (values-known bool)
+   ;; What each function calls, `module/name` to `module/name`s, met as the walk meets the calls: a
+   ;; function's effect worked out while a function it calls was still being worked out (a cycle)
+   ;; lacks what that one reads, so what a function reads is the union over all it reaches
+   ;; (`reads-of`).
+   (calls (HashMap (slice u8) (ArrayList (slice u8))))
+   ;; Where each function's effect is in `memo`, by `module/name`.
+   (memo-ids (HashMap (slice u8) i64))])
+
+(defn checker-new [(entries (ArrayList dsl/Entry))] (-> Checker)
+  (Checker
+    :entries entries
+    :infos (ArrayList::new [Info] (rt/value-allocator))
+    :memo-keys (texts)
+    :memo (ArrayList::new [Effect] (rt/value-allocator))
+    :visiting (texts)
+    :depends (texts)
+    :made (texts)
+    :values (ArrayList::new [Value] (rt/value-allocator))
+    :values-known false
+    :calls (HashMap::new [(slice u8) (ArrayList (slice u8))] (rt/value-allocator) (rt/text-keyops))
+    :memo-ids (HashMap::new [(slice u8) i64] (rt/value-allocator) (rt/text-keyops))))
+
+;;; The settings `module/name` reads, through everything it calls: each function's own reads (an
+;;; effect always holds the reads of its own code), over every function it reaches.
+(defn reads-of [(c (mut Checker)) (module (slice u8)) (name (slice u8))]
+  (-> (ArrayList (slice u8)))
+  (fun-effect (mut c) module name)
+  (let [(mut out) (texts)
+        (mut seen) (texts)
+        (mut todo) (texts)]
+    (push! (mut todo) (dsl/join3 module "/" name))
+    (while (> (len todo) 0)
+      (let [key (match (pop! (mut todo)) (Some [x] x) (None [] ""))]
+        (unless (has? seen key)
+          (push! (mut seen) key)
+          (match (memo-at (mut c) key)
+            (Some [e] (for r (.reads e) (add-unique! (mut out) r)))
+            (None [] 0))
+          (match (get (.calls c) key)
+            (Some [cs] (for x cs (unless (has? seen x) (push! (mut todo) x))))
+            (None [] 0)))))
+    out))
+
+(defn memo-at [(c (mut Checker)) (key (slice u8))] (-> (Option Effect))
+  (let [at (memo-index (mut c) key)]
+    (if (>= at 0) (Some (get (.memo c) at)) (None))))
+
+;;; The files read to know it.
+(defn checker-depends [(c (mut Checker))] (-> (ArrayList (slice u8)))
+  (.depends c))
+
+(defn info-index [(c (mut Checker)) (name (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for i (range 0 (len (.infos c)))
+      (when (= (.name (get (.infos c) i)) name) (set! at i)))
+    at))
+
+(defn file-of [(c (mut Checker)) (name (slice u8))] (-> (Option (slice u8)))
+  (dsl/module-file (.entries c) name))
+
+(defn info-of [(c (mut Checker)) (name (slice u8))] (-> Info)
+  (let [at (info-index (mut c) name)]
+    (if (>= at 0)
+        (get (.infos c) at)
+        (let [info
+                (match (file-of (mut c) name)
+                  (None [] (info-new name (KindPure)))
+                  (Some [path]
+                        (add-unique! (mut (.depends c)) path)
+                        (cond (or (rt/ends-with path ".rules")
+                                  (rt/ends-with path ".attrs"))
+                                (rules-info name (rt/read-all path) path)
+                              (rt/ends-with path ".facts")
+                                (let [(mut i) (info-new name (KindMutating))]
+                                  (set! (.facts i) true)
+                                  i)
+                              (rt/ends-with path ".scopes")
+                                (info-new name (KindMutating))
+                              :else (info-new name (KindPure)))))]
+          (push! (mut (.infos c)) info)
+          info))))
+
+(defn add-write! [(e (mut Effect)) (what (slice u8)) (where (slice u8))]
+  (-> void)
+  (let [(mut seen) false]
+    (for w (.writes e) (when (= (.what w) what) (set! seen true)))
+    (unless seen (push! (mut (.writes e)) (Write :what what :where where)))))
+
+;;; What an expression is a part of, for a write to it.
+(defsum Root
+  (RNone)
+  (RParam [(i i64)])
+  (RState [(what (slice u8)) (shared bool)]))
+
+(defn param-index [(f Fun) (name (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for i (range 0 (len (.params f)))
+      (when (= (get (.params f) i) name) (set! at i)))
+    at))
+
+(defn state-root [(info Info) (name (slice u8))] (-> Root)
+  (cond (has? (.shared info) name)
+          (RState (dsl/join3 (.name info) "." name) true)
+        (has? (.task info) name)
+          (RState (dsl/join3 (.name info) "." name) false)
+        :else (RNone)))
+
+(defn root-of [(c (mut Checker))
+               (info Info)
+               (f Fun)
+               (locals (ArrayList (slice u8)))
+               (e gr/Node)] (-> Root)
+  (match (.kind e)
+    (gr/KName []
+              (let [n (.text e)
+                    p (param-index f n)]
+                (cond (>= p 0) (RParam p)
+                      (has? locals n) (RNone)
+                      :else (state-root info n))))
+    (gr/KFieldE []
+                (let [base (kid e 0)]
+                  (match (if (= (.kind base) (gr/KName))
+                             (alias-of info (.text base))
+                             (None [(slice u8)]))
+                    (Some [module]
+                          (if (or (has? locals (.text base))
+                                  (>= (param-index f (.text base)) 0))
+                              (root-of (mut c) info f locals base)
+                              (state-root (info-of (mut c) module)
+                                          (.text (kid e 1)))))
+                    (None [] (root-of (mut c) info f locals base)))))
+    (gr/KIndex [] (root-of (mut c) info f locals (kid e 0)))
+    (gr/KSlice [] (root-of (mut c) info f locals (kid e 0)))
+    (gr/KGroup [] (root-of (mut c) info f locals (kid e 0)))
+    (_ (RNone))))
+
+(defn write-root! [(out (mut Effect)) (f Fun) (r Root) (where (slice u8))]
+  (-> void)
+  (match r
+    (RState [what shared] (when shared (add-write! (mut out) what where)))
+    (RParam [i] (when (get (.muts f) i) (push! (mut (.muts out)) i)))
+    (RNone [] 0)))
+
+(defn arg-expr [(a gr/Node)] (-> gr/Node)
+  (if (= (.kind a) (gr/KNamed)) (kid a 1) a))
+
+;;; A callee's effects, as they land on this call's arguments.
+(defn merge-call! [(c (mut Checker))
+                   (info Info)
+                   (f Fun)
+                   (locals (ArrayList (slice u8)))
+                   (out (mut Effect))
+                   (callee Effect)
+                   (args (ArrayList gr/Node))
+                   (where (slice u8))] (-> void)
+  (for w (.writes callee) (add-write! (mut out) (.what w) (.where w)))
+  (for h (.hooks callee) (add-unique! (mut (.hooks out)) h))
+  (for r (.reads callee) (add-unique! (mut (.reads out)) r))
+  (for x (.made callee) (add-unique! (mut (.made out)) x))
+  (for i (.muts callee)
+    (when (< i (len args))
+      (write-root! (mut out)
+                   f
+                   (root-of (mut c) info f locals (arg-expr (get args i)))
+                   where))))
+
+(defn foreign-mut-writes! [(c (mut Checker))
+                           (info Info)
+                           (f Fun)
+                           (locals (ArrayList (slice u8)))
+                           (out (mut Effect))
+                           (target Fun)
+                           (args (ArrayList gr/Node))
+                           (where (slice u8))] (-> void)
+  (for i (range 0 (len args))
+    (when (and (< i (len (.muts target))) (get (.muts target) i))
+      (write-root! (mut out)
+                   f
+                   (root-of (mut c) info f locals (arg-expr (get args i)))
+                   where))))
+
+;;; A foreign function. hl.rt (`rt.f`, or a bare `f`) is the runtime: hl.rt and each module the
+;;; prelude declares `as rt` beside it, as the rules compiler has it.
+(defn foreign-fun [(c (mut Checker)) (module (slice u8)) (name (slice u8))]
+  (-> (Option Fun))
+  (let [(mut out) (None [Fun])
+        (mut found) false
+        runtime (runtime-modules)]
+    (for info (foreign-infos)
+      (when (and (not found)
+                 (or (= (.name info) module) (and (= module "hl.rt") (has? runtime (.name info)))))
+        (match (fun-of info name)
+          (Some [f] (set! out (Some f)) (set! found true))
+          (None [] 0))))
+    out))
+
+;;; The modules the prelude declares `as rt`.
+(defn runtime-modules [] (-> (ArrayList (slice u8)))
+  (let [tree (parse-rules (prelude-text) "rules_prelude.rules")
+        (mut out) (texts)]
+    (for d (.kids (kid tree 2))
+      (when (and (= (.kind d) (gr/KForeign)) (= (.text (kid d 1)) "rt"))
+        (push! (mut out) (.text (kid d 0)))))
+    out))
+
+;;; A program is all its manifest names, so a function value is one of the functions some module
+;;; names as a value: other than as what a call calls. Every such function of the program's
+;;; `.rules` and `.attrs` modules, found once. (A grammar's or a rewrite's function is pure by
+;;; construction, and a foreign one changes only what it is handed, which the call that hands it
+;;; says.) A name a function binds for itself that is also a function's counts too: more than
+;;; can be called, never less.
+(defn values-of [(c (mut Checker))] (-> (ArrayList Value))
+  (unless (.values-known c)
+    (set! (.values-known c) true)
+    (let [(mut found) (ArrayList::new [Value] (rt/value-allocator))]
+      (for e (.entries c)
+        (when (or (rt/ends-with (.file e) ".rules") (rt/ends-with (.file e) ".attrs"))
+          (let [info (info-of (mut c) (.name e))]
+            (for f (.funs info) (values! (mut c) info f (.body f) (mut found))))))
+      (set! (.values c) found)))
+  (.values c))
+
+(defn value-add! [(out (mut (ArrayList Value))) (module (slice u8)) (g Fun)] (-> void)
+  (let [(mut seen) false]
+    (for v out (when (and (= (.module v) module) (= (.name v) (.name g))) (set! seen true)))
+    (unless seen
+      (push! (mut out) (Value :module module :name (.name g) :arity (len (.params g)))))))
+
+(defn values! [(c (mut Checker)) (info Info) (f Fun) (n gr/Node) (out (mut (ArrayList Value)))]
+  (-> void)
+  (match (.kind n)
+    (gr/KCall []
+              (let [callee (kid n 0)]
+                ;; What is called is not a value; what it is a field of may hold one.
+                (when (and (= (.kind callee) (gr/KFieldE))
+                           (match (callee-of info f callee) (Some [_] false) (None [] true)))
+                  (values! (mut c) info f (kid callee 0) (mut out)))
+                (unless (or (= (.kind callee) (gr/KName)) (= (.kind callee) (gr/KFieldE)))
+                  (values! (mut c) info f callee (mut out)))
+                (for i (range 1 (len (.kids n)))
+                  (values! (mut c) info f (kid n i) (mut out)))))
+    (gr/KName []
+              (when (< (param-index f (.text n)) 0)
+                (match (fun-of info (.text n))
+                  (Some [g] (value-add! (mut out) (.name info) g))
+                  (None [] 0))))
+    (gr/KFieldE []
+                (match (if (and (= (.kind (kid n 0)) (gr/KName))
+                                (< (param-index f (.text (kid n 0))) 0))
+                           (alias-of info (.text (kid n 0)))
+                           (None [(slice u8)]))
+                  (Some [m]
+                        (let [target (info-of (mut c) m)]
+                          (match (fun-of target (.text (kid n 1)))
+                            (Some [g]
+                                  (when (= (.kind target) (KindRules))
+                                    (value-add! (mut out) m g)))
+                            (None [] 0))))
+                  (None [] (values! (mut c) info f (kid n 0) (mut out)))))
+    (_ (for i (range 0 (len (.kids n)))
+         (unless (label? n i) (values! (mut c) info f (kid n i) (mut out))))))
+  0)
+
+;;; A call of a function value: of any function the program names as a value that takes as many
+;;; arguments, with what each of those does.
+(defn value-call! [(c (mut Checker))
+                   (info Info)
+                   (f Fun)
+                   (locals (ArrayList (slice u8)))
+                   (out (mut Effect))
+                   (args (ArrayList gr/Node))
+                   (where (slice u8))] (-> void)
+  ;; What it may write, not what it reads: a function a build is given is a function of its
+  ;; arguments (see `Effect`), and a kept answer is made from what its own code reads.
+  (for v (values-of (mut c))
+    (when (= (.arity v) (len args))
+      (let [callee (fun-effect (mut c) (.module v) (.name v))]
+        (for w (.writes callee) (add-write! (mut out) (.what w) (.where w)))
+        (for h (.hooks callee) (add-unique! (mut (.hooks out)) h))
+        (for i (.muts callee)
+          (when (< i (len args))
+            (write-root! (mut out)
+                         f
+                         (root-of (mut c) info f locals (arg-expr (get args i)))
+                         where))))))
+  0)
+
+(defn call! [(c (mut Checker))
+             (info Info)
+             (f Fun)
+             (locals (ArrayList (slice u8)))
+             (out (mut Effect))
+             (n gr/Node)] (-> void)
+  (let [callee (kid n 0)
+        args (.kids (kid n 1))
+        where (dsl/join3 (.name info) "/" (.name f))]
+    ;; A function named as a value may be called.
+    (for a args
+      (let [e (arg-expr a)]
+        (when (and (= (.kind e) (gr/KName))
+                   (not (has? locals (.text e)))
+                   (< (param-index f (.text e)) 0))
+          (match (fun-of info (.text e))
+            (Some [_]
+                  (merge-call! (mut c)
+                               info
+                               f
+                               locals
+                               (mut out)
+                               (read-fun-effect (mut c) (.name info) (.text e))
+                               args
+                               where))
+            (None [] 0)))))
+    (match (.kind callee)
+      (gr/KName []
+                (let [name (.text callee)]
+                  (cond (or (has? locals name)
+                            (>= (param-index f name) 0)
+                            (has? (.shared info) name)
+                            (has? (.task info) name))
+                          (value-call! (mut c) info f locals (mut out) args where)
+                        (= name "forget-memos!")
+                          (add-write! (mut out)
+                                      (dsl/join2 (.name info) ".memos")
+                                      where)
+                        (or (= name "clear") (= name "pop"))
+                          (when (> (len args) 0)
+                            (write-root! (mut out)
+                                         f
+                                         (root-of (mut c)
+                                                  info
+                                                  f
+                                                  locals
+                                                  (arg-expr (get args 0)))
+                                         where))
+                        :else
+                          (match (fun-of info name)
+                            (Some [_]
+                                  (merge-call! (mut c)
+                                               info
+                                               f
+                                               locals
+                                               (mut out)
+                                               (read-fun-effect (mut c)
+                                                           (.name info)
+                                                           name)
+                                               args
+                                               where))
+                            (None []
+                                  (match (std-home (mut c) name)
+                                    (Some [m]
+                                          (merge-call! (mut c)
+                                                       info
+                                                       f
+                                                       locals
+                                                       (mut out)
+                                                       (read-fun-effect (mut c) m name)
+                                                       args
+                                                       where))
+                                    (None []
+                                          (match (foreign-fun (mut c) "hl.rt" name)
+                                            (Some [t]
+                                                  (foreign-mut-writes! (mut c)
+                                                                       info
+                                                                       f
+                                                                       locals
+                                                                       (mut out)
+                                                                       t
+                                                                       args
+                                                                       where))
+                                            (None [] 0)))))))))
+      (gr/KFieldE []
+                  (if (database-query? (mut c) info f locals (kid callee 0))
+                      0
+                      (let [base (kid callee 0)
+                            fname (.text (kid callee 1))
+                            module
+                              (if (and (= (.kind base) (gr/KName))
+                                       (not (has? locals (.text base)))
+                                       (< (param-index f (.text base)) 0))
+                                  (alias-of info (.text base))
+                                  (None [(slice u8)]))]
+                        (match module
+                          (Some [m]
+                                (let [target (info-of (mut c) m)]
+                                  (match (.kind target)
+                                    (KindRules []
+                                               (merge-call! (mut c)
+                                                            info
+                                                            f
+                                                            locals
+                                                            (mut out)
+                                                            (read-fun-effect (mut c)
+                                                                        m
+                                                                        fname)
+                                                            args
+                                                            where))
+                                    (KindPure [] 0)
+                                    (KindMutating []
+                                                  (for a args
+                                                    (write-root! (mut out)
+                                                                 f
+                                                                 (root-of (mut c)
+                                                                          info
+                                                                          f
+                                                                          locals
+                                                                          (arg-expr a))
+                                                                 where)))
+                                    (KindForeign []
+                                                 (match (foreign-fun (mut c)
+                                                                     m
+                                                                     fname)
+                                                   (Some [t]
+                                                         (foreign-mut-writes! (mut c)
+                                                                              info
+                                                                              f
+                                                                              locals
+                                                                              (mut out)
+                                                                              t
+                                                                              args
+                                                                              where))
+                                                   (None [] 0))))))
+                          (None [] (value-call! (mut c) info f locals (mut out) args where))))))
+      ;; `module.Record(…)` builds a value.
+      (gr/KMember [] 0)
+      (_ (value-call! (mut c) info f locals (mut out) args where)))))
+
+;;; `db.relation(…)` or `m.db.relation(…)`, where `db` is a state or a setting whose type a `.facts`
+;;; module defines: a query, which reads. (`assert` is the write, and `link.solve!(db)` another.)
+(defn database-query? [(c (mut Checker))
+                       (info Info)
+                       (f Fun)
+                       (locals (ArrayList (slice u8)))
+                       (base gr/Node)] (-> bool)
+  (let [own
+          (and (= (.kind base) (gr/KName))
+               (not (has? locals (.text base)))
+               (< (param-index f (.text base)) 0))
+        other
+          (and (= (.kind base) (gr/KFieldE))
+               (= (.kind (kid base 0)) (gr/KName))
+               (not (has? locals (.text (kid base 0))))
+               (< (param-index f (.text (kid base 0))) 0))]
+    (cond own (facts-typed? (mut c) info (.text base))
+          other
+            (match (alias-of info (.text (kid base 0)))
+              (Some [m]
+                    (let [holder (info-of (mut c) m)]
+                      (facts-typed? (mut c) holder (.text (kid base 1)))))
+              (None [] false))
+          :else false)))
+
+(defn facts-typed? [(c (mut Checker)) (info Info) (state (slice u8))] (-> bool)
+  (let [(mut hit) false]
+    (for i (range 0 (len (.typed-names info)))
+      (when (= (get (.typed-names info) i) state)
+        (match (alias-of info (get (.typed-aliases info) i))
+          (Some [m] (when (.facts (info-of (mut c) m)) (set! hit true)))
+          (None [] 0))))
+    hit))
+
+(defn walk! [(c (mut Checker))
+             (info Info)
+             (f Fun)
+             (locals (ArrayList (slice u8)))
+             (out (mut Effect))
+             (n gr/Node)] (-> void)
+  (let [where (dsl/join3 (.name info) "/" (.name f))]
+    (match (.kind n)
+      (gr/KAssign []
+                  (write-root! (mut out)
+                               f
+                               (root-of (mut c) info f locals (kid n 0))
+                               where))
+      (gr/KAppend []
+                  (write-root! (mut out)
+                               f
+                               (root-of (mut c) info f locals (kid n 0))
+                               where))
+      (gr/KExtend []
+                  (write-root! (mut out)
+                               f
+                               (root-of (mut c) info f locals (kid n 0))
+                               where))
+      (gr/KAssert []
+                  (let [e (kid n 0)]
+                    (when (and (= (.kind e) (gr/KCall))
+                               (= (.kind (kid e 0)) (gr/KFieldE)))
+                      (write-root! (mut out)
+                                   f
+                                   (root-of (mut c)
+                                            info
+                                            f
+                                            locals
+                                            (kid (kid e 0) 0))
+                                   where))))
+      (gr/KCall [] (call! (mut c) info f locals (mut out) n))
+      ;; A setting read: one of its own, or `alias.name` of another module's.
+      (gr/KName []
+                (let [name (.text n)]
+                  (when (and (not (has? locals name))
+                             (< (param-index f name) 0)
+                             (has? (.settings info) name))
+                    (do
+                      (unless (= (primitive/cast i64 (getenv c"HL_SHOW_READS"))
+                                 0)
+                        (println "[direct] {}: {}.{}" where (.name info) name))
+                      (add-unique! (mut (.reads out))
+                                   (dsl/join3 (.name info) "." name))))))
+      (gr/KFieldE []
+                  (let [base (kid n 0)]
+                    (when (and (= (.kind base) (gr/KName))
+                               (not (has? locals (.text base)))
+                               (< (param-index f (.text base)) 0))
+                      (match (alias-of info (.text base))
+                        (Some [module]
+                              (when (has? (.settings (info-of (mut c) module))
+                                          (.text (kid n 1)))
+                                (do
+                                  (unless (= (primitive/cast i64
+                                                             (getenv c"HL_SHOW_READS"))
+                                             0)
+                                    (println "[direct] {}: {}.{}"
+                                             where
+                                             module
+                                             (.text (kid n 1))))
+                                  (add-unique! (mut (.reads out))
+                                               (dsl/join3 module
+                                                          "."
+                                                          (.text (kid n 1)))))))
+                        (None [] 0)))))
+      (_ 0))
+    (for i (range 0 (len (.kids n)))
+      (unless (label? n i)
+        (walk! (mut c) info f locals (mut out) (kid n i))))))
+
+;;; Whether a node's child names something rather than reads it: the field after `.`, a record
+;;; field's label, a named argument's name, the setting a `with` binds. A name there is no read,
+;;; whatever it is called.
+(defn label? [(n gr/Node) (i i64)] (-> bool)
+  (match (.kind n)
+    (gr/KFieldE [] (= i 1))
+    (gr/KFieldInit [] (= i 0))
+    (gr/KNamed [] (= i 0))
+    (gr/KWithBind [] (= i 0))
+    (_ false)))
+
+;;; Names a function binds for itself: these are not the module's state, whatever they are called.
+(defn locals! [(n gr/Node) (out (mut (ArrayList (slice u8)))) (in-pattern bool)]
+  (-> void)
+  (match (.kind n)
+    (gr/KLet [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KVar [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KRangeHead [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KInHead [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KFromHead [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KSort [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KFold [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KScan [] (add-unique! (mut out) (.text (kid n 0))))
+    (gr/KPAs [] (add-unique! (mut out) (.text (kid n 1))))
+    (gr/KQvar [] (add-unique! (mut out) (subslice (.text n) 1 (len (.text n)))))
+    (gr/KName [] (when in-pattern (add-unique! (mut out) (.text n))))
+    (_ 0))
+  (match (.kind n)
+    (gr/KArm []
+             (do
+               (locals! (kid n 0) (mut out) true)
+               (for i (range 1 (len (.kids n)))
+                 (locals! (kid n i) (mut out) in-pattern))))
+    (gr/KArmN []
+              (do
+                (locals! (kid n 0) (mut out) true)
+                (locals! (kid n 1) (mut out) true)
+                (for i (range 2 (len (.kids n)))
+                  (locals! (kid n i) (mut out) in-pattern))))
+    ;; `field: pattern`: the field's name is the record's, not a binding.
+    (gr/KPField [] (locals! (kid n 1) (mut out) in-pattern))
+    (gr/KWhereE []
+                (do
+                  (for i (.kids (kid n 1))
+                    (add-unique! (mut out) (.text (kid i 0))))
+                  (for c (.kids n) (locals! c (mut out) in-pattern))))
+    (gr/KIfLet []
+               (do
+                 (locals! (kid n 0) (mut out) true)
+                 (for i (range 1 (len (.kids n)))
+                   (locals! (kid n i) (mut out) in-pattern))))
+    (gr/KIsE []
+             (do
+               (locals! (kid n 0) (mut out) in-pattern)
+               (locals! (kid n 1) (mut out) true)))
+    (gr/KPatHead []
+                 (do
+                   (locals! (kid n 0) (mut out) true)
+                   (locals! (kid n 1) (mut out) in-pattern)))
+    (gr/KLetClause []
+                   (do
+                     (locals! (kid n 0) (mut out) true)
+                     (locals! (kid n 1) (mut out) in-pattern)))
+    ;; `cm.Scan(…)`: the first name is a module, not a binding.
+    (gr/KPNodeQ []
+                (for i (range 1 (len (.kids n)))
+                  (locals! (kid n i) (mut out) in-pattern)))
+    (gr/KPEnumQ [] 0)
+    (_ (for k (.kids n) (locals! k (mut out) in-pattern)))))
+
+(defn memo-index [(c (mut Checker)) (key (slice u8))] (-> i64)
+  (match (get (.memo-ids c) key) (Some [i] i) (None [] -1)))
+
+;;; What a function, and all it calls, writes. A call back into a function still being worked out
+;;; adds nothing: its effects are being gathered already.
+;;; A statically known call propagates reads. A dynamically chosen function value contributes
+;;; writes only (`value-call!`), so querying its effect must not add a read edge to its caller.
+(defn read-fun-effect [(c (mut Checker)) (module (slice u8)) (name (slice u8))] (-> Effect)
+  (let [key (dsl/join3 module "/" name)]
+    ;; The call met: from the function being worked out, if any.
+    (when (> (len (.visiting c)) 0)
+      (let [from (get (.visiting c) (- (len (.visiting c)) 1))
+            (mut cs) (match (get (.calls c) from) (Some [x] x) (None [] (texts)))]
+        (unless (has? cs key)
+          (push! (mut cs) key)
+          (set! (mut (.calls c)) from cs))))
+    (fun-effect (mut c) module name)))
+
+(defn fun-effect [(c (mut Checker)) (module (slice u8)) (name (slice u8))]
+  (-> Effect)
+  (let [key (dsl/join3 module "/" name)
+        at (memo-index (mut c) key)]
+    (cond (>= at 0) (get (.memo c) at)
+          (has? (.visiting c) key) (effect-new)
+          :else
+            (let [info (info-of (mut c) module)
+                  (mut out) (effect-new)]
+              (push! (mut (.visiting c)) key)
+              (if (= name "forget-memos!")
+                  (add-write! (mut out) (dsl/join2 module ".memos") key)
+                  (match (fun-of info name)
+                    (Some [f]
+                          (let [(mut locals) (texts)]
+                            (locals! (.body f) (mut locals) false)
+                            (walk! (mut c) info f locals (mut out) (.body f))))
+                    (None []
+                          (push! (mut (.hooks out))
+                                 (dsl/join2 "no function named " key)))))
+              (pop! (mut (.visiting c)))
+              (set! (mut (.memo-ids c)) key (len (.memo c)))
+              (push! (mut (.memo-keys c)) key)
+              (push! (mut (.memo c)) out)
+              ;; What a stage makes is only read by the stages after it: of it, they see what it
+              ;; reads, and that they ask for it.
+              (if (has? (.made c) key)
+                  (let [(mut seen) (effect-new)]
+                    (for r (.reads out) (push! (mut (.reads seen)) r))
+                    (push! (mut (.made seen)) key)
+                    seen)
+                  out)))))
+
+;; ---------------------------------------------------------------- what a function reads of its arguments
+
+;;; What a function reads of one of its parameters: its fields, each `.name`, through everything it
+;;; passes the value to; or the whole value, where it keeps it, gives it back, or passes it where
+;;; nothing says what is read of it.
+(defstruct Paths [(whole bool) (fields (ArrayList (slice u8)))])
+
+(defn paths-new [] (-> Paths)
+  (Paths :whole false :fields (texts)))
+
+(defn paths-whole [] (-> Paths)
+  (Paths :whole true :fields (texts)))
+
+(defn paths-same? [(a Paths) (b Paths)] (-> bool)
+  (and (= (.whole a) (.whole b))
+       (= (len (.fields a)) (len (.fields b)))
+       (let [(mut ok) true]
+         (for x (.fields a) (unless (has? (.fields b) x) (set! ok false)))
+         ok)))
+
+(defn paths-add! [(out (mut Paths)) (more Paths)] (-> void)
+  (when (.whole more) (set! (.whole out) true))
+  (for x (.fields more) (add-unique! (mut (.fields out)) x)))
+
+;;; One question's work: what each parameter reached so far reads, as known yet, and those being
+;;; worked out now. A function calling itself, at once or round about, reads what was known of it;
+;;; the question is asked again until nothing it knows grows.
+(defstruct PathWork
+  [(keys (ArrayList (slice u8)))
+   (known (ArrayList Paths))
+   (open (ArrayList (slice u8)))
+   (grew bool)])
+
+(defn known-of [(w PathWork) (key (slice u8))] (-> Paths)
+  (let [(mut out) (paths-new)]
+    (for i (range 0 (len (.keys w)))
+      (when (= (get (.keys w) i) key) (set! out (get (.known w) i))))
+    out))
+
+(defn know! [(w (mut PathWork)) (key (slice u8)) (p Paths)] (-> void)
+  (let [(mut at) -1]
+    (for i (range 0 (len (.keys w)))
+      (when (= (get (.keys w) i) key) (set! at i)))
+    (if (< at 0)
+        (do
+          (push! (mut (.keys w)) key)
+          (push! (mut (.known w)) p)
+          (set! (.grew w) true))
+        (unless (paths-same? (get (.known w) at) p)
+          (set! (mut (.known w)) at p)
+          (set! (.grew w) true)))))
+
+;;; What `module/name` reads of its parameter `index`.
+(defn param-paths [(c (mut Checker))
+                   (module (slice u8))
+                   (name (slice u8))
+                   (index i64)] (-> Paths)
+  (let [(mut w)
+          (PathWork
+            :keys (texts)
+            :known (ArrayList::new [Paths] (rt/value-allocator))
+            :open (texts)
+            :grew true)
+        (mut out) (paths-new)]
+    (while (.grew w)
+      (set! (.grew w) false)
+      (set! out (param-paths-in (mut c) (mut w) module name index)))
+    out))
+
+(defn param-paths-in [(c (mut Checker))
+                      (w (mut PathWork))
+                      (module (slice u8))
+                      (name (slice u8))
+                      (index i64)]
+  (-> Paths)
+  (let [key (dsl/join3 (dsl/join3 module "/" name) "#" (rt/num-text index))]
+    (if (has? (.open w) key)
+        (known-of w key)
+        (match (fun-of (info-of (mut c) module) name)
+          (None [] (paths-whole))
+          (Some [f]
+                (if (>= index (len (.params f)))
+                    (paths-whole)
+                    (let [p (get (.params f) index)
+                          (mut locals) (texts)]
+                      (locals! (.body f) (mut locals) false)
+                      (if (has? locals p)
+                          (paths-whole)
+                          (let [(mut out) (paths-new)]
+                            (push! (mut (.open w)) key)
+                            (uses! (mut c)
+                                   (mut w)
+                                   (info-of (mut c) module)
+                                   f
+                                   p
+                                   (mut out)
+                                   (.body f))
+                            (pop! (mut (.open w)))
+                            (know! (mut w) key out)
+                            out)))))))))
+
+;;; The functions the rules make a list of the answers of, `[f(x, …) for …]`, or ask what they
+;;; reach, `reach(roots, f)`, in `n`: each as `module/name`.
+(defn sites! [(info Info) (f Fun) (n gr/Node) (out (mut (ArrayList (slice u8))))] (-> void)
+  (when (and (= (.kind n) (gr/KComp)) (= (.kind (kid n 0)) (gr/KCall)))
+    (let [callee (kid (kid n 0) 0)]
+      (match (callee-of info f callee)
+        (Some [module] (add-unique! (mut out) (dsl/join3 module "/" (callee-name callee))))
+        (None [] 0))))
+  (when (and (= (.kind n) (gr/KCall))
+             (= (.kind (kid n 0)) (gr/KName))
+             (= (.text (kid n 0)) "reach")
+             (= (len (.kids (kid n 1))) 2))
+    (let [target (arg-expr (get (.kids (kid n 1)) 1))]
+      (match (callee-of info f target)
+        (Some [module] (add-unique! (mut out) (dsl/join3 module "/" (callee-name target))))
+        (None [] 0))))
+  (for x (.kids n) (sites! info f x (mut out)))
+  0)
+
+;;; The function a call calls, when it is one of a module's: its module and name.
+(defn callee-of [(info Info) (f Fun) (callee gr/Node)] (-> (Option (slice u8)))
+  (cond (and (= (.kind callee) (gr/KName)) (< (param-index f (.text callee)) 0))
+          (match (fun-of info (.text callee))
+            (Some [_] (Some (.name info)))
+            (None [] (None [(slice u8)])))
+        (and (= (.kind callee) (gr/KFieldE))
+             (= (.kind (kid callee 0)) (gr/KName)))
+          (alias-of info (.text (kid callee 0)))
+        :else (None [(slice u8)])))
+
+(defn callee-name [(callee gr/Node)] (-> (slice u8))
+  (if (= (.kind callee) (gr/KName)) (.text callee) (.text (kid callee 1))))
+
+(defn uses! [(c (mut Checker))
+             (w (mut PathWork))
+             (info Info)
+             (f Fun)
+             (p (slice u8))
+             (out (mut Paths))
+             (n gr/Node)]
+  (-> void)
+  (match (.kind n)
+    (gr/KName [] (when (= (.text n) p) (set! (.whole out) true)))
+    (gr/KFieldE []
+                (if (and (= (.kind (kid n 0)) (gr/KName))
+                         (= (.text (kid n 0)) p))
+                    (add-unique! (mut (.fields out))
+                                 (dsl/join2 "." (.text (kid n 1))))
+                    (uses! (mut c) (mut w) info f p (mut out) (kid n 0))))
+    (gr/KCall []
+              (let [callee (kid n 0)
+                    args (.kids (kid n 1))
+                    target (callee-of info f callee)]
+                (uses! (mut c) (mut w) info f p (mut out) callee)
+                (for j (range 0 (len args))
+                  (let [a (get args j)
+                        e (arg-expr a)]
+                    (if (and (= (.kind e) (gr/KName)) (= (.text e) p))
+                        (match target
+                          (Some [module]
+                                (let [name (callee-name callee)
+                                      at
+                                        (if (= (.kind a) (gr/KNamed))
+                                            (match (fun-of (info-of (mut c)
+                                                                    module)
+                                                           name)
+                                              (Some [g]
+                                                    (param-index g
+                                                                 (.text (kid a
+                                                                             0))))
+                                              (None [] -1))
+                                            j)]
+                                  (if (< at 0)
+                                      (set! (.whole out) true)
+                                      (paths-add! (mut out)
+                                                  (param-paths-in (mut c)
+                                                                  (mut w)
+                                                                  module
+                                                                  name
+                                                                  at)))))
+                          (None [] (set! (.whole out) true)))
+                        (uses! (mut c) (mut w) info f p (mut out) e))))))
+    (_ (for i (range 0 (len (.kids n)))
+         (unless (label? n i)
+           (uses! (mut c) (mut w) info f p (mut out) (kid n i)))))))

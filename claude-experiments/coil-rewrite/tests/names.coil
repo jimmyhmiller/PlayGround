@@ -1,0 +1,136 @@
+(module rewrite.tests.names)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+(defn intern [(table (mut names/Names)) (text (slice u8))] (-> u32)
+  (match (names/intern! (mut table) text)
+    (Some [id] id)
+    (None [] (do (assert false) 0))))
+
+(defn binary-name [(value i64)] (-> (array u8 4))
+  [(p/cast u8 value)
+   (p/cast u8 (p/ishr value 8))
+   (p/cast u8 (p/ishr value 16))
+   (p/cast u8 (p/ishr value 24))])
+
+(defn scoped [(table (mut names/Names)) (base u32) (scope u64) (module u32)]
+  (-> u32)
+  (match (names/intern-scoped! (mut table) base scope module)
+    (Some [id] id)
+    (_ (do (assert false) 0))))
+
+(deftest scoped-identities-share-spelling-without-capturing-ordinary-names
+  (let [(mut table) (names/new (malloc-allocator))
+        base (intern (mut table) "helper")
+        module (intern (mut table) "defs")
+        bytes (len (.bytes table))
+        capacity (len (.slots table))]
+    (assert-eq (p/cast u64 (.scoped table)) 0)
+    (assert-eq (scoped (mut table) base 0 module) base)
+    (assert-eq (p/cast u64 (.scoped table)) 0)
+    (for i (range 1 5001)
+      (let [id (scoped (mut table) base (cast u64 i) module)]
+        (assert (!= id base))
+        (assert-eq (names/spelling table id) "helper")
+        (assert-eq (scoped (mut table) base (cast u64 i) module) id)))
+    (assert-eq (len (.bytes table)) bytes)
+    (assert-eq (len (.slots table)) capacity)
+    (assert-eq (names/ordinary-count table) 3)
+    (for i (range 0 2000)
+      (let [value (binary-name i)] (intern (mut table) value)))
+    (assert-eq (names/find table "helper") base)
+    (for i (range 1 5001)
+      (let [id (names/find-scoped table base (cast u64 i) module)]
+        (assert (!= id 0))
+        (assert-eq (names/spelling table id) "helper")))
+    (assert-eq (names/find-scoped table base 5001 module) 0)
+    (names/free-names! (mut table))))
+
+(deftest scoped-hash-collisions-compare-the-complete-identity
+  (let [(mut table) (names/new (malloc-allocator))
+        left (intern (mut table) "left")
+        right (intern (mut table) "right")
+        module (intern (mut table) "defs")
+        scope (: 7 u64)
+        other-scope (p/ixor scope (p/ixor (cast u64 left) (cast u64 right)))
+        other-module-scope (p/ixor scope (p/ishl (cast u64 module) 32))
+        a (scoped (mut table) left scope module)
+        b (scoped (mut table) right other-scope module)
+        c (scoped (mut table) left other-module-scope 0)]
+    (assert-eq (names/identity-hash left scope module)
+               (names/identity-hash right other-scope module))
+    (assert-eq (names/identity-hash left scope module)
+               (names/identity-hash left other-module-scope 0))
+    (assert (and (!= a b) (!= a c) (!= b c)))
+    (assert-eq (scoped (mut table) left scope module) a)
+    (assert-eq (scoped (mut table) right other-scope module) b)
+    (assert-eq (scoped (mut table) left other-module-scope 0) c)
+    (assert-eq (names/find table "left") left)
+    (names/free-names! (mut table))))
+
+(deftest stable-ids-and-owned-spelling
+  (let [(mut table) (names/new (malloc-allocator))
+        (mut source) [(: 97 u8) (: 0 u8) (: 98 u8)]
+        empty (intern (mut table) "")
+        id (intern (mut table) source)]
+    (assert (!= empty 0))
+    (assert (!= empty id))
+    (assert-eq (names/find table "missing") 0)
+    (set! (mut source) 0 (: 120 u8))
+    (assert-eq (names/spelling table id) "a\0b")
+    (for i (range 0 5000)
+      (let [value (binary-name i)
+            next (intern (mut table) value)]
+        (assert-eq next (cast u32 (+ i 3)))))
+    (for i (range 0 5000)
+      (let [value (binary-name i)
+            expected (cast u32 (+ i 3))]
+        (assert-eq (names/find table value) expected)
+        (assert-eq (intern (mut table) value) expected)
+        (assert-eq (names/spelling table expected) value)))
+    (assert-eq (intern (mut table) "") empty)
+    (assert-eq (intern (mut table) "a\0b") id)
+    (assert-eq (len (.entries table)) 5003)
+    (names/free-names! (mut table))))
+
+(deftest collisions-through-growth
+  (let [(mut table) (names/new (malloc-allocator))
+        (mut count) 0]
+    ; Every chosen name shares its first 10 hash bits, forcing long probe chains
+    ; even as the table grows. Equality must compare bytes, not just buckets.
+    (for i (range 0 100000)
+      (let [value (binary-name i)]
+        (when (= (p/iand (names/hash-name value) (: 1023 u64)) 0)
+          (let [id (intern (mut table) value)]
+            (assert-eq id (cast u32 (+ count 1)))
+            (set! count (+ count 1))))))
+    (assert (> count 50))
+    (let [(mut expected) 1]
+      (for i (range 0 100000)
+        (let [value (binary-name i)]
+          (when (= (p/iand (names/hash-name value) (: 1023 u64)) 0)
+            (assert-eq (names/find table value) (cast u32 expected))
+            (set! expected (+ expected 1))))))
+    (names/free-names! (mut table))))
+
+(deftest name-storage-limits
+  (assert (names/fits? 4294967295 4294967295 0))
+  (assert (not (names/fits? 4294967296 0 0)))
+  (assert (not (names/fits? 1 4294967295 1)))
+  (assert (not (names/fits? 1 0 -1))))
+
+(deftest interning-a-borrowed-substring-across-pool-growth
+  (let [(mut table) (names/new (malloc-allocator))
+        source
+          "prefix/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+        original (intern (mut table) source)
+        borrowed (names/spelling table original)
+        suffix (subslice borrowed 7 (len borrowed))]
+    (assert (> (+ (len (.bytes table)) (len suffix)) (cap (.bytes table))))
+    (let [id (intern (mut table) suffix)]
+      (assert-eq (names/spelling table original) source)
+      (assert-eq (names/spelling table id) (subslice source 7 (len source)))
+      (assert-eq (names/find table (subslice source 7 (len source))) id))
+    (names/free-names! (mut table))))

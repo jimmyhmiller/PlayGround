@@ -1,0 +1,8 @@
+(import "coil.cc" :as cc)
+
+(extern one :as "abs" [i32] (-> i32))
+
+(extern two :as "abs" :cc (cc/Fast) [i32] (-> i32))
+
+(defn main [] (-> i32)
+  42)

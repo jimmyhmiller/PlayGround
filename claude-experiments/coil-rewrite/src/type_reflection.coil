@@ -1,0 +1,241 @@
+(module rewrite.type_reflection)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+
+(defn opcode [(name (slice u8))] (-> i64)
+  (cond (= name "field-count") 0
+        (= name "variant-count") 1
+        (= name "struct?") 2
+        (= name "sum?") 3
+        (= name "int?") 4
+        (= name "float?") 5
+        (= name "ptr?") 6
+        (= name "array?") 7
+        :else -1))
+
+(defsum Error (Pending [(type u32)]) (Invalid [(type u32)]))
+
+; Validate structural type positions without asking LLVM for storage. Nominal
+; argument kinds remain the declaration resolver's responsibility; constants
+; may appear there, but never in pointer/array element type positions.
+(defn valid-shape? [(model types/Table)
+                    (source fields/Table)
+                    (parameters kinds/Table)
+                    (root u32)
+                    (metadata bool)] (-> bool)
+  (let [(mut work) (ArrayList::new [u32] (.alc (.nodes model)))
+        (mut seen) (HashMap::new-scalar [u32 bool] (.alc (.nodes model)))
+        answer
+          (block :valid
+            (when (or (= root 0) (>= (cast i64 root) (len (.nodes model))))
+              (break :valid false))
+            (let [node (get (.nodes model) (cast i64 root))
+                  kind (.kind node)]
+              (when (and (>= kind k/SIGNED) (<= kind k/EXTERNREF))
+                (break :valid (= (.count node) 0)))
+              (when (or (= kind k/DYNAMIC-TRAIT)
+                        (= kind k/PARAMETER)
+                        (= kind k/PARAMETER-APPLICATION)
+                        (= kind k/PACK)
+                        (= kind k/UNRESOLVED-TYPE)
+                        (= kind k/UNRESOLVED-APPLICATION)
+                        (= kind k/DYNAMIC))
+                (break :valid true)))
+            (when (and (not metadata)
+                       (let [kind (.kind (get (.nodes model) (cast i64 root)))]
+                         (or (= kind k/NOMINAL) (= kind k/APPLICATION))))
+              (break :valid true))
+            (push! (mut work) root)
+            (loop (when (= (len work) 0) (break))
+              (let [id (get work (- (len work) 1))
+                    _pop (pop! (mut work))]
+                (when (or (= id 0) (>= (cast i64 id) (len (.nodes model))))
+                  (break :valid false))
+                (when (contains? seen id) (continue))
+                (set! (mut seen) id true)
+                (let [node (get (.nodes model) (cast i64 id))
+                      kind (.kind node)
+                      args (types/arguments model id)
+                      n (len args)]
+                  (cond (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+                          (when metadata
+                            (let [definition
+                                    (match (get (.definitions source)
+                                                (cast u32 (.identity node)))
+                                      (Some [definition] definition)
+                                      (_ (break :valid false)))]
+                              (when (!= (.count node)
+                                        (.arity (.header definition)))
+                                (break :valid false))
+                              (when (= kind k/APPLICATION)
+                                (match (kinds/check-application parameters
+                                                                model
+                                                                id)
+                                  (Err [_] (break :valid false))
+                                  (_ 0)))
+                              (for arg args
+                                (let [kind
+                                        (.kind (get (.nodes model)
+                                                    (cast i64 arg)))]
+                                  (when (not (or (= kind k/INTEGER-CONSTANT)
+                                                 (= kind k/BOOLEAN-CONSTANT)
+                                                 (= kind k/KEYWORD-CONSTANT)
+                                                 (= kind k/CONSTANT-REFERENCE)
+                                                 (= kind k/UNRESOLVED-CONSTANT)))
+                                    (push! (mut work) arg))))))
+                        (or (= kind k/DYNAMIC-TRAIT)
+                            (= kind k/PARAMETER)
+                            (= kind k/PARAMETER-APPLICATION)
+                            (= kind k/PACK)
+                            (= kind k/UNRESOLVED-TYPE)
+                            (= kind k/UNRESOLVED-APPLICATION)
+                            (= kind k/DYNAMIC))
+                          0
+                        (or (= kind k/POINTER)
+                            (= kind k/REFERENCE)
+                            (= kind k/MUTABLE-REFERENCE)
+                            (= kind k/SLICE))
+                          (do
+                            (when (!= n 1) (break :valid false))
+                            (push! (mut work) (get args 0)))
+                        (or (= kind k/ARRAY) (= kind k/VECTOR))
+                          (do
+                            (when (!= n 2) (break :valid false))
+                            (let [extent
+                                    (get (.nodes model) (cast i64 (get args 1)))
+                                  e (.kind extent)]
+                              (when (if (= e k/INTEGER-CONSTANT)
+                                        (or (< (p/cast i64 (.identity extent))
+                                               0)
+                                            (and (= kind k/VECTOR)
+                                                 (= (.identity extent) 0)))
+                                        (not (or (= e k/PARAMETER)
+                                                 (= e k/CONSTANT-REFERENCE)
+                                                 (= e k/UNRESOLVED-CONSTANT))))
+                                (break :valid false)))
+                            (push! (mut work) (get args 0)))
+                        (= kind k/FUNCTION)
+                          (do
+                            (when (< n 2) (break :valid false))
+                            (for i (range 1 n) (push! (mut work) (get args i))))
+                        (and (>= kind k/SIGNED) (<= kind k/EXTERNREF))
+                          (when (!= n 0) (break :valid false))
+                        :else (break :valid false)))))
+            true)]
+    (free! (mut seen))
+    (free! (mut work))
+    answer))
+
+; Declaration shape answers reflection without constructing an LLVM layout or
+; expanding fields of a generic application. Only an unknown type head waits.
+(defn query [(model types/Table)
+             (source fields/Table)
+             (index declarations/Index)
+             (parameters kinds/Table)
+             (op u32)
+             (type u32)
+             (metadata bool)]
+  (-> (Result u64 Error))
+  (block :query
+    (when (or (> op 7) (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      (break :query (Err (Invalid type))))
+    (when (not (valid-shape? model source parameters type metadata))
+      (break :query (Err (Invalid type))))
+    (let [node (get (.nodes model) (cast i64 type))
+          kind (.kind node)
+          dynamic (= kind k/DYNAMIC-TRAIT)
+          named (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+          owner (if named (cast u32 (.identity node)) 0)
+          declaration
+            (if (and (> owner 0)
+                     (< (cast i64 owner) (len (.declarations index))))
+                (.kind (get (.declarations index) (cast i64 owner)))
+                (: 0 u32))]
+      (when (or (= kind k/PARAMETER)
+                (= kind k/PARAMETER-APPLICATION)
+                (= kind k/PACK)
+                (= kind k/UNRESOLVED-TYPE)
+                (= kind k/UNRESOLVED-APPLICATION)
+                (= kind k/DYNAMIC))
+        (break :query (Err (Pending type))))
+      (when (not (or (and (>= kind k/SIGNED) (<= kind k/APPLICATION)) dynamic))
+        (break :query (Err (Invalid type))))
+      (when (and named (not (or (= declaration 4) (= declaration 5))))
+        (break :query (Err (Invalid type))))
+      (when (< op 2)
+        (when (and (= op 0) dynamic) (break :query (Ok (: 2 u64))))
+        (when (!= declaration (if (= op 0) (: 4 u32) 5))
+          (break :query (Err (Invalid type))))
+        (when (not metadata) (break :query (Err (Pending type))))
+        (match (get (.definitions source) owner)
+          (Some [definition]
+                (break
+                  :query
+                    (Ok (if (= op 1)
+                            (cast u64 (.count definition))
+                            (cast u64
+                                  (.count (get (.variants source)
+                                               (cast i64 (.start definition)))))))))
+          (_ (break :query (Err (Pending type))))))
+      (Ok (if (cond (= op 2) (or (= declaration 4) dynamic)
+                    (= op 3) (= declaration 5)
+                    (= op 4) (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+                    (= op 5) (= kind k/FLOAT)
+                    (= op 6)
+                      (or (= kind k/POINTER)
+                          (= kind k/REFERENCE)
+                          (= kind k/MUTABLE-REFERENCE))
+                    :else (= kind k/ARRAY))
+              (: 1 u64)
+              0)))))
+
+; Public reflection kind tags are independent of the compiler's internal kind
+; numbering. Nominal applications reflect their declaration, not their shape.
+(defn kind-tag [(model types/Table) (index declarations/Index) (type u32)]
+  (-> (Result u64 Error))
+  (block :tag
+    (when (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+      (break :tag (Err (Invalid type))))
+    (let [node (get (.nodes model) (cast i64 type))
+          kind (.kind node)]
+      (when (or (= kind k/PARAMETER)
+                (= kind k/PARAMETER-APPLICATION)
+                (= kind k/PACK)
+                (= kind k/UNRESOLVED-TYPE)
+                (= kind k/UNRESOLVED-APPLICATION)
+                (= kind k/DYNAMIC))
+        (break :tag (Err (Pending type))))
+      (Ok (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED)) (: 0 u64)
+                (= kind k/FLOAT) 1
+                (= kind k/BOOL) 2
+                (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+                  (let [owner (.identity node)]
+                    (when (or (= owner 0)
+                              (>= owner (cast u64 (len (.declarations index)))))
+                      (break :tag (Err (Invalid type))))
+                    (let [declaration
+                            (.kind (get (.declarations index) (cast i64 owner)))]
+                      (cond (= declaration 4) (: 3 u64)
+                            (= declaration 5) 4
+                            :else 8)))
+                (= kind k/DYNAMIC-TRAIT) 3
+                (or (= kind k/POINTER)
+                    (= kind k/REFERENCE)
+                    (= kind k/MUTABLE-REFERENCE))
+                  5
+                (= kind k/ARRAY) 6
+                (= kind k/SLICE) 7
+                :else 8)))))
+
+(defn field-opcode [(name (slice u8))] (-> i64)
+  (cond (= name "field-name") 0
+        (= name "field-type-kind") 1
+        (= name "field-type-name") 2
+        (= name "field-index") 3
+        :else -1))

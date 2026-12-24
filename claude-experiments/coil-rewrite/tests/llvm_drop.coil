@@ -1,0 +1,1268 @@
+(module rewrite.tests.llvm_drop)
+(import "rewrite.llvm_drop" :as drop)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.modules" :as modules)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.tests.ownership_types" :as fixture)
+(import "rewrite.tests.type_fixtures" :use [environment])
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.layout_queries" :as queries)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.specialization_bodies" :as binding)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.io" :use [stderr])
+(import "coil.str" :use [StrBuf format! to-cstr free-cstr])
+(import "coil.primitive" :as p)
+(import "rewrite.native_backend" :as native-backend)
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+; Host storage has the same field types/order as the source fixture; it owns no
+; automatic Drop implementation. Only generated source destructors touch trace.
+(defstruct Leaf [(trace (ptr i64)) (value i64)])
+
+(defstruct Parent [(trace (ptr i64)) (first Leaf) (second Leaf)])
+
+(defstruct Box [(trace (ptr i64)) (value Leaf)])
+
+(defsum Choice (Empty) (One [(value Leaf)]) (Two [(first Leaf) (second Leaf)]))
+
+(defn compile-with-body! [(executable jit/Session)
+                          (level u32)
+                          (text (slice u8))
+                          (expected-size u64)
+                          (body-text (slice u8))] (-> u64)
+  (let [a (malloc-allocator)
+        (mut source-text) (StrBuf::new a)
+        (mut f)
+          (do
+            (push-str! (mut source-text)
+                       "(module coil.core) (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+     (module app) (import \"coil.core\" :use [Drop])
+     (defprimitive put :store!) (defprimitive fetch :load) (defprimitive add :iadd) (defprimitive mul :imul)
+     (defstruct Leaf [(trace (ptr i64)) (value i64)])
+     (impl Drop Leaf (drop [(x (mut Leaf))] (-> void)
+       (let [trace (.trace x)] (put trace (add (mul (fetch trace) 10) (.value x))))")
+            (when (.meta executable)
+              (push-str! (mut source-text)
+                         "
+                        (if (same (.value x) 2) (do (nth (done (make)) 0) (let [trace (.trace x)] (put trace 999))) (do))"))
+            (push-str! (mut source-text)
+                       " (do)))
+     (defstruct Parent [(trace (ptr i64)) (first Leaf) (second Leaf)])
+     (impl Drop Parent (drop [(x (mut Parent))] (-> void)
+       (let [trace (.trace x)] (put trace (add (mul (fetch trace) 10) 9))) (do)))
+     (defstruct Box [T] [(trace (ptr i64)) (value T)])
+     (impl [(T Drop)] Drop (Box T) (drop [(x (mut (Box T)))] (-> void)
+       (let [trace (.trace x)] (put trace (add (mul (fetch trace) 10) 9))) (do)))
+     (defsum Choice (Empty) (One [(value Leaf)]) (Two [(first Leaf) (second Leaf)]))")
+            (when (.meta executable)
+              (push-str! (mut source-text)
+                         " (defprimitive same :icmp-eq)
+                        (defprimitive make :code-list-new) (defprimitive done :code-list-done) (defprimitive nth :code-nth) "))
+            (push-str! (mut source-text) body-text)
+            (fixture/fixture (str source-text)))
+        (mut machine) (zeroed target/Machine)
+        (mut layouts) (zeroed layout/Table)
+        root (fixture/type! (mut f) text)
+        (mut registry) (instances/new a)
+        (mut name) (StrBuf::new a)]
+    (set! (.traits registry) (p/cast (ptr traits/Context) (mut (.traits f))))
+    (match (target/open-native! (mut machine) a level)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (layout/init! (mut layouts) (mut (.model f)) (.layout machine) 8 a)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (layout/get! (mut layouts)
+                        (.fields f)
+                        (.index (.source f))
+                        (.parameters f)
+                        root)
+      (Ok [record] (assert-eq (.size record) expected-size))
+      (_ (assert false)))
+    (match (own/get! (mut (.ownership f))
+                     (mut (.model f))
+                     (.traits f)
+                     (.fields f)
+                     (mut (.bound layouts))
+                     (.parameters f)
+                     root)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut module)
+            (LLVMModuleCreateWithNameInContext c"drop-test"
+                                               (.context (.llvm layouts)))
+          (mut glue) (drop/new module (.model f))
+          (mut functions) (emit/new-functions a module)
+          (mut calls) (HashMap::new-scalar [u32 (ptr i8)] a)
+          root-function
+            (match (drop/prepare! (mut glue)
+                                  (.llvm layouts)
+                                  (.ownership f)
+                                  root)
+              (Ok [function] function)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))]
+      (set! (.meta functions) (.meta executable))
+      (set! (.meta glue) (.meta executable))
+      (target/configure! machine module)
+      ; The C ABI a by-value aggregate is lowered for is the module's, as the
+      ; compiler configures it.
+      (set! (.abi-target functions) (emit/LLVMGetModuleDataLayout module))
+      (for type (.queue glue)
+        (let [facts
+                (match (get (.known (.ownership f)) type)
+                  (Some [facts] facts)
+                  (_ (do (assert false) (zeroed own/Facts))))]
+          (when (= (.implementation facts) 0) (continue))
+          (let [definition
+                  (get (.definitions (.impls (.traits f)))
+                       (cast i64 (.implementation facts)))
+                method
+                  (match (get (.implementors (.contracts (.traits f)))
+                              (declarations/key (.owner definition)
+                                                (names/find (.symbols (.source f))
+                                                            "drop")))
+                    (Some [method] method)
+                    (_ (do (assert false) (: 0 u32))))
+                (mut arguments)
+                  (match (impl/match! (.model f) definition type)
+                    (Ok [(impl/Candidate [arguments _])] arguments)
+                    (_ (do (assert false) (ArrayList::new [u32] a))))
+                id
+                  (match (instances/request! (mut registry)
+                                             (mut (.model f))
+                                             (.sigs f)
+                                             (.parameters f)
+                                             (environment (.source f))
+                                             method
+                                             (slice arguments))
+                    (Ok [(instances/Ready [id])] id)
+                    (_ (do (assert false) (: 0 u32))))]
+            (free! (mut arguments))
+            (let [(mut body)
+                    (match (bodies/check-traits! (mut (.model f))
+                                                 (mut (.symbols (.source f)))
+                                                 (environment (.source f))
+                                                 (.sigs f)
+                                                 method
+                                                 64
+                                                 (mut registry)
+                                                 (.parameters f)
+                                                 (.fields f)
+                                                 (mut (.bound layouts))
+                                                 (mut (.traits f)))
+                      (Ok [body] body)
+                      (Err [error]
+                           (match error
+                             (bodies/Source [diag]
+                                            (fmt (stderr)
+                                                 "destructor body: {}\n"
+                                                 (.msg diag)))
+                             (bodies/Unsupported [_ site]
+                                                 (fmt (stderr)
+                                                      "unsupported destructor site {}\n"
+                                                      site))
+                             (bodies/Conversion [_ site expected actual]
+                                                (fmt (stderr)
+                                                     "destructor conversion at {}: {} (kind {}) to {} (kind {})\n"
+                                                     site
+                                                     actual
+                                                     (.kind (get (.nodes (.model f))
+                                                                 (cast i64
+                                                                       actual)))
+                                                     expected
+                                                     (.kind (get (.nodes (.model f))
+                                                                 (cast i64
+                                                                       expected)))))
+                             (_ (fmt (stderr)
+                                     "destructor body metadata error\n")))
+                           (assert false)
+                           (zeroed bodies/Body)))]
+              (match (binding/bind! (mut registry)
+                                    (mut (.model f))
+                                    (.sigs f)
+                                    (.parameters f)
+                                    (environment (.source f))
+                                    id
+                                    (mut body))
+                (Ok [_] 0)
+                (_ (assert false)))
+              (match (queries/resolve-index! (mut layouts)
+                                             (.fields f)
+                                             (.parameters f)
+                                             (.source f)
+                                             (.index (.source f))
+                                             method
+                                             (mut body))
+                (Ok [_] 0)
+                (_ (assert false)))
+              (clear! (mut (.bytes name)))
+              (format! (mut name) "test.drop.{}" id)
+              (let [symbol (to-cstr a (str name))
+                    function
+                      (match (emit/declare! (mut (.llvm layouts))
+                                            (mut functions)
+                                            (.signatures registry)
+                                            id
+                                            symbol)
+                        (Ok [function] function)
+                        (_ (do (assert false) (p/cast (ptr i8) 0))))]
+                (match (emit/emit-with-functions! (mut (.llvm layouts))
+                                                  module
+                                                  (.signatures registry)
+                                                  body
+                                                  symbol
+                                                  (mut functions))
+                  (Ok [_] 0)
+                  (_ (assert false)))
+                (set! (mut calls) type function)
+                (free-cstr a symbol))
+              (bodies/free-body! (mut body))))))
+      (when (> (len body-text) 0)
+        (let [method
+                (declarations/lookup (.index (.source f))
+                                     (modules/lookup (.graph (.source f))
+                                                     (names/find (.symbols (.source f))
+                                                                 "app"))
+                                     (names/find (.symbols (.source f)) "run"))
+              id
+                (match (instances/request! (mut registry)
+                                           (mut (.model f))
+                                           (.sigs f)
+                                           (.parameters f)
+                                           (environment (.source f))
+                                           method
+                                           [])
+                  (Ok [(instances/Ready [id])] id)
+                  (_ (do (assert false) (: 0 u32))))
+              (mut body)
+                (match (bodies/check-traits! (mut (.model f))
+                                             (mut (.symbols (.source f)))
+                                             (environment (.source f))
+                                             (.sigs f)
+                                             method
+                                             64
+                                             (mut registry)
+                                             (.parameters f)
+                                             (.fields f)
+                                             (mut (.bound layouts))
+                                             (mut (.traits f)))
+                  (Ok [body] body)
+                  (Err [error]
+                       (fmt (stderr) "ownership fixture: {}\n" body-text)
+                       (match error
+                         (bodies/Source [diag]
+                                        (fmt (stderr) "{}\n" (.msg diag)))
+                         (_ 0))
+                       (assert false)
+                       (zeroed bodies/Body)))]
+          (match (binding/bind! (mut registry)
+                                (mut (.model f))
+                                (.sigs f)
+                                (.parameters f)
+                                (environment (.source f))
+                                id
+                                (mut body))
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (queries/resolve-index! (mut layouts)
+                                         (.fields f)
+                                         (.parameters f)
+                                         (.source f)
+                                         (.index (.source f))
+                                         method
+                                         (mut body))
+            (Ok [_] 0)
+            (_ (assert false)))
+          ; These scope fixtures may call simple helpers. Declare/compile them
+          ; with the normal pipeline; fixtures requiring their own cleanup use
+          ; the full driver once its ownership gate is complete.
+          (for node (.nodes body)
+            (when (and (or (= (.kind node) bodies/CALL)
+                           (= (.kind node) bodies/FUNCTION-ADDRESS))
+                       (!= (.payload node) id)
+                       (not (contains? (.handles functions) (.payload node))))
+              (let [called (.payload node)
+                    source-owner
+                      (.owner (get (.instances registry) (cast i64 called)))
+                    called-sig
+                      (match (get (.functions (.signatures registry)) called)
+                        (Some [sig] sig)
+                        (_ (do (assert false) (zeroed signatures/Signature))))
+                    (mut helper)
+                      (match (bodies/check-traits! (mut (.model f))
+                                                   (mut (.symbols (.source f)))
+                                                   (environment (.source f))
+                                                   (.sigs f)
+                                                   source-owner
+                                                   64
+                                                   (mut registry)
+                                                   (.parameters f)
+                                                   (.fields f)
+                                                   (mut (.bound layouts))
+                                                   (mut (.traits f)))
+                        (Ok [body] body)
+                        (_ (do (assert false) (zeroed bodies/Body))))]
+                (match (binding/bind! (mut registry)
+                                      (mut (.model f))
+                                      (.sigs f)
+                                      (.parameters f)
+                                      (environment (.source f))
+                                      called
+                                      (mut helper))
+                  (Ok [_] 0)
+                  (_ (assert false)))
+                (match (queries/resolve-index! (mut layouts)
+                                               (.fields f)
+                                               (.parameters f)
+                                               (.source f)
+                                               (.index (.source f))
+                                               source-owner
+                                               (mut helper))
+                  (Ok [_] 0)
+                  (_ (assert false)))
+                (match (flow/plan! (mut (.ownership f))
+                                   (mut (.model f))
+                                   (.traits f)
+                                   (.fields f)
+                                   (mut (.bound layouts))
+                                   (.parameters f)
+                                   (.signatures registry)
+                                   called-sig
+                                   (flow/Escapes
+                                     :calls
+                                       (HashMap::new-scalar [u32 bool]
+                                                            (malloc-allocator))
+                                     :take false
+                                     :forget false
+                                     :cleanups
+                                       (HashMap::new-scalar [u32 u32]
+                                                            (malloc-allocator)))
+                                   (mut helper))
+                  (Ok [plan]
+                      (let [(mut plan) plan]
+                        (assert-eq (len (.cleanups plan)) 0)
+                        (flow/free-plan! (mut plan))))
+                  (_ (assert false)))
+                (clear! (mut (.bytes name)))
+                (format! (mut name) "test.callee.{}" called)
+                (let [symbol (to-cstr a (str name))]
+                  (match (emit/declare! (mut (.llvm layouts))
+                                        (mut functions)
+                                        (.signatures registry)
+                                        called
+                                        symbol)
+                    (Ok [_] 0)
+                    (_ (assert false)))
+                  (match (emit/emit-with-functions! (mut (.llvm layouts))
+                                                    module
+                                                    (.signatures registry)
+                                                    helper
+                                                    symbol
+                                                    (mut functions))
+                    (Ok [_] 0)
+                    (_ (assert false)))
+                  (free-cstr a symbol))
+                (bodies/free-body! (mut helper)))))
+          (let [sig
+                  (match (get (.functions (.signatures registry)) id)
+                    (Some [sig] sig)
+                    (_ (do (assert false) (zeroed signatures/Signature))))
+                (mut plan)
+                  (match (flow/plan! (mut (.ownership f))
+                                     (mut (.model f))
+                                     (.traits f)
+                                     (.fields f)
+                                     (mut (.bound layouts))
+                                     (.parameters f)
+                                     (.signatures registry)
+                                     sig
+                                     (flow/Escapes
+                                       :calls
+                                         (HashMap::new-scalar [u32 bool]
+                                                              (malloc-allocator))
+                                       :take false
+                                       :forget false
+                                       :cleanups
+                                         (HashMap::new-scalar [u32 u32]
+                                                              (malloc-allocator)))
+                                     (mut body))
+                    (Ok [plan] plan)
+                    (_ (do (assert false) (zeroed flow/Plan))))
+                (mut plans) (HashMap::new-scalar [u32 flow/Plan] a)]
+            (for action (.cleanups plan)
+              (let [owner (get (.owners plan) (cast i64 (.owner action)))]
+                (assert (contains? (.helpers glue) (.type owner)))))
+            (match (emit/declare! (mut (.llvm layouts))
+                                  (mut functions)
+                                  (.signatures registry)
+                                  id
+                                  c"test.scope")
+              (Ok [_] 0)
+              (_ (assert false)))
+            (set! (mut plans) id plan)
+            (match (compiler/emit-owned! (.index (.source f))
+                                         (mut layouts)
+                                         (.fields f)
+                                         (.parameters f)
+                                         (.ownership f)
+                                         (mut glue)
+                                         plans
+                                         registry
+                                         (mut functions)
+                                         id
+                                         body
+                                         c"test.scope"
+                                         (.source f)
+                                         (p/cast (ptr native-backend/Unit) 0))
+              (Ok [_] 0)
+              (Err [error]
+                   (fmt (stderr) "native ownership fixture: {}\n" body-text)
+                   (match error
+                     (compiler/Lowering [_ (emit/Invalid [node])]
+                                        (fmt (stderr)
+                                             "invalid IR node {}\n"
+                                             node))
+                     (compiler/Lowering [_ (emit/Unsupported [node])]
+                                        (fmt (stderr)
+                                             "unsupported IR node {}\n"
+                                             node))
+                     (compiler/Lowering [_ (emit/Cleanup [node])]
+                                        (fmt (stderr)
+                                             "cleanup IR node {}\n"
+                                             node))
+                     (_ (fmt (stderr) "native ownership lowering error\n")))
+                   (compiler/free-error! a error)
+                   (assert false)))
+            (assert-eq (p/cast u64 (.cleanup functions)) (: 0 u64))
+            (free! (mut plans))
+            (flow/free-plan! (mut plan)))
+          (bodies/free-body! (mut body))))
+      (match (drop/emit! (mut glue) (.llvm layouts) (.ownership f) calls)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (when (= (len body-text) 0) (emit/LLVMSetLinkage root-function 0))
+      (match (target/prepare! machine a module) (Ok [_] 0) (_ (assert false)))
+      (match (jit/add! executable a (mut (.llvm layouts)) (mut module))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (free! (mut calls))
+      (emit/free-functions! (mut functions))
+      (drop/free-table! (mut glue)))
+    (clear! (mut (.bytes name)))
+    (if (= (len body-text) 0)
+        (format! (mut name) "rewrite.drop.{}" root)
+        (push-str! (mut name) "test.scope"))
+    (let [symbol (to-cstr a (str name))]
+      ; Frontend and layout scratch die before lookup/execution.
+      (layout/close! (mut layouts))
+      (target/close! (mut machine))
+      (instances/free-table! (mut registry))
+      (fixture/close! (mut f))
+      (let [address
+              (match (jit/lookup! executable a symbol)
+                (Ok [address] address)
+                (_ (do (assert false) (: 0 u64))))]
+        (free-cstr a symbol)
+        (free! (mut name))
+        (free! (mut source-text))
+        address))))
+
+(defn compile! [(executable jit/Session)
+                (level u32)
+                (text (slice u8))
+                (expected-size u64)] (-> u64)
+  (compile-with-body! executable level text expected-size ""))
+
+; ORC allocations require running without upstream --debug-checks.
+(deftest user-drop-runs-before-reverse-structural-field-destruction
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile! executable level "Parent" (cast u64 (sizeof Parent)))
+            function
+              (p/cast (fnptr (cc/C) [(ptr Parent)] void)
+                      (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            (mut value)
+              (Parent
+                :trace (p/cast (ptr i64) (mut trace))
+                :first (Leaf :trace (p/cast (ptr i64) (mut trace)) :value 1)
+                :second (Leaf :trace (p/cast (ptr i64) (mut trace)) :value 2))]
+        (p/call-ptr function (p/cast (ptr Parent) (mut value)))
+        (assert-eq trace 921))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest array-glue-destroys-elements-in-reverse-order-and-empty-arrays-touch-no-storage
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile! executable
+                        level
+                        "(array Leaf 3)"
+                        (cast u64 (sizeof (array Leaf 3))))
+            function
+              (p/cast (fnptr (cc/C) [(ptr (array Leaf 3))] void)
+                      (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            counter (p/cast (ptr i64) (mut trace))
+            (mut values)
+              [(Leaf :trace counter :value 1)
+               (Leaf :trace counter :value 2)
+               (Leaf :trace counter :value 3)]]
+        (p/call-ptr function (p/cast (ptr (array Leaf 3)) (mut values)))
+        (assert-eq trace 321))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address (compile! executable level "(array Leaf 0)" 0)
+            function
+              (p/cast (fnptr (cc/C) [(ptr i8)] void) (p/cast (ptr i8) address))]
+        (p/call-ptr function (p/cast (ptr i8) 0)))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest sum-glue-destroys-only-the-active-variant-in-reverse-field-order
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile! executable level "Choice" (cast u64 (sizeof Choice)))
+            function
+              (p/cast (fnptr (cc/C) [(ptr Choice)] void)
+                      (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            counter (p/cast (ptr i64) (mut trace))
+            (mut empty) (: (Empty) Choice)
+            (mut one) (: (One (Leaf :trace counter :value 1)) Choice)
+            (mut two)
+              (: (Two (Leaf :trace counter :value 1)
+                      (Leaf :trace counter :value 2))
+                 Choice)]
+        (p/call-ptr function (p/cast (ptr Choice) (mut empty)))
+        (assert-eq trace 0)
+        (p/call-ptr function (p/cast (ptr Choice) (mut one)))
+        (assert-eq trace 1)
+        (set! trace 0)
+        (p/call-ptr function (p/cast (ptr Choice) (mut two)))
+        (assert-eq trace 21))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest generic-drop-implementations-specialize-before-structural-cleanup
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile! executable level "(Box Leaf)" (cast u64 (sizeof Box)))
+            function
+              (p/cast (fnptr (cc/C) [(ptr Box)] void) (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            counter (p/cast (ptr i64) (mut trace))
+            (mut value)
+              (Box
+                :trace counter
+                :value (Leaf :trace counter :value 7))]
+        (p/call-ptr function (p/cast (ptr Box) (mut value)))
+        (assert-eq trace 97))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest cleanup-plans-execute-at-scope-exit-without-changing-the-returned-value
+  (for level [(: 0 u32) 2]
+    (for source ["(defn run [(trace (ptr i64))] (-> i64) (let [value (Leaf :trace trace :value 1)] 42))"
+                 "(defn run [(trace (ptr i64))] (-> i64) (Leaf :trace trace :value 1) 42)"]
+      (let [a (malloc-allocator)
+            (mut executable) (zeroed jit/Session)]
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [address
+                (compile-with-body! executable
+                                    level
+                                    "Leaf"
+                                    (cast u64 (sizeof Leaf))
+                                    source)
+              function
+                (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                        (p/cast (ptr i8) address))
+              (mut trace) (: 0 i64)]
+          (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+          (assert-eq trace 1))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))))
+
+(deftest overwrite-cleanup-runs-after-rhs-effects-and-before-replacing-storage
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile-with-body! executable
+                                  level
+                                  "Leaf"
+                                  (cast u64 (sizeof Leaf))
+                                  "(defn run [(trace (ptr i64))] (-> i64) (let [(mut value) (Leaf :trace trace :value 1)]
+                         (put value (Leaf :trace trace :value (do (put trace 7) 2))) 42))")
+            function
+              (p/cast (fnptr (cc/C) [(ptr i64)] i64) (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)]
+        (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+        (assert-eq trace 712))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest transfer-cleanup-preserves-break-values-and-runs-on-the-executed-branch
+  (for level [(: 0 u32) 2]
+    (for source ["(defn run [(trace (ptr i64))] (-> i64) (block* :done (let [value (Leaf :trace trace :value 1)] (break :done 42))))"
+                 "(defn run [(trace (ptr i64))] (-> i64) (if true (let [value (Leaf :trace trace :value 1)] 42) (let [other (Leaf :trace trace :value 2)] 17)))"]
+      (let [a (malloc-allocator)
+            (mut executable) (zeroed jit/Session)]
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [address
+                (compile-with-body! executable
+                                    level
+                                    "Leaf"
+                                    (cast u64 (sizeof Leaf))
+                                    source)
+              function
+                (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                        (p/cast (ptr i8) address))
+              (mut trace) (: 0 i64)]
+          (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+          (assert-eq trace 1))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))))
+
+(deftest owned-parameters-clean-up-but-returned-and-borrowed-parameters-do-not
+  (for level [(: 0 u32) 2]
+    (for source ["(defn run [(value Leaf)] (-> i64) 42)"
+                 "(defn run [(value (ref Leaf))] (-> i64) 42)"]
+      (let [a (malloc-allocator)
+            (mut executable) (zeroed jit/Session)]
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [address
+                (compile-with-body! executable
+                                    level
+                                    "Leaf"
+                                    (cast u64 (sizeof Leaf))
+                                    source)
+              function
+                (p/cast (fnptr (cc/C) [(ptr Leaf)] i64)
+                        (p/cast (ptr i8) address))
+              (mut trace) (: 0 i64)
+              (mut value) (Leaf :trace (p/cast (ptr i64) (mut trace)) :value 1)]
+          (assert-eq (p/call-ptr function (p/cast (ptr Leaf) (mut value))) 42)
+          (assert-eq trace
+                     (if (match (find source "(ref Leaf)")
+                           (Some [_] true)
+                           (_ false))
+                         0
+                         1)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile-with-body! executable
+                                  level
+                                  "Leaf"
+                                  (cast u64 (sizeof Leaf))
+                                  "(defn run [(value Leaf)] (-> Leaf) value)")
+            function
+              (p/cast (fnptr (cc/C) [(ptr Leaf)] Leaf)
+                      (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            (mut value) (Leaf :trace (p/cast (ptr i64) (mut trace)) :value 1)
+            result (p/call-ptr function (p/cast (ptr Leaf) (mut value)))]
+        (assert-eq trace 0)
+        (assert-eq (.value result) 1))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest cleanup-preserves-values-loaded-before-destruction
+  (for level [(: 0 u32) 2]
+    (for source ["(defn run [(trace (ptr i64))] (-> i64) (let [value (Leaf :trace trace :value 1)] (fetch trace)))"
+                 "(defn run [(trace (ptr i64))] (-> i64) (block* :done (let [value (Leaf :trace trace :value 1)] (break :done (fetch trace)))))"]
+      (let [a (malloc-allocator)
+            (mut executable) (zeroed jit/Session)]
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [address
+                (compile-with-body! executable
+                                    level
+                                    "Leaf"
+                                    (cast u64 (sizeof Leaf))
+                                    source)
+              function
+                (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                        (p/cast (ptr i8) address))
+              (mut trace) (: 0 i64)]
+          (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 0)
+          (assert-eq trace 1))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))))
+
+(deftest repeated-temporary-cleanup-does-not-grow-the-stack-per-iteration
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile-with-body! executable
+                                  level
+                                  "Leaf"
+                                  (cast u64 (sizeof Leaf))
+                                  "(defprimitive less :icmp-lt)
+                       (defn run [(trace (ptr i64))] (-> i64) (let [(mut index) 0]
+                         (loop (if (less (fetch index) 1000000)
+                           (do (Leaf :trace trace :value 0) (put index (add (fetch index) 1))) (break 42)))))")
+            function
+              (p/cast (fnptr (cc/C) [(ptr i64)] i64) (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)]
+        (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+        (assert-eq trace 0))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest cleanup-after-a-call-prevents-a-tail-jump-from-skipping-destruction
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile-with-body! executable
+                                  level
+                                  "Leaf"
+                                  (cast u64 (sizeof Leaf))
+                                  "(defn callee [(value (ref Leaf)) (trace (ptr i64))] (-> i64) 42)
+                       (defn run [(value Leaf) (trace (ptr i64))] (-> i64) (callee value trace))")
+            function
+              (p/cast (fnptr (cc/C) [(ptr Leaf) (ptr i64)] i64)
+                      (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            counter (p/cast (ptr i64) (mut trace))
+            (mut value) (Leaf :trace counter :value 1)]
+        (assert-eq (p/call-ptr function (p/cast (ptr Leaf) (mut value)) counter)
+                   42)
+        (assert-eq trace 1))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest scope-cleanup-composes-with-struct-sum-array-and-generic-destructor-glue
+  (for level [(: 0 u32) 2]
+    (for which [(: 0 u32) 1 2 3]
+      (let [a (malloc-allocator)
+            (mut executable) (zeroed jit/Session)
+            type
+              (cond (= which 0) "Parent"
+                    (= which 1) "Choice"
+                    (= which 2) "(array Leaf 3)"
+                    :else "(Box Leaf)")
+            size
+              (cond (= which 0) (sizeof Parent)
+                    (= which 1) (sizeof Choice)
+                    (= which 2) (sizeof (array Leaf 3))
+                    :else (sizeof Box))
+            expected
+              (cond (= which 0) (: 921 i64)
+                    (= which 1) 21
+                    (= which 2) 321
+                    :else 97)
+            source
+              (cond (= which 0)
+                      "(defn run [(trace (ptr i64))] (-> i64) (let [value (Parent :trace trace :first (Leaf :trace trace :value 1) :second (Leaf :trace trace :value 2))] 42))"
+                    (= which 1)
+                      "(defn run [(trace (ptr i64))] (-> i64) (let [value (Two :first (Leaf :trace trace :value 1) :second (Leaf :trace trace :value 2))] 42))"
+                    (= which 2)
+                      "(defn run [(trace (ptr i64))] (-> i64) (let [value [(Leaf :trace trace :value 1) (Leaf :trace trace :value 2) (Leaf :trace trace :value 3)]] 42))"
+                    :else
+                      "(defn run [(trace (ptr i64))] (-> i64) (let [value (Box :trace trace :value (Leaf :trace trace :value 7))] 42))")]
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [address
+                (compile-with-body! executable
+                                    level
+                                    type
+                                    (cast u64 size)
+                                    source)
+              function
+                (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                        (p/cast (ptr i8) address))
+              (mut trace) (: 0 i64)]
+          (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+          (assert-eq trace expected))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))))
+
+(deftest cleanup-chains-preserve-reverse-binding-order-at-a-shared-anchor
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile-with-body! executable
+                                  level
+                                  "Leaf"
+                                  (cast u64 (sizeof Leaf))
+                                  "(defn run [(trace (ptr i64))] (-> i64) (let [first (Leaf :trace trace :value 1) second (Leaf :trace trace :value 2)] 42))")
+            function
+              (p/cast (fnptr (cc/C) [(ptr i64)] i64) (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)]
+        (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+        (assert-eq trace 21))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest borrowed-rvalues-clean-up-after-their-call-or-field-read-and-preserve-the-result
+  (for level [(: 0 u32) 2]
+    (let [sources
+            ["(defn inspect [(x (ref Leaf))] (-> i64) (.value x))
+                    (defn run [(trace (ptr i64))] (-> i64) (inspect (Leaf :trace trace :value 7)))"
+             "(defn pair [(x (ref Leaf)) (y (ref Leaf))] (-> i64) (add (.value x) (.value y)))
+                    (defn run [(trace (ptr i64))] (-> i64) (pair (Leaf :trace trace :value 7) (Leaf :trace trace :value 8)))"
+             "(defn inspect [(x (ref Leaf))] (-> i64) (.value x))
+                    (defn pair [(x i64) (y i64)] (-> i64) (add x y))
+                    (defn run [(trace (ptr i64))] (-> i64) (pair (inspect (Leaf :trace trace :value 7)) (inspect (Leaf :trace trace :value 8))))"
+             "(defn run [(trace (ptr i64))] (-> i64) (.value (Leaf :trace trace :value 7)))"
+             "(defn change [(x (mut Leaf))] (-> i64) (put (mut (.value x)) 8) 42)
+                    (defn run [(trace (ptr i64))] (-> i64) (change (mut (Leaf :trace trace :value 7))))"
+             "(defn inspect [(x (ref Leaf))] (-> i64) (.value x))
+                    (defn run [(trace (ptr i64))] (-> i64)
+                      (inspect (.first (Parent :trace trace :first (Leaf :trace trace :value 7) :second (Leaf :trace trace :value 8)))))"
+             "(defprimitive same :icmp-eq)
+                    (defn inspect [(x (ref Leaf))] (-> i64) (add (.value x) (fetch (.trace x))))
+                    (defn run [(trace (ptr i64))] (-> i64) (inspect (if (same (fetch trace) 0) (Leaf :trace trace :value 7) (Leaf :trace trace :value 8))))"
+             "(defprimitive same :icmp-eq)
+                    (defn inspect [(x (ref Leaf))] (-> i64) (add (.value x) (fetch (.trace x))))
+                    (defn run [(trace (ptr i64))] (-> i64)
+                      (let [x (if (same (fetch trace) 0) (Leaf :trace trace :value 7) (Leaf :trace trace :value 8))] (inspect x)))"
+             "(defn inspect [(x (ref Leaf))] (-> i64) (add (.value x) (fetch (.trace x))))
+                    (defn run [(trace (ptr i64))] (-> i64) (inspect (let [unused 1] (Leaf :trace trace :value 7))))"
+             "(defprimitive same :icmp-eq) (defsum Branch (Left) (Right))
+                    (defn inspect [(x (ref Leaf))] (-> i64) (add (.value x) (fetch (.trace x))))
+                    (defn run [(trace (ptr i64))] (-> i64)
+                      (inspect (match (if (same (fetch trace) 0) (Left) (Right))
+                        (Left [] (Leaf :trace trace :value 7)) (Right [] (Leaf :trace trace :value 8)))))"
+             "(defprimitive stack :alloc-stack)\n(deftrait Inspector [Self] (inspect [(self (ptr Self)) (x (ref Leaf))] (-> i64)))\n(impl Inspector i64 (inspect [(self (ptr i64)) (x (ref Leaf))] (-> i64) (add (.value x) (fetch (.trace x)))))\n(defn use [(self (dyn Inspector)) (x (ref Leaf))] (-> i64) (inspect self x))\n(defn run [(trace (ptr i64))] (-> i64) (let [p (stack i64)] (use p (Leaf :trace trace :value 7))))"]
+          traces [(: 7 i64) 87 78 7 8 987 7 7 7 7 7]
+          results [(: 7 i64) 15 15 7 42 7 7 7 7 7 7]]
+      (for i (range 0 11)
+        (let [a (malloc-allocator)
+              (mut executable) (zeroed jit/Session)]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (let [address
+                  (compile-with-body! executable
+                                      level
+                                      (if (= i 5) "Parent" "Leaf")
+                                      (if (= i 5)
+                                          (cast u64 (sizeof Parent))
+                                          (cast u64 (sizeof Leaf)))
+                                      (get sources i))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                          (p/cast (ptr i8) address))
+                (mut trace) (: 0 i64)]
+            (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace)))
+                       (get results i))
+            (assert-eq trace (get traces i))
+            (when (or (= i 6) (= i 7) (= i 9))
+              (set! trace 1)
+              (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 9)
+              (assert-eq trace 18)))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))))
+
+(deftest binding-an-explicitly-borrowed-rvalue-transfers-its-storage-and-cleanup
+  (for level [(: 0 u32) 2]
+    (for changed [false true]
+      (let [a (malloc-allocator)
+            (mut executable) (zeroed jit/Session)]
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [source
+                (if changed
+                    "(defn change [(x (mut Leaf))] (-> i64) (put (mut (.value x)) 8) 42)
+                 (defn run [(trace (ptr i64))] (-> i64)
+                   (let [(mut x) (mut (Leaf :trace trace :value 7))] (change (mut x)) 42))"
+                    "(defn run [(trace (ptr i64))] (-> i64) (let [x (mut (Leaf :trace trace :value 7))] 42))")
+              address
+                (compile-with-body! executable
+                                    level
+                                    "Leaf"
+                                    (cast u64 (sizeof Leaf))
+                                    source)
+              function
+                (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                        (p/cast (ptr i8) address))
+              (mut trace) (: 0 i64)]
+          (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+          (assert-eq trace (if changed 8 7)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))))))
+
+(deftest metaprogram-destructor-faults-stop-structural-cleanup-and-caller-effects
+  (for level [(: 0 u32) 2]
+    (let [roots
+            ["Leaf"
+             "Parent"
+             "(array Leaf 3)"
+             "Choice"
+             "(Box Leaf)"
+             "Leaf"
+             "Leaf"
+             "Leaf"
+             "(array Leaf 2)"
+             "Leaf"
+             "Leaf"
+             "Leaf"
+             "(array Leaf 2)"]
+          sizes
+            [(cast u64 (sizeof Leaf))
+             (cast u64 (sizeof Parent))
+             (* (cast u64 (sizeof Leaf)) 3)
+             (cast u64 (sizeof Choice))
+             (cast u64 (sizeof Box))
+             (cast u64 (sizeof Leaf))
+             (cast u64 (sizeof Leaf))
+             (cast u64 (sizeof Leaf))
+             (* (cast u64 (sizeof Leaf)) 2)
+             (cast u64 (sizeof Leaf))
+             (cast u64 (sizeof Leaf))
+             (cast u64 (sizeof Leaf))
+             (* (cast u64 (sizeof Leaf)) 2)]
+          bodies
+            ["(let [x (Leaf :trace trace :value 2)] 42)"
+             "(let [x (Parent :trace trace :first (Leaf :trace trace :value 1) :second (Leaf :trace trace :value 2))] 42)"
+             "(let [x [(Leaf :trace trace :value 1) (Leaf :trace trace :value 2) (Leaf :trace trace :value 3)]] 42)"
+             "(let [x (Two :first (Leaf :trace trace :value 1) :second (Leaf :trace trace :value 2))] 42)"
+             "(let [x (Box :trace trace :value (Leaf :trace trace :value 2))] 42)"
+             "(let [x (Leaf :trace trace :value 1) y (Leaf :trace trace :value 2)] 42)"
+             "(let [(mut x) (Leaf :trace trace :value 2)] (put x (Leaf :trace trace :value 3)) (put trace 999) 42)"
+             "(let [x (Leaf :trace trace :value 1) y (Leaf :trace trace :value 3)] 42)"
+             "(let [x [(Leaf :trace trace :value 1) (Leaf :trace trace :value 3)]] 42)"
+             "(let [x (Leaf :trace trace :value 2) y x] 42)"
+             "(loop (borrow (Leaf :trace trace :value 1) (let [x (Leaf :trace trace :value 2)] (break 42))))"
+             "(loop (take (Leaf :trace trace :value 2) (break 42)))"
+             "(loop [(Leaf :trace trace :value 2) (break 42)])"]
+          traces [(: 2 i64) 92 32 2 92 2 2 31 31 2 2 2 2]]
+      (for i (range 0 (len bodies))
+        (let [a (malloc-allocator)
+              (mut executable) (zeroed jit/Session)
+              (mut store) (sources/new a)
+              (mut context)
+                (code/new (p/cast (ptr sources/Store) (mut store)) a)
+              (mut invocation)
+                (runtime/new (p/cast (ptr code/Context) (mut context)))
+              (mut source) (StrBuf::new a)]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (runtime/attach! (mut executable)
+                                  a
+                                  (p/cast (ptr runtime/Invocation)
+                                          (mut invocation)))
+            (Ok [_] 0)
+            (_ (assert false)))
+          (push-str! (mut source)
+                     "(defn take [(x Leaf) (other i64)] (-> Leaf) x)
+            (defn borrow [(x (ref Leaf)) (other i64)] (-> i64) other)
+            (defn run [(trace (ptr i64))] (-> i64) ")
+          (push-str! (mut source) (get bodies i))
+          (push-str! (mut source) ")")
+          (let [address
+                  (compile-with-body! executable
+                                      level
+                                      (get roots i)
+                                      (get sizes i)
+                                      (str source))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                          (p/cast (ptr i8) address))
+                (mut trace) (: 0 i64)]
+            (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace)))
+                       (if (or (= i 7) (= i 8)) 42 0))
+            (assert-eq trace (get traces i))
+            (if (or (= i 7) (= i 8))
+                (do
+                  (assert-eq (.failed invocation) (: 0 u64))
+                  (assert (match (.fault invocation) (None [] true) (_ false))))
+                (match (.fault invocation)
+                  (Some [fault]
+                        (assert-eq (.failed invocation) (: 1 u64))
+                        (assert-eq (.operation fault) (: 4 u32))
+                        (assert (!= (.owner fault) 0))
+                        (assert (!= (.site fault) 0))
+                        (match (.cause fault)
+                          (code/Index [_ at count]
+                                      (assert-eq at 0)
+                                      (assert-eq count 0))
+                          (_ (assert false)))
+                        ; A second call must stop at entry, preserving the first fault.
+                        (assert-eq (p/call-ptr function
+                                               (p/cast (ptr i64) (mut trace)))
+                                   0)
+                        (assert-eq trace (get traces i))
+                        (match (.fault invocation)
+                          (Some [again]
+                                (assert-eq (.owner again) (.owner fault))
+                                (assert-eq (.site again) (.site fault)))
+                          (_ (assert false))))
+                  (_ (assert false)))))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+          (free! (mut source))
+          (code/close! (mut context))
+          (sources/free-store! (mut store)))))))
+
+(deftest moved-bindings-have-independent-storage-and-one-destruction
+  (for level [(: 0 u32) 2]
+    (let [sources
+            ["(defn run [(trace (ptr i64))] (-> i64) (let [x (Leaf :trace trace :value 7) y x] 42))"
+             "(defn run [(trace (ptr i64))] (-> i64)
+                     (let [(mut x) (Leaf :trace trace :value 7) y x]
+                       (put x (Leaf :trace trace :value 8)) (.value y)))"
+             "(defn transfer [T] [(x T)] (-> T) (let [y x] y))
+                    (defn run [(trace (ptr i64))] (-> i64) (let [y (transfer (Leaf :trace trace :value 7))] 42))"
+             "(defn run [(trace (ptr i64))] (-> i64) (loop (let [x (Leaf :trace trace :value 7) y x] (break 42))))"
+             "(defn run [(trace (ptr i64))] (-> i64)
+                     (let [x (Leaf :trace trace :value 7) y x s (One :value (Leaf :trace trace :value 3))]
+                       (match s (Empty [] 42) (One [z] (.value z)) (Two [a b] 42))))"]
+          traces [(: 7 i64) 78 7 7 37]
+          results [(: 42 i64) 7 42 42 3]]
+      (for i (range 0 5)
+        (let [a (malloc-allocator)
+              (mut executable) (zeroed jit/Session)]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (let [address
+                  (compile-with-body! executable
+                                      level
+                                      (if (= i 4) "Choice" "Leaf")
+                                      (if (= i 4)
+                                          (cast u64 (sizeof Choice))
+                                          (cast u64 (sizeof Leaf)))
+                                      (get sources i))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                          (p/cast (ptr i8) address))
+                (mut trace) (: 0 i64)]
+            (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace)))
+                       (get results i))
+            (when (!= trace (get traces i))
+              (fmt (stderr)
+                   "binding cleanup case {} at O{}: trace {}, expected {}\n"
+                   i
+                   level
+                   trace
+                   (get traces i)))
+            (assert-eq trace (get traces i)))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))))
+
+(deftest control-transfers-clean-call-temporaries-in-activation-order
+  (for level [(: 0 u32) 2]
+    (let [bodies
+            ["(loop (borrow (Leaf :trace trace :value 1) (break 42)))"
+             "(loop (borrow (Leaf :trace trace :value 1) (let [x (Leaf :trace trace :value 2)] (break 42))))"
+             "(loop (borrow (Leaf :trace trace :value 1) (borrow (Leaf :trace trace :value 2) (break 42))))"
+             "(block* :done (loop (borrow (Leaf :trace trace :value 1) (break :done 42))))"
+             "(let [(mut index) 0] (loop (if (less (fetch index) 2)
+                     (do (put index (add (fetch index) 1)) (borrow (Leaf :trace trace :value 1) (continue))) (break 42))))"
+             "(borrow (Leaf :trace trace :value 1) (loop (let [x (Leaf :trace trace :value 2)] (break 42))))"
+             "(let [(mut index) 0] (loop (put index (add (fetch index) 1))
+                     (borrow (Leaf :trace trace :value 1) (if (less (fetch index) 2) 7 (break 42)))))"
+             "(loop (borrow (Leaf :trace trace :value 1) (if (less (fetch trace) 1) (break 42) (break 17))))"
+             "(loop (borrow (Leaf :trace trace :value 1) (let [x (Leaf :trace trace :value 2) y x] (break 42))))"
+             "(loop (borrow (Leaf :trace trace :value 1) (do (let [x (Leaf :trace trace :value 2)] 7) (break 42))))"
+             "(let [outer (Leaf :trace trace :value 9)]
+                     (block* :done (borrow (Leaf :trace trace :value 1) (let [x (Leaf :trace trace :value 2)] (break :done 42)))))"]
+          traces [(: 1 i64) 21 21 1 11 21 11 1 21 21 219]]
+      (for i (range 0 (len bodies))
+        (let [a (malloc-allocator)
+              (mut executable) (zeroed jit/Session)
+              (mut source) (StrBuf::new a)]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (push-str! (mut source)
+                     "(defprimitive less :icmp-lt)
+            (defn borrow [(x (ref Leaf)) (other i64)] (-> i64) other)
+            (defn run [(trace (ptr i64))] (-> i64) ")
+          (push-str! (mut source) (get bodies i))
+          (push-str! (mut source) ")")
+          (let [address
+                  (compile-with-body! executable
+                                      level
+                                      "Leaf"
+                                      (cast u64 (sizeof Leaf))
+                                      (str source))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                          (p/cast (ptr i8) address))
+                (mut trace) (: 0 i64)]
+            (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+            (when (!= trace (get traces i))
+              (fmt (stderr)
+                   "transfer case {} at O{}: trace {}, expected {}\n"
+                   i
+                   level
+                   trace
+                   (get traces i)))
+            (assert-eq trace (get traces i)))
+          (free! (mut source))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))))
+
+(deftest pending-owned-operands-clean-up-when-a-later-operand-exits
+  (let [roots ["Leaf" "Leaf" "Parent" "Choice" "(array Leaf 2)"]
+        sizes
+          [(cast u64 (sizeof Leaf))
+           (cast u64 (sizeof Leaf))
+           (cast u64 (sizeof Parent))
+           (cast u64 (sizeof Choice))
+           (* (cast u64 (sizeof Leaf)) 2)]
+        bodies
+          ["(loop (take (Leaf :trace trace :value 1) (break 42)))"
+           "(loop (let [x (Leaf :trace trace :value 1)] (take x (break 42))))"
+           "(loop (Parent :trace trace :first (Leaf :trace trace :value 1) :second (break 42)))"
+           "(loop (Two :first (Leaf :trace trace :value 1) :second (break 42)))"
+           "(loop [(Leaf :trace trace :value 1) (break 42)])"]]
+    (for level [(: 0 u32) 2]
+      (for i (range 0 5)
+        (let [a (malloc-allocator)
+              (mut executable) (zeroed jit/Session)
+              (mut source) (StrBuf::new a)]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (push-str! (mut source)
+                     "(defn take [(x Leaf) (other i64)] (-> Leaf) x) (defn run [(trace (ptr i64))] (-> i64) ")
+          (push-str! (mut source) (get bodies i))
+          (push-str! (mut source) ")")
+          (let [address
+                  (compile-with-body! executable
+                                      level
+                                      (get roots i)
+                                      (get sizes i)
+                                      (str source))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                          (p/cast (ptr i8) address))
+                (mut trace) (: 0 i64)
+                result (p/call-ptr function (p/cast (ptr i64) (mut trace)))]
+            (assert-eq result 42)
+            (assert-eq trace 1))
+          (free! (mut source))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))))
+
+; A call that passes or returns an aggregate by value goes through the C
+; ABI's adaptation and is never a tail call, as in the reference, whose
+; unoptimized build of this recursion overflows its stack too: only the
+; optimizer folds it. The owned operand still moves through every call
+; without a destruction.
+(deftest pure-trailing-operands-move-owned-recursion-without-destruction
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut executable) (zeroed jit/Session)]
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [address
+              (compile-with-body! executable
+                                  level
+                                  "Leaf"
+                                  (cast u64 (sizeof Leaf))
+                                  "(defprimitive less :icmp-lt) (defprimitive sub :isub)
+               (defn run [(x Leaf) (count i64)] (-> Leaf)
+                 (if (less count 1) x (run x (sub count 1))))")
+            function
+              (p/cast (fnptr (cc/C) [(ptr Leaf) i64] Leaf)
+                      (p/cast (ptr i8) address))
+            (mut trace) (: 0 i64)
+            (mut value) (Leaf :trace (p/cast (ptr i64) (mut trace)) :value 7)
+            result
+              (p/call-ptr function
+                          (p/cast (ptr Leaf) (mut value))
+                          (if (= level 0) 1000 1000000))]
+        (assert-eq (.value result) 7)
+        (assert-eq trace 0))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))
+
+(deftest argument-acquisition-preserves-values-and-distinguishes-loans-from-moves
+  (for level [(: 0 u32) 2]
+    (let [bodies
+            ["(let [(mut x) (Leaf :trace trace :value 7)
+                           y (take x (do (put x (Leaf :trace trace :value 8)) 0))]
+                     (add (.value y) 35))"
+             "(do (mix (Leaf :trace trace :value 1) (Leaf :trace trace :value 2) 0) 42)"
+             "(loop (mix (Leaf :trace trace :value 1) (Leaf :trace trace :value 2) (break 42)))"
+             "(let [x (take (Leaf :trace trace :value 1) 0)] 42)"]
+          traces [(: 78 i64) 12 21 1]]
+      (for i (range 0 (len bodies))
+        (let [a (malloc-allocator)
+              (mut executable) (zeroed jit/Session)
+              (mut source) (StrBuf::new a)]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (push-str! (mut source)
+                     "(defn take [(x Leaf) (other i64)] (-> Leaf) x)
+            (defn mix [(loan (ref Leaf)) (own Leaf) (other i64)] (-> Leaf) own)
+            (defn run [(trace (ptr i64))] (-> i64) ")
+          (push-str! (mut source) (get bodies i))
+          (push-str! (mut source) ")")
+          (let [address
+                  (compile-with-body! executable
+                                      level
+                                      "Leaf"
+                                      (cast u64 (sizeof Leaf))
+                                      (str source))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] i64)
+                          (p/cast (ptr i8) address))
+                (mut trace) (: 0 i64)]
+            (assert-eq (p/call-ptr function (p/cast (ptr i64) (mut trace))) 42)
+            (assert-eq trace (get traces i)))
+          (free! (mut source))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false))))))))

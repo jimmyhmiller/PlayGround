@@ -1,0 +1,9 @@
+(module varargs)
+
+(export sequence keep)
+
+(defn sequence [& (forms Code)] (-> Code)
+  `(do ~@forms))
+
+(defn keep [(value Code) & (unused Code)] (-> Code)
+  value)

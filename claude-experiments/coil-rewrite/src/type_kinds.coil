@@ -1,0 +1,88 @@
+(module rewrite.type_kinds)
+
+; Shared semantic key schema. Identity fields name declarations/scopes or carry
+; scalar bits. Written/unresolved references never masquerade as resolved ones.
+(const SIGNED (: 1 u32))
+
+(const UNSIGNED (: 2 u32))
+
+(const FLOAT (: 3 u32))
+
+(const BOOL (: 4 u32))
+
+(const VOID (: 5 u32))
+
+(const NEVER (: 6 u32))
+
+(const CODE (: 7 u32))
+
+(const CODE-BUILDER (: 8 u32))
+
+(const EXTERNREF (: 9 u32))
+
+(const POINTER (: 10 u32))
+
+(const REFERENCE (: 11 u32))
+
+(const MUTABLE-REFERENCE (: 12 u32))
+
+(const SLICE (: 13 u32))
+
+(const ARRAY (: 14 u32))
+
+(const VECTOR (: 15 u32))
+
+; Function arguments are [convention, parameter types..., return type].
+(const FUNCTION (: 16 u32))
+
+(const NOMINAL (: 17 u32))
+
+(const APPLICATION (: 18 u32))
+
+(const PARAMETER (: 19 u32))
+
+(const INTEGER-CONSTANT (: 20 u32))
+
+(const BOOLEAN-CONSTANT (: 21 u32))
+
+(const KEYWORD-CONSTANT (: 22 u32))
+
+(const CONSTANT-REFERENCE (: 23 u32))
+
+(const UNRESOLVED-CONSTANT (: 24 u32))
+
+(const UNRESOLVED-TYPE (: 25 u32))
+
+(const UNRESOLVED-APPLICATION (: 26 u32))
+
+(const WRITTEN-CONVENTION-NAME (: 27 u32))
+
+(const WRITTEN-CONVENTION-VALUE (: 28 u32))
+
+(const RESOLVED-CONVENTION (: 29 u32))
+
+(const PACK (: 30 u32))
+
+(const ERROR (: 31 u32))
+
+(const DYNAMIC (: 32 u32))
+
+(const PARAMETER-APPLICATION (: 33 u32))
+
+; IEEE-754 binary64 source literal bits, independent of runtime float width.
+(const FLOAT-CONSTANT (: 34 u32))
+
+; A dynamic trait bound to its declaration, independent of use-site scope.
+(const DYNAMIC-TRAIT (: 35 u32))
+
+; A bound generic pack is one ordered binder value, never a runtime type.
+; PACK remains a source expansion marker around its parameter/type-pack child.
+(const TYPE-PACK (: 36 u32))
+
+; Checker-local constraint variables. They must be eliminated before a type is
+; published to signatures, instances, layout, ownership, or native lowering.
+(const INFERENCE (: 37 u32))
+
+; Canonical identity namespace for one constructor occurrence. This metadata
+; key never denotes a language type and is never emitted to native code.
+(const INFERENCE-SCOPE (: 38 u32))

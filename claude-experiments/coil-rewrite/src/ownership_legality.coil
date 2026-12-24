@@ -1,0 +1,154 @@
+(module rewrite.ownership_legality)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defsum Error
+  (Bounds [(owner u32) (position u32)])
+  (Destructor [(owner u32) (type u32)])
+  (Pending [(type u32)])
+  (Invalid [(type u32)])
+  (Ambiguous [(type u32)])
+  (Query [(error query/Error)])
+  (Fields [(error fields/Error)]))
+
+; Copy legality is checked against the complete impl generation. Rigid generic
+; parameters retain their identities. Copy bounds exclude owning instantiations;
+; contradictory bounds need not admit any concrete type. Match the reference
+; by querying symbolic implementation patterns without inventing witnesses.
+(defn needs-drop! [(model (mut types/Table))
+                   (metadata traits/Context)
+                   (source fields/Table)
+                   (bound (mut fields/Instances))
+                   (parameters kinds/Table)
+                   (queries (mut query/Work))
+                   (drop u32)
+                   (manual u32)
+                   (root u32)] (-> (Result bool Error))
+  (let [a (.alc (.nodes model))
+        (mut work) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        result
+          (try
+            (when (= drop 0) (break :try (Ok false)))
+            (push! (mut work) root)
+            (loop (when (= (len work) 0) (break))
+              (let [type (get work (- (len work) 1))]
+                (pop! (mut work))
+                (when (contains? seen type) (continue))
+                (when (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+                  (break :try (Err (Invalid type))))
+                (set! (mut seen) type true)
+                (let [node (get (.nodes model) (cast i64 type))
+                      kind (.kind node)
+                      nominal (or (= kind k/NOMINAL) (= kind k/APPLICATION))]
+                  (when (and nominal
+                             (!= manual 0)
+                             (= (.identity node) (cast u64 manual)))
+                    (continue))
+                  (match (query/run-expanded! (mut queries)
+                                              (mut model)
+                                              (.impls metadata)
+                                              (.bounds metadata)
+                                              drop
+                                              type
+                                              false)
+                    (Err [error] (break :try (Err (Query error))))
+                    (Ok [answer]
+                        (match answer
+                          (query/Selected [_] (break :try (Ok true)))
+                          (query/Ambiguous [_ _]
+                                           (break :try (Err (Ambiguous type))))
+                          (query/Pending [] (break :try (Err (Pending type))))
+                          (_ 0))))
+                  (cond nominal
+                          (match (fields/bind! (mut bound)
+                                               source
+                                               (mut model)
+                                               parameters
+                                               type)
+                            (Err [error] (break :try (Err (Fields error))))
+                            (Ok [(fields/Pending)]
+                                (break :try (Err (Pending type))))
+                            (Ok [(fields/Ready [span])]
+                                (for child (fields/bound-types bound span)
+                                  (push! (mut work) child))))
+                        (= kind k/ARRAY)
+                          (do
+                            (when (!= (.count node) 2)
+                              (break :try (Err (Invalid type))))
+                            (push! (mut work)
+                                   (get (types/arguments model type) 0)))))))
+            (Ok false))]
+    (free! (mut work))
+    (free! (mut seen))
+    result))
+
+(defn check! [(model (mut types/Table))
+              (env resolver/Environment)
+              (metadata traits/Context)
+              (source fields/Table)
+              (bound (mut fields/Instances))
+              (parameters kinds/Table)] (-> (Result bool Error))
+  (let [a (.alc (.nodes model))
+        copy (own/core env "Copy" 6)
+        drop (own/core env "Drop" 6)
+        manual (own/core env "ManuallyDrop" 4)
+        (mut queries) (query/new a)
+        result
+          (try
+            (when (= copy 0) (break :try (Ok true)))
+            (when (not (.ready metadata)) (break :try (Err (Pending 0))))
+            (set! (.symbolic queries) true)
+            (for i (range 1 (len (.definitions (.impls metadata))))
+              (let [definition (get (.definitions (.impls metadata)) i)]
+                (when (!= (.trait definition) copy) (continue))
+                (let [kind
+                        (.kind (get (.nodes model)
+                                    (cast i64 (.target definition))))
+                      view
+                        (or (= kind k/POINTER)
+                            (= kind k/REFERENCE)
+                            (= kind k/MUTABLE-REFERENCE)
+                            (= kind k/SLICE)
+                            (= kind k/DYNAMIC-TRAIT)
+                            (= kind k/FUNCTION))]
+                  (when (not view)
+                    (for position (range 0 (cast i64 (.arity definition)))
+                      (let [(mut proven) false]
+                        (set! proven
+                              (bounds/bare? (.bounds metadata)
+                                            (.owner definition)
+                                            (cast u32 position)
+                                            copy))
+                        (when (not proven)
+                          (break
+                            :try
+                              (Err (Bounds (.owner definition)
+                                           (cast u32 position))))))))
+                  (when (try! (needs-drop! (mut model)
+                                           metadata
+                                           source
+                                           (mut bound)
+                                           parameters
+                                           (mut queries)
+                                           drop
+                                           manual
+                                           (.target definition)))
+                    (break
+                      :try
+                        (Err (Destructor (.owner definition)
+                                         (.target definition))))))))
+            (Ok true))]
+    (query/free-work! (mut queries))
+    result))

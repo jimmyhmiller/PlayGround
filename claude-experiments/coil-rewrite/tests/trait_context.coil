@@ -1,0 +1,788 @@
+(module rewrite.tests.trait_context)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.trait_methods" :as methods)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.parameter_kinds" :as ranges)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "coil.primitive" :as p)
+(import "rewrite.trait_contracts" :as contracts)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest shared-trait-context-validates-contracts-and-indexes-nonfirst-self
+  (let [(mut source)
+          (from-source "(module app) (deftrait Find [Self] (read [(before i64) (x (ref Self))] (-> i64)))
+           (impl Find i64 (read [(before i64) (x (ref i64))] (-> i64) before))")
+        (mut model) (types/new (malloc-allocator))
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new (malloc-allocator)))))]
+    (match (traits/build! (mut model)
+                          (mut (.symbols source))
+                          (environment source)
+                          sigs
+                          64)
+      (Ok [ctx]
+          (let [(mut owned) ctx]
+            (assert-eq (len (.self owned)) 1)
+            (for method (.self owned)
+              (match (get (.self owned) method)
+                (Some [position] (assert-eq position (: 1 u32)))
+                (_ (assert false))))
+            (traits/free-context! (mut owned))))
+      (_ (assert false)))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest invalid-contracts-and-methods-without-self-do-not-publish-contexts
+  (let [(mut position) 0]
+    (for text ["(module app) (deftrait Find [Self] (read [(x Self)] (-> i64))) (impl Find i64)"
+               "(module app) (deftrait Find [Self] (read [(x i64)] (-> i64))) (impl Find i64 (read [(x i64)] (-> i64) x))"]
+      (let [(mut source) (from-source text)
+            (mut model) (types/new (malloc-allocator))
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new (malloc-allocator)))))]
+        (match (traits/build! (mut model)
+                              (mut (.symbols source))
+                              (environment source)
+                              sigs
+                              64)
+          (Err [error]
+               (if (= position 0)
+                   (match error (traits/Contract [_ _] 0) (_ (assert false)))
+                   (match error (traits/MissingSelf [_] 0) (_ (assert false)))))
+          (Ok [ctx]
+              (let [(mut owned) ctx] (traits/free-context! (mut owned)))
+              (assert false)))
+        (set! position (+ position 1))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))))))
+
+(deftest concrete-trait-calls-select-private-method-specializations
+  (for text ["(module app) (defprimitive raw :llvm-ir)
+              (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+              (defn marker [] (-> i64) 17)
+              (deftrait Read [Self] (read [(x Self) (y Self)] (-> i64)))
+              (impl Read bool (read [(x bool) (y bool)] (-> i64) 42))
+              (defn main [] (-> i64) (read (do (marker) (zero)) true))"
+             "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read i64 (read [(x i64)] (-> i64) x))
+              (defn main [] (-> i64) (do (read 42) (read 42)))"
+             "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl [T] Read T (read [(x T)] (-> i64) 42))
+              (defn main [] (-> i64) (do (read true) (read 42)))"
+             "(module app) (deftrait Read [Self] (read [(before i64) (x (ref Self))] (-> i64)))
+              (impl Read i64 (read [(before i64) (x (ref i64))] (-> i64) before))
+              (defn main [(value (ref i64))] (-> i64) (read 42 value))"
+             "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+              (impl Read i64 (read [(x i64)] (-> i64) x))
+              (defn main [] (-> i64) (Read::read 42))"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut metadata)
+            (match (traits/build! (mut model)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  sigs
+                                  64)
+              (Ok [ctx] ctx)
+              (_ (do (assert false) (zeroed traits/Context))))
+          (mut registry) (instances/new a)
+          (mut provenance) (instances/new-provenance a)
+          (mut parameters)
+            (match (ranges/build! (mut model)
+                                  (mut (.symbols source))
+                                  (environment source)
+                                  64)
+              (Ok [table] table)
+              (_ (do (assert false) (zeroed ranges/Table))))
+          owner
+            (declarations/lookup (.index source)
+                                 (modules/lookup (.graph source)
+                                                 (names/find (.symbols source)
+                                                             "app"))
+                                 (names/find (.symbols source) "main"))]
+      (set! (.provenance registry)
+            (p/cast (ptr instances/Provenance) (mut provenance)))
+      (match (bodies/check-traits! (mut model)
+                                   (mut (.symbols source))
+                                   (environment source)
+                                   sigs
+                                   owner
+                                   64
+                                   (p/cast (ptr instances/Table) (mut registry))
+                                   parameters
+                                   (zeroed fields/Table)
+                                   (p/cast (ptr fields/Instances) 0)
+                                   (p/cast (ptr traits/Context) (mut metadata)))
+        (Err [_] (assert false))
+        (Ok [body]
+            (let [(mut owned) body
+                  (mut found) false
+                  (mut effects) 0]
+              (for node (.nodes owned)
+                (assert (!= (.kind node) bodies/METHOD-CALL))
+                (assert (!= (.kind node) bodies/INFER-CALL))
+                (assert (!= (.kind node) bodies/RETRY-CALL))
+                (when (= (.kind node) bodies/CALL)
+                  (when (= (.name (get (.declarations (.index source))
+                                       (cast i64 (.payload node))))
+                           (names/find (.symbols source) "marker"))
+                    (set! effects (+ effects 1))))
+                (when (= (.kind node) bodies/GENERIC-CALL) (set! found true)))
+              (when (!= (names/find (.symbols source) "marker") 0)
+                (assert-eq effects 1))
+              (assert found)
+              (assert-eq (len (.uses provenance)) 1)
+              (let [use (get (.uses provenance) 0)
+                    target
+                      (get (.instances registry) (cast i64 (.instance use)))]
+                (assert-eq (.caller use) owner)
+                (assert-eq (.trait use)
+                           (methods/owner (.index source) (.method use)))
+                (assert-eq (.implementation use)
+                           (methods/owner (.index source) (.owner target))))
+              (bodies/free-body! (mut owned)))))
+      (instances/free-provenance! (mut provenance))
+      (ranges/free-table! (mut parameters))
+      (instances/free-table! (mut registry))
+      (traits/free-context! (mut metadata))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest malformed-trait-and-impl-members-cannot-disappear-during-collection
+  (for text ["(deftrait Tag)"
+             "(deftrait Tag [Self] 42)"
+             "(deftrait Tag [Self] ())"
+             "(deftrait Tag [Self]) (impl Tag i64 42)"
+             "(deftrait Tag [Self]) (impl Tag (ref i64))"
+             "(deftrait Tag [Self]) (impl Tag void)"
+             "(deftrait Tag [Self]) (impl Tag never)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))]
+      (match (traits/build! (mut model)
+                            (mut (.symbols source))
+                            (environment source)
+                            sigs
+                            64)
+        (Err [(traits/Build [(signatures/Source [_])])] 0)
+        (Ok [ctx]
+            (let [(mut owned) ctx] (traits/free-context! (mut owned)))
+            (assert false))
+        (_ (assert false)))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest marker-traits-accept-scalar-pointer-and-generic-targets
+  (for text ["(deftrait Tag [Self]) (impl Tag i64)"
+             "(deftrait Tag [Self]) (impl Tag (ptr i64))"
+             "(deftrait Tag [Self]) (impl [T] Tag T)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))]
+      (match (traits/build! (mut model)
+                            (mut (.symbols source))
+                            (environment source)
+                            sigs
+                            64)
+        (Ok [ctx] (let [(mut owned) ctx] (traits/free-context! (mut owned))))
+        (_ (assert false)))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest bounded-specializations-publish-only-after-concrete-evidence
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module app) (deftrait Tag [Self]) (impl Tag bool)
+           (defn take [(T Tag)] [(x T)] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        (mut metadata)
+          (match (traits/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                sigs
+                                64)
+            (Ok [ctx] ctx)
+            (_ (do (assert false) (zeroed traits/Context))))
+        (mut registry) (instances/new a)
+        (mut parameters)
+          (match (ranges/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed ranges/Table))))
+        owner
+          (declarations/lookup (.index source)
+                               (modules/lookup (.graph source)
+                                               (names/find (.symbols source)
+                                                           "app"))
+                               (names/find (.symbols source) "take"))]
+    (set! (.traits registry) (p/cast (ptr traits/Context) (mut metadata)))
+    (for kind [k/BOOL k/SIGNED k/PARAMETER]
+      (let [argument
+              (match (types/intern! (mut model)
+                                    kind
+                                    (if (= kind k/SIGNED) (: 64 u64) 0)
+                                    [])
+                (Ok [id] id)
+                (_ (assert false) (: 0 u32)))
+            before (len (.instances registry))]
+        (match (instances/request! (mut registry)
+                                   (mut model)
+                                   sigs
+                                   parameters
+                                   (environment source)
+                                   owner
+                                   [argument])
+          (Ok [(instances/Ready [_])]
+              (assert-eq kind k/BOOL)
+              (assert-eq (len (.instances registry)) (+ before 1)))
+          (Ok [(instances/Pending)]
+              (assert-eq kind k/PARAMETER)
+              (assert-eq (len (.instances registry)) before))
+          (Err [(instances/Bound [_ _ _ actual])]
+               (assert-eq kind k/SIGNED)
+               (assert-eq actual argument)
+               (assert-eq (len (.instances registry)) before))
+          (_ (assert false)))))
+    (ranges/free-table! (mut parameters))
+    (instances/free-table! (mut registry))
+    (traits/free-context! (mut metadata))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(defn supertrait-case! [(text (slice u8)) (accepted bool)] (-> void)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))]
+    (match (traits/build! (mut model)
+                          (mut (.symbols source))
+                          (environment source)
+                          sigs
+                          64)
+      (Ok [ctx]
+          (let [(mut owned) ctx] (traits/free-context! (mut owned)))
+          (assert accepted))
+      (Err [error]
+           (assert (not accepted))
+           (match error
+             (traits/Supertrait [_ _] 0)
+             (traits/Build [(signatures/Resolution [_ _ _])] 0)
+             (_ (assert false)))))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest supertraits-check-all-implementations-and-rigid-generic-patterns
+  (supertrait-case! "(deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl Derived i64) (impl Base i64) (defn main [] (-> i64) 42)"
+                    true)
+  (supertrait-case! "(deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl Derived i64) (defn main [] (-> i64) 42)"
+                    false)
+  (supertrait-case! "(deftrait Derived [Self] :requires [Missing]) (defn main [] (-> i64) 42)"
+                    false)
+  (supertrait-case! "(defstruct Box [T] [(value T)]) (deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl [T] Derived (Box T)) (impl [U] Base (Box U)) (defn main [] (-> i64) 42)"
+                    true)
+  (supertrait-case! "(defstruct Box [T] [(value T)]) (deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl [T] Derived (Box T)) (impl Base (Box i64)) (defn main [] (-> i64) 42)"
+                    false)
+  (supertrait-case! "(deftrait Derived [Self] :requires [Derived]) (impl Derived i64) (defn main [] (-> i64) 42)"
+                    true)
+  (supertrait-case! "(deftrait Base [Self] :requires [Derived]) (deftrait Derived [Self] :requires [Base]) (impl Derived i64) (impl Base i64) (defn main [] (-> i64) 42)"
+                    true)
+  (supertrait-case! "(defstruct Box [T] [(value T)]) (deftrait Bound [Self]) (deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl [(T Bound)] Derived (Box T)) (impl [(U Bound)] Base (Box U)) (defn main [] (-> i64) 42)"
+                    true)
+  (supertrait-case! "(deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl [T] Derived T) (impl [U] Base U) (defn main [] (-> i64) 42)"
+                    true)
+  (supertrait-case! "(deftrait Bound [Self]) (deftrait Base [Self]) (deftrait Derived [Self] :requires [Base]) (impl [(T Bound)] Derived T) (impl [(U Bound)] Base U) (defn main [] (-> i64) 42)"
+                    false))
+
+(defn blanket-case! [(text (slice u8)) (expected i32)] (-> void)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))]
+    (match (traits/build! (mut model)
+                          (mut (.symbols source))
+                          (environment source)
+                          sigs
+                          64)
+      (Ok [ctx]
+          (let [(mut owned) ctx] (traits/free-context! (mut owned)))
+          (assert-eq expected 0))
+      (Err [error]
+           (match error
+             (traits/InherentBlanket [_] (assert-eq expected 1))
+             (traits/CircularBlanket [_ _] (assert-eq expected 2))
+             (traits/UnusedParameter [_ _] (assert-eq expected 3))
+             (_ (assert false)))))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest blanket-declarations-reject-circular-coverage-and-uninferable-parameters
+  (blanket-case! "(deftrait Tag [Self]) (impl [(const N usize)] Tag (array i64 N))"
+                 0)
+  (blanket-case! "(impl [T] T (read [(x T)] (-> i64) 42))" 1)
+  (blanket-case! "(defstruct Box [T] [(x T)]) (impl [T] (Box T) (read [(x (Box T))] (-> i64) 42))"
+                 0)
+  (blanket-case! "(deftrait Tag [Self]) (impl [(T Tag)] Tag T)" 2)
+  (blanket-case! "(deftrait Tag [Self]) (defalias Renamed Tag) (impl [(T Renamed)] Tag T)"
+                 2)
+  (blanket-case! "(deftrait Base [Self]) (deftrait Tag [Self]) (impl [(T Base)] Tag T)"
+                 0)
+  (blanket-case! "(deftrait Tag [Self]) (impl [T (U Tag)] Tag T)" 3)
+  (blanket-case! "(defstruct Box [T] [(x T)]) (deftrait Tag [Self]) (impl [(T Tag)] Tag (Box T))"
+                 0)
+  (blanket-case! "(deftrait Tag [Self]) (impl [T] Tag T)" 0)
+  (blanket-case! "(defprimitive raw :llvm-ir) (defstruct Box [T] [(x T)]) (deftrait Get [Self Out] (get [(x Self)] (-> Out))) (impl [T U] Get (Box T) (get [(x (Box T))] (-> U) (raw U [] \"ret $ret zeroinitializer\")))"
+                 0)
+  (blanket-case! "(defprimitive raw :llvm-ir) (defstruct Box [T] [(x T)]) (impl [T U] (Box T) (get [(x (Box T))] (-> U) (raw U [] \"ret $ret zeroinitializer\")))"
+                 3)
+  (blanket-case! "(defprimitive raw :llvm-ir) (deftrait Tag [Self]) (impl [T U] Tag T (extra [(x T)] (-> i64) (let [value (raw U [] \"ret $ret zeroinitializer\")] 42)))"
+                 3))
+
+(import "rewrite.trait_requirements" :as requirements)
+(import "rewrite.trait_requirement_queries" :as applied)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.trait_queries" :as query)
+
+(deftest trait-context-retains-associated-patterns-in-the-implementation-namespace
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defstruct Box [T] [(item T)]) (deftrait Access [Self Out] (get [(x Self)] (-> Out)))
+           (impl [T] Access (Box T) (get [(x (ref (Box T)))] (-> T) (.item x)))
+           (impl Access i64 (get [(x i64)] (-> i64) x))
+           (impl Access (Box i64) (get [(x (Box i64))] (-> bool) true))
+           (defstruct Loose [T] [(item T)]) (defprimitive raw :llvm-ir)
+           (impl [T U] Access (Loose T) (get [(x (Loose T))] (-> U) (raw U [] \"ret $ret zeroinitializer\")))")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))]
+    (match (traits/build! (mut model)
+                          (mut (.symbols source))
+                          (environment source)
+                          sigs
+                          64)
+      (Ok [built]
+          (let [(mut ctx) built
+                generic (requirements/associated (.associated ctx) 1)
+                concrete (requirements/associated (.associated ctx) 2)
+                definition (get (.definitions (.impls ctx)) 1)]
+            (assert-eq (len generic) 1)
+            (assert-eq (len concrete) 1)
+            (let [parameter (get (.nodes model) (cast i64 (get generic 0)))
+                  scalar (get (.nodes model) (cast i64 (get concrete 0)))]
+              (assert-eq (.kind parameter) k/PARAMETER)
+              (assert-eq (.identity parameter)
+                         (declarations/key (.owner definition) 0))
+              (assert-eq (.kind scalar) k/SIGNED)
+              (assert-eq (.identity scalar) (: 64 u64)))
+            (assert-eq (len (.values (.associated ctx))) 4)
+            (let [scalar (get concrete 0)
+                  boolean
+                    (match (types/intern! (mut model) k/BOOL 0 [])
+                      (Ok [id] id)
+                      (_ (do (assert false) (: 0 u32))))
+                  pattern (get (.nodes model) (cast i64 (.target definition)))
+                  actual
+                    (match (types/intern! (mut model)
+                                          k/APPLICATION
+                                          (.identity pattern)
+                                          [boolean])
+                      (Ok [id] id)
+                      (_ (do (assert false) (: 0 u32))))]
+              (match (applied/query! model
+                                     (.impls ctx)
+                                     (.bounds ctx)
+                                     (.associated ctx)
+                                     (.trait definition)
+                                     actual
+                                     [boolean])
+                (Ok [(query/Selected [id])] (assert-eq id (: 1 u32)))
+                (_ (assert false)))
+              (match (applied/query! model
+                                     (.impls ctx)
+                                     (.bounds ctx)
+                                     (.associated ctx)
+                                     (.trait definition)
+                                     actual
+                                     [scalar])
+                (Ok [(query/No)] 0)
+                (_ (assert false)))
+              (match (applied/query! model
+                                     (.impls ctx)
+                                     (.bounds ctx)
+                                     (.associated ctx)
+                                     (.trait definition)
+                                     actual
+                                     [])
+                (Ok [(query/Selected [id])] (assert-eq id (: 1 u32)))
+                (_ (assert false)))
+              (match (applied/query! model
+                                     (.impls ctx)
+                                     (.bounds ctx)
+                                     (.associated ctx)
+                                     (.trait definition)
+                                     actual
+                                     [scalar scalar])
+                (Ok [(query/No)] 0)
+                (_ (assert false)))
+              (let [(mut solver) (infer/new a (.trait definition))
+                    parameter
+                      (match (types/intern! (mut model)
+                                            k/PARAMETER
+                                            (declarations/key (.trait definition)
+                                                              1)
+                                            [])
+                        (Ok [id] id)
+                        (_ (do (assert false) (: 0 u32))))]
+                (match (applied/infer! (mut solver)
+                                       (mut model)
+                                       (.impls ctx)
+                                       (.bounds ctx)
+                                       (.associated ctx)
+                                       (.trait definition)
+                                       actual
+                                       [parameter])
+                  (Ok [(query/Selected [id])] (assert-eq id (: 1 u32)))
+                  (_ (assert false)))
+                (match (get (.bindings solver) parameter)
+                  (Some [type] (assert-eq type boolean))
+                  (_ (assert false)))
+                (match (applied/infer! (mut solver)
+                                       (mut model)
+                                       (.impls ctx)
+                                       (.bounds ctx)
+                                       (.associated ctx)
+                                       (.trait definition)
+                                       scalar
+                                       [parameter])
+                  (Ok [(query/No)] 0)
+                  (_ (assert false)))
+                (match (applied/query! model
+                                       (.impls ctx)
+                                       (.bounds ctx)
+                                       (.associated ctx)
+                                       (.trait definition)
+                                       actual
+                                       [parameter])
+                  (Ok [(query/Pending)] 0)
+                  (_ (assert false)))
+                (let [rigid
+                        (match (types/intern! (mut model)
+                                              k/PARAMETER
+                                              (declarations/key 999 0)
+                                              [])
+                          (Ok [id] id)
+                          (_ (do (assert false) (: 0 u32))))
+                      open
+                        (match (types/intern! (mut model)
+                                              k/APPLICATION
+                                              (.identity pattern)
+                                              [rigid])
+                          (Ok [id] id)
+                          (_ (do (assert false) (: 0 u32))))]
+                  (clear! (mut (.bindings solver)))
+                  (match (applied/infer! (mut solver)
+                                         (mut model)
+                                         (.impls ctx)
+                                         (.bounds ctx)
+                                         (.associated ctx)
+                                         (.trait definition)
+                                         open
+                                         [parameter])
+                    (Ok [(query/Pending)] 0)
+                    (_ (assert false)))
+                  (match (applied/infer-context! (mut solver)
+                                                 (mut model)
+                                                 (.impls ctx)
+                                                 (.bounds ctx)
+                                                 (.associated ctx)
+                                                 (.trait definition)
+                                                 open
+                                                 [parameter]
+                                                 999)
+                    (Ok [(query/Selected [id])] (assert-eq id (: 1 u32)))
+                    (_ (assert false)))
+                  (match (get (.bindings solver) parameter)
+                    (Some [type] (assert-eq type rigid))
+                    (_ (assert false)))
+                  (let [loose
+                          (get (.nodes model)
+                               (cast i64
+                                     (.target (get (.definitions (.impls ctx))
+                                                   4))))
+                        actual
+                          (match (types/intern! (mut model)
+                                                k/APPLICATION
+                                                (.identity loose)
+                                                [rigid])
+                            (Ok [id] id)
+                            (_ (do (assert false) (: 0 u32))))]
+                    (clear! (mut (.bindings solver)))
+                    (match (applied/infer-context! (mut solver)
+                                                   (mut model)
+                                                   (.impls ctx)
+                                                   (.bounds ctx)
+                                                   (.associated ctx)
+                                                   (.trait definition)
+                                                   actual
+                                                   [parameter]
+                                                   999)
+                      (Ok [(query/Pending)] 0)
+                      (_ (assert false)))
+                    (assert-eq (len (.bindings solver)) 0)))
+                (infer/free-solver! (mut solver)))
+              (let [specific (.target (get (.definitions (.impls ctx)) 3))]
+                (match (applied/query! model
+                                       (.impls ctx)
+                                       (.bounds ctx)
+                                       (.associated ctx)
+                                       (.trait definition)
+                                       specific
+                                       [scalar])
+                  (Ok [(query/No)] 0)
+                  (_ (assert false)))
+                (match (applied/query! model
+                                       (.impls ctx)
+                                       (.bounds ctx)
+                                       (.associated ctx)
+                                       (.trait definition)
+                                       specific
+                                       [boolean])
+                  (Ok [(query/Selected [id])] (assert-eq id (: 3 u32)))
+                  (_ (assert false)))))
+            (traits/free-context! (mut ctx))))
+      (_ (assert false)))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(import "rewrite.trait_bounds" :as bounds)
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest pending-associated-blanket-obligations-do-not-publish-incomplete-reflection
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(deftrait Read [Self Out] (read [(x Self)] (-> Out))) (deftrait Marker [Self])
+           (impl Read i64 (read [(x i64)] (-> i64) x)) (impl [(T (Read i64))] Marker T)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))]
+    (match (traits/build! (mut model)
+                          (mut (.symbols source))
+                          (environment source)
+                          sigs
+                          64)
+      (Ok [built]
+          (let [(mut ctx) built
+                actual
+                  (match (types/intern! (mut model) k/SIGNED 64 [])
+                    (Ok [id] id)
+                    (_ (do (assert false) (: 0 u32))))
+                marker
+                  (declarations/lookup (.index source)
+                                       0
+                                       (names/find (.symbols source) "Marker"))
+                (mut out) (ArrayList::new [u32] a)]
+            (match (query/query! model
+                                 (.impls ctx)
+                                 (.bounds ctx)
+                                 marker
+                                 actual
+                                 false)
+              (Ok [(query/Pending)] 0)
+              (_ (assert false)))
+            (push! (mut out) marker)
+            (match (query/implemented! (mut out)
+                                       model
+                                       (.impls ctx)
+                                       (.bounds ctx)
+                                       actual)
+              (Err [(query/PendingObligation)] 0)
+              (_ (assert false)))
+            (assert-eq (len out) 1)
+            (assert-eq (get out 0) marker)
+            (free! (mut out))
+            (traits/free-context! (mut ctx))))
+      (_ (assert false)))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest trait-pack-applications-and-contracts-share-canonical-logical-binders
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "
+      (module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+      (module app) (import \"coil.cc\" :as cc) (defprimitive invoke :call-ptr)
+      (deftrait Invoke [Self Args... R] (run [(self Self) (args Args...) ...] (-> R)))
+      (impl [Args... R] Invoke (fnptr (cc/C) [Args...] R)
+        (run [(self (fnptr (cc/C) [Args...] R)) (args Args...) ...] (-> R) (invoke self args...)))
+      (defn accepts [(F (Invoke i64 bool i64))] [(f F)] (-> i64) 0)")
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (assert false) (signatures/new a)))
+        (mut ctx)
+          (match (traits/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                sigs
+                                64)
+            (Ok [ctx] ctx)
+            (_ (assert false) (zeroed traits/Context)))
+        app
+          (modules/lookup (.graph source) (names/find (.symbols source) "app"))
+        trait
+          (declarations/lookup (.index source)
+                               app
+                               (names/find (.symbols source) "Invoke"))
+        owner
+          (declarations/lookup (.index source)
+                               app
+                               (names/find (.symbols source) "accepts"))
+        integer
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (_ (assert false) (: 0 u32)))
+        boolean
+          (match (types/intern! (mut model) k/BOOL 0 [])
+            (Ok [id] id)
+            (_ (assert false) (: 0 u32)))
+        cc
+          (match (types/intern! (mut model) k/RESOLVED-CONVENTION 0 [])
+            (Ok [id] id)
+            (_ (assert false) (: 0 u32)))
+        actual
+          (match (types/intern! (mut model)
+                                k/FUNCTION
+                                0
+                                [cc integer boolean integer])
+            (Ok [id] id)
+            (_ (assert false) (: 0 u32)))
+        (mut bindings) (HashMap::new-scalar [u32 u32] a)
+        (mut wanted)
+          (match (bounds/arguments! (.bounds ctx)
+                                    (mut model)
+                                    owner
+                                    0
+                                    0
+                                    bindings)
+            (Ok [values] values)
+            (_ (assert false) (ArrayList::new [u32] a)))
+        (mut implemented) (ArrayList::new [u32] a)]
+    (assert-eq (len wanted) 2)
+    (assert-eq (.kind (get (.nodes model) (cast i64 (get wanted 0))))
+               k/TYPE-PACK)
+    (assert-eq (len (types/arguments model (get wanted 0))) 2)
+    (assert-eq (get (types/arguments model (get wanted 0)) 0) integer)
+    (assert-eq (get (types/arguments model (get wanted 0)) 1) boolean)
+    (assert-eq (get wanted 1) integer)
+    (match (applied/query-context-expanded! (mut model)
+                                            (.impls ctx)
+                                            (.bounds ctx)
+                                            (.associated ctx)
+                                            trait
+                                            actual
+                                            (slice wanted)
+                                            0)
+      (Ok [(query/Selected [_])] 0)
+      (_ (assert false)))
+    (match (query/implemented-expanded! (mut implemented)
+                                        (mut model)
+                                        (.impls ctx)
+                                        (.bounds ctx)
+                                        actual)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (len implemented) 1)
+    (assert-eq (get implemented 0) trait)
+    (free! (mut bindings))
+    (free! (mut wanted))
+    (free! (mut implemented))
+    (traits/free-context! (mut ctx))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

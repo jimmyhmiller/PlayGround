@@ -1,0 +1,6 @@
+(import "coil.cc" :as cc)
+
+(defprimitive greater :icmp-gt)
+
+(defn main :cc (cc/Fast) [(argc i64) (argv (ptr (ptr i8)))] (-> i64)
+  (if (greater argc 0) 42 1))

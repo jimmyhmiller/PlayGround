@@ -1,0 +1,522 @@
+(module rewrite.generated_units)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as r)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "rewrite.loader" :as loader)
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stderr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; Generated modules: a reader provider registers a concrete module with
+; `meta/generated-unit!`, as a declaration-only interface and an implementation.
+; The interface is an ordinary import for the program the reader produces; the
+; implementation compiles on its own, as a separate unit linked beside it.
+; The implementation exports each interface extern under its linker name, and
+; restates its signature as an extern the implementation must agree with.
+(defstruct Unit
+  [(name (slice u8))
+   (interface (slice u8))
+   (body (slice u8))
+   (symbols (ArrayList (slice u8)))])
+
+;; ACTIVE while a source reader runs: the only time a submission is valid.
+;; COMPILING while a unit compiles: generation does not nest. Every string is
+;; owned by A.
+(defstruct Collector
+  [(a (dyn Allocator))
+   (active bool)
+   (compiling bool)
+   (wasm bool)
+   (units (ArrayList Unit))
+   (owners (HashMap u64 u32))
+   ; The session the reader's program loads in: interfaces become its sources.
+   (session (ptr loader/Session))
+   ; Each compiled unit's object, an LLVM memory buffer its owner disposes.
+   (objects (ArrayList (ptr i8)))])
+
+(defn new [(a (dyn Allocator)) (wasm bool)] (-> Collector)
+  (Collector
+    :a a
+    :active false
+    :compiling false
+    :wasm wasm
+    :units (ArrayList::new [Unit] a)
+    :owners (HashMap::new-scalar [u64 u32] a)
+    :session (p/cast (ptr loader/Session) 0)
+    :objects (ArrayList::new [(ptr i8)] a)))
+
+(defn close! [(collector (mut Collector))] (-> void)
+  (let [a (.a collector)]
+    (for unit (.units collector)
+      (alloc/free [u8] a (.name unit))
+      (alloc/free [u8] a (.interface unit))
+      (when (> (len (.body unit)) 0) (alloc/free [u8] a (.body unit)))
+      (for symbol (.symbols unit) (alloc/free [u8] a symbol))
+      (let [(mut symbols) (.symbols unit)] (free! (mut symbols)))))
+  (free! (mut (.units collector)))
+  (free! (mut (.owners collector)))
+  (free! (mut (.objects collector))))
+
+;; A compiled unit's implementation is no longer needed.
+(defn release-body! [(collector (mut Collector)) (at i64)] (-> void)
+  (let [unit (elem (mut (.units collector)) at)]
+    (alloc/free [u8] (.a collector) (.body unit))
+    (set! (.body unit) "")))
+
+;; The collector of the compilation in progress, or null.
+(defn cell [] (-> (ptr (ptr Collector)))
+  (p/alloc-static (ptr Collector)))
+
+(defn current [] (-> (ptr Collector))
+  (load (cell)))
+
+(defn install! [(collector (ptr Collector))] (-> (ptr Collector))
+  (let [prior (load (cell))] (store! (cell) collector) prior))
+
+(defn accepting! [(active bool)] (-> bool)
+  (let [collector (current)]
+    (if (= (p/cast u64 collector) 0)
+        false
+        (let [prior (.active collector)]
+          (set! (.active collector) active)
+          prior))))
+
+(defn own [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (match (alloc/alloc [u8] a (len text))
+    (Some [bytes]
+          (for i (range 0 (len text))
+            (store! (p/index (data bytes) i) (get text i)))
+          bytes)
+    (_ (do (assert false) ""))))
+
+(defn report [(name (slice u8)) (message (slice u8))] (-> i64)
+  (fmt (stderr) "error: generated module '{}': {}\n" name message)
+  0)
+
+(defn name? [(name (slice u8))] (-> bool)
+  (let [(mut good) (> (len name) 0)
+        (mut segment) false]
+    (for byte name
+      (if (= byte 46)
+          (do (when (not segment) (set! good false)) (set! segment false))
+          (do
+            (when (not (or (and (>= byte 65) (<= byte 90))
+                           (and (>= byte 97) (<= byte 122))
+                           (and (>= byte 48) (<= byte 57))
+                           (= byte 45)
+                           (= byte 95)))
+              (set! good false))
+            (set! segment true))))
+    (and good segment)))
+
+(defn c-identifier? [(text (slice u8))] (-> bool)
+  (and (> (len text) 0)
+       (let [(mut good) true]
+         (for i (range 0 (len text))
+           (let [byte (get text i)
+                 letter
+                   (or (and (>= byte 65) (<= byte 90))
+                       (and (>= byte 97) (<= byte 122))
+                       (= byte 95))]
+             (when (not (or letter (and (> i 0) (>= byte 48) (<= byte 57))))
+               (set! good false))))
+         good)))
+
+(defn registered? [(collector Collector) (name (slice u8))] (-> bool)
+  (block :found
+    (for unit (.units collector)
+      (when (= (.name unit) name) (break :found true)))
+    false))
+
+;; No symbol in NODE spells an import alias: signature witnesses must keep
+;; naming the same nominal types inside an implementation.
+(defn alias-free? [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> bool)
+  (let [shape (s/at tree node)]
+    (cond (syntax/symbol? shape)
+            (block :clean
+              (for byte (s/symbol-name tree text node)
+                (when (= byte 47) (break :clean false)))
+              true)
+          (or (= (.tag shape) 5) (= (.tag shape) 6))
+            (let [(mut child) (.first shape)
+                  (mut good) true]
+              (loop (when (= child 0) (break))
+                (when (not (alias-free? tree text child)) (set! good false))
+                (set! child (s/next tree child)))
+              good)
+          :else true)))
+
+(defn child-count [(tree syntax/Tree) (node u32)] (-> i64)
+  (let [(mut count) 0
+        (mut child) (.first (s/at tree node))]
+    (loop (when (= child 0) (break))
+      (set! count (+ count 1))
+      (set! child (s/next tree child)))
+    count))
+
+(defn child [(tree syntax/Tree) (node u32) (at i64)] (-> u32)
+  (let [(mut found) (.first (s/at tree node))
+        (mut i) 0]
+    (loop (when (or (= found 0) (= i at)) (break))
+      (set! found (s/next tree found))
+      (set! i (+ i 1)))
+    found))
+
+(defn spelled [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> (slice u8))
+  (subslice text
+            (cast i64 (.lo (s/at tree node)))
+            (cast i64 (.hi (s/at tree node)))))
+
+;; An interface extern: its linker name, or "" with GOOD cleared.
+(defstruct Extern
+  [(symbol (slice u8))
+   (cname (slice u8))
+   (params u32)
+   (result u32)
+   (explicit bool)])
+
+(defn extern-form [(tree syntax/Tree) (text (slice u8)) (form u32)]
+  (-> (Option Extern))
+  (block
+    :parse
+      (let [count (child-count tree form)
+            name (child tree form 1)]
+        (when (or (< count 4) (not (syntax/symbol? (s/at tree name))))
+          (break :parse (None)))
+        (let [(mut at) (: 2 i64)
+              (mut cname) (None [(slice u8)])
+              (mut explicit) false
+              (mut saw-cc) false]
+          (loop (let [key (child tree form at)]
+                  (when (or (= key 0) (!= (.tag (s/at tree key)) 10)) (break))
+                  (let [option (s/symbol-name tree text key)
+                        value (child tree form (+ at 1))]
+                    (when (= value 0) (break :parse (None)))
+                    (cond (= option "cc")
+                            (let [shape (s/at tree value)]
+                              (when saw-cc (break :parse (None)))
+                              (set! saw-cc true)
+                              ; The convention is written by value, fully qualified:
+                              ; generated text is read before any import resolves.
+                              (set! explicit
+                                    (and (= (.tag shape) 5)
+                                         (= (child-count tree value) 1)
+                                         (syntax/symbol? (s/at tree
+                                                               (.first shape)))
+                                         (= (s/symbol-name tree
+                                                           text
+                                                           (.first shape))
+                                            "coil.cc.C"))))
+                          (= option "as")
+                            (do
+                              (when (or (match cname (Some [_] true) (_ false))
+                                        (!= (.tag (s/at tree value)) 2))
+                                (break :parse (None)))
+                              (set! cname
+                                    (Some (s/symbol-name tree text value))))
+                          :else (break :parse (None)))
+                    (set! at (+ at 2)))))
+          (let [params (child tree form at)
+                result (child tree form (+ at 1))]
+            (when (or (= params 0)
+                      (!= (.tag (s/at tree params)) 6)
+                      (= result 0)
+                      (!= (+ at 2) count)
+                      (!= (.tag (s/at tree result)) 5))
+              (break :parse (None)))
+            (let [arrow (.first (s/at tree result))]
+              (when (or (= arrow 0)
+                        (not (syntax/symbol? (s/at tree arrow)))
+                        (!= (s/symbol-name tree text arrow) "->"))
+                (break :parse (None))))
+            (let [symbol (s/symbol-name tree text name)
+                  linker
+                    (match cname
+                      (Some [written] written)
+                      (_ (let [(mut start) 0]
+                           (for i (range 0 (len symbol))
+                             (when (= (get symbol i) 46) (set! start (+ i 1))))
+                           (subslice symbol start (len symbol)))))]
+              (Some (Extern
+                      :symbol symbol
+                      :cname linker
+                      :params params
+                      :result result
+                      :explicit explicit))))))))
+
+;; Check NAME's INTERFACE and add what its implementation needs to PREFIX (the
+;; interface's types and imports) and SUFFIX (an export and a signature check
+;; per extern), and each linker symbol to SYMBOLS.
+(defn interface! [(collector Collector)
+                  (name (slice u8))
+                  (source (slice u8))
+                  (symbols (mut (ArrayList (slice u8))))
+                  (prefix (mut StrBuf))
+                  (suffix (mut StrBuf))] (-> bool)
+  (let [a (.a collector)]
+    (match (syntax/read-source a a source (r/default-reader-config))
+      (Err [_] (report name "interface is not valid Coil syntax") false)
+      (Ok [tree]
+          (let [(mut tree) tree
+                (mut good) true
+                (mut modules) 0
+                (mut form) (.first (s/at tree 0))
+                (mut index) 0]
+            (loop (when (= form 0) (break))
+              (when (not (alias-free? tree source form))
+                (report name
+                        "interface types must use fully qualified names, not import aliases")
+                (set! good false))
+              (let [shape (s/at tree form)
+                    head (.first shape)]
+                (if (or (!= (.tag shape) 5)
+                        (= head 0)
+                        (not (syntax/symbol? (s/at tree head))))
+                    (set! good false)
+                    (let [word (s/symbol-name tree source head)
+                          count (child-count tree form)]
+                      (cond (= word "module")
+                              (do
+                                (set! modules (+ modules 1))
+                                (let [module (child tree form 1)]
+                                  (when (or (!= count 2)
+                                            (not (syntax/symbol? (s/at tree
+                                                                       module)))
+                                            (!= (s/symbol-name tree
+                                                               source
+                                                               module)
+                                                name))
+                                    (set! good false))))
+                            (= word "import")
+                              (let [target (child tree form 1)]
+                                (if (and (= count 2)
+                                         (= (.tag (s/at tree target)) 2)
+                                         (!= (s/symbol-name tree source target)
+                                             name)
+                                         (registered? collector
+                                                      (s/symbol-name tree
+                                                                     source
+                                                                     target)))
+                                    (do
+                                      (push-str! (mut prefix)
+                                                 (spelled tree source form))
+                                      (push-str! (mut prefix) "\n"))
+                                    (do
+                                      (report name
+                                              "interface imports must name an already registered generated interface; self, forward, and ordinary implementation imports are not allowed")
+                                      (set! good false))))
+                            (= word "extern")
+                              (match (extern-form tree source form)
+                                (None [] (set! good false))
+                                (Some [declared]
+                                      (when (not (.explicit declared))
+                                        (set! good false))
+                                      (when (not (c-identifier? (.cname declared)))
+                                        (report name
+                                                "generated exports require a valid C identifier as their linker name")
+                                        (set! good false))
+                                      (for known (load symbols)
+                                        (when (= known (.cname declared))
+                                          (report name
+                                                  "two interface bindings cannot own the same linker symbol")
+                                          (set! good false)))
+                                      (push! (mut symbols)
+                                             (own a (.cname declared)))
+                                      (when (not (name? (.symbol declared)))
+                                        (set! good false))
+                                      (push-str! (mut suffix) "\n(export-c [")
+                                      (push-str! (mut suffix)
+                                                 (.symbol declared))
+                                      (push-str! (mut suffix) " :as \"")
+                                      (push-str! (mut suffix) (.cname declared))
+                                      (push-str! (mut suffix)
+                                                 "\"])\n(extern __generated_interface_check_")
+                                      (let [(mut digits) (StrBuf::new a)]
+                                        (format! (mut digits) "{}" index)
+                                        (push-str! (mut suffix) (str digits))
+                                        (free! (mut digits)))
+                                      (push-str! (mut suffix)
+                                                 " :cc (coil.cc.C) ")
+                                      (push-str! (mut suffix)
+                                                 (spelled tree
+                                                          source
+                                                          (.params declared)))
+                                      (push-str! (mut suffix) " ")
+                                      (push-str! (mut suffix)
+                                                 (spelled tree
+                                                          source
+                                                          (.result declared)))
+                                      (push-str! (mut suffix) ")\n")))
+                            (or (= word "defstruct") (= word "defsum"))
+                              (do
+                                ; Concrete declarations only: a generic parameter
+                                ; list is a vector of bare symbols.
+                                (let [third (child tree form 2)]
+                                  (when (and (!= third 0)
+                                             (= (.tag (s/at tree third)) 6))
+                                    (let [first (.first (s/at tree third))]
+                                      (when (and (!= first 0)
+                                                 (syntax/symbol? (s/at tree
+                                                                       first)))
+                                        (set! good false)))))
+                                (push-str! (mut prefix)
+                                           (spelled tree source form))
+                                (push-str! (mut prefix) "\n"))
+                            (= word "export") 0
+                            :else (set! good false)))))
+              (set! form (s/next tree form))
+              (set! index (+ index 1)))
+            (syntax/free-tree! (mut tree))
+            (when (not (and good (= modules 1)))
+              (report name
+                      "interface must declare its module and contain only concrete types, exports, explicit extern :cc (coil.cc.C) declarations, and imports of already registered generated interfaces; bodies, generics, and transforms belong in an implementation"))
+            (and good (= modules 1)))))))
+
+(defn symbol-key [(text (slice u8))] (-> u64)
+  ; FNV-1a: the owner table is keyed by the linker symbol's bytes.
+  (let [(mut hash) (: 14695981039346656037 u64)]
+    (for byte text
+      (set! hash (p/imul (p/ixor hash (cast u64 byte)) (: 1099511628211 u64))))
+    hash))
+
+(defn owner-of [(collector Collector) (symbol (slice u8))]
+  (-> (Option (slice u8)))
+  (match (get (.owners collector) (symbol-key symbol))
+    (Some [at]
+          (block :found
+            (let [unit (get (.units collector) (cast i64 at))]
+              (for known (.symbols unit)
+                (when (= known symbol) (break :found (Some (.name unit))))))
+            (None)))
+    (_ (None))))
+
+;; Register NAME. 1 accepted (or the same registration again), 0 refused with
+;; its diagnostic written.
+(defn submit! [(collector (mut Collector))
+               (name (slice u8))
+               (interface (slice u8))
+               (source (slice u8))] (-> i64)
+  (block :submit
+    (when (.compiling collector)
+      (break
+        :submit
+          (report name
+                  "nested generation is not supported; register all module interfaces and bodies in the owning reader")))
+    (when (not (.active collector))
+      (break
+        :submit
+          (report name
+                  "submission is only valid while a source reader is running")))
+    (when (.wasm collector)
+      (break
+        :submit
+          (report name
+                  "generated modules require a native relocatable-object target; wasm partition linking is not implemented")))
+    (when (not (and (name? name) (> (len source) 0) (> (len interface) 0)))
+      (break
+        :submit
+          (report name
+                  "expected a valid module namespace and nonempty interface and implementation")))
+    (let [a (.a collector)
+          (mut symbols) (ArrayList::new [(slice u8)] a)
+          (mut prefix) (StrBuf::new a)
+          (mut suffix) (StrBuf::new a)]
+      (push-str! (mut prefix) "(import \"coil.primitive\" :as primitive)\n")
+      (let [result
+              (block :checked
+                (when (not (interface! (load collector)
+                                       name
+                                       interface
+                                       (mut symbols)
+                                       (mut prefix)
+                                       (mut suffix)))
+                  (break :checked 0))
+                (let [(mut body) (StrBuf::new a)]
+                  (push-str! (mut body) source)
+                  (push-str! (mut body) "\n")
+                  (push-str! (mut body) (str prefix))
+                  (push-str! (mut body) (str suffix))
+                  (let [outcome
+                          (block :register
+                            (for unit (.units collector)
+                              (when (= (.name unit) name)
+                                (break
+                                  :register
+                                    (if (and (= (.interface unit) interface)
+                                             (= (.body unit) (str body)))
+                                        1
+                                        (report name
+                                                "conflicting interface or implementation for an already registered module")))))
+                            (for symbol symbols
+                              (match (owner-of (load collector) symbol)
+                                (Some [prior]
+                                      (when (!= prior name)
+                                        (let [(mut text) (StrBuf::new a)]
+                                          (format! (mut text)
+                                                   "interface symbol '{}' already has a different generated-module owner: '{}'"
+                                                   symbol
+                                                   prior)
+                                          (report name (str text))
+                                          (free! (mut text))
+                                          (break :register 0))))
+                                (_ 0)))
+                            (let [at (cast u32 (len (.units collector)))
+                                  (mut owned) (ArrayList::new [(slice u8)] a)]
+                              (for symbol symbols
+                                (push! (mut owned) (own a symbol)))
+                              (push! (mut (.units collector))
+                                     (Unit
+                                       :name (own a name)
+                                       :interface (own a interface)
+                                       :body (own a (str body))
+                                       :symbols owned))
+                              (for symbol symbols
+                                (set! (mut (.owners collector))
+                                      (symbol-key symbol)
+                                      at))
+                              ; The interface is importable from here on.
+                              (when (and (!= (p/cast u64 (.session collector))
+                                             0)
+                                         (let [session (.session collector)]
+                                           (not (loader/add-virtual! (mut session)
+                                                                     (.name (get (.units collector)
+                                                                                 (cast i64
+                                                                                       at)))
+                                                                     (.interface (get (.units collector)
+                                                                                      (cast i64
+                                                                                            at)))))))
+                                (break
+                                  :register
+                                    (report name
+                                            "interface could not be registered as a source")))
+                              1))]
+                    (free! (mut body))
+                    outcome)))]
+        (for symbol symbols (alloc/free [u8] a symbol))
+        (free! (mut symbols))
+        (free! (mut prefix))
+        (free! (mut suffix))
+        result))))
+
+;; `meta/generated-unit!`'s host callback, through coil.meta-runtime's cell.
+(defn callback :cc (cc/C) [(name (ptr u8))
+                           (name-length i64)
+                           (interface (ptr u8))
+                           (interface-length i64)
+                           (source (ptr u8))
+                           (source-length i64)] (-> i64)
+  (let [collector (current)]
+    (if (or (= (p/cast u64 collector) 0)
+            (< name-length 0)
+            (< interface-length 0)
+            (< source-length 0))
+        0
+        (submit! (mut collector)
+                 (slice::new [u8] name name-length)
+                 (slice::new [u8] interface interface-length)
+                 (slice::new [u8] source source-length)))))

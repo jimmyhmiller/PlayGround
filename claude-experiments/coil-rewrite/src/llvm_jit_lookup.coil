@@ -1,0 +1,99 @@
+(module rewrite.llvm_jit_lookup)
+(import "rewrite.llvm_target" :as target)
+(import "coil.sync" :use [Event])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.str" :use [from-cstr])
+
+(extern LLVMOrcLLJITGetExecutionSession :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMOrcLLJITMangleAndIntern
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(defstruct Order [(dylib (ptr i8)) (flags i32)])
+
+(defstruct Lookup [(name (ptr i8)) (flags i32)])
+
+(defstruct Flags [(generic u8) (target u8)])
+
+(defstruct Symbol [(address u64) (flags Flags)])
+
+(defstruct Pair [(name (ptr i8)) (symbol Symbol)])
+
+(defstruct Completion [(event Event) (error (ptr i8)) (address u64)])
+
+(extern LLVMOrcExecutionSessionLookup
+        :cc
+        (cc/C)
+        [(ptr i8)
+         i32
+         (ptr Order)
+         usize
+         (ptr Lookup)
+         usize
+         (fnptr (cc/C) [(ptr i8) (ptr Pair) usize (ptr i8)] void)
+         (ptr i8)]
+        (-> void))
+
+(extern abort :cc (cc/C) [] (-> never))
+
+; Synchronization failure cannot return a borrowed callback context safely.
+; Fail closed rather than release memory still reachable by an ORC callback.
+(defn complete :cc (cc/C) [(error (ptr i8))
+                           (pairs (ptr Pair))
+                           (count usize)
+                           (opaque (ptr i8))] (-> void)
+  (let [state (p/cast (ptr Completion) opaque)]
+    (set! (.error state) error)
+    (when (not (target/present? error))
+      (when (!= count 1) (abort))
+      (set! (.address state) (.address (.symbol (load pairs)))))
+    (match (Event::notify-all! (p/cast (ptr Event) (mut (.event state))))
+      (Ok [_] 0)
+      (_ (abort)))))
+
+; The callback can run inline or asynchronously. Event's generation prevents
+; lost wakeups and synchronizes publication before stack storage is released.
+(defn lookup! [(handle (ptr i8))
+               (dylib (ptr i8))
+               (a (dyn Allocator))
+               (name (ptr i8))]
+  (-> (Result u64 target/Error))
+  (let [(mut state) (zeroed Completion)]
+    (match (Event::init-with-allocator (p/cast (ptr Event) (mut (.event state)))
+                                       a)
+      (Err [_]
+           (Err (target/error a
+                              "jit-lookup"
+                              "cannot initialize lookup completion event")))
+      (Ok [_]
+          (let [order [(Order :dylib dylib :flags 0) (zeroed Order)]
+                symbols
+                  [(Lookup
+                     :name (LLVMOrcLLJITMangleAndIntern handle name)
+                     :flags 0)
+                   (zeroed Lookup)]]
+            (LLVMOrcExecutionSessionLookup (LLVMOrcLLJITGetExecutionSession handle)
+                                           0
+                                           (data (: order (slice Order)))
+                                           1
+                                           (data (: symbols (slice Lookup)))
+                                           1
+                                           (p/fnptr-of complete)
+                                           (p/cast (ptr i8) (mut state))))
+          (match (Event::wait! (p/cast (ptr Event) (mut (.event state))) 0)
+            (Ok [_] 0)
+            (_ (abort)))
+          (match (Event::destroy! (p/cast (ptr Event) (mut (.event state))))
+            (Ok [_] 0)
+            (_ (abort)))
+          (if (target/present? (.error state))
+              (let [message (target/LLVMGetErrorMessage (.error state))
+                    error (target/error a "jit-lookup" (from-cstr message))]
+                (target/LLVMDisposeErrorMessage message)
+                (Err error))
+              (Ok (.address state)))))))

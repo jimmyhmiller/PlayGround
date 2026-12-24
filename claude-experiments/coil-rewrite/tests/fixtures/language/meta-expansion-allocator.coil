@@ -1,0 +1,17 @@
+;; A metaprogram allocating through coil.meta's expansion allocator, whose
+;; callbacks the compiler installs in the native image.
+(module app)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+(import "coil.str" :as str)
+
+(defn pass [(modules Code)] (-> Code)
+  (let [(mut sb) (str/StrBuf::new (meta/expansion-allocator))]
+    (push-str! (mut sb) "allocated through the expansion allocator")
+    (primitive/warn modules (str sb)))
+  modules)
+
+(transform pass)
+
+(defn main [] (-> i64)
+  42)

@@ -1,0 +1,209 @@
+(module rewrite.parameter_packs)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Source parameter ordinals stay logical until every type equation is bound.
+; A dense span map then represents each old value as zero, one or many nodes.
+; The original body is retained until all edge/parameter rewrites succeed.
+(defn scalar [(mapping (ArrayList u64)) (old u32)]
+  (-> (Result u32 bodies/Error))
+  (if (or (= old 0) (>= (cast i64 old) (len mapping)))
+      (Err (bodies/Limit))
+      (let [span (get mapping (cast i64 old))]
+        (if (!= (cast u32 span) 1)
+            (Err (bodies/Limit))
+            (Ok (cast u32 (p/udiv span 4294967296)))))))
+
+(defn expand! [(model (mut types/Table))
+               (source signatures/Table)
+               (original signatures/Signature)
+               (concrete signatures/Table)
+               (actual signatures/Signature)
+               (bindings (HashMap u32 u32))
+               (body (mut bodies/Body))] (-> (Result bool bodies/Error))
+  (let [a (.alc (.nodes body))
+        (mut roots) (ArrayList::new [u32] a)
+        (mut offsets) (ArrayList::new [u32] a)
+        (mut mapping) (ArrayList::new [u64] a)
+        (mut output)
+          (bodies/Body
+            :owner (.owner body)
+            :root 0
+            :nodes (ArrayList::new [bodies/Node] a)
+            :operands (ArrayList::new [u32] a)
+            :targets (ArrayList::new [u32] a)
+            :texts (.texts body)
+            :bytes (.bytes body))
+        result
+          (try
+            (for i (range 0 (cast i64 (.count original)))
+              (push! (mut roots)
+                     (.type (get (.parameters source)
+                                 (+ (cast i64 (.start original)) i)))))
+            (let [(mut types)
+                    (try! (match (types/expand-many! (mut model)
+                                                     (slice roots)
+                                                     bindings)
+                            (Ok [values]
+                                (Ok [(ArrayList u32) bodies/Error] values))
+                            (Err [error]
+                                 (Err [(ArrayList u32) bodies/Error]
+                                      (bodies/Storage error)))))
+                  (mut count) (: 0 i64)
+                  (mut valid) true]
+              (push! (mut offsets) (: 0 u32))
+              (for i (range 0 (len types))
+                (let [param
+                        (get (.parameters source)
+                             (+ (cast i64 (.start original)) i))
+                      node (get (.nodes model) (cast i64 (get types i)))
+                      packed (!= (p/iand (.flags param) (: 2 u32)) 0)]
+                  (when (and packed (!= (.kind node) k/TYPE-PACK))
+                    (set! valid false))
+                  (set! count (+ count (if packed (cast i64 (.count node)) 1)))
+                  (when (> count 4294967295) (set! valid false))
+                  (push! (mut offsets) (cast u32 count))))
+              (free! (mut roots))
+              (set! roots types)
+              (when (or (not valid) (!= count (cast i64 (.count actual))))
+                (break
+                  :try
+                    (Err [bool bodies/Error]
+                         (bodies/InvalidSignature (.owner body))))))
+            ; Metadata offsets remain valid while structural operand lists grow.
+            (for operand (.operands body)
+              (push! (mut (.operands output)) operand))
+            (push! (mut (.nodes output)) (zeroed bodies/Node))
+            (push! (mut mapping) (: 0 u64))
+            (for i (range 1 (len (.nodes body)))
+              (let [(mut node) (get (.nodes body) i)
+                    start (cast u32 (len (.nodes output)))]
+                (if (= (.kind node) bodies/PARAMETER-PACK)
+                    (let [logical (.payload node)]
+                      (when (or (>= logical (.count original))
+                                (!= (.count node) 0)
+                                (and (< logical (.count original))
+                                     (or (= (p/iand (.flags (get (.parameters source)
+                                                                 (+ (cast i64
+                                                                          (.start original))
+                                                                    (cast i64
+                                                                          logical))))
+                                                    (: 2 u32))
+                                            0)
+                                         (!= (.type node)
+                                             (get roots (cast i64 logical)))))
+                                (!= (.kind (get (.nodes model)
+                                                (cast i64 (.type node))))
+                                    k/TYPE-PACK))
+                        (break
+                          :try
+                            (Err [bool bodies/Error]
+                                 (bodies/InvalidSignature (.owner body)))))
+                      (let [first (get offsets (cast i64 logical))
+                            end (get offsets (+ (cast i64 logical) 1))
+                            count (- end first)]
+                        (when (!= count
+                                  (.count (get (.nodes model)
+                                               (cast i64 (.type node)))))
+                          (break
+                            :try
+                              (Err [bool bodies/Error]
+                                   (bodies/InvalidSignature (.owner body)))))
+                        (for j (range (cast i64 first) (cast i64 end))
+                          (let [param
+                                  (get (.parameters concrete)
+                                       (+ (cast i64 (.start actual)) j))
+                                type
+                                  (try! (bodies/argument-type! (mut model)
+                                                               param))]
+                            (try! (bodies/emit! (mut output)
+                                                (bodies/Node
+                                                  :kind bodies/PARAMETER
+                                                  :type type
+                                                  :site (.site node)
+                                                  :start 0
+                                                  :count 0
+                                                  :payload (cast u32 j))))))
+                        (push! (mut mapping) (declarations/key start count))))
+                    (do
+                      (let [before (len (.operands output))]
+                        (for j (range 0 (cast i64 (.count node)))
+                          (let [old
+                                  (get (.operands body)
+                                       (+ (cast i64 (.start node)) j))]
+                            (when (or (= old 0) (>= (cast i64 old) i))
+                              (break
+                                :try (Err [bool bodies/Error] (bodies/Limit))))
+                            (let [span (get mapping (cast i64 old))
+                                  first (cast u32 (p/udiv span 4294967296))
+                                  count (cast u32 span)
+                                  packed
+                                    (= (.kind (get (.nodes body) (cast i64 old)))
+                                       bodies/PARAMETER-PACK)]
+                              (when (and packed
+                                         (not (or (= (.kind node) bodies/CALL)
+                                                  (= (.kind node)
+                                                     bodies/INDIRECT-CALL))))
+                                (break
+                                  :try
+                                    (Err [bool bodies/Error]
+                                         (bodies/InvalidSignature (.owner body)))))
+                              (when (> (+ (len (.operands output))
+                                          (cast i64 count))
+                                       4294967295)
+                                (break
+                                  :try (Err [bool bodies/Error] (bodies/Limit))))
+                              (for child (range (cast i64 first)
+                                                (+ (cast i64 first)
+                                                   (cast i64 count)))
+                                (push! (mut (.operands output))
+                                       (cast u32 child))))))
+                        (set! (.start node) (cast u32 before))
+                        (set! (.count node)
+                              (cast u32 (- (len (.operands output)) before))))
+                      (when (= (.kind node) bodies/PARAMETER)
+                        (when (>= (.payload node) (.count original))
+                          (break :try (Err [bool bodies/Error] (bodies/Limit))))
+                        (when (!= (p/iand (.flags (get (.parameters source)
+                                                       (+ (cast i64
+                                                                (.start original))
+                                                          (cast i64
+                                                                (.payload node)))))
+                                          (: 2 u32))
+                                  0)
+                          (break
+                            :try
+                              (Err [bool bodies/Error]
+                                   (bodies/InvalidSignature (.owner body)))))
+                        (set! (.payload node)
+                              (get offsets (cast i64 (.payload node)))))
+                      (when (= (.kind node) bodies/LOCAL)
+                        (set! (.payload node)
+                              (try! (scalar mapping (.payload node)))))
+                      (when (= (.kind node) bodies/PAYLOAD)
+                        (let [slot (cast i64 (.payload node))]
+                          (set! (mut (.operands output))
+                                slot
+                                (try! (scalar mapping
+                                              (get (.operands body) slot))))))
+                      (try! (bodies/emit! (mut output) node))
+                      (push! (mut mapping) (declarations/key start 1))))))
+            (set! (.root output) (try! (scalar mapping (.root body))))
+            (for target (.targets body)
+              (push! (mut (.targets output))
+                     (if (= target 0) 0 (try! (scalar mapping target)))))
+            (Ok [bool bodies/Error] true))]
+    (match result
+      (Ok [_] (bodies/free-body! (mut body)) (set! (mut body) output))
+      (_ (bodies/free-body! (mut output))))
+    (free! (mut roots))
+    (free! (mut offsets))
+    (free! (mut mapping))
+    result))

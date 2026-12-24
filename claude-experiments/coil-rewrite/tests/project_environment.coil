@@ -1,0 +1,48 @@
+(module rewrite.tests.project_environment)
+(import "rewrite.project_environment" :as environment)
+(import "coil.os" :as os)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr])
+
+; Nested scopes preserve the exact state they replace, including empty values.
+; The outer scope makes this test independent of the caller's environment.
+(deftest scope-restores-absence-empty-and-first-value
+  (let [a (malloc-allocator)
+        key "COIL_REWRITE_SCOPE_TEST"
+        (mut outer) (environment/new a)]
+    (assert (match (environment/put! (mut outer) key "caller")
+              (Ok [_] true)
+              (_ false)))
+    (let [(mut inner) (environment/new a)]
+      (assert (match (environment/put! (mut inner) key "")
+                (Ok [_] true)
+                (_ false)))
+      (assert-eq (from-cstr (os/getenv c"COIL_REWRITE_SCOPE_TEST")) "")
+      (assert (match (environment/put! (mut inner) key "replacement")
+                (Ok [_] true)
+                (_ false)))
+      (assert (environment/close! (mut inner)))
+      (assert-eq (from-cstr (os/getenv c"COIL_REWRITE_SCOPE_TEST")) "caller"))
+    (assert (match (os/unset-env! a key) (Ok [_] true) (_ false)))
+    (let [(mut inner) (environment/new a)]
+      (assert (match (environment/put! (mut inner) key "temporary")
+                (Ok [_] true)
+                (_ false)))
+      (assert (environment/close! (mut inner)))
+      (assert-eq (cast u64 (os/getenv c"COIL_REWRITE_SCOPE_TEST")) 0))
+    (assert (environment/close! (mut outer)))))
+
+(deftest inherited-marker-distinguishes-empty-from-absent
+  (let [a (malloc-allocator)
+        (mut scope) (environment/new a)]
+    (assert (match (environment/put! (mut scope) "COIL_NAMESPACE_ROOTS" "")
+              (Ok [_] true)
+              (_ false)))
+    (assert (environment/inherited?))
+    (assert (match (environment/default! (mut scope)
+                                         "COIL_NAMESPACE_ROOTS"
+                                         "different")
+              (Ok [_] true)
+              (_ false)))
+    (assert-eq (from-cstr (os/getenv c"COIL_NAMESPACE_ROOTS")) "")
+    (assert (environment/close! (mut scope)))))

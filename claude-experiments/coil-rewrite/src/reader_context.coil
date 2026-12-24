@@ -1,0 +1,128 @@
+(module rewrite.reader_context)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.cli_options" :as options)
+(import "coil.str" :use [from-cstr starts-with])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; The invocation owns the selected project's dependency records. Choose by
+; actual source roots, then fall back to its configured consumer manifest.
+(defn package-for [(a (dyn Allocator))
+                   (manifest (ptr project/Manifest))
+                   (path (slice u8))]
+  (-> (slice u8))
+  (let [configured (options/getenv c"COIL_MANIFEST_PATH")
+        (mut result)
+          (if (= (cast u64 configured) 0)
+              ""
+              (match (project/m-realpath a (from-cstr configured))
+                (Some [path] path)
+                (_ "")))
+        absolute (match (project/m-realpath a path) (Some [path] path) (_ path))
+        (mut depth) -1]
+    (for package (load (.dep-packages manifest))
+      (for root (load (.roots package))
+        (let [root
+                (match (project/m-realpath a root) (Some [path] path) (_ root))]
+          (when (and (> (len root) depth)
+                     (or (= root absolute)
+                         (starts-with absolute (project/sconcat a root "/"))))
+            (set! depth (len root))
+            (set! result
+                  (match (project/m-realpath a
+                                             (project/path-join a
+                                                                (.root package)
+                                                                "Coil.toml"))
+                    (Some [path] path)
+                    (_ result)))))))
+    result))
+
+(defstruct Input [(path (slice u8)) (text (slice u8))])
+
+; Driver contexts are unlocated authored syntax, as with mk-sexp in the
+; reference driver. They are not reader-created datum. Deriving an identifier
+; from any context component must preserve the target's ordinary scope zero.
+(defn authored-context! [(context (mut code/Context)) (root (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (let [(mut work) (ArrayList::new [(ptr i8)] (.alc (.regions context)))
+        result
+          (try
+            (push! (mut work) root)
+            (while (> (len work) 0)
+              (let [node (get work (- (len work) 1))]
+                (pop! (mut work))
+                (set! (mut (.identities context))
+                      (p/cast u64 node)
+                      (code/identity-record 0 "" 0))
+                (when (code/list? (try! (code/tag context node)))
+                  (for i (range 0 (try! (code/count! (mut context) node)))
+                    (push! (mut work) (try! (code/nth! (mut context) node i)))))))
+            (Ok root))]
+    (free! (mut work))
+    result))
+
+; Input text borrows command-owned source leases; published Code strings copy
+; their bytes into the invocation context. No reader receives a parser AST.
+(defn make-invocation! [(context (mut code/Context))
+                        (file u32)
+                        (kind-name (slice u8))
+                        (batch (slice Input))
+                        (arguments (slice (slice u8)))
+                        (package (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (>= (cast i64 file) (len (.files (.store context))))
+      (break :try (Err (code/InvalidOperation))))
+    (let [source (get (.files (.store context)) (cast i64 file))
+          empty (try! (code/arguments! (mut context) []))
+          head (try! (code/atom! (mut context) empty 1 "read-context"))
+          path (try! (code/atom! (mut context) empty 2 (slice (.path source))))
+          text (try! (code/atom! (mut context) empty 2 (slice (.bytes source))))
+          kind (try! (code/atom! (mut context) empty 1 kind-name))
+          (mut inputs) (try! (code/builder! (mut context)))
+          inputs-head (try! (code/atom! (mut context) empty 1 "read-inputs"))
+          _inputs-head (try! (code/push! (mut context) inputs inputs-head))
+          (mut args) (try! (code/builder! (mut context)))
+          args-head (try! (code/atom! (mut context) empty 1 "reader-args"))
+          _args-head (try! (code/push! (mut context) args args-head))
+          pkg (try! (code/atom! (mut context) empty 1 "read-package"))
+          name (try! (code/atom! (mut context) empty 2 package))
+          pkg (try! (code/arguments! (mut context) [pkg name]))]
+      (for input batch
+        (let [one (try! (code/atom! (mut context) empty 1 "read-input"))
+              path (try! (code/atom! (mut context) empty 2 (.path input)))
+              text (try! (code/atom! (mut context) empty 2 (.text input)))
+              one (try! (code/arguments! (mut context) [one path text kind]))]
+          (try! (code/push! (mut context) inputs one))))
+      (for argument arguments
+        (try! (code/push! (mut context)
+                          args
+                          (try! (code/atom! (mut context) empty 2 argument)))))
+      (let [inputs (try! (code/freeze! (mut context) inputs))
+            args (try! (code/freeze! (mut context) args))]
+        (authored-context! (mut context)
+                           (try! (code/arguments! (mut context)
+                                                  [head path text kind inputs
+                                                   args pkg])))))))
+
+(defn make! [(context (mut code/Context)) (file u32) (package (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (make-mode! (mut context) file "entry" package))
+
+; Direct Code/registered entry runners describe this one input and have no
+; native batch or reader arguments, independently of their CLI source fragments.
+(defn make-mode! [(context (mut code/Context))
+                  (file u32)
+                  (kind-name (slice u8))
+                  (package (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (if (>= (cast i64 file) (len (.files (.store context))))
+      (Err (code/InvalidOperation))
+      (let [source (get (.files (.store context)) (cast i64 file))
+            input
+              (Input :path (slice (.path source)) :text (slice (.bytes source)))]
+        (make-invocation! (mut context) file kind-name [input] [] package))))

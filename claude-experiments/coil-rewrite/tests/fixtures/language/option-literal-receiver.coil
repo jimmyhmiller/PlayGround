@@ -1,0 +1,5 @@
+(defn small [] (-> (Option u32))
+  (Some 5))
+
+(defn main [] (-> i64)
+  (if (= (Some 5) (small)) 1 0))

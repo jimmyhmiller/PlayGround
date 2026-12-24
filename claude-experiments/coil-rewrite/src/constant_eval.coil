@@ -1,0 +1,2218 @@
+(module rewrite.constant_eval)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.constant_values" :as values :use [Value])
+(import "rewrite.annotation_values" :as annotations)
+(import "rewrite.annotation_uses" :as uses)
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.compiler_lowering" :as compiler)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.interp" :as interp)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+(import "coil.try" :use [try try!])
+(import "rewrite.constant_capture" :as capture)
+(import "rewrite.native_layout" :as layout)
+(import "coil.str" :use [StrBuf format!])
+
+; Scalar bits or owned byte-pool ranges plus their canonical type. Values retain no owned
+; source or LLVM handles and borrow the type model's lifetime. Publication must
+; separately establish serializability, including address-derived integer bits.
+(defsum Error
+  (Build [(error compiler/Error)])
+  (Fault)
+  (Unsupported [(type u32)])
+  (Capture [(error capture/Error)])
+  (State))
+
+(defn free-error! [(a (dyn Allocator)) (error Error)] (-> void)
+  (match error (Build [error] (compiler/free-error! a error)) (_ 0)))
+
+(defn supported? [(model types/Table) (type u32)] (-> bool)
+  (and (!= type 0)
+       (< (cast i64 type) (len (.nodes model)))
+       (let [node (get (.nodes model) (cast i64 type))
+             kind (.kind node)
+             bits (.identity node)]
+         (or (ir/text-type? model type false)
+             (ir/text-type? model type true)
+             (and (= (.count node) 0)
+                  (or (= kind k/BOOL)
+                      (and (= kind k/FLOAT) (or (= bits 32) (= bits 64)))
+                      (and (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+                           (> bits 0)
+                           (<= bits 128))))))))
+
+(defn mask [(bits u64)] (-> u64)
+  (cond (= bits 0) 0
+        (>= bits 64) (p/cast u64 (: -1 i64))
+        :else (- (p/ishl (: 1 u64) bits) 1)))
+
+(defn normalize [(model types/Table) (type u32) (low u64) (high u64)] (-> Value)
+  (let [node (get (.nodes model) (cast i64 type))
+        bits (if (= (.kind node) k/BOOL) (: 1 u64) (.identity node))]
+    (values/Value
+      :low (p/iand low (mask bits))
+      :high (if (> bits 64) (p/iand high (mask (- bits 64))) 0)
+      :type type
+      :flags 0)))
+
+; Type ascriptions preserve the literal category; sequence/computation syntax
+; does not, even if the evaluator can reduce it without native execution.
+(defn initializer-flags [(tree syntax/Tree)
+                         (bytes (slice u8))
+                         (site u32)
+                         (folded (Option Value))] (-> u32)
+  (let [(mut at) site]
+    (loop (let [node (s/at tree at)
+                head (if (= (.tag node) 5) (.first node) 0)]
+            (if (and (!= head 0)
+                     (= (.tag (s/at tree head)) 10)
+                     (= (s/symbol-name tree bytes head) ""))
+                (set! at (s/next tree head))
+                (break))))
+    (let [node (s/at tree at)
+          tag (.tag node)]
+      (cond (or (= tag 8)
+                (= tag 9)
+                (= tag 2)
+                (= tag 3)
+                (and (syntax/symbol? node)
+                     (match (syntax/character (syntax/text tree bytes node))
+                       (Some [value] (>= value 0))
+                       (_ false))))
+              values/LITERAL
+            (syntax/symbol? node)
+              (match folded
+                (Some [value] (p/iand (.flags value) values/LITERAL))
+                (_ (: 0 u32)))
+            :else (: 0 u32)))))
+
+; Only single-value wrappers are transparent. Calls, binding scopes, conditionals
+; and other computations retain their ordinary effects and use native evaluation.
+(defn literal [(model types/Table) (body ir/Body)] (-> (Option Value))
+  (block
+    :literal
+      (let [type (.type (get (.nodes body) (cast i64 (.root body))))
+            (mut at) (.root body)]
+        (when (not (supported? model type)) (break :literal (None)))
+        (loop (let [node (get (.nodes body) (cast i64 at))
+                    kind (.kind node)]
+                (when (!= (.type node) type) (break :literal (None)))
+                (cond (and (or (= kind ir/SEQUENCE) (= kind ir/ASCRIPTION))
+                           (= (.count node) 1))
+                        (set! at
+                              (get (.operands body) (cast i64 (.start node))))
+                      (ir/constant? kind)
+                        (break
+                          :literal
+                            (if (= (p/cast u64 (.constants model)) 0)
+                                (None)
+                                (ir/constant-data model node)))
+                      (= kind ir/INTEGER)
+                        (let [bits
+                                (.identity (get (.nodes model)
+                                                (cast i64 (.payload node))))]
+                          ; LLVMConstInt's source-literal path sign-extends its 64 bits.
+                          (break
+                            :literal
+                              (Some (normalize model
+                                               type
+                                               bits
+                                               (if (!= (p/iand bits
+                                                               (p/ishl (: 1 u64)
+                                                                       63))
+                                                       0)
+                                                   (p/cast u64 (: -1 i64))
+                                                   0)))))
+                      (= kind ir/WIDE-INTEGER)
+                        (let [bits (ir/wide-integer body node)]
+                          (break
+                            :literal
+                              (Some (normalize model
+                                               type
+                                               (.low bits)
+                                               (.high bits)))))
+                      (= kind ir/BOOLEAN)
+                        (break
+                          :literal
+                            (Some (normalize model
+                                             type
+                                             (cast u64 (.payload node))
+                                             0)))
+                      (= kind ir/FLOAT)
+                        (let [(mut bits)
+                                (.identity (get (.nodes model)
+                                                (cast i64 (.payload node))))]
+                          (when (= (.identity (get (.nodes model)
+                                                   (cast i64 type)))
+                                   32)
+                            (let [value (load (p/cast (ptr f64) (mut bits)))
+                                  small (cast f32 value)]
+                              (set! bits 0)
+                              (store! (p/cast (ptr f32) (mut bits)) small)))
+                          (break :literal (Some (normalize model type bits 0))))
+                      :else (break :literal (None))))))))
+
+; Scratch borrows one immutable declaration/signature generation. Folded scalar
+; values survive suspension within the same retained session, model and target.
+; Literal constants share semantic metadata and allocate no LLVM/JIT context.
+; After open!, keep the engine and borrowed session/index/model/signatures at
+; stable addresses. Suspend before mutating the selected index or signatures.
+(defstruct RetainedConstant [(owner u32) (file u32) (node u32)])
+
+(defstruct Engine
+  [(session-owner (ptr loader/Session))
+   (model-owner (ptr types/Table))
+   (word-bits u32)
+   (machine-owner target/Machine)
+   (retained (ArrayList RetainedConstant))
+   (retained-set (HashMap u32 bool))
+   (annotations-failed bool)
+   (index (ptr declarations/Index))
+   (metadata compiler/StagingMetadata)
+   (bound fields/Instances)
+   (registry instances/Table)
+   (context traits/Context)
+   (semantic (ptr semantic/Table))
+   (sigs (ptr signatures/Table))
+   (values values/Table)
+   (annotations annotations/Table)
+   (active (HashMap u32 bool))
+   (annotations-attempted bool)
+   (ready bool)])
+
+(defn new [(a (dyn Allocator))] (-> Engine)
+  (Engine
+    :session-owner (p/cast (ptr loader/Session) 0)
+    :model-owner (p/cast (ptr types/Table) 0)
+    :word-bits 0
+    :machine-owner (zeroed target/Machine)
+    :retained (ArrayList::new [RetainedConstant] a)
+    :retained-set (HashMap::new-scalar [u32 bool] a)
+    :annotations-failed false
+    :index (p/cast (ptr declarations/Index) 0)
+    :metadata (compiler/new-staging-metadata a)
+    :bound (fields/new-instances a)
+    :registry (instances/new a)
+    :context (zeroed traits/Context)
+    :semantic (p/cast (ptr semantic/Table) 0)
+    :sigs (p/cast (ptr signatures/Table) 0)
+    :annotations (annotations/new a)
+    :values (values/new a)
+    :active (HashMap::new-scalar [u32 bool] a)
+    :annotations-attempted false
+    :ready false))
+
+; Every immutable snapshot/publication keeps its declaration provenance until
+; engine close, including values that never enter the type-publication table.
+(defn retain-source! [(engine (mut Engine)) (owner u32)] (-> void)
+  (when (not (contains? (.retained-set engine) owner))
+    (let [decl (get (.declarations (load (.index engine))) (cast i64 owner))]
+      (push! (mut (.retained engine))
+             (RetainedConstant
+               :owner owner
+               :file (.file decl)
+               :node (.node decl))))
+    (set! (mut (.retained-set engine)) owner true)))
+
+; Copy literal bytes into evaluator-owned storage without constructing a JIT.
+; Aliases reuse their byte offset/extent through the ordinary literal path.
+(defn fold! [(engine (mut Engine)) (model types/Table) (body ir/Body)]
+  (-> (Result (Option Value) Error))
+  (block :fold
+    (match (literal model body)
+      (Some [value] (break :fold (Ok (Some value))))
+      (_ 0))
+    (let [type (.type (get (.nodes body) (cast i64 (.root body))))
+          (mut at) (.root body)]
+      (loop (let [node (get (.nodes body) (cast i64 at))
+                  kind (.kind node)]
+              (when (!= (.type node) type) (break :fold (Ok (None [Value]))))
+              (cond (and (or (= kind ir/SEQUENCE) (= kind ir/ASCRIPTION))
+                         (= (.count node) 1))
+                      (set! at (get (.operands body) (cast i64 (.start node))))
+                    (or (= kind ir/STRING) (= kind ir/CSTRING))
+                      (let [span (get (.texts body) (cast i64 (.payload node)))
+                            text
+                              (subslice (.bytes body)
+                                        (cast i64 (.offset span))
+                                        (+ (cast i64 (.offset span))
+                                           (cast i64 (.size span))))]
+                        (break
+                          :fold
+                            (match (values/store-bytes! (mut (.values engine))
+                                                        type
+                                                        text)
+                              (Ok [value] (Ok (Some value)))
+                              (_ (Err [(Option Value) Error] (State))))))
+                    :else (break :fold (Ok (None [Value])))))))))
+
+; Called before the evaluator's native image closes. Only owned object IDs and
+; scalar bits escape; pointer-bearing byte results are copied immediately.
+(defn readable-bytes [(regions (ptr u64)) (address u64)] (-> u64)
+  (let [count (load regions)
+        (mut available) (: 0 u64)]
+    (for i (range 0 (cast i64 count))
+      (let [start (load (p/index regions (+ 1 (* i 3))))
+            size (load (p/index regions (+ 2 (* i 3))))]
+        (when (and (>= address start) (< (- address start) size))
+          (when (> (- size (- address start)) available)
+            (set! available (- size (- address start)))))))
+    available))
+
+;; Readability of memory the evaluated program points at, outside the regions
+;; it registered: writing bytes to a pipe makes the kernel copy them, and an
+;; unreadable range fails with EFAULT rather than a fault. Read back to drain.
+(extern pipe :cc (cc/C) [(ptr i32)] (-> i32))
+
+(extern write :cc (cc/C) [i32 (ptr u8) usize] (-> isize))
+
+(extern read :cc (cc/C) [i32 (ptr u8) usize] (-> isize))
+
+(extern close :cc (cc/C) [i32] (-> i32))
+
+(const PAGE (: 4096 u64))
+
+(defstruct Probe [(fds (array i32 2)) (buffer (array u8 4096))])
+
+(defn probe-open! [(probe (mut Probe))] (-> bool)
+  (= (pipe (p/cast (ptr i32) (mut (.fds probe)))) 0))
+
+(defn probe-close! [(probe (mut Probe))] (-> void)
+  (close (get (.fds probe) 0))
+  (close (get (.fds probe) 1)))
+
+(defn readable! [(probe (mut Probe)) (address u64) (size u64)] (-> bool)
+  (let [(mut at) (: 0 u64)]
+    (loop (when (>= at size) (break true))
+      (let [chunk (if (> (- size at) PAGE) PAGE (- size at))
+            written
+              (write (get (.fds probe) 1)
+                     (p/cast (ptr u8) (+ address at))
+                     (cast usize chunk))]
+        (when (!= written (cast isize chunk)) (break false))
+        (read (get (.fds probe) 0)
+              (p/cast (ptr u8) (mut (.buffer probe)))
+              (cast usize chunk))
+        (set! at (+ at chunk))))))
+
+(defn capture! [(engine (mut Engine))
+                (model types/Table)
+                (type u32)
+                (low u64)
+                (high u64)
+                (regions (ptr u64))] (-> (Result Value Error))
+  (block :capture
+    (when (not (or (ir/text-type? model type false)
+                   (ir/text-type? model type true)))
+      (break :capture (Ok (normalize model type low high))))
+    ; Materializing an empty slice needs no readable source address. Its
+    ; target representation is an empty byte object, as for an empty literal.
+    (when (and (ir/text-type? model type false) (= high 0))
+      (break
+        :capture
+          (match (values/store-bytes! (mut (.values engine)) type "")
+            (Ok [value] (Ok value))
+            (_ (Err [Value Error] (State))))))
+    ; Bytes outside the image's static regions were produced by the evaluated
+    ; program itself, its heap for instance: read them at the extent it gave,
+    ; once the kernel confirms they are readable. Region bytes stay bounded.
+    (when (= low 0) (break :capture (Err [Value Error] (Unsupported type))))
+    (let [available (readable-bytes regions low)
+          bounded (!= available 0)
+          (mut size) high
+          (mut probe) (zeroed Probe)]
+      (when (and (not bounded) (not (probe-open! (mut probe))))
+        (break :capture (Err [Value Error] (State))))
+      (let [answer
+              (block :read
+                (when (ir/text-type? model type true)
+                  (set! size 0)
+                  (loop (when (and bounded (>= size available))
+                          (break :read (Err [Value Error] (Unsupported type))))
+                    ; Unbounded, each page is confirmed before the scan reads it.
+                    (when (and (not bounded)
+                               (or (= size 0) (= (p/urem (+ low size) PAGE) 0))
+                               (not (readable! (mut probe)
+                                               (+ low size)
+                                               (- PAGE
+                                                  (p/urem (+ low size) PAGE)))))
+                      (break :read (Err [Value Error] (Unsupported type))))
+                    (when (= (load (p/index (p/cast (ptr u8) low)
+                                            (cast i64 size)))
+                             0)
+                      (break))
+                    (set! size (+ size 1))))
+                (when (or (and bounded (> size available))
+                          (> size 9223372036854775807)
+                          (and (not bounded)
+                               (ir/text-type? model type false)
+                               (not (readable! (mut probe) low size))))
+                  (break :read (Err [Value Error] (Unsupported type))))
+                (Ok [Value Error] (zeroed Value)))]
+        (when (not bounded) (probe-close! (mut probe)))
+        (match answer (Err [error] (break :capture (Err error))) (_ 0)))
+      (let [text (slice::new [u8] (p/cast (ptr u8) low) (cast i64 size))]
+        (match (values/store-bytes! (mut (.values engine)) type text)
+          (Ok [value] (Ok value))
+          (_ (Err [Value Error] (State))))))))
+
+(defn detach! [(engine (mut Engine))] (-> (Result bool Error))
+  (try
+    (when (!= (len (.active engine)) 0) (break :try (Err (State))))
+    (let [model (.model (.metadata engine))]
+      (when (!= (p/cast u64 model) 0)
+        (when (= (.annotations model)
+                 (p/cast (ptr annotations/Table) (mut (.annotations engine))))
+          (set! (.annotations model) (p/cast (ptr annotations/Table) 0)))
+        (when (= (.constants model)
+                 (p/cast (ptr values/Table) (mut (.values engine))))
+          (set! (.constants model) (p/cast (ptr values/Table) 0))))
+      (when (.ready engine) (traits/free-context! (mut (.context engine))))
+      (instances/free-table! (mut (.registry engine)))
+      (fields/free-instances! (mut (.bound engine)))
+      (compiler/free-staging-metadata! (mut (.metadata engine)))
+      (set! (.context engine) (zeroed traits/Context))
+      (set! (.index engine) (p/cast (ptr declarations/Index) 0))
+      ; Unpublished runtime types are generation-local checking results. Only
+      ; validated value publications may survive a source-generation refresh.
+      (clear! (mut (.runtime-types (.values engine))))
+      (set! (.ready engine) false)
+      (set! (.annotations-attempted engine) false)
+      (set! (.sigs engine) (p/cast (ptr signatures/Table) 0))
+      (Ok true))))
+
+(defn suspend! [(engine (mut Engine))] (-> (Result bool Error))
+  (try
+    (when (and (not (.ready engine)) (= (p/cast u64 (.index engine)) 0))
+      (break :try (Ok true)))
+    (try! (detach! (mut engine)))
+    (let [a (.alc (.active engine))]
+      (set! (.registry engine) (instances/new a))
+      (set! (.bound engine) (fields/new-instances a))
+      (set! (.metadata engine) (compiler/new-staging-metadata a)))
+    (Ok true)))
+
+; Move only immutable publications into final compilation. Closing the
+; evaluator's metadata before final lowering avoids retaining two semantic graphs.
+(defstruct Published [(values values/Table) (annotations annotations/Table)])
+
+(defn new-published [(a (dyn Allocator))] (-> Published)
+  (Published :values (values/new a) :annotations (annotations/new a)))
+
+(defn free-published! [(published (mut Published))] (-> void)
+  (values/free-table! (mut (.values published)))
+  (annotations/free-table! (mut (.annotations published))))
+
+(defn finish! [(engine (mut Engine))] (-> (Result Published Error))
+  (try
+    (when (or (not (.ready engine))
+              (not (.annotations-attempted engine))
+              (.annotations-failed engine)
+              (not (annotations/complete? (.annotations engine))))
+      (break :try (Err (State))))
+    (try! (suspend! (mut engine)))
+    (let [published
+            (Published
+              :values (.values engine)
+              :annotations (.annotations engine))
+          a (.alc (.active engine))]
+      (set! (.values engine) (values/new a))
+      (set! (.annotations engine) (annotations/new a))
+      (Ok published))))
+
+(defn close! [(engine (mut Engine))] (-> void)
+  (match (detach! (mut engine)) (Ok [_] 0) (_ (assert false)))
+  (annotations/free-table! (mut (.annotations engine)))
+  (values/free-table! (mut (.values engine)))
+  (free! (mut (.active engine)))
+  (free! (mut (.retained engine)))
+  (free! (mut (.retained-set engine)))
+  (set! (.semantic engine) (p/cast (ptr semantic/Table) 0))
+  (set! (.session-owner engine) (p/cast (ptr loader/Session) 0))
+  (set! (.model-owner engine) (p/cast (ptr types/Table) 0))
+  (set! (.word-bits engine) 0)
+  (set! (.annotations-failed engine) false)
+  (set! (.machine-owner engine) (zeroed target/Machine)))
+
+(defn open-index-mode! [(engine (mut Engine))
+                        (session (mut loader/Session))
+                        (index (ptr declarations/Index))
+                        (model (mut types/Table))
+                        (sigs (mut signatures/Table))
+                        (machine target/Machine)
+                        (staging bool)] (-> (Result bool Error))
+  (try
+    (when (or (= (p/cast u64 index) 0)
+              (.ready engine)
+              (!= (p/cast u64 (.constants model)) 0)
+              (not (target/present? (.handle machine)))
+              (!= (p/cast u64 (.annotations model)) 0))
+      (break :try (Err (State))))
+    (when (.annotations-failed engine) (break :try (Err (State))))
+    (when (and (!= (p/cast u64 (.session-owner engine)) 0)
+               (or (!= (.session-owner engine)
+                       (p/cast (ptr loader/Session) (mut session)))
+                   (!= (.model-owner engine)
+                       (p/cast (ptr types/Table) (mut model)))
+                   (!= (.word-bits engine) (target/word-bits machine))
+                   (!= (.handle (.machine-owner engine)) (.handle machine))
+                   (!= (.level (.machine-owner engine)) (.level machine))
+                   (!= (.checks (.machine-owner engine)) (.checks machine))))
+      (break :try (Err (State))))
+    (for old (.retained engine)
+      (when (>= (cast i64 (.owner old)) (len (.declarations (load index))))
+        (break :try (Err (State))))
+      (let [decl (get (.declarations (load index)) (cast i64 (.owner old)))
+            left (get (.files (.store session)) (cast i64 (.file old)))
+            right (get (.files (.store session)) (cast i64 (.file decl)))
+            lt
+              (match (.tree left)
+                (Some [tree] tree)
+                (_ (break :try (Err (State)))))
+            rt
+              (match (.tree right)
+                (Some [tree] tree)
+                (_ (break :try (Err (State)))))]
+        (when (or (not (or (= (.kind decl) 8) (= (.kind decl) 9)))
+                  (not (syntax/same-form? lt
+                                          (slice (.bytes left))
+                                          (.node old)
+                                          rt
+                                          (slice (.bytes right))
+                                          (.node decl)
+                                          (.alc (.retained engine)))))
+          (break :try (Err (State))))))
+    (set! (.session-owner engine) (p/cast (ptr loader/Session) (mut session)))
+    (set! (.model-owner engine) (p/cast (ptr types/Table) (mut model)))
+    (set! (.word-bits engine) (target/word-bits machine))
+    (set! (.machine-owner engine) machine)
+    (set! (.index engine) index)
+    (try! (match (compiler/staging-metadata! (mut (.metadata engine))
+                                             (mut session)
+                                             (load index)
+                                             (mut model)
+                                             (target/word-bits machine))
+            (Ok [_] (Ok [bool Error] true))
+            (Err [error] (Err [bool Error] (Build error)))))
+    (let [context
+            (try! (match (traits/build-mode! (mut model)
+                                             (mut (.symbols session))
+                                             (compiler/environment-index (load session)
+                                                                         (load index))
+                                             sigs
+                                             (target/word-bits machine)
+                                             staging)
+                    (Ok [context] (Ok [traits/Context Error] context))
+                    (Err [error]
+                         (if (and staging (traits/waiting? error))
+                             (Ok [traits/Context Error]
+                                 (traits/routing (compiler/environment-index (load session)
+                                                                             (load index))))
+                             (Err [traits/Context Error]
+                                  (Build (compiler/Traits error)))))))]
+      (set! (.context engine) context))
+    (set! (.traits (.registry engine))
+          (p/cast (ptr traits/Context) (mut (.context engine))))
+    (set! (.sigs engine) (p/cast (ptr signatures/Table) (mut sigs)))
+    (set! (.annotations model)
+          (p/cast (ptr annotations/Table) (mut (.annotations engine))))
+    (set! (.constants model) (p/cast (ptr values/Table) (mut (.values engine))))
+    (set! (.ready engine) true)
+    (Ok true)))
+
+(defn open-index! [(engine (mut Engine))
+                   (session (mut loader/Session))
+                   (index (ptr declarations/Index))
+                   (model (mut types/Table))
+                   (sigs (mut signatures/Table))
+                   (machine target/Machine)] (-> (Result bool Error))
+  (open-index-mode! (mut engine)
+                    (mut session)
+                    index
+                    (mut model)
+                    (mut sigs)
+                    machine
+                    false))
+
+(defn open! [(engine (mut Engine))
+             (session (mut loader/Session))
+             (model (mut types/Table))
+             (sigs (mut signatures/Table))
+             (machine target/Machine)] (-> (Result bool Error))
+  (open-index! (mut engine)
+               (mut session)
+               (p/cast (ptr declarations/Index) (mut (.index session)))
+               (mut model)
+               (mut sigs)
+               machine))
+
+(defn build-error-index [(session loader/Session)
+                         (index declarations/Index)
+                         (owner u32)
+                         (error Error)] (-> compiler/Error)
+  (match error
+    (Build [error] error)
+    (Unsupported [_]
+                 (if (or (= owner 0)
+                         (>= (cast i64 owner) (len (.declarations index))))
+                     (compiler/State)
+                     (let [decl (get (.declarations index) (cast i64 owner))
+                           source
+                             (get (.files (.store session))
+                                  (cast i64 (.file decl)))
+                           tree
+                             (match (.tree source)
+                               (Some [tree] tree)
+                               (_ (do (assert false) (zeroed syntax/Tree))))]
+                       (compiler/Body (ir/Source (s/diagnostic tree
+                                                               (.file decl)
+                                                               (.node decl)
+                                                               "constant initializer requires a supported serializable value type"))))))
+    (_ (compiler/State))))
+
+(defn build-error [(session loader/Session) (owner u32) (error Error)]
+  (-> compiler/Error)
+  (build-error-index session (.index session) owner error))
+
+; This context lives on the suspended evaluator's stack; it is never retained
+; by the compiler. Nested evaluations share the value/active maps, while each
+; native compilation owns its own LLVM context, module and specialization IDs.
+(defstruct RequestContext
+  [(engine (ptr Engine))
+   (machine target/Machine)
+   (invocation (ptr runtime/Invocation))
+   (types-only bool)
+   (validate-only bool)])
+
+(defn runtime-type! [(engine (mut Engine))
+                     (owner u32)
+                     (machine target/Machine)
+                     (invocation (mut runtime/Invocation))]
+  (-> (Result u32 Error))
+  (try
+    (match (get (.runtime-types (.values engine)) owner)
+      (Some [type] (break :try (Ok type)))
+      (_ 0))
+    (when (contains? (.active engine) owner)
+      (break
+        :try (Err (Build (compiler/Body (ir/ConstantCycle owner 0 owner))))))
+    ; Declared storage has a written type and no initializer.
+    (when (= (.kind (get (.declarations (load (.index engine)))
+                         (cast i64 owner)))
+             12)
+      (let [session (.session (.metadata engine))
+            model (.model (.metadata engine))]
+        (match (ir/declared-storage-type! (mut model)
+                                          (mut (.symbols session))
+                                          (compiler/environment-index (load session)
+                                                                      (load (.index engine)))
+                                          owner
+                                          (target/word-bits machine))
+          (Ok [type]
+              (set! (mut (.runtime-types (.values engine))) owner type)
+              (break :try (Ok type)))
+          (Err [error] (break :try (Err (Build (compiler/Body error))))))))
+    (set! (mut (.active engine)) owner true)
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))
+          (mut request)
+            (RequestContext
+              :engine (p/cast (ptr Engine) (mut engine))
+              :machine machine
+              :invocation (p/cast (ptr runtime/Invocation) (mut invocation))
+              :types-only
+                (= (.kind (get (.declarations (load (.index engine)))
+                               (cast i64 owner)))
+                   9)
+              :validate-only true)
+          (mut resolver)
+            (compiler/ConstantResolver
+              :per-use false
+              :state (p/cast (ptr u8) (mut request))
+              :resolve (p/fnptr-of resolve-constant!))
+          result
+            (try (let [sig
+                         (try! (match (ir/constant-signature! (mut model)
+                                                              (mut (.symbols session))
+                                                              (compiler/environment-index (load session)
+                                                                                          (load (.index engine)))
+                                                              owner
+                                                              (target/word-bits machine))
+                                 (Ok [sig]
+                                     (Ok [signatures/Signature Error] sig))
+                                 (Err [error]
+                                      (Err [signatures/Signature Error]
+                                           (Build (compiler/Body error))))))
+                       (mut body)
+                         (try! (match (compiler/check-root-observed! (mut model)
+                                                                     (mut (.symbols session))
+                                                                     (compiler/environment-index (load session)
+                                                                                                 (load (.index engine)))
+                                                                     (.sigs engine)
+                                                                     sig
+                                                                     owner
+                                                                     (target/word-bits machine)
+                                                                     (p/cast (ptr instances/Table)
+                                                                             (mut (.registry engine)))
+                                                                     (.parameters (.metadata engine))
+                                                                     (.fields (.metadata engine))
+                                                                     (p/cast (ptr fields/Instances)
+                                                                             (mut (.bound engine)))
+                                                                     (p/cast (ptr traits/Context)
+                                                                             (mut (.context engine)))
+                                                                     (p/cast (ptr compiler/ConstantResolver)
+                                                                             (mut resolver))
+                                                                     false
+                                                                     (.semantic engine))
+                                 (Ok [body] (Ok [ir/Body Error] body))
+                                 (Err [error]
+                                      (Err [ir/Body Error] (Build error)))))
+                       type (.type (get (.nodes body) (cast i64 (.root body))))]
+                   ; Validation folds literals without running computed initializers.
+                   (when (= (.kind (get (.declarations (load (.index engine)))
+                                        (cast i64 owner)))
+                            8)
+                     (match (fold! (mut engine) (load model) body)
+                       (Ok [folded]
+                           (match folded
+                             (Some [value]
+                                   (when (= (values/find (.values engine) owner)
+                                            0)
+                                     (let [(mut value) value
+                                           decl
+                                             (get (.declarations (load (.index engine)))
+                                                  (cast i64 owner))
+                                           file
+                                             (get (.files (.store session))
+                                                  (cast i64 (.file decl)))
+                                           tree
+                                             (match (.tree file)
+                                               (Some [tree] tree)
+                                               (_ (do
+                                                    (assert false)
+                                                    (zeroed syntax/Tree))))]
+                                       (set! (.flags value)
+                                             (p/ior (p/iand (.flags value)
+                                                            values/BYTES)
+                                                    (initializer-flags tree
+                                                                       (slice (.bytes file))
+                                                                       (.body sig)
+                                                                       (Some value))))
+                                       (when (!= (p/iand (.flags value)
+                                                         values/LITERAL)
+                                                 0)
+                                         (match (values/publish! (mut (.values engine))
+                                                                 owner
+                                                                 value)
+                                           (Ok [_]
+                                               (retain-source! (mut engine)
+                                                               owner))
+                                           (_ (ir/free-body! (mut body))
+                                              (break :try (Err (State)))))))))
+                             (_ 0)))
+                       (Err [error]
+                            (ir/free-body! (mut body))
+                            (break :try (Err error)))))
+                   (ir/free-body! (mut body))
+                   (set! (mut (.runtime-types (.values engine))) owner type)
+                   (Ok [u32 Error] type)))]
+      (remove! (mut (.active engine)) owner)
+      result)))
+
+(defn resolve-constant! :cc (cc/C) [(opaque (ptr u8))
+                                    (owner u32)
+                                    (site u32)
+                                    (constant u32)]
+  (-> (Result u32 compiler/Error))
+  (if (= constant 0)
+      (resolve-comptime! (p/cast (ptr RequestContext) opaque) owner site)
+      (let [request (p/cast (ptr RequestContext) opaque)
+            engine (.engine request)
+            invocation (.invocation request)
+            checking
+              (or (.validate-only request)
+                  (and (.types-only request)
+                       (= (.kind (get (.declarations (load (.index engine)))
+                                      (cast i64 constant)))
+                          9)))]
+        (if (contains? (.active engine) constant)
+            (Err (compiler/Body (ir/ConstantCycle owner site constant)))
+            (if (and (not (.types-only request))
+                     (= (.kind (get (.declarations (load (.index engine)))
+                                    (cast i64 constant)))
+                        9))
+                (Err (compiler/Body (ir/Unsupported owner site)))
+                (match (if checking
+                           (runtime-type! (mut engine)
+                                          constant
+                                          (.machine request)
+                                          (mut invocation))
+                           (capture-use! (mut engine)
+                                         constant
+                                         (.machine request)
+                                         (mut invocation)))
+                  (Ok [id] (Ok (if checking 0 id)))
+                  (Err [error]
+                       (Err (build-error-index (load (.session (.metadata engine)))
+                                               (load (.index engine))
+                                               constant
+                                               error)))))))))
+
+; (comptime E) at site: a checking pass learns E's type; otherwise E runs now,
+; is read back like a computed definition, and its value becomes a snapshot.
+(defn resolve-comptime! [(request (ptr RequestContext)) (owner u32) (site u32)]
+  (-> (Result u32 compiler/Error))
+  (let [engine (.engine request)
+        invocation (.invocation request)
+        machine (.machine request)
+        session (.session (.metadata engine))
+        model (.model (.metadata engine))
+        index (load (.index engine))
+        decl (get (.declarations index) (cast i64 owner))
+        file (get (.files (.store session)) (cast i64 (.file decl)))
+        tree
+          (match (.tree file)
+            (Some [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        inner (s/next tree (.first (s/at tree site)))]
+    (match (check-expression-flags! (mut engine)
+                                    owner
+                                    inner
+                                    0
+                                    machine
+                                    (mut invocation)
+                                    (.validate-only request)
+                                    signatures/COMPTIME)
+      (Err [error] (Err (build-error-index (load session) index owner error)))
+      (Ok [checked]
+          (let [(mut body) checked
+                type (.type (get (.nodes body) (cast i64 (.root body))))]
+            (if (.validate-only request)
+                (do (ir/free-body! (mut body)) (Ok type))
+                (let [(mut readback)
+                        (capture/Readback
+                          :model model
+                          :source
+                            (p/cast (ptr fields/Table)
+                                    (mut (.fields (.metadata engine))))
+                          :instances
+                            (p/cast (ptr fields/Instances)
+                                    (mut (.bound engine)))
+                          :parameters
+                            (p/cast (ptr kinds/Table)
+                                    (mut (.parameters (.metadata engine))))
+                          :env (compiler/environment-index (load session) index))
+                      (mut text) (StrBuf::new (.alc (.nodes model)))]
+                  (push-str! (mut text)
+                             "comptime: this value cannot be materialized as a compile-time literal: its type holds ")
+                  (if (and (capture/object-type? (load model) type false)
+                           (capture/reason! (mut readback) (mut text) type))
+                      (do
+                        (ir/free-body! (mut body))
+                        (Err (compiler/Body (ir/Source (s/diagnostic tree
+                                                                     (.file decl)
+                                                                     inner
+                                                                     (str text))))))
+                      (let [result
+                              (evaluate-body! (mut engine)
+                                              (mut body)
+                                              (mut (.registry engine))
+                                              machine
+                                              (mut invocation))]
+                        (ir/free-body! (mut body))
+                        (match result
+                          (Ok [value]
+                              (match (values/capture! (mut (.values engine))
+                                                      value)
+                                (Ok [id] (Ok id))
+                                (_ (Err (compiler/State)))))
+                          (Err [error]
+                               (Err (build-error-index (load session)
+                                                       index
+                                                       owner
+                                                       error)))))))))))))
+
+; Occurrence results never overwrite type-demand/declaration publications.
+; The resolver returns the immutable snapshot directly to its suspended checker.
+(defn capture-use! [(engine (mut Engine))
+                    (owner u32)
+                    (machine target/Machine)
+                    (invocation (mut runtime/Invocation))]
+  (-> (Result u32 Error))
+  (try (let [value
+               (match (values/value (.values engine) owner)
+                 (Some [value]
+                       (if (!= (p/iand (.flags value) values/LITERAL) 0)
+                           (Ok [Value Error] value)
+                           (evaluate! (mut engine)
+                                      owner
+                                      machine
+                                      (mut invocation))))
+                 (_ (evaluate! (mut engine) owner machine (mut invocation))))
+             value (try! value)]
+         ; Literal metadata is safe to publish independently of type demands.
+         ; Computed aliases must not inherit an earlier type evaluation's value.
+         (when (and (!= (p/iand (.flags value) values/LITERAL) 0)
+                    (= (values/find (.values engine) owner) 0))
+           (match (values/publish! (mut (.values engine)) owner value)
+             (Ok [_] (retain-source! (mut engine) owner))
+             (_ (break :try (Err (State))))))
+         (match (values/capture! (mut (.values engine)) value)
+           (Ok [id] (retain-source! (mut engine) owner) (Ok id))
+           (_ (Err (State)))))))
+
+; Check one collected use against the exact active declaration generation.
+; Dependency resolution resumes the same expression checker; it does not replay
+; an already checked prefix or execute the annotation expression itself.
+(defn check-annotation-mode! [(engine (mut Engine))
+                              (use annotations/Use)
+                              (machine target/Machine)
+                              (invocation (mut runtime/Invocation))
+                              (capture-values bool)] (-> (Result ir/Body Error))
+  (try
+    (when (or (not (.ready engine))
+              (= (.owner use) 0)
+              (>= (cast i64 (.owner use))
+                  (len (.declarations (load (.index engine))))))
+      (break :try (Err (State))))
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))
+          index (load (.index engine))
+          env (compiler/environment-index (load session) index)
+          decl (get (.declarations index) (cast i64 (.owner use)))]
+      (when (or (!= (.file decl) (.file use))
+                (!= (.node decl) (.scope use))
+                (not (compiler/current-staging-metadata? (.metadata engine)
+                                                         session
+                                                         index
+                                                         model
+                                                         (target/word-bits machine))))
+        (break :try (Err (State))))
+      (let [schema (get (.annotations index) (.key use))]
+        (when (not (match schema
+                     (Some [owner] (= owner (.schema use)))
+                     (_ false)))
+          (break :try (Err (State)))))
+      (let [generics
+              (match (get (.functions (.sigs engine)) (.owner use))
+                (Some [sig] (.generics sig))
+                (_ (if (or (= (.kind decl) 4) (= (.kind decl) 5))
+                       (let [file
+                               (get (.files (.store session))
+                                    (cast i64 (.file decl)))]
+                         (match (.tree file)
+                           (Some [tree]
+                                 (match (headers/read tree
+                                                      (slice (.bytes file))
+                                                      decl)
+                                   (Ok [header] (.parameters header))
+                                   (_ (break :try (Err (State))))))
+                           (_ (break :try (Err (State))))))
+                       (: 0 u32))))
+            (mut request)
+              (RequestContext
+                :engine (p/cast (ptr Engine) (mut engine))
+                :machine machine
+                :invocation (p/cast (ptr runtime/Invocation) (mut invocation))
+                :types-only false
+                :validate-only (not capture-values))
+            (mut resolver)
+              (compiler/ConstantResolver
+                :per-use capture-values
+                :state (p/cast (ptr u8) (mut request))
+                :resolve (p/fnptr-of resolve-constant!))]
+        (match (compiler/check-annotation-observed! (mut model)
+                                                    (mut (.symbols session))
+                                                    env
+                                                    (.sigs engine)
+                                                    use
+                                                    generics
+                                                    (target/word-bits machine)
+                                                    (mut (.registry engine))
+                                                    (.parameters (.metadata engine))
+                                                    (.fields (.metadata engine))
+                                                    (mut (.bound engine))
+                                                    (mut (.context engine))
+                                                    (p/cast (ptr compiler/ConstantResolver)
+                                                            (mut resolver))
+                                                    (.semantic engine))
+          (Ok [body] (Ok body))
+          (Err [error] (Err (Build error))))))))
+
+; Check a source-owned declaration-time expression using the active generation
+; and the same dependency resolver as annotations and constant initializers.
+(defn check-annotation! [(engine (mut Engine))
+                         (use annotations/Use)
+                         (machine target/Machine)
+                         (invocation (mut runtime/Invocation))]
+  (-> (Result ir/Body Error))
+  (check-annotation-mode! (mut engine) use machine (mut invocation) true))
+
+(defn check-expression-mode! [(engine (mut Engine))
+                              (owner u32)
+                              (site u32)
+                              (expected u32)
+                              (machine target/Machine)
+                              (invocation (mut runtime/Invocation))
+                              (validation bool)] (-> (Result ir/Body Error))
+  (check-expression-flags! (mut engine)
+                           owner
+                           site
+                           expected
+                           machine
+                           (mut invocation)
+                           validation
+                           0))
+
+(defn check-expression-flags! [(engine (mut Engine))
+                               (owner u32)
+                               (site u32)
+                               (expected u32)
+                               (machine target/Machine)
+                               (invocation (mut runtime/Invocation))
+                               (validation bool)
+                               (flags u32)] (-> (Result ir/Body Error))
+  (try
+    (when (or (not (.ready engine))
+              (= owner 0)
+              (>= (cast i64 owner) (len (.declarations (load (.index engine))))))
+      (break :try (Err (State))))
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))
+          index (load (.index engine))
+          (mut request)
+            (RequestContext
+              :engine (p/cast (ptr Engine) (mut engine))
+              :machine machine
+              :invocation (p/cast (ptr runtime/Invocation) (mut invocation))
+              :types-only true
+              :validate-only validation)
+          (mut resolver)
+            (compiler/ConstantResolver
+              :per-use (not validation)
+              :state (p/cast (ptr u8) (mut request))
+              :resolve (p/fnptr-of resolve-constant!))]
+      (when (not (compiler/current-staging-metadata? (.metadata engine)
+                                                     session
+                                                     index
+                                                     model
+                                                     (target/word-bits machine)))
+        (break :try (Err (State))))
+      (match (compiler/check-expression-flagged! (mut model)
+                                                 (mut (.symbols session))
+                                                 (compiler/environment-index (load session)
+                                                                             index)
+                                                 (.sigs engine)
+                                                 owner
+                                                 site
+                                                 expected
+                                                 0
+                                                 (target/word-bits machine)
+                                                 (mut (.registry engine))
+                                                 (.parameters (.metadata engine))
+                                                 (.fields (.metadata engine))
+                                                 (mut (.bound engine))
+                                                 (mut (.context engine))
+                                                 (p/cast (ptr compiler/ConstantResolver)
+                                                         (mut resolver))
+                                                 (.semantic engine)
+                                                 flags)
+        (Ok [body] (Ok body))
+        (Err [error] (Err (Build error)))))))
+
+(defn check-expression! [(engine (mut Engine))
+                         (owner u32)
+                         (site u32)
+                         (expected u32)
+                         (machine target/Machine)
+                         (invocation (mut runtime/Invocation))]
+  (-> (Result ir/Body Error))
+  (check-expression-mode! (mut engine)
+                          owner
+                          site
+                          expected
+                          machine
+                          (mut invocation)
+                          false))
+
+; The evaluator's root calls this from its own frame, before returning, so
+; storage the value borrows from that frame is still readable.
+(defstruct HookSlot
+  [(callback (fnptr (cc/C) [(ptr u8) (ptr u8)] void)) (state (ptr u8))])
+
+(defstruct Hook
+  [(capture (ptr capture/Capture))
+   (type u32)
+   (root u32)
+   (failure (Option capture/Error))
+   (called bool)])
+
+(defn capture-hook! :cc (cc/C) [(state (ptr u8)) (value (ptr u8))] (-> void)
+  (let [hook (p/cast (ptr Hook) state)
+        target (.capture hook)]
+    (set! (.called hook) true)
+    (match (capture/capture-value! (mut target)
+                                   (p/cast u64 value)
+                                   (.type hook)
+                                   0
+                                   0)
+      (Ok [root] (set! (.root hook) root))
+      (Err [error] (set! (.failure hook) (Some error))))))
+
+; Evaluator tables are {count, rows...} of three words each.
+(defn table-rows [(executable jit/Session) (a (dyn Allocator)) (name (ptr i8))]
+  (-> (Result (ptr u64) Error))
+  (match (jit/lookup! executable a name)
+    (Ok [address] (Ok (p/cast (ptr u64) address)))
+    (Err [error] (Err (Build (compiler/Target error))))))
+
+; A pointer outside every static region has no link-time value: the reference
+; compiler's readback wording, at the definition.
+; Layout and readback failures are compiler faults, reported with the type.
+(defn capture-error [(engine Engine)
+                     (model (ptr types/Table))
+                     (owner u32)
+                     (error capture/Error)] (-> Error)
+  (let [session (load (.session (.metadata engine)))
+        index (load (.index engine))
+        decl (get (.declarations index) (cast i64 owner))
+        source (get (.files (.store session)) (cast i64 (.file decl)))
+        env (compiler/environment-index session index)
+        (mut text) (StrBuf::new (.alc (.nodes model)))]
+    (match error
+      (capture/Unmaterializable [failure]
+                                (push-str! (mut text)
+                                           "comptime: this value cannot be materialized as a compile-time literal: its type holds a value of type ")
+                                (type-text/write! (mut text)
+                                                  (load model)
+                                                  env
+                                                  (.type failure)))
+      (capture/Layout [_]
+                      (push-str! (mut text)
+                                 "internal compiler error: no evaluator layout for a captured static value"))
+      (capture/Unreported []
+                          (push-str! (mut text)
+                                     "internal compiler error: the evaluator returned without reporting its static value"))
+      (capture/Unreadable [type]
+                          (push-str! (mut text)
+                                     "internal compiler error: a captured static value of type ")
+                          (type-text/write! (mut text) (load model) env type)
+                          (push-str! (mut text) " does not match its layout")))
+    (match (.tree source)
+      (Some [tree]
+            (Build (compiler/Body (ir/Source (s/diagnostic tree
+                                                           (.file decl)
+                                                           (.node decl)
+                                                           (str text))))))
+      (_ (Capture error)))))
+
+(defn capture-object! [(engine (mut Engine))
+                       (executable jit/Session)
+                       (model (ptr types/Table))
+                       (type u32)
+                       (owner u32)
+                       (machine target/Machine)
+                       (invocation (mut runtime/Invocation))
+                       (address u64)
+                       (absolute bool)] (-> (Result Value Error))
+  (try (let [a (.alc (.nodes model))
+             hook-at (try! (table-rows executable a c"rewrite.constant.hook"))
+             region-rows
+               (try! (table-rows executable a c"rewrite.constant.regions"))
+             function-rows
+               (try! (table-rows executable a c"rewrite.constant.functions"))
+             (mut regions) (ArrayList::new [capture/Region] a)
+             (mut addresses) (ArrayList::new [capture/FunctionAddress] a)
+             (mut layouts) (zeroed layout/Table)]
+         (for i (range 0 (cast i64 (load region-rows)))
+           (push! (mut regions)
+                  (capture/Region
+                    :start (load (p/index region-rows (+ 1 (* i 3))))
+                    :size (load (p/index region-rows (+ 2 (* i 3))))
+                    :tag (load (p/index region-rows (+ 3 (* i 3)))))))
+         (for i (range 0 (cast i64 (load function-rows)))
+           (push! (mut addresses)
+                  (capture/FunctionAddress
+                    :address (load (p/index function-rows (+ 1 (* i 3))))
+                    :function
+                      (cast u32 (load (p/index function-rows (+ 2 (* i 3)))))
+                    :type
+                      (cast u32 (load (p/index function-rows (+ 3 (* i 3))))))))
+         (let [opened
+                 (layout/init! (mut layouts)
+                               model
+                               (.layout (target/host machine))
+                               8
+                               a)
+               (mut statics) (HashMap::new-scalar [u64 u32] a)
+               (mut state)
+                 (capture/Capture
+                   :values (p/cast (ptr values/Table) (mut (.values engine)))
+                   :model model
+                   :layouts (p/cast (ptr layout/Table) (mut layouts))
+                   :source
+                     (p/cast (ptr fields/Table)
+                             (mut (.fields (.metadata engine))))
+                   :index (.index engine)
+                   :parameters
+                     (p/cast (ptr kinds/Table)
+                             (mut (.parameters (.metadata engine))))
+                   :regions (slice regions)
+                   :functions (slice addresses)
+                   :statics statics
+                   :absolute absolute)
+               (mut hook)
+                 (Hook
+                   :capture (p/cast (ptr capture/Capture) (mut state))
+                   :type type
+                   :root 0
+                   :failure (None)
+                   :called false)
+               (mut output) [(: 0 u64) 0]
+               result
+                 (match opened
+                   (Err [error]
+                        (Err [Value Error]
+                             (capture-error (load engine)
+                                            model
+                                            owner
+                                            (capture/Layout error))))
+                   (Ok [_]
+                       (store! (p/cast (ptr HookSlot) hook-at)
+                               (HookSlot
+                                 :callback (p/fnptr-of capture-hook!)
+                                 :state (p/cast (ptr u8) (mut hook))))
+                       (p/call-ptr (p/cast (fnptr (cc/C) [(ptr u8)] void)
+                                           (p/cast (ptr i8) address))
+                                   (p/cast (ptr u8) (mut output)))
+                       (cond (!= (.failed invocation) 0)
+                               (Err [Value Error] (Fault))
+                             (not (.called hook))
+                               (Err [Value Error]
+                                    (capture-error (load engine)
+                                                   model
+                                                   owner
+                                                   (capture/Unreported)))
+                             :else
+                               (match (.failure hook)
+                                 (Some [error]
+                                       (Err [Value Error]
+                                            (capture-error (load engine)
+                                                           model
+                                                           owner
+                                                           error)))
+                                 (_ (Ok (Value
+                                          :low
+                                            (cast u64
+                                                  (values/add-object! (mut (.values engine))
+                                                                      (.root hook)
+                                                                      false))
+                                          :high 0
+                                          :type type
+                                          :flags values/OBJECT)))))))]
+           (free! (mut (.statics state)))
+           (free! (mut regions))
+           (free! (mut addresses))
+           (when (match opened (Ok [_] true) (_ false))
+             (layout/close! (mut layouts)))
+           result))))
+
+; The interpreted engine (COIL_META_INTERP=1) reads an object value back while
+; the fold's storage is live, with the region and function tables the fold's
+; interpreter reports, as the native root's capture hook does.
+(defstruct InterpHook
+  [(engine (ptr Engine))
+   (model (ptr types/Table))
+   (machine target/Machine)
+   (type u32)
+   (absolute bool)
+   (request (ptr interp/Request))
+   (root u32)
+   (failure (Option capture/Error))
+   (called bool)])
+
+(defn rows-regions [(rows (ptr u64)) (a (dyn Allocator))]
+  (-> (ArrayList capture/Region))
+  (let [(mut out) (ArrayList::new [capture/Region] a)]
+    (for i (range 0 (cast i64 (load rows)))
+      (push! (mut out)
+             (capture/Region
+               :start (load (p/index rows (+ 1 (* i 3))))
+               :size (load (p/index rows (+ 2 (* i 3))))
+               :tag (load (p/index rows (+ 3 (* i 3)))))))
+    out))
+
+(defn rows-functions [(rows (ptr u64)) (a (dyn Allocator))]
+  (-> (ArrayList capture/FunctionAddress))
+  (let [(mut out) (ArrayList::new [capture/FunctionAddress] a)]
+    (for i (range 0 (cast i64 (load rows)))
+      (push! (mut out)
+             (capture/FunctionAddress
+               :address (load (p/index rows (+ 1 (* i 3))))
+               :function (cast u32 (load (p/index rows (+ 2 (* i 3)))))
+               :type (cast u32 (load (p/index rows (+ 3 (* i 3))))))))
+    out))
+
+(defn interp-capture-hook! :cc (cc/C) [(state (ptr u8)) (value (ptr u8))]
+  (-> void)
+  (let [hook (p/cast (ptr InterpHook) state)
+        engine (.engine hook)
+        model (.model hook)
+        a (.alc (.nodes model))
+        request (.request hook)
+        (mut regions) (rows-regions (.regions request) a)
+        (mut addresses) (rows-functions (.functions request) a)
+        (mut layouts) (zeroed layout/Table)]
+    (set! (.called hook) true)
+    (match (layout/init! (mut layouts)
+                         model
+                         (.layout (target/host (.machine hook)))
+                         8
+                         a)
+      (Err [error] (set! (.failure hook) (Some (capture/Layout error))))
+      (Ok [_]
+          (let [(mut target)
+                  (capture/Capture
+                    :values (p/cast (ptr values/Table) (mut (.values engine)))
+                    :model model
+                    :layouts (p/cast (ptr layout/Table) (mut layouts))
+                    :source
+                      (p/cast (ptr fields/Table)
+                              (mut (.fields (.metadata engine))))
+                    :index (.index engine)
+                    :parameters
+                      (p/cast (ptr kinds/Table)
+                              (mut (.parameters (.metadata engine))))
+                    :regions (slice regions)
+                    :functions (slice addresses)
+                    :statics (HashMap::new-scalar [u64 u32] a)
+                    :absolute (.absolute hook))]
+            (match (capture/capture-value! (mut target)
+                                           (p/cast u64 value)
+                                           (.type hook)
+                                           0
+                                           0)
+              (Ok [root] (set! (.root hook) root))
+              (Err [error] (set! (.failure hook) (Some error))))
+            (free! (mut (.statics target)))
+            (layout/close! (mut layouts)))))
+    (free! (mut regions))
+    (free! (mut addresses))))
+
+(defn execute-interpreted! [(engine (mut Engine))
+                            (body (ptr ir/Body))
+                            (origin (ptr instances/Table))
+                            (machine target/Machine)
+                            (invocation (mut runtime/Invocation))]
+  (-> (Result Value Error))
+  (let [session (.session (.metadata engine))
+        model (.model (.metadata engine))
+        a (.alc (.nodes model))
+        type (.type (get (.nodes body) (cast i64 (.root body))))
+        definition
+          (= (.kind (get (.declarations (load (.index engine)))
+                         (cast i64 (.owner body))))
+             9)
+        object (capture/object-type? (load model) type definition)
+        (mut request) (interp/new-meta-request a 2)
+        (mut hook)
+          (InterpHook
+            :engine (p/cast (ptr Engine) (mut engine))
+            :model model
+            :machine machine
+            :type type
+            :absolute (and definition (linkable? (load model) (load body)))
+            :request (p/cast (ptr interp/Request) (mut request))
+            :root 0
+            :failure (None)
+            :called false)
+        (mut context)
+          (RequestContext
+            :engine (p/cast (ptr Engine) (mut engine))
+            :machine machine
+            :invocation (p/cast (ptr runtime/Invocation) (mut invocation))
+            :types-only false
+            :validate-only false)
+        (mut resolver)
+          (compiler/ConstantResolver
+            :per-use true
+            :state (p/cast (ptr u8) (mut context))
+            :resolve (p/fnptr-of resolve-constant!))
+        decl
+          (get (.declarations (load (.index engine))) (cast i64 (.owner body)))]
+    (set! (.object request) object)
+    (set! (.hook request) (p/fnptr-of interp-capture-hook!))
+    (set! (.hook-state request) (p/cast (ptr u8) (mut hook)))
+    (let [result
+            (match (compiler/interpret-request! (mut session)
+                                                (load (.index engine))
+                                                (.file decl)
+                                                machine
+                                                (p/cast (ptr runtime/Invocation)
+                                                        (mut invocation))
+                                                (.owner body)
+                                                false
+                                                true
+                                                (mut model)
+                                                (.sigs engine)
+                                                (p/cast (ptr compiler/StagingMetadata)
+                                                        0)
+                                                (p/cast (ptr compiler/ConstantResolver)
+                                                        (mut resolver))
+                                                body
+                                                origin
+                                                (p/cast (ptr interp/Request)
+                                                        (mut request)))
+              (Err [error] (Err [Value Error] (Build error)))
+              (Ok [_]
+                  (cond (!= (.failed invocation) 0) (Err [Value Error] (Fault))
+                        object
+                          (cond (not (.called hook))
+                                  (Err [Value Error]
+                                       (capture-error (load engine)
+                                                      model
+                                                      (.owner body)
+                                                      (capture/Unreported)))
+                                :else
+                                  (match (.failure hook)
+                                    (Some [error]
+                                          (Err [Value Error]
+                                               (capture-error (load engine)
+                                                              model
+                                                              (.owner body)
+                                                              error)))
+                                    (_ (Ok (Value
+                                             :low
+                                               (cast u64
+                                                     (values/add-object! (mut (.values engine))
+                                                                         (.root hook)
+                                                                         false))
+                                             :high 0
+                                             :type type
+                                             :flags values/OBJECT)))))
+                        :else
+                          (capture! (mut engine)
+                                    (load model)
+                                    type
+                                    (get (.output request) 0)
+                                    (get (.output request) 1)
+                                    (.regions request)))))]
+      (interp/free-request! (mut request))
+      result)))
+
+; Native evaluation consumes a borrowed typed root through a detached instance.
+; It never installs or replaces a callable signature in the source namespace.
+(defn execute! [(engine (mut Engine))
+                (body (ptr ir/Body))
+                (origin (ptr instances/Table))
+                (machine target/Machine)
+                (invocation (mut runtime/Invocation))] (-> (Result Value Error))
+  (if (interp/meta-requested?)
+      (execute-interpreted! (mut engine) body origin machine (mut invocation))
+      (let [session (.session (.metadata engine))
+            model (.model (.metadata engine))
+            a (.alc (.nodes model))
+            type (.type (get (.nodes body) (cast i64 (.root body))))
+            (mut executable) (zeroed jit/Session)
+            (mut request)
+              (RequestContext
+                :engine (p/cast (ptr Engine) (mut engine))
+                :machine machine
+                :invocation (p/cast (ptr runtime/Invocation) (mut invocation))
+                :types-only false
+                :validate-only false)
+            (mut resolver)
+              (compiler/ConstantResolver
+                :per-use true
+                :state (p/cast (ptr u8) (mut request))
+                :resolve (p/fnptr-of resolve-constant!))
+            evaluated
+              (try
+                (try! (match (jit/open-native! (mut executable)
+                                               a
+                                               (.meta-level machine))
+                        (Ok [_] (Ok [bool Error] true))
+                        (Err [error]
+                             (Err [bool Error] (Build (compiler/Target error))))))
+                (try! (match (runtime/attach! (mut executable)
+                                              a
+                                              (p/cast (ptr runtime/Invocation)
+                                                      (mut invocation)))
+                        (Ok [_] (Ok [bool Error] true))
+                        (Err [error]
+                             (Err [bool Error] (Build (compiler/Target error))))))
+                (try! (match (compiler/compile-expression-index! (mut session)
+                                                                 (load (.index engine))
+                                                                 machine
+                                                                 executable
+                                                                 (mut model)
+                                                                 (.sigs engine)
+                                                                 body
+                                                                 origin
+                                                                 (p/cast (ptr compiler/ConstantResolver)
+                                                                         (mut resolver)))
+                        (Ok [_] (Ok [bool Error] true))
+                        (Err [error] (Err [bool Error] (Build error)))))
+                (let [address
+                        (try! (match (jit/lookup! executable
+                                                  a
+                                                  c"rewrite.constant")
+                                (Ok [address] (Ok [u64 Error] address))
+                                (Err [error]
+                                     (Err [u64 Error]
+                                          (Build (compiler/Target error))))))
+                      _object
+                        (when (capture/object-type? (load model)
+                                                    type
+                                                    (= (.kind (get (.declarations (load (.index engine)))
+                                                                   (cast i64
+                                                                         (.owner body))))
+                                                       9))
+                          (break
+                            :try
+                              (capture-object! (mut engine)
+                                               executable
+                                               model
+                                               type
+                                               (.owner body)
+                                               machine
+                                               (mut invocation)
+                                               address
+                                               (and (= (.kind (get (.declarations (load (.index engine)))
+                                                                   (cast i64
+                                                                         (.owner body))))
+                                                       9)
+                                                    (linkable? (load model)
+                                                               (load body))))))
+                      regions
+                        (if (or (ir/text-type? model type false)
+                                (ir/text-type? model type true))
+                            (try! (match (jit/lookup! executable
+                                                      a
+                                                      c"rewrite.constant.regions")
+                                    (Ok [address]
+                                        (Ok [(ptr u64) Error]
+                                            (p/cast (ptr u64) address)))
+                                    (Err [error]
+                                         (Err [(ptr u64) Error]
+                                              (Build (compiler/Target error))))))
+                            (p/cast (ptr u64) 0))
+                      (mut output) [(: 0 u64) 0]]
+                  (p/call-ptr (p/cast (fnptr (cc/C) [(ptr u8)] void)
+                                      (p/cast (ptr i8) address))
+                              (p/cast (ptr u8) (mut output)))
+                  (if (!= (.failed invocation) 0)
+                      (Err [Value Error] (Fault))
+                      (capture! (mut engine)
+                                (load model)
+                                type
+                                (get output 0)
+                                (get output 1)
+                                regions))))]
+        (match (jit/close! (mut executable) a)
+          (Err [error]
+               (match evaluated
+                 (Ok [_] (Err (Build (compiler/Target error))))
+                 (Err [_] (target/free-error! a error) evaluated)))
+          (_ evaluated)))))
+
+; Literal metadata needs no LLVM context. Other scalar expressions execute
+; eagerly; the caller retains the checked root and the source instance registry.
+(defn evaluate-body! [(engine (mut Engine))
+                      (body (ptr ir/Body))
+                      (origin (ptr instances/Table))
+                      (machine target/Machine)
+                      (invocation (mut runtime/Invocation))]
+  (-> (Result Value Error))
+  (try
+    (when (or (not (.ready engine))
+              (not (target/present? (.handle machine)))
+              (= (p/cast u64 body) 0)
+              (= (.root body) 0)
+              (>= (cast i64 (.root body)) (len (.nodes body))))
+      (break :try (Err (State))))
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))
+          type (.type (get (.nodes body) (cast i64 (.root body))))]
+      (when (not (compiler/current-staging-metadata? (.metadata engine)
+                                                     session
+                                                     (load (.index engine))
+                                                     model
+                                                     (target/word-bits machine)))
+        (break :try (Err (State))))
+      (when (!= (.failed invocation) 0) (break :try (Err (Fault))))
+      (when (not (or (supported? model type)
+                     (capture/object-type? (load model) type false)))
+        (break :try (Err (Unsupported type))))
+      (match (try! (fold! (mut engine) (load model) (load body)))
+        (Some [value] (Ok value))
+        (_ (execute! (mut engine) body origin machine (mut invocation)))))))
+
+; A definition naming a link-time address (a function, a C string, static
+; storage) is laid out around those addresses; any other value is computed at
+; compile time and must be readable back.
+;; A def's initializer is a link-time constant when every part of it is one,
+;; as the reference lays a static's data: literals, constants, zeroed values,
+;; function and static addresses, aggregates of them and the temporaries that
+;; hold them, and casts of a literal (an integer cast to a pointer is an
+;; absolute address).
+(defn linkable? [(model types/Table) (body ir/Body)] (-> bool)
+  (linkable-node? model body (.root body)))
+
+(defn linkable-node? [(model types/Table) (body ir/Body) (id u32)] (-> bool)
+  (let [node (get (.nodes body) (cast i64 id))
+        kind (.kind node)]
+    (cond (or (= kind ir/INTEGER)
+              (= kind ir/WIDE-INTEGER)
+              (= kind ir/FLOAT)
+              (= kind ir/BOOLEAN)
+              (= kind ir/STRING)
+              (= kind ir/CSTRING)
+              (= kind ir/ZEROED)
+              (= kind ir/FUNCTION-ADDRESS)
+              (= kind ir/GENERIC-ADDRESS)
+              (= kind ir/STATIC)
+              (= kind ir/EMPTY-SLICE)
+              (ir/constant? kind))
+            true
+          (or (= kind ir/STRUCT)
+              (= kind ir/SUM)
+              (= kind ir/ARRAY)
+              (= kind ir/ARRAY-SLICE)
+              (= kind ir/LOAD)
+              (= kind ir/BORROW)
+              (and (or (= kind ir/ASCRIPTION) (= kind ir/SEQUENCE))
+                   (= (.count node) 1)))
+            (block :parts
+              (for i (range 0 (cast i64 (.count node)))
+                (when (not (linkable-node? model
+                                           body
+                                           (get (.operands body)
+                                                (+ (cast i64 (.start node)) i))))
+                  (break :parts false)))
+              true)
+          (= kind ir/CAST)
+            (let [inner (get (.operands body) (cast i64 (.start node)))
+                  target (.kind (get (.nodes model) (cast i64 (.type node))))
+                  inner-kind (.kind (get (.nodes body) (cast i64 inner)))]
+              (cond (= target k/POINTER) (address-node? model body inner)
+                    (= target k/FUNCTION)
+                      (or (= inner-kind ir/FUNCTION-ADDRESS)
+                          (= inner-kind ir/GENERIC-ADDRESS)
+                          (address-node? model body inner))
+                    (or (= target k/SIGNED) (= target k/UNSIGNED))
+                      (or (= inner-kind ir/INTEGER)
+                          (= inner-kind ir/WIDE-INTEGER)
+                          (integer-constant? model body inner))
+                    (= target k/FLOAT) (= inner-kind ir/FLOAT)
+                    :else false))
+          :else false)))
+
+;; An integer literal, or a constant holding one, possibly under further casts.
+(defn integer-constant? [(model types/Table) (body ir/Body) (id u32)] (-> bool)
+  (let [node (get (.nodes body) (cast i64 id))
+        type (.kind (get (.nodes model) (cast i64 (.type node))))]
+    (and (ir/constant? (.kind node)) (or (= type k/SIGNED) (= type k/UNSIGNED)))))
+
+(defn address-node? [(model types/Table) (body ir/Body) (id u32)] (-> bool)
+  (let [node (get (.nodes body) (cast i64 id))
+        kind (.kind node)]
+    (cond (or (= kind ir/INTEGER) (= kind ir/WIDE-INTEGER)) true
+          (= kind ir/CAST)
+            (address-node? model
+                           body
+                           (get (.operands body) (cast i64 (.start node))))
+          :else (integer-constant? model body id))))
+
+(defn link-address? [(index declarations/Index) (body ir/Body)] (-> bool)
+  (block :linked
+    (for node (.nodes body)
+      (when (or (= (.kind node) ir/FUNCTION-ADDRESS)
+                (= (.kind node) ir/GENERIC-ADDRESS)
+                (= (.kind node) ir/CSTRING)
+                (= (.kind node) ir/STATIC))
+        (break :linked true)))
+    false))
+
+(defn evaluate-active! [(engine (mut Engine))
+                        (owner u32)
+                        (machine target/Machine)
+                        (invocation (mut runtime/Invocation))]
+  (-> (Result Value Error))
+  (try
+    (when (or (not (.ready engine)) (not (target/present? (.handle machine))))
+      (break :try (Err (State))))
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))
+          sigs (.sigs engine)
+          a (.alc (.nodes model))
+          (mut request)
+            (RequestContext
+              :engine (p/cast (ptr Engine) (mut engine))
+              :machine machine
+              :invocation (p/cast (ptr runtime/Invocation) (mut invocation))
+              :types-only false
+              :validate-only false)
+          (mut resolver)
+            (compiler/ConstantResolver
+              :per-use true
+              :state (p/cast (ptr u8) (mut request))
+              :resolve (p/fnptr-of resolve-constant!))]
+      (when (or (not (compiler/current-staging-metadata? (.metadata engine)
+                                                         session
+                                                         (load (.index engine))
+                                                         model
+                                                         (target/word-bits machine)))
+                (contains? (.functions sigs) owner))
+        (break :try (Err (State))))
+      (when (!= (.failed invocation) 0) (break :try (Err (Fault))))
+      (let [(mut sig)
+              (try! (match (ir/constant-signature! (mut model)
+                                                   (mut (.symbols session))
+                                                   (compiler/environment-index (load session)
+                                                                               (load (.index engine)))
+                                                   owner
+                                                   (target/word-bits machine))
+                      (Ok [sig] (Ok [signatures/Signature Error] sig))
+                      (Err [error]
+                           (Err [signatures/Signature Error]
+                                (Build (compiler/Body error))))))
+            checked
+              (try! (match (compiler/check-root-observed! (mut model)
+                                                          (mut (.symbols session))
+                                                          (compiler/environment-index (load session)
+                                                                                      (load (.index engine)))
+                                                          sigs
+                                                          sig
+                                                          owner
+                                                          (target/word-bits machine)
+                                                          (p/cast (ptr instances/Table)
+                                                                  (mut (.registry engine)))
+                                                          (.parameters (.metadata engine))
+                                                          (.fields (.metadata engine))
+                                                          (p/cast (ptr fields/Instances)
+                                                                  (mut (.bound engine)))
+                                                          (p/cast (ptr traits/Context)
+                                                                  (mut (.context engine)))
+                                                          (p/cast (ptr compiler/ConstantResolver)
+                                                                  (mut resolver))
+                                                          false
+                                                          (.semantic engine))
+                      (Ok [body] (Ok [ir/Body Error] body))
+                      (Err [error] (Err [ir/Body Error] (Build error)))))
+            (mut body) checked
+            type (.type (get (.nodes body) (cast i64 (.root body))))
+            declaration
+              (get (.declarations (load (.index engine))) (cast i64 owner))
+            source
+              (get (.files (.store session)) (cast i64 (.file declaration)))
+            tree
+              (match (.tree source)
+                (Some [tree] tree)
+                (_ (do (assert false) (zeroed syntax/Tree))))
+            _dependencies
+              (for node (.nodes body)
+                ; Declared storage is another unit's def, laid out at link time too.
+                (when (and (= (.kind node) ir/CONSTANT)
+                           (let [kind
+                                   (.kind (get (.declarations (load (.index engine)))
+                                               (cast i64 (.payload node))))]
+                             (or (= kind 9) (= kind 12))))
+                  (let [(mut text) (StrBuf::new a)]
+                    (format! (mut text)
+                             "a def's initializer cannot read the def '{}': defs are laid out when the program is linked, before any of them holds a value; make it a const"
+                             (names/spelling (.symbols session)
+                                             (.name (get (.declarations (load (.index engine)))
+                                                         (cast i64
+                                                               (.payload node))))))
+                    (ir/free-body! (mut body))
+                    ; Diagnostics end the build; the message lives in the model's arena.
+                    (break
+                      :try
+                        (Err (Build (compiler/Body (ir/Source (s/diagnostic tree
+                                                                            (.file declaration)
+                                                                            (.site node)
+                                                                            (str text)))))))))
+                (when (and (= (.kind node) ir/CONSTANT)
+                           (= (values/find (.values engine) (.payload node)) 0))
+                  (match (publish! (mut engine)
+                                   (.payload node)
+                                   machine
+                                   (mut invocation))
+                    (Err [error]
+                         (ir/free-body! (mut body))
+                         (break :try (Err error)))
+                    (_ 0))))
+            value
+              (match (fold! (mut engine) (load model) body)
+                (Ok [value] value)
+                (Err [error]
+                     (ir/free-body! (mut body))
+                     (break :try (Err error))))
+            flags
+              (if (= (.kind declaration) 9)
+                  (: 0 u32)
+                  (initializer-flags tree
+                                     (slice (.bytes source))
+                                     (.body sig)
+                                     value))]
+        ; Scalars load as their evaluated bits. Every other definition, and
+        ; an aggregate constant, is a static object read in place.
+        (let [object
+                (capture/object-type? (load model)
+                                      type
+                                      (= (.kind declaration) 9))]
+          (when (not (or object (supported? model type)))
+            (ir/free-body! (mut body))
+            (break :try (Err (Unsupported type))))
+          (when (and object
+                     (not (link-address? (load (.index engine)) body))
+                     (not (and (= (.kind declaration) 9)
+                               (linkable? (load model) body))))
+            (let [(mut readback)
+                    (capture/Readback
+                      :model model
+                      :source
+                        (p/cast (ptr fields/Table)
+                                (mut (.fields (.metadata engine))))
+                      :instances
+                        (p/cast (ptr fields/Instances) (mut (.bound engine)))
+                      :parameters
+                        (p/cast (ptr kinds/Table)
+                                (mut (.parameters (.metadata engine))))
+                      :env
+                        (compiler/environment-index (load session)
+                                                    (load (.index engine))))
+                  (mut text) (StrBuf::new a)]
+              (push-str! (mut text)
+                         "comptime: this value cannot be materialized as a compile-time literal: its type holds ")
+              (when (capture/reason! (mut readback) (mut text) type)
+                (ir/free-body! (mut body))
+                (break
+                  :try
+                    (Err (Build (compiler/Body (ir/Source (s/diagnostic tree
+                                                                        (.file declaration)
+                                                                        (.body sig)
+                                                                        (str text)))))))))))
+        (match value
+          (Some [value]
+                (let [(mut result) value]
+                  (set! (.flags result)
+                        (p/ior (p/iand (.flags result)
+                                       (p/ior values/BYTES values/OBJECT))
+                               flags))
+                  (ir/free-body! (mut body))
+                  (break :try (Ok result))))
+          (_ 0))
+        (let [evaluated
+                (execute! (mut engine)
+                          (mut body)
+                          (mut (.registry engine))
+                          machine
+                          (mut invocation))]
+          (ir/free-body! (mut body))
+          (match evaluated
+            (Ok [value]
+                (let [(mut result) value]
+                  (set! (.flags result)
+                        (p/ior (p/iand (.flags result)
+                                       (p/ior values/BYTES values/OBJECT))
+                               flags))
+                  (Ok result)))
+            (Err [error] (Err error))))))))
+
+(defn evaluate! [(engine (mut Engine))
+                 (owner u32)
+                 (machine target/Machine)
+                 (invocation (mut runtime/Invocation))]
+  (-> (Result Value Error))
+  (if (contains? (.active engine) owner)
+      (Err (Build (compiler/Body (ir/ConstantCycle owner 0 owner))))
+      (do
+        (set! (mut (.active engine)) owner true)
+        (let [result
+                (evaluate-active! (mut engine) owner machine (mut invocation))]
+          (remove! (mut (.active engine)) owner)
+          result))))
+
+; Resolve dependencies before executing an initializer. Successful values are
+; published once across validated generations; failed queries leave the active set, and
+; arbitrary build/runtime errors are returned without retrying execution.
+(defn publish! [(engine (mut Engine))
+                (owner u32)
+                (machine target/Machine)
+                (invocation (mut runtime/Invocation))]
+  (-> (Result u32 Error))
+  (try
+    (when (not (.ready engine)) (break :try (Err (State))))
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))]
+      (when (not (compiler/current-staging-metadata? (.metadata engine)
+                                                     session
+                                                     (load (.index engine))
+                                                     model
+                                                     (target/word-bits machine)))
+        (break :try (Err (State)))))
+    (when (!= (.failed invocation) 0) (break :try (Err (Fault))))
+    (let [existing (values/find (.values engine) owner)]
+      (when (!= existing 0) (break :try (Ok existing))))
+    (let [value (try! (evaluate! (mut engine) owner machine (mut invocation)))]
+      (match (values/publish! (mut (.values engine)) owner value)
+        (Ok [id]
+            (retain-source! (mut engine) owner)
+            (try! (intern-keyword! (mut engine) value))
+            (Ok id))
+        (Err [_] (Err (State)))))))
+
+; A Keyword constant can stand in a type, where keywords are names: its name
+; joins the symbol table, as a keyword written in a type does.
+(defn intern-keyword! [(engine (mut Engine)) (value Value)]
+  (-> (Result bool Error))
+  (let [session (.session (.metadata engine))
+        model (.model (.metadata engine))
+        keyword
+          (resolver/keyword-declaration (compiler/environment-index (load session)
+                                                                    (load (.index engine))))
+        type (.type value)]
+    (if (or (= keyword 0)
+            (= type 0)
+            (>= (cast i64 type) (len (.nodes (load model))))
+            (!= (.kind (get (.nodes (load model)) (cast i64 type))) k/NOMINAL)
+            (!= (.identity (get (.nodes (load model)) (cast i64 type)))
+                (cast u64 keyword)))
+        (Ok true)
+        (match (values/keyword-text (.values engine) value)
+          (Some [text]
+                (match (names/intern! (mut (.symbols session)) text)
+                  (Some [_] (Ok true))
+                  (None [] (Err (State)))))
+          (None [] (Ok true))))))
+
+; A failed candidate remains caller-owned. Publication moves a complete table
+; at once and keeps the model's borrowed view at the engine's stable address.
+(defn publish-annotations! [(engine (mut Engine))
+                            (candidate (mut annotations/Table))]
+  (-> (Result bool Error))
+  (try
+    (when (or (not (.ready engine))
+              (= (p/cast u64 (p/cast (ptr annotations/Table) (mut candidate)))
+                 (p/cast u64
+                         (p/cast (ptr annotations/Table)
+                                 (mut (.annotations engine)))))
+              (not (annotations/complete? (load candidate))))
+      (break :try (Err (State))))
+    (let [session (.session (.metadata engine))
+          model (.model (.metadata engine))]
+      (when (not (compiler/current-staging-metadata? (.metadata engine)
+                                                     session
+                                                     (load (.index engine))
+                                                     model
+                                                     (.bits (.metadata engine))))
+        (break :try (Err (State)))))
+    (annotations/free-table! (mut (.annotations engine)))
+    (set! (.annotations engine) (annotations/take! (mut candidate)))
+    (Ok true)))
+
+; One attempt per open generation, with failure retained across suspension:
+; errors may follow observable constant/native
+; effects, so retrying the same pass would be incorrect. Checked bodies are owned
+; only until publication and all temporary storage is released on every outcome.
+(defn collect-annotation-uses! [(session loader/Session)
+                                (index declarations/Index)]
+  (-> (Result annotations/Table Error))
+  (match (uses/collect! (compiler/environment-index session index)
+                        (.alc (.files (.store session))))
+    (Ok [table] (Ok table))
+    (Err [error]
+         (Err (Build (match error
+                       (uses/Source [site message]
+                                    (let [file
+                                            (get (.files (.store session))
+                                                 (cast i64 (.file site)))]
+                                      (match (.tree file)
+                                        (Some [tree]
+                                              (compiler/Body (ir/Source (s/diagnostic tree
+                                                                                      (.file site)
+                                                                                      (.node site)
+                                                                                      message))))
+                                        (_ (compiler/State)))))
+                       (_ (compiler/State))))))))
+
+(defn evaluate-annotations-mode! [(engine (mut Engine))
+                                  (machine target/Machine)
+                                  (invocation (mut runtime/Invocation))
+                                  (selected (ptr (HashMap u32 bool)))]
+  (-> (Result bool Error))
+  (try
+    (when (or (not (.ready engine)) (.annotations-failed engine))
+      (break :try (Err (State))))
+    (when (.annotations-attempted engine)
+      (break :try (if (= (p/cast u64 selected) 0) (Err (State)) (Ok true))))
+    (when (= (p/cast u64 selected) 0)
+      (set! (.annotations-attempted engine) true))
+    (set! (.annotations-failed engine) true)
+    (let [session (.session (.metadata engine))
+          a (.alc (.files (.store session)))
+          env (compiler/environment-index (load session) (load (.index engine)))
+          (mut structural)
+            (try! (collect-annotation-uses! (load session)
+                                            (load (.index engine))))
+          (mut candidate) (annotations/new a)
+          (mut checked) (ArrayList::new [ir/Body] a)
+          model (.model (.metadata engine))
+          previous (.annotation-uses model)]
+      ; Source-use validation is complete. Type checking may itself demand a
+      ; computed constant and its native helpers, so lend structural metadata
+      ; throughout checking as well as folding. No candidate value is published.
+      (set! (.annotation-uses model)
+            (p/cast (ptr annotations/Table) (mut structural)))
+      (let [result
+              (try
+                (let [chosen
+                        (try! (match (uses/select! (.annotations engine)
+                                                   structural
+                                                   selected)
+                                (Ok [table]
+                                    (Ok [annotations/Table Error] table))
+                                (_ (Err [annotations/Table Error] (State)))))]
+                  (annotations/free-table! (mut candidate))
+                  (set! candidate chosen))
+                (try! (match (uses/reuse-prefix! env
+                                                 (.annotations engine)
+                                                 (mut candidate))
+                        (Ok [count] (Ok [u32 Error] count))
+                        (_ (Err [u32 Error] (State)))))
+                (let [start (len (.values candidate))]
+                  ; A refreshed semantic model needs observations for immutable
+                  ; published annotations, but must not evaluate their values again.
+                  (when (!= (p/cast u64 (.semantic engine)) 0)
+                    (for i (range 0 start)
+                      (let [(mut body)
+                              (try! (check-annotation-mode! (mut engine)
+                                                            (get (.uses candidate)
+                                                                 i)
+                                                            machine
+                                                            (mut invocation)
+                                                            false))]
+                        (ir/free-body! (mut body)))))
+                  ; A whole program's annotation value that does not check is its
+                  ; declaration's own diagnostic; the declaration's uses are left
+                  ; out of the publication and everything else is evaluated.
+                  (let [(mut kept) (ArrayList::new [annotations/Use] a)
+                        (mut owners) (ArrayList::new [u32] a)]
+                    (for i (range start (len (.uses candidate)))
+                      (let [use (get (.uses candidate) i)]
+                        (match (check-annotation! (mut engine)
+                                                  use
+                                                  machine
+                                                  (mut invocation))
+                          (Ok [body]
+                              (push! (mut checked) body)
+                              (push! (mut kept) use)
+                              (push! (mut owners) (.owner use)))
+                          (Err [error]
+                               (match error
+                                 (Build [(compiler/Body [(ir/Source [diag])])]
+                                        (if (and (= (p/cast u64 selected) 0)
+                                                 (not (annotations/failed? (p/cast (ptr annotations/Table)
+                                                                                   (mut candidate))
+                                                                           (.owner use))))
+                                            (push! (mut (.failures candidate))
+                                                   (annotations/Failure
+                                                     :owner (.owner use)
+                                                     :diag diag))
+                                            (do
+                                              (free! (mut kept))
+                                              (free! (mut owners))
+                                              (break :try (Err error)))))
+                                 (_ (free! (mut kept))
+                                    (free! (mut owners))
+                                    (break :try (Err error))))))))
+                    (when (> (len (.failures candidate)) 0)
+                      (let [(mut uses) (ArrayList::new [annotations/Use] a)
+                            (mut bodies) (ArrayList::new [ir/Body] a)]
+                        (for i (range 0 start)
+                          (push! (mut uses) (get (.uses candidate) i)))
+                        (for i (range 0 (len kept))
+                          (if (annotations/failed? (p/cast (ptr annotations/Table)
+                                                           (mut candidate))
+                                                   (get owners i))
+                              (ir/free-body! (elem (mut checked) i))
+                              (do
+                                (push! (mut uses) (get kept i))
+                                (push! (mut bodies) (get checked i)))))
+                        (free! (mut (.uses candidate)))
+                        (set! (.uses candidate) uses)
+                        (free! (mut checked))
+                        (set! checked bodies)))
+                    (free! (mut kept))
+                    (free! (mut owners)))
+                  (for i (range 0 (len checked))
+                    (let [value
+                            (try! (evaluate-body! (mut engine)
+                                                  (elem (mut checked) i)
+                                                  (mut (.registry engine))
+                                                  machine
+                                                  (mut invocation)))]
+                      (try! (match (annotations/publish! (mut candidate)
+                                                         (cast u32
+                                                               (+ start i 1))
+                                                         value)
+                              (Ok [_] (Ok [bool Error] true))
+                              (_ (Err [bool Error] (State))))))))
+                (try! (publish-annotations! (mut engine) (mut candidate)))
+                (set! (.annotations-failed engine) false)
+                (Ok true))]
+        ; This also covers errors during type/dependency checking, before any
+        ; annotation body has reached the folding loop.
+        (set! (.annotation-uses model) previous)
+        (for i (range 0 (len checked)) (ir/free-body! (elem (mut checked) i)))
+        (free! (mut checked))
+        (annotations/free-table! (mut candidate))
+        (annotations/free-table! (mut structural))
+        result))))
+
+; Type constants have a declaration-scoped publication distinct from body-use
+; snapshots. Discover body-local type references without executing value uses.
+; This analysis emits no body and leaves diagnostics to the ordinary checker.
+; A newly published type value can close a previously deferred body type, so
+; repeat only when the set of available type publications actually grows.
+(defn prepare-types! [(engine (mut Engine))
+                      (machine target/Machine)
+                      (invocation (mut runtime/Invocation))]
+  (-> (Result bool Error))
+  (try (let [session (.session (.metadata engine))
+             model (.model (.metadata engine))
+             a (.alc (.nodes model))
+             (mut pending) false]
+         (for owner (range 1 (len (.declarations (load (.index engine)))))
+           (when (and (= (.kind (get (.declarations (load (.index engine)))
+                                     owner))
+                         8)
+                      (= (values/find (.values engine) (cast u32 owner)) 0))
+             (set! pending true)
+             (break)))
+         (when (not pending) (break :try (Ok true)))
+         (loop (try! (publish-type-demands! (mut engine)
+                                            machine
+                                            (mut invocation)))
+           (match (signatures/resolve-values! (.sigs engine) (mut model))
+             (Err [error]
+                  (break :try (Err (Build (compiler/Body (ir/Storage error))))))
+             (_ 0))
+           (let [(mut registry) (instances/new a)
+                 (mut bound) (fields/new-instances a)
+                 (mut request)
+                   (RequestContext
+                     :engine (p/cast (ptr Engine) (mut engine))
+                     :machine machine
+                     :invocation
+                       (p/cast (ptr runtime/Invocation) (mut invocation))
+                     :types-only true
+                     :validate-only true)
+                 (mut resolver)
+                   (compiler/ConstantResolver
+                     :state (p/cast (ptr u8) (mut request))
+                     :per-use false
+                     :resolve (p/fnptr-of resolve-constant!))]
+             (set! (.traits registry)
+                   (p/cast (ptr traits/Context) (mut (.context engine))))
+             (for owner (range 1 (len (.declarations (load (.index engine)))))
+               (match (get (.functions (.sigs engine)) (cast u32 owner))
+                 (Some [sig]
+                       (when (signatures/foreign? sig) (continue))
+                       (match (compiler/check-owner-resolved! (mut model)
+                                                              (mut (.symbols session))
+                                                              (compiler/environment-index (load session)
+                                                                                          (load (.index engine)))
+                                                              (.sigs engine)
+                                                              (cast u32 owner)
+                                                              (target/word-bits machine)
+                                                              (p/cast (ptr instances/Table)
+                                                                      (mut registry))
+                                                              (.parameters (.metadata engine))
+                                                              (.fields (.metadata engine))
+                                                              (p/cast (ptr fields/Instances)
+                                                                      (mut bound))
+                                                              (p/cast (ptr traits/Context)
+                                                                      (mut (.context engine)))
+                                                              (p/cast (ptr compiler/ConstantResolver)
+                                                                      (mut resolver)))
+                         (Ok [body]
+                             (let [(mut owned) body]
+                               (ir/free-body! (mut owned))))
+                         (Err [error] (compiler/free-error! a error))))
+                 (_ 0)))
+             (fields/free-instances! (mut bound))
+             (instances/free-table! (mut registry)))
+           (when (not (try! (publish-type-demands! (mut engine)
+                                                   machine
+                                                   (mut invocation))))
+             (break)))
+         (Ok true))))
+
+(defn publish-type-demands! [(engine (mut Engine))
+                             (machine target/Machine)
+                             (invocation (mut runtime/Invocation))]
+  (-> (Result bool Error))
+  (try (let [model (.model (.metadata engine))
+             (mut changed) false]
+         (for id (range 1 (len (.nodes model)))
+           (let [node (get (.nodes model) id)]
+             (when (and (= (.kind node) k/CONSTANT-REFERENCE)
+                        (= (.count node) 0)
+                        (<= (.identity node) 4294967295)
+                        (= (values/find (.values engine)
+                                        (cast u32 (.identity node)))
+                           0))
+               (try! (publish! (mut engine)
+                               (cast u32 (.identity node))
+                               machine
+                               (mut invocation)))
+               (set! changed true))))
+         (Ok changed))))
+
+(defn evaluate-annotations! [(engine (mut Engine))
+                             (machine target/Machine)
+                             (invocation (mut runtime/Invocation))]
+  (-> (Result bool Error))
+  (evaluate-annotations-mode! (mut engine)
+                              machine
+                              (mut invocation)
+                              (p/cast (ptr (HashMap u32 bool)) 0)))
+
+; Selected closure annotations publish into this phase's actual value engine.
+; Final target checking owns a different engine; repeated preparation in the
+; same phase reuses validated immutable values instead of repeating effects.
+(defn evaluate-closure-annotations! [(engine (mut Engine))
+                                     (machine target/Machine)
+                                     (invocation (mut runtime/Invocation))
+                                     (owners (ref (HashMap u32 bool)))]
+  (-> (Result bool Error))
+  (evaluate-annotations-mode! (mut engine)
+                              machine
+                              (mut invocation)
+                              (p/cast (ptr (HashMap u32 bool)) owners)))

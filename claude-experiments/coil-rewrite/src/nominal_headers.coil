@@ -1,0 +1,321 @@
+(module rewrite.nominal_headers)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+
+; Source IDs borrow the declaration's retained file. body is the field vector
+; for a struct, or the first variant for a sum. No parameter/bound trees are
+; copied: subsequent semantic passes consume the original syntax in context.
+(defstruct Header [(parameters u32) (body u32) (arity u32)])
+
+(defstruct Table [(headers (HashMap u32 Header))])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table :headers (HashMap::new-scalar [u32 Header] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.headers table))))
+
+; This extracts header shape, not field/layout legality or parameter bounds.
+(defn read [(tree syntax/Tree) (src (slice u8)) (decl declarations/Declaration)]
+  (-> (Result Header r/Diag))
+  (let [impl (= (.kind decl) 16)
+        trait (= (.kind decl) 6)
+        method (or (= (.kind decl) 15) (= (.kind decl) 17))
+        implementation
+          (if impl
+              (declarations/implementation-header tree src (.node decl))
+              (zeroed declarations/ImplementationHeader))
+        head (.first (s/at tree (.node decl)))
+        name (if method head (s/next tree head))
+        (mut body) (if impl (.body implementation) (s/next tree name))
+        (mut params) (if impl (.parameters implementation) (: 0 u32))
+        (mut count) (: 0 u32)
+        (mut message) ""]
+    (loop (when (or impl trait (= body 0) (!= (.tag (s/at tree body)) 10))
+            (break))
+      (let [value (s/next tree body)]
+        (when (= value 0)
+          (set! message "nominal declaration option is missing its value")
+          (break))
+        (set! body (s/next tree value))))
+    (when (and (not impl)
+               (!= body 0)
+               (= (.tag (s/at tree body)) 6)
+               (or trait
+                   (= (.kind decl) 5)
+                   (let [next (s/next tree body)]
+                     (and (!= next 0) (= (.tag (s/at tree next)) 6)))))
+      (set! params body)
+      (set! body (s/next tree body)))
+    (when (!= params 0)
+      (let [(mut child) (.first (s/at tree params))]
+        (loop (when (= child 0) (break))
+          (when (and trait (not (syntax/symbol? (s/at tree child))))
+            (set! message "trait type parameter must be a symbol"))
+          (set! count (+ count 1))
+          (set! child (s/next tree child)))))
+    (when (and trait (= count 0))
+      (set! message "deftrait: expected nonempty [Self ...] after the name"))
+    (when (and trait
+               (= (.tag (s/at tree body)) 10)
+               (= (s/symbol-name tree src body) "requires"))
+      (let [value (s/next tree body)]
+        (if (= (.tag (s/at tree value)) 6)
+            (set! body (s/next tree value))
+            (set! message "deftrait: :requires needs a vector"))))
+    (when (and impl
+               (or (= (.target implementation) 0)
+                   (and (!= params 0) (= count 0))))
+      (set! message
+            "impl: expected an implementing type and nonempty generic parameters"))
+    (when (and (= (.kind decl) 4)
+               (or (= body 0) (!= (.tag (s/at tree body)) 6)))
+      (set! message "defstruct: expected a field vector"))
+    (if (= message "")
+        (Ok (Header
+              :parameters params
+              :body body
+              :arity count))
+        (Err (s/diagnostic tree (.file decl) (.node decl) message)))))
+
+; A prepared method may move to a synthetic file while its generic binders
+; remain on the original trait/impl. Keep that provenance derived from owners.
+(defn binder-file [(index declarations/Index) (id u32)] (-> (Option u32))
+  (block :file
+    (when (or (= id 0) (>= (cast i64 id) (len (.declarations index))))
+      (break :file (None)))
+    (let [decl (get (.declarations index) (cast i64 id))]
+      ; An anonymous function binds in its enclosing function's binders.
+      (when (= (.kind decl) 20)
+        (break
+          :file
+            (match (get (.members index) id)
+              (Some [key]
+                    (binder-file index (cast u32 (p/udiv key 4294967296))))
+              (_ (Some (.file decl))))))
+      (when (or (= (.kind decl) 15) (= (.kind decl) 17))
+        (let [key
+                (match (get (.members index) id)
+                  (Some [key] key)
+                  (_ (break :file (None))))
+              owner (cast u32 (p/udiv key 4294967296))]
+          (when (or (= owner 0)
+                    (>= (cast i64 owner) (len (.declarations index))))
+            (break :file (None)))
+          (let [parent (get (.declarations index) (cast i64 owner))]
+            (when (!= (.kind parent)
+                      (if (= (.kind decl) 15) (: 6 u32) (: 16 u32)))
+              (break :file (None)))
+            (break :file (Some (.file parent))))))
+      (Some (.file decl)))))
+
+; Methods inherit the owner's binder syntax, but each lowered function has its
+; own parameter identities, matching ordinary generic-function specialization.
+(defn scoped [(store sources/Store)
+              (tree syntax/Tree)
+              (src (slice u8))
+              (index declarations/Index)
+              (id u32)]
+  (-> (Result Header r/Diag))
+  (block :header
+    (let [decl (get (.declarations index) (cast i64 id))]
+      ; An anonymous function shares its enclosing function's type parameters.
+      (when (= (.kind decl) 20)
+        (break
+          :header
+            (match (get (.members index) id)
+              (Some [key]
+                    (let [owner (cast u32 (p/udiv key 4294967296))
+                          parent (get (.declarations index) (cast i64 owner))
+                          file (get (.files store) (cast i64 (.file parent)))]
+                      (match (.tree file)
+                        (Some [parent-tree]
+                              (match (scoped store
+                                             parent-tree
+                                             (slice (.bytes file))
+                                             index
+                                             owner)
+                                (Ok [scope]
+                                    (Ok (Header
+                                          :parameters (.parameters scope)
+                                          :arity (.arity scope)
+                                          :body 0)))
+                                (Err [error] (Err error))))
+                        (_ (Err (r/mk-diag-src (cast i64 (.file parent))
+                                               0
+                                               0
+                                               "generic binder source is unavailable"))))))
+              (_ (Ok (Header
+                       :parameters 0
+                       :arity 0
+                       :body 0)))))))
+    (let [decl (get (.declarations index) (cast i64 id))
+          header
+            (match (read tree src decl)
+              (Ok [header] header)
+              (Err [error] (break :header (Err error))))]
+      (when (not (or (= (.kind decl) 15) (= (.kind decl) 17)))
+        (break :header (Ok header)))
+      (when (!= (.parameters header) 0)
+        (break
+          :header
+            (Err (s/diagnostic tree
+                               (.file decl)
+                               (.node decl)
+                               "method: declare type parameters on the trait or impl"))))
+      (let [key
+              (match (get (.members index) id)
+                (Some [key] key)
+                (_ (break
+                     :header
+                       (Err (s/diagnostic tree
+                                          (.file decl)
+                                          (.node decl)
+                                          "method owner is unavailable")))))
+            owner (cast i64 (p/udiv key 4294967296))]
+        (when (or (= owner 0) (>= owner (len (.declarations index))))
+          (break
+            :header
+              (Err (s/diagnostic tree
+                                 (.file decl)
+                                 (.node decl)
+                                 "invalid method owner"))))
+        (let [parent (get (.declarations index) owner)]
+          (when (!= (.kind parent)
+                    (if (= (.kind decl) 15) (: 6 u32) (: 16 u32)))
+            (break
+              :header
+                (Err (s/diagnostic tree
+                                   (.file decl)
+                                   (.node decl)
+                                   "invalid method owner"))))
+          (let [file (get (.files store) (cast i64 (.file parent)))
+                parent-tree
+                  (match (.tree file)
+                    (Some [tree] tree)
+                    (_ (break
+                         :header
+                           (Err (r/mk-diag-src (cast i64 (.file parent))
+                                               0
+                                               0
+                                               "generic binder source is unavailable")))))]
+            (match (read parent-tree (slice (.bytes file)) parent)
+              (Err [error] (Err error))
+              (Ok [scope]
+                  (Ok (Header
+                        :parameters (.parameters scope)
+                        :arity (.arity scope)
+                        :body (.body header)))))))))))
+
+; Construct after declaration collection; rebuild when generated declarations
+; change. The table owns only its hash storage, never source or declaration data.
+(defn build [(a (dyn Allocator))
+             (index declarations/Index)
+             (store sources/Store)]
+  (-> (Result Table r/Diag))
+  (let [(mut table) (new a)
+        (mut failure) (None [r/Diag])]
+    (for id (range 1 (len (.declarations index)))
+      (let [decl (get (.declarations index) id)]
+        (when (or (= (.kind decl) 4) (= (.kind decl) 5))
+          (let [file (get (.files store) (cast i64 (.file decl)))]
+            (match (.tree file)
+              (None []
+                    (set! failure
+                          (Some (r/mk-diag-src (cast i64 (.file decl))
+                                               0
+                                               0
+                                               "nominal source syntax is unavailable"))))
+              (Some [tree]
+                    (match (read tree (slice (.bytes file)) decl)
+                      (Err [diag] (set! failure (Some diag)))
+                      (Ok [header]
+                          (set! (mut (.headers table)) (cast u32 id) header))))))))
+      (when (match failure (Some [_] true) (None [] false)) (break)))
+    (match failure
+      (Some [diag] (free-table! (mut table)) (Err diag))
+      (None [] (Ok table)))))
+
+(defsum Error
+  (Invalid [(type u32)])
+  (MissingHeader [(type u32) (declaration u64)])
+  (Arity [(type u32) (declaration u32) (expected u32) (actual u32)]))
+
+(defstruct Frame [(id u32) (cursor u32)])
+
+; true means all reachable nominal applications had a known, matching arity.
+; false means at least one obligation is pending name or pack expansion. A
+; deferred result must never be treated as a fully checked type by a caller.
+(defn check-arity [(headers Table) (model types/Table) (root u32)]
+  (-> (Result bool Error))
+  (let [a (.alc (.nodes model))
+        (mut pending) (ArrayList::new [Frame] a)
+        (mut checked) (HashMap::new-scalar [u32 bool] a)
+        (mut complete) true
+        (mut failure) (None [Error])]
+    (if (or (= root 0) (>= (cast i64 root) (len (.nodes model))))
+        (set! failure (Some (Invalid root)))
+        (push! (mut pending) (Frame :id root :cursor 0)))
+    (loop (when (or (= (len pending) 0)
+                    (match failure (Some [_] true) (None [] false)))
+            (break))
+      (let [position (- (len pending) 1)
+            frame (get pending position)
+            node (get (.nodes model) (cast i64 (.id frame)))]
+        (if (< (.cursor frame) (.count node))
+            (let [child
+                    (get (.arguments model)
+                         (+ (cast i64 (.start node))
+                            (cast i64 (.cursor frame))))]
+              (set! (.cursor (elem (mut pending) position))
+                    (+ (.cursor frame) 1))
+              (when (not (contains? checked child))
+                (push! (mut pending) (Frame :id child :cursor 0))))
+            (do
+              (when (or (= (.kind node) k/UNRESOLVED-TYPE)
+                        (= (.kind node) k/UNRESOLVED-APPLICATION)
+                        (= (.kind node) k/PARAMETER-APPLICATION)
+                        (= (.kind node) k/PACK))
+                (set! complete false))
+              (when (or (= (.kind node) k/NOMINAL)
+                        (= (.kind node) k/APPLICATION))
+                (let [(mut packed) false]
+                  (for child (types/arguments model (.id frame))
+                    (when (= (.kind (get (.nodes model) (cast i64 child)))
+                             k/PACK)
+                      (set! packed true)))
+                  (if (> (.identity node) 4294967295)
+                      (set! failure
+                            (Some (MissingHeader (.id frame) (.identity node))))
+                      (match (get (.headers headers)
+                                  (cast u32 (.identity node)))
+                        (None []
+                              (set! failure
+                                    (Some (MissingHeader (.id frame)
+                                                         (.identity node)))))
+                        (Some [header]
+                              (if packed
+                                  (set! complete false)
+                                  (when (!= (.count node) (.arity header))
+                                    (set! failure
+                                          (Some (Arity (.id frame)
+                                                       (cast u32
+                                                             (.identity node))
+                                                       (.arity header)
+                                                       (.count node)))))))))))
+              (set! (mut checked) (.id frame) true)
+              (pop! (mut pending))))))
+    (free! (mut pending))
+    (free! (mut checked))
+    (match failure
+      (Some [error] (Err error))
+      (None [] (Ok complete)))))

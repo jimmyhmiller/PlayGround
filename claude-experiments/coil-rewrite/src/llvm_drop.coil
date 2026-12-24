@@ -1,0 +1,559 @@
+(module rewrite.llvm_drop)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format! to-cstr free-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.try" :use [try try!])
+
+(extern LLVMGetModuleContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsAFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAddFunction :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) i32] (-> void))
+
+(extern LLVMGetParam :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMGetInsertBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildRetVoid :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGlobalGetValueType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCountParams :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetReturnType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTypeKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMTypeOf :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsFunctionVarArg :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMGetFunctionCallConv :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMSetInstructionCallConv :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMConstInt :cc (cc/C) [(ptr i8) u64 i32] (-> (ptr i8)))
+
+(extern LLVMBuildGEP2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildLoad2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMSetAlignment :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMBuildBr :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildCondBr
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildICmp
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildSub
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildPhi :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAddIncoming
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) (ptr (ptr i8)) u32]
+        (-> void))
+
+(extern LLVMBuildSwitch
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) u32]
+        (-> (ptr i8)))
+
+(extern LLVMAddCase :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> void))
+
+; One private glue function per canonical type and LLVM module. The queue is a
+; dependency worklist, not native recursion or generated source text. User Drop
+; functions are supplied by the ordinary specialization/declaration pipeline.
+(defstruct Table
+  [(module (ptr i8))
+   (helpers (HashMap u32 (ptr i8)))
+   (queue (ArrayList u32))
+   (prepared i64)
+   (sealed bool)
+   (meta bool)])
+
+(defsum Error
+  (State)
+  (Type [(root u32)])
+  (MissingDrop [(root u32)])
+  (Signature [(root u32)])
+  (Allocation))
+
+(defn new [(module (ptr i8)) (model types/Table)] (-> Table)
+  (Table
+    :module module
+    :helpers (HashMap::new-scalar [u32 (ptr i8)] (.alc (.nodes model)))
+    :queue (ArrayList::new [u32] (.alc (.nodes model)))
+    :prepared 0
+    :sealed false
+    :meta false))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.helpers table)))
+  (free! (mut (.queue table))))
+
+(defn facts [(properties own/Table) (root u32)] (-> (Result own/Facts Error))
+  (match (get (.known properties) root)
+    (Some [facts] (Ok facts))
+    (_ (Err (Type root)))))
+
+(defn native [(state (ref llvm/Lowerer)) (root u32)]
+  (-> (Result (ptr i8) Error))
+  (if (or (= root 0) (>= (cast i64 root) (len (.cache state))))
+      (Err (Type root))
+      (let [type (get (.cache state) (cast i64 root))]
+        (if (= (p/cast u64 type) 0) (Err (Type root)) (Ok type)))))
+
+(defn bound [(state (ref llvm/Lowerer)) (root u32)]
+  (-> (Result fields/Span Error))
+  (if (= (p/cast u64 (.field-types state)) 0)
+      (Err (Type root))
+      (match (get (.entries (load (.field-types state))) root)
+        (Some [span] (Ok span))
+        (_ (Err (Type root))))))
+
+(defn request! [(table (mut Table))
+                (state (ref llvm/Lowerer))
+                (properties own/Table)
+                (root u32)]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (or (.sealed table)
+              (= (p/cast u64 (.module table)) 0)
+              (= (p/cast u64 (.context state)) 0)
+              (!= (LLVMGetModuleContext (.module table)) (.context state)))
+      (break :try (Err (State))))
+    (match (get (.helpers table) root)
+      (Some [function] (break :try (Ok function)))
+      (_ 0))
+    (when (not (.drop (try! (facts properties root))))
+      (break :try (Err (Type root))))
+    (try! (native state root))
+    (let [a (.alc (.queue table))
+          (mut text) (StrBuf::new a)
+          pointer (llvm/LLVMPointerTypeInContext (.context state) 0)
+          args [pointer]
+          prototype
+            (llvm/LLVMFunctionType (llvm/LLVMVoidTypeInContext (.context state))
+                                   (data (: args (slice (ptr i8))))
+                                   1
+                                   0)]
+      (format! (mut text) "rewrite.drop.{}" root)
+      (let [name (to-cstr a (str text))]
+        (free! (mut text))
+        (when (= (p/cast u64 name) 0) (break :try (Err (Allocation))))
+        (let [function (LLVMAddFunction (.module table) name prototype)]
+          (free-cstr a name)
+          (LLVMSetLinkage function 8)
+          (set! (mut (.helpers table)) root function)
+          (push! (mut (.queue table)) root)
+          (Ok function))))))
+
+; Layout and property metadata must be complete before preparation. The caller
+; then resolves explicit Drop instance IDs for exactly these reachable types.
+(defn prepare! [(table (mut Table))
+                (state (ref llvm/Lowerer))
+                (properties own/Table)
+                (root u32)]
+  (-> (Result (ptr i8) Error))
+  (try (let [function (try! (request! (mut table) state properties root))
+             model (load (.model state))]
+         (loop (when (>= (.prepared table) (len (.queue table))) (break))
+           (let [id (get (.queue table) (.prepared table))
+                 node (get (.nodes model) (cast i64 id))]
+             (cond (or (= (.kind node) k/NOMINAL)
+                       (= (.kind node) k/APPLICATION))
+                     (let [span (try! (bound state id))]
+                       (for child (fields/bound-types (load (.field-types state))
+                                                      span)
+                         (when (.drop (try! (facts properties child)))
+                           (try! (request! (mut table) state properties child)))))
+                   (= (.kind node) k/ARRAY)
+                     (let [args (types/arguments model id)
+                           extent (get (.nodes model) (cast i64 (get args 1)))]
+                       (when (and (!= (.identity extent) 0)
+                                  (.drop (try! (facts properties (get args 0)))))
+                         (try! (request! (mut table)
+                                         state
+                                         properties
+                                         (get args 0))))))
+             (set! (.prepared table) (+ (.prepared table) 1))))
+         (Ok function))))
+
+(defn call! [(builder (ptr i8)) (function (ptr i8)) (place (ptr i8)) (root u32)]
+  (-> (Result bool Error))
+  (try
+    (when (or (= (p/cast u64 function) 0)
+              (= (p/cast u64 (LLVMIsAFunction function)) 0))
+      (break :try (Err (Signature root))))
+    (when (!= (LLVMCountParams function) 1) (break :try (Err (Signature root))))
+    (let [prototype (LLVMGlobalGetValueType function)]
+      (when (or (!= (LLVMGetTypeKind (LLVMGetReturnType prototype)) 0)
+                (!= (LLVMGetTypeKind (LLVMTypeOf (LLVMGetParam function 0))) 12)
+                (!= (LLVMIsFunctionVarArg prototype) 0))
+        (break :try (Err (Signature root))))
+      (let [arguments [place]
+            instruction
+              (LLVMBuildCall2 builder
+                              prototype
+                              function
+                              (data (: arguments (slice (ptr i8))))
+                              1
+                              c"")]
+        (LLVMSetInstructionCallConv instruction
+                                    (LLVMGetFunctionCallConv function)))
+      (Ok true))))
+
+(defn checked-call! [(table (ref Table))
+                     (state (ref llvm/Lowerer))
+                     (builder (ptr i8))
+                     (function (ptr i8))
+                     (error (mut (ptr i8)))
+                     (callee (ptr i8))
+                     (place (ptr i8))
+                     (root u32)]
+  (-> (Result bool Error))
+  (try
+    (try! (call! builder callee place root))
+    (when (.meta table)
+      (meta/guard! (.context state)
+                   (.module table)
+                   builder
+                   function
+                   (mut error)))
+    (Ok true)))
+
+(defn field-glue! [(table (ref Table))
+                   (state (ref llvm/Lowerer))
+                   (properties own/Table)
+                   (builder (ptr i8))
+                   (function (ptr i8))
+                   (error (mut (ptr i8)))
+                   (place (ptr i8))
+                   (physical (ptr i8))
+                   (span fields/Span)]
+  (-> (Result bool Error))
+  (try
+    (let [zero
+            (LLVMConstInt (llvm/LLVMIntTypeInContext (.context state) 32) 0 0)
+          values (fields/bound-types (load (.field-types state)) span)]
+      (for i (range 0 (len values))
+        (let [index (- (- (len values) 1) i)
+              type (get values index)]
+          (when (.drop (try! (facts properties type)))
+            (let [callee
+                    (match (get (.helpers table) type)
+                      (Some [callee] callee)
+                      (_ (break :try (Err (Type type)))))
+                  indices
+                    [zero
+                     (LLVMConstInt (llvm/LLVMIntTypeInContext (.context state)
+                                                              32)
+                                   (cast u64 index)
+                                   0)]
+                  address
+                    (LLVMBuildGEP2 builder
+                                   physical
+                                   place
+                                   (data (: indices (slice (ptr i8))))
+                                   2
+                                   c"")]
+              (try! (checked-call! table
+                                   state
+                                   builder
+                                   function
+                                   (mut error)
+                                   callee
+                                   address
+                                   type)))))))
+    (Ok true)))
+
+(defn array-glue! [(table (ref Table))
+                   (state (ref llvm/Lowerer))
+                   (properties own/Table)
+                   (builder (ptr i8))
+                   (function (ptr i8))
+                   (error (mut (ptr i8)))
+                   (place (ptr i8))
+                   (root u32)] (-> (Result bool Error))
+  (try
+    (let [model (load (.model state))
+          args (types/arguments model root)
+          element (get args 0)
+          extent (.identity (get (.nodes model) (cast i64 (get args 1))))]
+      (when (or (= extent 0) (not (.drop (try! (facts properties element)))))
+        (break :try (Ok true)))
+      (let [callee
+              (match (get (.helpers table) element)
+                (Some [callee] callee)
+                (_ (break :try (Err (Type element)))))
+            preheader (LLVMGetInsertBlock builder)
+            context (.context state)
+            header
+              (LLVMAppendBasicBlockInContext context function c"drop.array")
+            body
+              (LLVMAppendBasicBlockInContext context function c"drop.element")
+            done (LLVMAppendBasicBlockInContext context function c"drop.done")
+            integer (llvm/LLVMIntTypeInContext context 64)
+            zero (LLVMConstInt integer 0 0)
+            one (LLVMConstInt integer 1 0)]
+        (LLVMBuildBr builder header)
+        (LLVMPositionBuilderAtEnd builder header)
+        (let [remaining (LLVMBuildPhi builder integer c"remaining")
+              values [(LLVMConstInt integer extent 0)]
+              blocks [preheader]]
+          (LLVMAddIncoming remaining
+                           (data (: values (slice (ptr i8))))
+                           (data (: blocks (slice (ptr i8))))
+                           1)
+          (LLVMBuildCondBr builder
+                           (LLVMBuildICmp builder 32 remaining zero c"")
+                           done
+                           body)
+          (LLVMPositionBuilderAtEnd builder body)
+          (let [index (LLVMBuildSub builder remaining one c"")
+                indices [zero index]
+                address
+                  (LLVMBuildGEP2 builder
+                                 (try! (native state root))
+                                 place
+                                 (data (: indices (slice (ptr i8))))
+                                 2
+                                 c"")
+                values [index]]
+            (try! (checked-call! table
+                                 state
+                                 builder
+                                 function
+                                 (mut error)
+                                 callee
+                                 address
+                                 element))
+            (let [blocks [(LLVMGetInsertBlock builder)]]
+              (LLVMBuildBr builder header)
+              (LLVMAddIncoming remaining
+                               (data (: values (slice (ptr i8))))
+                               (data (: blocks (slice (ptr i8))))
+                               1))))
+        (LLVMPositionBuilderAtEnd builder done)))
+    (Ok true)))
+
+(defn emit-one! [(table (ref Table))
+                 (state (ref llvm/Lowerer))
+                 (properties own/Table)
+                 (calls (HashMap u32 (ptr i8)))
+                 (builder (ptr i8))
+                 (root u32)] (-> (Result bool Error))
+  (try (let [function
+               (match (get (.helpers table) root)
+                 (Some [function] function)
+                 (_ (break :try (Err (Type root)))))
+             entry
+               (LLVMAppendBasicBlockInContext (.context state)
+                                              function
+                                              c"entry")
+             place (LLVMGetParam function 0)
+             model (load (.model state))
+             node (get (.nodes model) (cast i64 root))
+             value (try! (facts properties root))
+             (mut error) (p/cast (ptr i8) 0)]
+         (LLVMPositionBuilderAtEnd builder entry)
+         (when (.meta table)
+           (meta/guard! (.context state)
+                        (.module table)
+                        builder
+                        function
+                        (mut error)))
+         (when (!= (.implementation value) 0)
+           (let [callee
+                   (match (get calls root)
+                     (Some [callee] callee)
+                     (_ (break :try (Err (MissingDrop root)))))]
+             (try! (checked-call! table
+                                  state
+                                  builder
+                                  function
+                                  (mut error)
+                                  callee
+                                  place
+                                  root))))
+         (cond (= (.kind node) k/ARRAY)
+                 (try! (array-glue! table
+                                    state
+                                    properties
+                                    builder
+                                    function
+                                    (mut error)
+                                    place
+                                    root))
+               (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+                 (let [definition
+                         (match (get (.definitions (.nominals state))
+                                     (cast u32 (.identity node)))
+                           (Some [definition] definition)
+                           (_ (break :try (Err (Type root)))))
+                       span (try! (bound state root))
+                       first
+                         (get (.variants (.nominals state))
+                              (cast i64 (.start definition)))
+                       physical (try! (native state root))]
+                   (if (and (= (.count definition) 1) (= (.name first) 0))
+                       (try! (field-glue! table
+                                          state
+                                          properties
+                                          builder
+                                          function
+                                          (mut error)
+                                          place
+                                          physical
+                                          span))
+                       (let [context (.context state)
+                             integer (llvm/LLVMIntTypeInContext context 32)
+                             zero (LLVMConstInt integer 0 0)
+                             tag-indices [zero zero]
+                             address
+                               (LLVMBuildGEP2 builder
+                                              physical
+                                              place
+                                              (data (: tag-indices
+                                                       (slice (ptr i8))))
+                                              2
+                                              c"")
+                             tag (LLVMBuildLoad2 builder integer address c"")
+                             done
+                               (LLVMAppendBasicBlockInContext context
+                                                              function
+                                                              c"drop.done")
+                             switch
+                               (LLVMBuildSwitch builder
+                                                tag
+                                                done
+                                                (.count definition))]
+                         (LLVMSetAlignment tag 1)
+                         (for i (range 0 (cast i64 (.count definition)))
+                           (let [block
+                                   (LLVMAppendBasicBlockInContext context
+                                                                  function
+                                                                  c"drop.variant")
+                                 variant
+                                   (fields/variant-span (.nominals state)
+                                                        definition
+                                                        span
+                                                        (cast u32 i))]
+                             (LLVMAddCase switch
+                                          (LLVMConstInt integer (cast u64 i) 0)
+                                          block)
+                             (LLVMPositionBuilderAtEnd builder block)
+                             (when (!= (.count variant) 0)
+                               (let [indices [zero (LLVMConstInt integer 1 0)]
+                                     payload
+                                       (LLVMBuildGEP2 builder
+                                                      physical
+                                                      place
+                                                      (data (: indices
+                                                               (slice (ptr i8))))
+                                                      2
+                                                      c"")
+                                     type
+                                       (match (get (.variant-types state)
+                                                   (declarations/key root
+                                                                     (cast u32
+                                                                           i)))
+                                         (Some [type] type)
+                                         (_ (break :try (Err (Type root)))))]
+                                 (try! (field-glue! table
+                                                    state
+                                                    properties
+                                                    builder
+                                                    function
+                                                    (mut error)
+                                                    payload
+                                                    type
+                                                    variant))))
+                             (LLVMBuildBr builder done)))
+                         (LLVMPositionBuilderAtEnd builder done)))))
+         (LLVMBuildRetVoid builder)
+         (Ok true))))
+
+; All helper declarations and explicit Drop callees must exist before emission.
+; Counted array loops keep compiler work independent of the array's extent.
+(defn emit! [(table (mut Table))
+             (state (ref llvm/Lowerer))
+             (properties own/Table)
+             (calls (HashMap u32 (ptr i8)))] (-> (Result bool Error))
+  (if (or (.sealed table)
+          (!= (.prepared table) (len (.queue table)))
+          (= (p/cast u64 (.module table)) 0)
+          (= (p/cast u64 (.context state)) 0)
+          (!= (LLVMGetModuleContext (.module table)) (.context state)))
+      (Err (State))
+      (if (and (.meta table)
+               (not (meta/prepare! (.context state) (.module table))))
+          (Err (State))
+          (do
+            (set! (.sealed table) true)
+            (let [builder (LLVMCreateBuilderInContext (.context state))
+                  result
+                    (try
+                      (for root (.queue table)
+                        (try! (emit-one! table
+                                         state
+                                         properties
+                                         calls
+                                         builder
+                                         root)))
+                      (Ok [bool Error] true))]
+              (LLVMDisposeBuilder builder)
+              result)))))

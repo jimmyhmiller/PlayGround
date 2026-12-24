@@ -1,0 +1,232 @@
+(module rewrite.tests.trait_methods)
+(import "rewrite.trait_methods" :as methods)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn module-id [(source loader/Session) (name (slice u8))] (-> u32)
+  (modules/lookup (.graph source) (names/find (.symbols source) name)))
+
+(defn trait-id [(source loader/Session) (home (slice u8)) (name (slice u8))]
+  (-> u32)
+  (declarations/lookup (.index source)
+                       (module-id source home)
+                       (names/find (.symbols source) name)))
+
+(defn found-owner [(source loader/Session) (answer methods/Lookup)] (-> u32)
+  (match answer
+    (methods/Found [id] (methods/owner (.index source) id))
+    (_ (do (assert false) 0))))
+
+(deftest unique-global-methods-do-not-require-an-import
+  (let [(mut source)
+          (from-source "(module app) (module origin) (deftrait One [Self] (value [(x Self)] (-> i64))) (module app)")
+        (mut table) (methods/build (malloc-allocator) (environment source))]
+    (assert-eq (found-owner source
+                            (methods/resolve table
+                                             (environment source)
+                                             (module-id source "app")
+                                             (names/find (.symbols source)
+                                                         "value")
+                                             0
+                                             0))
+               (trait-id source "origin" "One"))
+    (methods/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest imported-traits-break-ties-but-two-visible-traits-remain-ambiguous
+  (for text ["(module app) (module first) (export One) (deftrait One [Self] (value [(x Self)] (-> i64)))
+              (module second) (export Two) (deftrait Two [Self] (value [(x Self)] (-> i64)))
+              (module app) (import \"first\" :use [One])"
+             "(module app) (module first) (export One) (deftrait One [Self] (value [(x Self)] (-> i64)))
+              (module second) (export Two) (deftrait Two [Self] (value [(x Self)] (-> i64)))
+              (module app) (import \"first\" :use [One]) (import \"second\" :use [Two])"]
+    (let [(mut source) (from-source text)
+          (mut table) (methods/build (malloc-allocator) (environment source))
+          app (module-id source "app")
+          name (names/find (.symbols source) "value")
+          answer (methods/resolve table (environment source) app name 0 0)]
+      (if (= (len (.edges (.graph source))) 1)
+          (assert-eq (found-owner source answer)
+                     (trait-id source "first" "One"))
+          (match answer (methods/Ambiguous [_ _] 0) (_ (assert false))))
+      (assert-eq (found-owner source
+                              (methods/resolve table
+                                               (environment source)
+                                               app
+                                               name
+                                               (trait-id source "second" "Two")
+                                               0))
+                 (trait-id source "second" "Two"))
+      (assert-eq (found-owner source
+                              (methods/resolve table
+                                               (environment source)
+                                               app
+                                               name
+                                               0
+                                               (module-id source "second")))
+                 (trait-id source "second" "Two"))
+      (methods/free-table! (mut table))
+      (loader/free-session! (mut source)))))
+
+(deftest exclusions-suppress-unique-methods-and-qualified-calls-escape-them
+  (let [(mut source)
+          (from-source "(module app) (module origin) (export One) (deftrait One [Self] (value [(x Self)] (-> i64)))
+           (module app) (import \"origin\" :use * :exclude [value])")
+        (mut table) (methods/build (malloc-allocator) (environment source))
+        name (names/find (.symbols source) "value")
+        app (module-id source "app")
+        one (trait-id source "origin" "One")]
+    (match (methods/resolve table (environment source) app name 0 0)
+      (methods/Missing [] 0)
+      (_ (assert false)))
+    (assert-eq (found-owner source
+                            (methods/resolve table
+                                             (environment source)
+                                             app
+                                             name
+                                             one
+                                             0))
+               one)
+    (assert-eq (found-owner source
+                            (methods/resolve table
+                                             (environment source)
+                                             app
+                                             name
+                                             0
+                                             (module-id source "origin")))
+               one)
+    (methods/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest renamed-trait-reexports-cross-cycles-and-retain-origin-identity
+  (let [(mut source)
+          (from-source "(module app) (module origin) (export One) (deftrait One [Self] (value [(x Self)] (-> i64)))
+           (module other) (deftrait Two [Self] (value [(x Self)] (-> i64)))
+           (module facade) (export Public) (import \"loop\" :reexport)
+             (import \"origin\" :rename [[One Public]] :reexport)
+           (module loop) (import \"facade\" :reexport)
+           (module app) (import \"facade\" :use [Public])")
+        (mut table) (methods/build (malloc-allocator) (environment source))]
+    (assert-eq (found-owner source
+                            (methods/resolve table
+                                             (environment source)
+                                             (module-id source "app")
+                                             (names/find (.symbols source)
+                                                         "value")
+                                             0
+                                             0))
+               (trait-id source "origin" "One"))
+    (methods/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest explicit-core-refer-sets-govern-otherwise-unique-methods
+  (let [(mut position) 0]
+    (for text ["(module app) (module coil.core) (deftrait Core [Self] (value [(x Self)] (-> i64))) (module app)"
+               "(module app) (module coil.core) (deftrait Core [Self] (value [(x Self)] (-> i64))) (module app) (import \"coil.core\" :use [])"
+               "(module app) (module coil.core) (deftrait Core [Self] (value [(x Self)] (-> i64))) (module app) (import \"coil.core\" :use [Core])"]
+      (let [(mut source) (from-source text)
+            (mut table) (methods/build (malloc-allocator) (environment source))
+            app (module-id source "app")
+            name (names/find (.symbols source) "value")
+            answer (methods/resolve table (environment source) app name 0 0)]
+        (if (= position 1)
+            (match answer (methods/Missing [] 0) (_ (assert false)))
+            (assert-eq (found-owner source answer)
+                       (trait-id source "coil.core" "Core")))
+        (set! position (+ position 1))
+        (methods/free-table! (mut table))
+        (loader/free-session! (mut source))))))
+
+(deftest globally-colliding-methods-with-no-visible-trait-are-out-of-scope
+  (let [(mut source)
+          (from-source "(module app) (module first) (deftrait One [Self] (value [(x Self)] (-> i64)))
+           (module second) (deftrait Two [Self] (value [(x Self)] (-> i64))) (module app)")
+        (mut table) (methods/build (malloc-allocator) (environment source))]
+    (match (methods/resolve table
+                            (environment source)
+                            (module-id source "app")
+                            (names/find (.symbols source) "value")
+                            0
+                            0)
+      (methods/OutOfScope [] 0)
+      (_ (assert false)))
+    (methods/free-table! (mut table))
+    (loader/free-session! (mut source))))
+
+(deftest ordinary-function-precedence-and-arity-fallback-share-the-method-resolver
+  (let [(mut position) 0]
+    (for text ["(module app) (deftrait Value [Self] (value [(x Self)] (-> i64))) (defn value [(x i64)] (-> i64) 17)"
+               "(module app) (deftrait Value [Self] (value [(x Self)] (-> i64))) (defn value [(x i64) (y i64)] (-> i64) 42)"
+               "(module app) (deftrait Value [Self] (value [(x Self)] (-> i64))) (defn value [(x i64) (y i64)] (-> i64) 42)"
+               "(module app) (deftrait Value [Self] (value [(x Self) (a i64) (b i64)] (-> i64))) (defn value [(x i64) (y i64)] (-> i64) 42)"]
+      (let [(mut source) (from-source text)
+            (mut model) (types/new (malloc-allocator))
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols source))
+                                        (environment source)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (signatures/new (malloc-allocator)))))
+            (mut table) (methods/build (malloc-allocator) (environment source))
+            app (module-id source "app")
+            name (names/find (.symbols source) "value")
+            function (declarations/lookup (.index source) app name)
+            ordinary (bindings/Resolution :first function :second 0)
+            count (if (= position 2) (: 2 u32) (: 1 u32))]
+        (match (methods/route table
+                              (environment source)
+                              sigs
+                              app
+                              name
+                              0
+                              0
+                              ordinary
+                              count
+                              true)
+          (methods/Ordinary [found]
+                            (assert (!= position 1))
+                            (assert-eq (.first found) function))
+          (methods/Method [id]
+                          (assert-eq position 1)
+                          (assert-eq (.kind (get (.declarations (.index source))
+                                                 (cast i64 id)))
+                                     (: 15 u32)))
+          (_ (assert false)))
+        (match (methods/route table
+                              (environment source)
+                              sigs
+                              app
+                              name
+                              0
+                              0
+                              ordinary
+                              count
+                              false)
+          (methods/Ordinary [found] (assert-eq (.first found) function))
+          (_ (assert false)))
+        (when (= position 0)
+          (match (methods/route table
+                                (environment source)
+                                sigs
+                                app
+                                name
+                                (trait-id source "app" "Value")
+                                0
+                                ordinary
+                                count
+                                false)
+            (methods/Method [_] 0)
+            (_ (assert false))))
+        (set! position (+ position 1))
+        (methods/free-table! (mut table))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut source))))))

@@ -1,0 +1,2837 @@
+(module rewrite.macro_expand)
+(import "rewrite.pipeline_expand" :as pipeline)
+(import "rewrite.pattern_expand" :as patterns)
+(import "rewrite.names" :as names)
+(import "rewrite.derive_syntax" :as derive)
+(import "rewrite.derive_lowering" :as derive-lowering)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.bodies" :as bodies)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.macro_prepare" :as prepare)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.derive_registration" :as registry)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.types" :as types)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.modules" :as modules)
+(import "rewrite.code" :as code)
+(import "rewrite.code_program" :as program)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as imports)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.retirement" :as retirement)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.target_phases" :as phases)
+(import "coil.slice" :use [subslice])
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.trace" :as trace)
+(import "coil.scratch" :as scratch)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "rewrite.source_parse" :as source-parse)
+(import "rewrite.declaration_setup" :as declaration-setup)
+(import "coil.try" :use [try try!])
+(import "coil.str" :use [StrBuf format! from-cstr])
+(import "coil.io" :use [stderr])
+(import "coil.cc" :as cc)
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defsum Error
+  (Build [(error compiler/Error)])
+  (At [(site sources/Site) (message (slice u8))])
+  ; a body a top-level macro needs does not check yet; a later generation may complete it
+  (Incomplete [(site sources/Site) (message (slice u8))])
+  (Invocation [(site sources/Site) (error engine/Error)])
+  (InSession [(source (ptr loader/Session)) (error (ptr Error))])
+  ; A namespace a transform's import added did not load.
+  (Load [(error loader/Failure)])
+  ; A message with no location, owned by the session allocator.
+  (Unlocated [(message (slice u8))]))
+
+(defn free-error! [(a (dyn Allocator)) (error Error)] (-> void)
+  (match error
+    (Build [error] (compiler/free-error! a error))
+    (Unlocated [message] (alloc/free [u8] a message))
+    (Invocation [_ error] (engine/free-error! a error))
+    (InSession [source error]
+               (free-error! a (load error))
+               (alloc/destroy [Error] a error)
+               (loader/free-session! (mut source))
+               (alloc/destroy [loader/Session] a source))
+    (_ 0)))
+
+(defn derive-error [(site sources/Site) (error derive/Error)] (-> Error)
+  (match error
+    (derive/Invalid [site message] (At site message))
+    (derive/Code [error] (failure site error))))
+
+; CALLS is the expansion fuel LIMIT bounds; EXPANSIONS counts what the
+; reference's expansion pass counts, which its diagnostics report, and TRACE is
+; COIL_TRACE_MACROS, the macro (or `*`) whose expansions are written to stderr.
+; AUTHORED is the signature table of the declarations as written, before
+; preparation moved a prepared declaration's body into its prepared source.
+(defstruct State
+  [(engine engine/Engine)
+   (context (ptr code/Context))
+   (module u32)
+   (calls u32)
+   (limit u32)
+   (expansions u64)
+   (trace (ptr i8))
+   (authored (ptr signatures/Table))
+   (locals (ArrayList (ptr i8)))
+   (arguments (ArrayList (ptr i8)))
+   (owners (HashMap u64 u32))
+   (prepared (ptr prepare/Prepared))
+   (dependencies (HashMap u32 bool))
+   ; a cross build's phase analysis; null when the target is the host's platform
+   (phases (ptr phases/Phases))
+   ; the program's own preparation in a cross build; null otherwise
+   (program-roots (ptr (HashMap u32 (ptr i8))))])
+
+; Modes: expression=0, binding vector=1, match arm=2, literal=3.
+; Frame kinds: ordinary list=0, vector=1, let=2, bindings=3, match=4, arm=5, wildcard arm=6.
+; Bit 8 records changed children. Work and sibling storage are iterative.
+(defstruct Frame
+  [(node (ptr i8))
+   (cursor code/Cursor)
+   (site sources/Site)
+   (start u32)
+   (progress u32)
+   (mark u32)
+   (kind u32)])
+
+(defn origin [(state (ref State)) (node (ptr i8)) (fallback sources/Site)]
+  (-> sources/Site)
+  (let [context (.context state)]
+    (match (code/origin-of (load context) node)
+      (Ok [(Some [site])] site)
+      (_ fallback))))
+
+(defn failure [(site sources/Site) (error code/Error)] (-> Error)
+  (Invocation site (engine/Syntax error)))
+
+(defn name? [(context (ref code/Context)) (node (ptr i8)) (name (slice u8))]
+  (-> bool)
+  (match (code/tag context node)
+    (Ok [tag]
+        (and (code/symbol? tag)
+             (match (code/text context node)
+               (Ok [value] (= value name))
+               (_ false))))
+    (_ false)))
+
+(defn first [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Option (ptr i8)))
+  (match (code/cursor (mut context) node)
+    (Ok [cursor]
+        (let [(mut cursor) cursor] (code/next! (load context) (mut cursor))))
+    (_ (None))))
+
+;; A match arm's shape, as the reference parses it: a list headed by a
+;; variant name or `_`. SITE is the arm's, FORM the match's.
+(defn arm-shape-error [(context (mut code/Context))
+                       (arm (ptr i8))
+                       (site sources/Site)
+                       (form sources/Site)
+                       (a (dyn Allocator))]
+  (-> (Option Error))
+  (match (code/tag (load context) arm)
+    (Ok [tag]
+        (if (!= tag 5)
+            (Some (At site "match arm must be (Variant [binds] body)"))
+            (match (first (mut context) arm)
+              (None [] (Some (At form "arm: missing variant")))
+              (Some [head]
+                    (match (code/tag (load context) head)
+                      (Ok [kind]
+                          (if (code/symbol? kind)
+                              (None)
+                              (let [(mut text) (StrBuf::new a)]
+                                (push-str! (mut text)
+                                           "variant: expected symbol, got ")
+                                (match (program/display! (mut context)
+                                                         head
+                                                         (mut text))
+                                  (Ok [_]
+                                      (Some (At (origin-at (load context)
+                                                           head
+                                                           site)
+                                                (str text))))
+                                  (Err [error] (Some (failure site error)))))))
+                      (Err [error] (Some (failure site error))))))))
+    (Err [error] (Some (failure site error)))))
+
+(defn origin-at [(context (ref code/Context))
+                 (node (ptr i8))
+                 (fallback sources/Site)] (-> sources/Site)
+  (match (code/origin-of context node) (Ok [(Some [site])] site) (_ fallback)))
+
+;; A variant arm is (Variant [binds] body...), as the reference parses it.
+(defn arm-vector-error [(context (mut code/Context))
+                        (arm (ptr i8))
+                        (site sources/Site)
+                        (a (dyn Allocator))] (-> Error)
+  (let [(mut text) (StrBuf::new a)
+        variant
+          (match (code/cursor (mut context) arm)
+            (Ok [cursor]
+                (let [(mut cursor) cursor]
+                  (match (code/next! (load context) (mut cursor))
+                    (Some [head]
+                          (match (code/text (load context) head)
+                            (Ok [value] value)
+                            (_ "")))
+                    (_ ""))))
+            (_ ""))]
+    (push-str! (mut text) "arm '")
+    (push-str! (mut text) variant)
+    (push-str! (mut text) "': expected a bind vector")
+    (At site (str text))))
+
+(defn bound? [(state (ref State)) (head (ptr i8))] (-> bool)
+  (let [context (.context state)
+        key (code/effective-identity (load context) head)
+        (mut found) false]
+    (when (not (.datum key))
+      (for binder (.locals state)
+        (let [other (code/effective-identity (load context) binder)]
+          (when (and (not (.datum other))
+                     (= (.scope key) (.scope other))
+                     (or (= (.scope key) 0)
+                         (= (code/definition-module key)
+                            (code/definition-module other)))
+                     (match (code/text (load context) binder)
+                       (Ok [text] (name? (load context) head text))
+                       (_ false)))
+            (set! found true)
+            (break)))))
+    found))
+
+; A binder is a name, (mut name) or a coil.binding pattern: every name the
+; pattern introduces is local. Constructor heads, field keywords, `&`, `_` and
+; `:as` are pattern syntax, not bindings.
+(defn bind! [(state (mut State)) (node (ptr i8))] (-> void)
+  (let [context (.context state)]
+    (match (code/tag (load context) node)
+      (Ok [tag]
+          (cond (code/symbol? tag)
+                  (when (not (or (name? (load context) node "_")
+                                 (name? (load context) node "&")))
+                    (push! (mut (.locals state)) node))
+                (= tag 6)
+                  (let [count
+                          (match (code/count! (mut context) node)
+                            (Ok [count] count)
+                            (_ 0))]
+                    (for i (range 0 count)
+                      (match (code/nth! (mut context) node i)
+                        (Ok [item]
+                            (when (not (match (code/tag (load context) item)
+                                         (Ok [tag] (= tag 10))
+                                         (_ false)))
+                              (bind! (mut state) item)))
+                        (_ 0))))
+                (code/list? tag)
+                  (let [count
+                          (match (code/count! (mut context) node)
+                            (Ok [count] count)
+                            (_ 0))]
+                    (match (code/nth! (mut context) node 0)
+                      (Ok [head]
+                          (cond (or (name? (load context) head "mut")
+                                    (name? (load context) head "as"))
+                                  (for i (range 1 count)
+                                    (match (code/nth! (mut context) node i)
+                                      (Ok [item] (bind! (mut state) item))
+                                      (_ 0)))
+                                :else
+                                  ; (Type :field pattern ...): bind each field's pattern.
+                                  (for i (range 1 count)
+                                    (match (code/nth! (mut context) node i)
+                                      (Ok [item]
+                                          (when (not (match (code/tag (load context)
+                                                                      item)
+                                                       (Ok [tag] (= tag 10))
+                                                       (_ false)))
+                                            (bind! (mut state) item)))
+                                      (_ 0)))))
+                      (_ 0)))
+                :else 0))
+      (_ 0))))
+
+;; The first import's macro an ambiguous HEAD names: the reference resolves
+;; macros in their own namespace, by import order.
+(defn macro-candidate [(state (ref State)) (head (ptr i8)) (name (slice u8))]
+  (-> u32)
+  (let [context (.context state)
+        id (code/effective-identity (load context) head)
+        source (.source (.engine state))
+        env (compiler/environment (load source))
+        model (.model (.engine state))
+        sigs (.signatures (.engine state))
+        (mut candidates) (ArrayList::new [u32] (.alc (.locals state)))
+        found
+          (block :found
+            (resolver/identity-candidates! env
+                                           (.module state)
+                                           name
+                                           (.scope id)
+                                           (code/definition-module id)
+                                           (.datum id)
+                                           2
+                                           (mut candidates))
+            (for candidate candidates
+              (match (get (.functions sigs) candidate)
+                (Some [sig]
+                      (when (signatures/code-macro? (load model) sigs sig)
+                        (break :found candidate)))
+                (_ 0)))
+            (: 0 u32))]
+    (free! (mut candidates))
+    found))
+
+(defn resolve [(state (ref State)) (head (ptr i8))] (-> u32)
+  (block
+    :resolve
+      (let [context (.context state)
+            id (code/effective-identity (load context) head)
+            module (.module state)
+            source (.source (.engine state))
+            env (compiler/environment (load source))]
+        (match (code/text (load context) head)
+          (Ok [name]
+              (let [found
+                      (resolver/lookup-identity env
+                                                module
+                                                name
+                                                (.scope id)
+                                                (code/definition-module id)
+                                                (.datum id)
+                                                2)]
+                (if (!= (.second found) 0)
+                    (if (bound? state head) 0 (macro-candidate state head name))
+                    (match (get (.functions (.signatures (.engine state)))
+                                (.first found))
+                      (Some [sig]
+                            (let [model (.model (.engine state))]
+                              (if (and (signatures/code-macro? (load model)
+                                                               (.signatures (.engine state))
+                                                               sig)
+                                       (not (bound? state head)))
+                                  (.first found)
+                                  0)))
+                      (_ 0)))))
+          (_ 0)))))
+
+(defn changed! [(frames (mut (ArrayList Frame)))] (-> void)
+  (when (> (len frames) 0)
+    (let [frame (elem (mut frames) (- (len frames) 1))]
+      (set! (.kind frame) (p/ior (.kind frame) (: 256 u32))))))
+
+; Discover concrete source dependencies by compiling, before executing the
+; requested macro. Only a missing prepared body retries; runtime effects never do.
+(defn prepare-address! [(state (mut State))
+                        (owner u32)
+                        (site sources/Site)
+                        (expression u32)]
+  (-> (Result u64 Error))
+  (try
+    (clear! (mut (.dependencies state)))
+    (loop (match (if (= expression 0)
+                     (engine/prepare-call! (mut (.engine state)) owner)
+                     (engine/expression-address! (mut (.engine state))
+                                                 owner
+                                                 (.node (get (.declarations (.index (.engine state)))
+                                                             (cast i64 owner)))))
+            (Ok [address] (break :try (Ok address)))
+            (Err [error]
+                 (match error
+                   (engine/Build [(compiler/Body [(bodies/MacroCall [dependency
+                                                                     _ _])])]
+                                 (when (contains? (.dependencies state)
+                                                  dependency)
+                                   (break
+                                     :try
+                                       (Err (At site
+                                                "source preparation did not resolve the selected method body"))))
+                                 (set! (mut (.dependencies state))
+                                       dependency
+                                       true)
+                                 (match (prepare/all-root! (.prepared state)
+                                                           (mut (.engine state))
+                                                           (.context state)
+                                                           (- (.limit state)
+                                                              (.calls state))
+                                                           dependency)
+                                   (Err [error]
+                                        (break
+                                          :try (Err (preparation-error error))))
+                                   (Ok [count]
+                                       (set! (.calls state)
+                                             (+ (.calls state) count))))
+                                 (match (get (.waiting (.prepared state))
+                                             dependency)
+                                   (Some [error]
+                                         (break
+                                           :try (Err (preparation-error error))))
+                                   (_ 0)))
+                   (engine/Build [(compiler/Body [(bodies/Unsupported [owner
+                                                                       node])])]
+                                 (break
+                                   :try
+                                     (Err (preparation-error (prepare/body-error (load (.prepared state))
+                                                                                 (bodies/Unsupported owner
+                                                                                                     node))))))
+                   (engine/Build [(compiler/Body [(bodies/Unresolved [owner node
+                                                                      head
+                                                                      function])])]
+                                 (break
+                                   :try
+                                     (Err (preparation-error (prepare/body-error (load (.prepared state))
+                                                                                 (bodies/Unresolved owner
+                                                                                                    node
+                                                                                                    head
+                                                                                                    function))))))
+                   (engine/Build [(compiler/Body [(bodies/Unknown [owner node
+                                                                   head context
+                                                                   function])])]
+                                 (break
+                                   :try
+                                     (Err (preparation-error (prepare/body-error (load (.prepared state))
+                                                                                 (bodies/Unknown owner
+                                                                                                 node
+                                                                                                 head
+                                                                                                 context
+                                                                                                 function))))))
+                   (_ (break :try (Err (Invocation site error))))))))))
+
+;; OWNER's image as an object, as prepare-address! prepares its native code:
+;; each metaprogram call its compilation meets is expanded first, and each
+;; such dependency is pushed to DEPENDENCIES, in the order it was prepared.
+(defn prepare-object! [(state (mut State))
+                       (owner u32)
+                       (site sources/Site)
+                       (dependencies (mut (ArrayList u32)))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (clear! (mut (.dependencies state)))
+    (loop (match (engine/object! (mut (.engine state)) owner)
+            (Ok [buffer] (break :try (Ok buffer)))
+            (Err [error]
+                 (match error
+                   (engine/Build [(compiler/Body [(bodies/MacroCall [dependency
+                                                                     _ _])])]
+                                 (when (contains? (.dependencies state)
+                                                  dependency)
+                                   (break
+                                     :try
+                                       (Err (At site
+                                                "source preparation did not resolve the selected method body"))))
+                                 (set! (mut (.dependencies state))
+                                       dependency
+                                       true)
+                                 (push! (mut dependencies) dependency)
+                                 (try! (replay! (mut state) dependency site)))
+                   (_ (break :try (Err (Invocation site error))))))))))
+
+;; Prepare DEPENDENCY's metaprogram calls, as a compilation that met it does.
+(defn replay! [(state (mut State)) (dependency u32) (site sources/Site)]
+  (-> (Result bool Error))
+  (try
+    (match (prepare/all-root! (.prepared state)
+                              (mut (.engine state))
+                              (.context state)
+                              (- (.limit state) (.calls state))
+                              dependency)
+      (Err [error] (break :try (Err (preparation-error error))))
+      (Ok [count] (set! (.calls state) (+ (.calls state) count))))
+    (match (get (.waiting (.prepared state)) dependency)
+      (Some [error] (Err (preparation-error error)))
+      (_ (Ok true)))))
+
+(defn invoke! [(state (mut State))
+               (owner u32)
+               (arguments (slice (ptr i8)))
+               (site sources/Site)
+               (call (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (try! (prepare-address! (mut state) owner site 0))
+    (let [raw
+            (match (get (.written (.prepared state)) (p/cast u64 call))
+              (Some [raw] raw)
+              (_ call))]
+      (let [context (.context state)]
+        (set! (.expansion context) (.module state))
+        ; the source view's macro references: this authored call and its head
+        (match (first (mut context) call)
+          (Some [head]
+                (let [source (load (.source (.engine state)))
+                      d
+                        (get (.declarations (.index (.engine state)))
+                             (cast i64 owner))]
+                  (facts/macro! (.facts source)
+                                (load context)
+                                call
+                                head
+                                (modules/definition-name (.graph source)
+                                                         (.symbols source)
+                                                         (.store source)
+                                                         (.module d)
+                                                         (.file d))
+                                (names/spelling (.symbols source) (.name d)))))
+          (_ 0)))
+      (match (engine/invoke-at! (mut (.engine state)) owner arguments raw)
+        (Ok [value]
+            (match (let [context (.context state)]
+                     (prepare/stamp-expansion! (mut context)
+                                               (load (.source (.engine state)))
+                                               (.index (.engine state))
+                                               owner
+                                               raw
+                                               site
+                                               value))
+              (Ok [_] (Ok value))
+              (Err [error] (Err (failure site error)))))
+        (Err [error] (Err (Invocation site error)))))))
+
+; Meta expressions have private source owners, not signatures or namespace
+; entries. Retain expanded syntax while native images and Code values borrow it.
+(defn meta! [(state (mut State))
+             (form modules/Form)
+             (root (ptr i8))
+             (site sources/Site)]
+  (-> (Result (ptr i8) Error))
+  (try (let [source (.source (.engine state))
+             context (.context state)
+             prepared (.prepared state)
+             owner
+               (match (get (.owners state) (code/sources-key site))
+                 (Some [owner] owner)
+                 (_ (break :try (Err (Build (compiler/State))))))
+             expression
+               (match (code/nth! (mut context) root 1)
+                 (Ok [value] value)
+                 (Err [error] (break :try (Err (failure site error)))))]
+         (clear! (mut (.locals state)))
+         (let [items [expression]
+               forest
+                 (match (code/list! (mut context)
+                                    root
+                                    (: items (slice (ptr i8)))
+                                    false)
+                   (Ok [value] value)
+                   (Err [error] (break :try (Err (failure site error)))))
+               document
+                 (match (material/materialize-forms! (mut context)
+                                                     forest
+                                                     (.alc (.locals state))
+                                                     1000000)
+                   (Ok [document] document)
+                   (Err [error] (break :try (Err (failure site error)))))
+               generated
+                 (match (sources/adopt-tree! (mut (.store source))
+                                             "<prepared-meta>"
+                                             (.source document)
+                                             (.tree document))
+                   (Some [file] file)
+                   (_ (break
+                        :try (Err (At site "meta source capacity exhausted")))))
+               node (.first (imports/at (.tree document) 0))]
+           (modules/inherit-file! (mut (.graph source)) generated (.file form))
+           (try! (match (code/admit! (mut context) generated)
+                   (Ok [_] (Ok [bool Error] true))
+                   (Err [error] (Err [bool Error] (failure site error)))))
+           (prepare/own! (mut prepared) (mut (.engine state)))
+           (set! (.file (elem (mut (.declarations (.index prepared)))
+                              (cast i64 owner)))
+                 generated)
+           (set! (.node (elem (mut (.declarations (.index prepared)))
+                              (cast i64 owner)))
+                 node)
+           (let [address (try! (prepare-address! (mut state) owner site node))
+                 invocation (.invocation (.engine state))
+                 before (.call-site invocation)]
+             (set! (.call-site invocation) root)
+             (let [result (engine/run! (mut (.engine state)) address [] true)]
+               (set! (.call-site invocation) before)
+               (match result
+                 (Ok [value] (Ok value))
+                 (Err [error] (Err (Invocation site error))))))))))
+
+;; The macro, or `*` for every one, whose expansions the pass traces.
+(defn trace-request [] (-> (ptr i8))
+  (getenv c"COIL_TRACE_MACROS"))
+
+;; One expansion of the reference's pass over the program's forms: a macro
+;; call OWNER makes, CHAIN the number of expansions in a row at its position,
+;; or the binding normalizer NAME that the reference applies to each match arm
+;; and impl method. Traced as the reference traces it.
+(defn expansion! [(state (mut State)) (owner u32) (name (slice u8)) (chain u32)]
+  (-> void)
+  (set! (.expansions state) (+ (.expansions state) 1))
+  (when (!= (p/cast u64 (.trace state)) 0)
+    (let [a (.alc (.locals state))
+          wanted (from-cstr (.trace state))
+          macro
+            (if (= owner 0)
+                name
+                (compiler/qualified a
+                                    (compiler/environment (load (.source (.engine state))))
+                                    owner))]
+      (when (or (= wanted "*") (= wanted macro))
+        (fmt (stderr)
+             "macro-expand  total={}  chain={}  macro={}\n"
+             (.expansions state)
+             chain
+             macro)))))
+
+;; A match arm the reference passes through coil.binding.normalize-match-arm:
+;; `(Variant [patterns...] body...)`, any arm but the catch-all `_`.
+(defn variant-arm? [(context (mut code/Context)) (arm (ptr i8))] (-> bool)
+  (and (match (code/tag (load context) arm) (Ok [tag] (= tag 5)) (_ false))
+       (match (code/count! (mut context) arm)
+         (Ok [count] (>= count 2))
+         (_ false))
+       (match (code/nth! (mut context) arm 0)
+         (Ok [head] (not (name? (load context) head "_")))
+         (_ false))
+       (match (code/nth! (mut context) arm 1)
+         (Ok [binders]
+             (match (code/tag (load context) binders)
+               (Ok [tag] (= tag 6))
+               (_ false)))
+         (_ false))))
+
+;; An impl member the reference passes through coil.binding.normalize-method:
+;; `(name [params] (-> T) body...)`.
+(defn method-form? [(context (mut code/Context)) (member (ptr i8))] (-> bool)
+  (and (match (code/tag (load context) member) (Ok [tag] (= tag 5)) (_ false))
+       (match (code/count! (mut context) member)
+         (Ok [count] (>= count 3))
+         (_ false))
+       (match (code/nth! (mut context) member 1)
+         (Ok [params]
+             (match (code/tag (load context) params)
+               (Ok [tag] (= tag 6))
+               (_ false)))
+         (_ false))
+       (match (code/nth! (mut context) member 2)
+         (Ok [result]
+             (and (match (code/tag (load context) result)
+                    (Ok [tag] (= tag 5))
+                    (_ false))
+                  (match (first (mut context) result)
+                    (Some [head] (name? (load context) head "->"))
+                    (_ false))))
+         (_ false))))
+
+;; A macro whose expansion is its own invocation never reaches a fixpoint: it is
+;; reported at the call, as the reference does, rather than expanded again. The
+;; count is every expansion so far, this one included.
+(defn cycle [(state (mut State))
+             (owner u32)
+             (call (ptr i8))
+             (value (ptr i8))
+             (where sources/Site)] (-> (Option Error))
+  (let [context (.context state)]
+    (match (code/equal? (mut context) call value)
+      (Ok [true]
+          (let [a (.alc (.locals state))
+                (mut text) (StrBuf::new a)]
+            (format! (mut text)
+                     "macro expansion cycle: `{}` reproduced the identical invocation syntax; total expansions={}"
+                     (compiler/qualified a
+                                         (compiler/environment (load (.source (.engine state))))
+                                         owner)
+                     (.expansions state))
+            (Some (At where (str text)))))
+      (Err [error] (Some (failure where error)))
+      (_ (None [Error])))))
+
+(defn walk! [(state (mut State))
+             (root (ptr i8))
+             (site sources/Site)
+             (frames (mut (ArrayList Frame)))
+             (items (mut (ArrayList (ptr i8))))] (-> (Result (ptr i8) Error))
+  (try (let [context (.context state)
+             (mut current) root
+             (mut mode) (: 0 u32)
+             (mut where) site
+             (mut chain) (: 0 u32)]
+         (loop (set! where (origin state current where))
+           (let [tag
+                   (match (code/tag (load context) current)
+                     (Ok [tag] tag)
+                     (Err [error] (break :try (Err (failure where error)))))
+                 (mut kind) (: 0 u32)
+                 (mut descend) (and (!= mode 3) (code/list? tag))]
+             (when (and descend (= mode 0) (!= tag 6))
+               (let [head
+                       (match (first (mut context) current)
+                         (Some [head] head)
+                         (_ (p/cast (ptr i8) 0)))]
+                 (when (!= (p/cast u64 head) 0)
+                   (when (or (name? (load context) head "quote")
+                             (name? (load context) head "quasiquote")
+                             (name? (load context) head "->"))
+                     (set! descend false))
+                   (when descend
+                     (let [owner (resolve state head)
+                           model (.model (.engine state))
+                           sigs (.signatures (.engine state))]
+                       (match (get (.functions sigs) owner)
+                         (Some [sig]
+                               (when (signatures/code-macro? (load model)
+                                                             sigs
+                                                             sig)
+                                 (when (>= (.calls state) (.limit state))
+                                   (break
+                                     :try
+                                       (Err (At where
+                                                "macro expansion limit exhausted"))))
+                                 (clear! (mut (.arguments state)))
+                                 (let [(mut cursor)
+                                         (match (code/cursor (mut context)
+                                                             current)
+                                           (Ok [cursor] cursor)
+                                           (Err [error]
+                                                (break
+                                                  :try
+                                                    (Err (failure where error)))))]
+                                   (code/next! (load context) (mut cursor))
+                                   (loop (match (code/next! (load context)
+                                                            (mut cursor))
+                                           (Some [value]
+                                                 (push! (mut (.arguments state))
+                                                        value))
+                                           (_ (break)))))
+                                 (set! (.calls state) (+ (.calls state) 1))
+                                 (set! chain (+ chain 1))
+                                 (expansion! (mut state) owner "" chain)
+                                 (match (invoke! (mut state)
+                                                 owner
+                                                 (slice (.arguments state))
+                                                 where
+                                                 current)
+                                   (Ok [value]
+                                       (match (cycle (mut state)
+                                                     owner
+                                                     current
+                                                     value
+                                                     where)
+                                         (Some [error] (break :try (Err error)))
+                                         (_ 0))
+                                       (changed! (mut frames))
+                                       (set! current value)
+                                       (continue))
+                                   (Err [error] (break :try (Err error))))))
+                         (_ 0)))
+                     (when (name? (load context) head "match")
+                       (when (>= (.calls state) (.limit state))
+                         (match (patterns/needed! (mut context) current)
+                           (Ok [true]
+                               (break
+                                 :try
+                                   (Err (At where
+                                            "macro expansion limit exhausted"))))
+                           (Err [error]
+                                (break
+                                  :try
+                                    (Err (Invocation where
+                                                     (patterns/failure (load context)
+                                                                       (patterns/Pattern error))))))
+                           (_ 0)))
+                       (match (let [refutable
+                                      (match (patterns/shape! (mut context)
+                                                              current)
+                                        (Ok [shape] (= shape 1))
+                                        (_ false))
+                                    (mut destructured) (: 0 u32)
+                                    lowered
+                                      (patterns/lower-tallied! (mut (.engine state))
+                                                               (mut context)
+                                                               current
+                                                               (mut destructured))]
+                                ; A refutable match is lowered whole, as the reference
+                                ; does after asking coil.binding for its vocabulary and
+                                ; destructuring each structured payload pattern.
+                                (when (and refutable
+                                           (match lowered
+                                             (Ok [(Some [_])] true)
+                                             (_ false)))
+                                  (expansion! (mut state)
+                                              0
+                                              "coil.binding.match-vocabulary"
+                                              1)
+                                  (for _ (range 0 (cast i64 destructured))
+                                    (expansion! (mut state)
+                                                0
+                                                "coil.binding.destructure"
+                                                1)))
+                                lowered)
+                         (Ok [(Some [value])]
+                             (when (>= (.calls state) (.limit state))
+                               (break
+                                 :try
+                                   (Err (At where
+                                            "macro expansion limit exhausted"))))
+                             (set! (.calls state) (+ (.calls state) 1))
+                             (changed! (mut frames))
+                             (set! current value)
+                             (continue))
+                         (Ok [(None)] 0)
+                         (Err [error]
+                              (break
+                                :try
+                                  (Err (match (patterns/located error)
+                                         (Some [message] (At where message))
+                                         (_ (Invocation where
+                                                        (patterns/failure (load context)
+                                                                          error)))))))))
+                     (set! kind
+                           (cond (or (name? (load context) head "let")
+                                     (name? (load context) head "let*"))
+                                   2
+                                 (name? (load context) head "match") 4
+                                 :else 0))))))
+             (when (= mode 2)
+               (match (arm-shape-error (mut context)
+                                       current
+                                       where
+                                       (.site (get frames (- (len frames) 1)))
+                                       (.alc (.locals state)))
+                 (Some [error] (break :try (Err error)))
+                 (_ 0))
+               (when (variant-arm? (mut context) current)
+                 (expansion! (mut state) 0 "coil.binding.normalize-match-arm" 1)))
+             (if descend
+                 (do
+                   (when (> (len items) 4294967295)
+                     (break :try (Err (failure where (code/Capacity)))))
+                   (set! kind
+                         (cond (= mode 1) 3
+                               (= mode 2)
+                                 (match (first (mut context) current)
+                                   (Some [head]
+                                         (if (name? (load context) head "_")
+                                             6
+                                             5))
+                                   (_ 5))
+                               (= tag 6) 1
+                               :else kind))
+                   (push! (mut frames)
+                          (Frame
+                            :node current
+                            :cursor
+                              (match (code/cursor (mut context) current)
+                                (Ok [cursor] cursor)
+                                (Err [error]
+                                     (break :try (Err (failure where error)))))
+                            :site where
+                            :start (cast u32 (len items))
+                            :progress 0
+                            :mark (cast u32 (len (.locals state)))
+                            :kind kind)))
+                 (push! (mut items) current)))
+           (loop (when (= (len frames) 0) (break :try (Ok (get items 0))))
+             (let [position (- (len frames) 1)
+                   frame (get frames position)
+                   kind (p/iand (.kind frame) (: 255 u32))
+                   child
+                     (code/next! (load context)
+                                 (mut (.cursor (elem (mut frames) position))))]
+               ; Names bind after their initializer, before the next child.
+               (when (and (= kind 3)
+                          (> (.progress frame) 0)
+                          (= (p/urem (.progress frame) (: 2 u32)) 0))
+                 (bind! (mut state)
+                        (get items
+                             (+ (cast i64 (.start frame))
+                                (- (cast i64 (.progress frame)) 2)))))
+               (when (and (= kind 5) (= (.progress frame) 2))
+                 (let [binders (get items (+ (cast i64 (.start frame)) 1))
+                       _vector
+                         (when (not (match (code/tag (load context) binders)
+                                      (Ok [tag] (= tag 6))
+                                      (_ false)))
+                           (break
+                             :try
+                               (Err (arm-vector-error (mut context)
+                                                      (.node frame)
+                                                      (.site frame)
+                                                      (.alc (.locals state))))))
+                       (mut cursor)
+                         (match (code/cursor (mut context) binders)
+                           (Ok [cursor] cursor)
+                           (Err [error]
+                                (break :try (Err (failure where error)))))]
+                   (loop (match (code/next! (load context) (mut cursor))
+                           (Some [name] (bind! (mut state) name))
+                           (_ (break))))))
+               (match child
+                 (Some [child]
+                       (set! current child)
+                       (set! where (.site frame))
+                       (set! chain 0)
+                       (set! mode
+                             (cond (= kind 3)
+                                     (if (= (p/urem (.progress frame) (: 2 u32))
+                                            0)
+                                         3
+                                         0)
+                                   (= kind 1) 0
+                                   (= (.progress frame) 0) 3
+                                   (and (= kind 2) (= (.progress frame) 1)) 1
+                                   (and (= kind 4) (> (.progress frame) 1)) 2
+                                   (and (= kind 5) (= (.progress frame) 1)) 3
+                                   :else 0))
+                       (set! (.progress (elem (mut frames) position))
+                             (+ (.progress frame) 1))
+                       (break))
+                 (_ (when (and (= kind 5) (< (.progress frame) 2))
+                      (break
+                        :try
+                          (Err (arm-vector-error (mut context)
+                                                 (.node frame)
+                                                 (.site frame)
+                                                 (.alc (.locals state))))))
+                    ; An unpaired trailing name binds nothing: the program's
+                    ; parse reports the let.
+                    (let [value
+                            (if (= (p/iand (.kind frame) (: 256 u32)) 0)
+                                (.node frame)
+                                (match (code/list! (mut context)
+                                                   (.node frame)
+                                                   (slice::new [(ptr i8)]
+                                                               (p/index (.data items)
+                                                                        (cast i64
+                                                                              (.start frame)))
+                                                               (- (len items)
+                                                                  (cast i64
+                                                                        (.start frame))))
+                                                   (or (= kind 1) (= kind 3)))
+                                  (Ok [value]
+                                      (code/inherit! (mut context)
+                                                     (.node frame)
+                                                     value))
+                                  (Err [error]
+                                       (break
+                                         :try
+                                           (Err (failure (.site frame) error))))))]
+                      (when (!= kind 3)
+                        (loop (when (<= (len (.locals state))
+                                        (cast i64 (.mark frame)))
+                                (break))
+                          (pop! (mut (.locals state)))))
+                      (loop (when (<= (len items) (cast i64 (.start frame)))
+                              (break))
+                        (pop! (mut items)))
+                      (pop! (mut frames))
+                      (when (!= value (.node frame)) (changed! (mut frames)))
+                      (push! (mut items) value))))))))))
+
+(defn expression! [(state (mut State)) (root (ptr i8)) (site sources/Site)]
+  (-> (Result (ptr i8) Error))
+  (let [a (.alc (.locals state))
+        (mut frames) (ArrayList::new [Frame] a)
+        (mut items) (ArrayList::new [(ptr i8)] a)
+        result (walk! (mut state) root site (mut frames) (mut items))]
+    (free! (mut frames))
+    (free! (mut items))
+    result))
+
+(defn function! [(state (mut State)) (owner u32)] (-> (Result (ptr i8) Error))
+  (function-mode! (mut state) owner false))
+
+;; WHOLE expands a metaprogram's body as well, as the program's own copy.
+(defn function-mode! [(state (mut State)) (owner u32) (whole bool)]
+  (-> (Result (ptr i8) Error))
+  (try (let [source (.source (.engine state))
+             context (.context state)
+             a (.alc (.locals state))
+             decl (get (.declarations (.index source)) (cast i64 owner))
+             site (sources/Site :file (.file decl) :node (.node decl))
+             root (code/pointer (load context) site)
+             ; A prepared declaration's engine signature locates its prepared
+             ; source; expanded whole, it is expanded as written.
+             table
+               (if (and whole
+                        (!= (p/cast u64 (.authored state)) 0)
+                        (contains? (.functions (load (.authored state))) owner))
+                   (load (.authored state))
+                   (.signatures (.engine state)))
+             sig
+               (match (get (.functions table) owner)
+                 (Some [sig] sig)
+                 (_ (break :try (Err (Build (compiler/State))))))
+             model (.model (.engine state))]
+         ; Ordinary helper roots have already been expanded by closure preparation.
+         ; Phase-owned callbacks are excluded from those annotation-checking seeds,
+         ; but their source bodies still pass through ordinary syntax expansion.
+         ; Otherwise an AfterExpand identity pass preserves an unexpanded callback
+         ; (for example a `for` macro) in the final checked target.
+         (when (and (not whole)
+                    (signatures/metaprogram? (load model) table sig)
+                    (not (contains? (.phase-owned source)
+                                    (declarations/key (.module decl)
+                                                      (.name decl)))))
+           (break :try (Ok root)))
+         (set! (.module state) (.module decl))
+         (clear! (mut (.locals state)))
+         (for i (range 0 (cast i64 (.count sig)))
+           (let [param (get (.parameters table) (+ (cast i64 (.start sig)) i))]
+             (bind! (mut state)
+                    (code/pointer (load context)
+                                  (sources/Site
+                                    :file (.file decl)
+                                    :node (.site param))))))
+         (let [(mut children) (ArrayList::new [(ptr i8)] a)
+               (mut cursor)
+                 (match (code/cursor (mut context) root)
+                   (Ok [cursor] cursor)
+                   (Err [error] (break :try (Err (failure site error)))))
+               (mut body) false
+               (mut changed) false
+               (mut error) (None [Error])]
+           (loop (match (code/next! (load context) (mut cursor))
+                   (None [] (break))
+                   (Some [child]
+                         (let [node
+                                 (match (code/source-site (load context) child)
+                                   (Ok [site] (.node site))
+                                   (_ 0))]
+                           (when (= node (.body sig)) (set! body true)))
+                         (match (if body
+                                    (expression! (mut state) child site)
+                                    (Ok [(ptr i8) Error] child))
+                           (Ok [value]
+                               (when (!= child value) (set! changed true))
+                               (push! (mut children) value))
+                           (Err [failure] (set! error (Some failure)) (break))))))
+           (let [result
+                   (match error
+                     (Some [error] (Err [(ptr i8) Error] error))
+                     (_ (if (not changed)
+                            (Ok [(ptr i8) Error] root)
+                            (match (code/list! (mut context)
+                                               root
+                                               (slice children)
+                                               false)
+                              (Ok [value]
+                                  (Ok (code/inherit! (mut context) root value)))
+                              (Err [error] (Err (failure site error)))))))]
+             (free! (mut children))
+             result)))))
+
+; Constant and runtime-def headers are metadata; only the last operand is an
+; initializer expression. Keep annotation/type syntax opaque to expansion.
+(defn initializer! [(state (mut State))
+                    (root (ptr i8))
+                    (site sources/Site)
+                    (module u32)]
+  (-> (Result (ptr i8) Error))
+  (try (let [context (.context state)
+             count
+               (try! (match (code/count! (mut context) root)
+                       (Ok [count] (Ok [i64 Error] count))
+                       (Err [error] (Err [i64 Error] (failure site error)))))
+             runtime
+               (match (first context root)
+                 (Some [head] (name? (load context) head "def"))
+                 (_ false))]
+         ; Shape/schema diagnostics remain owned by the declaration checker.
+         (when (or (< count 3) (and (not runtime) (> count 4)))
+           (break :try (Ok root)))
+         ; The reference expands a constant's initializer at definition time, as
+         ; its tower recovers the constant's resolution, not in the expansion pass
+         ; that counts expansions; a runtime def's belongs to that pass.
+         (if runtime
+             (operand! (mut state) root site module (- count 1))
+             (let [trace (.trace state)
+                   expansions (.expansions state)]
+               (set! (.trace state) (p/cast (ptr i8) 0))
+               (let [result (operand! (mut state) root site module (- count 1))]
+                 (set! (.trace state) trace)
+                 (set! (.expansions state) expansions)
+                 result))))))
+
+; A static assertion's condition is an expression the expansion pass expands.
+(defn assertion! [(state (mut State))
+                  (root (ptr i8))
+                  (site sources/Site)
+                  (module u32)]
+  (-> (Result (ptr i8) Error))
+  (let [context (.context state)]
+    (match (code/count! (mut context) root)
+      (Ok [count]
+          (if (< count 2) (Ok root) (operand! (mut state) root site module 1)))
+      (Err [error] (Err (failure site error))))))
+
+;; ROOT with its operand AT expanded as an expression of MODULE.
+(defn operand! [(state (mut State))
+                (root (ptr i8))
+                (site sources/Site)
+                (module u32)
+                (at i64)]
+  (-> (Result (ptr i8) Error))
+  (try (let [context (.context state)
+             count
+               (try! (match (code/count! (mut context) root)
+                       (Ok [count] (Ok [i64 Error] count))
+                       (Err [error] (Err [i64 Error] (failure site error)))))]
+         (set! (.module state) module)
+         (clear! (mut (.locals state)))
+         (let [before
+                 (try! (match (code/nth! (mut context) root at)
+                         (Ok [child] (Ok [(ptr i8) Error] child))
+                         (Err [error]
+                              (Err [(ptr i8) Error] (failure site error)))))
+               after (try! (expression! (mut state) before site))]
+           (when (= before after) (break :try (Ok root)))
+           (let [(mut children)
+                   (ArrayList::new [(ptr i8)] (.alc (.locals state)))
+                 result
+                   (try
+                     (for i (range 0 count)
+                       (push! (mut children)
+                              (if (= i at)
+                                  after
+                                  (try! (match (code/nth! (mut context) root i)
+                                          (Ok [child]
+                                              (Ok [(ptr i8) Error] child))
+                                          (Err [error]
+                                               (Err [(ptr i8) Error]
+                                                    (failure site error))))))))
+                     (match (code/list! (mut context)
+                                        root
+                                        (slice children)
+                                        false)
+                       (Ok [value]
+                           (Ok (code/inherit! (mut context) root value)))
+                       (Err [error] (Err (failure site error)))))]
+             (free! (mut children))
+             result)))))
+
+; Method bodies are nested declarations. Substitute prepared method roots or
+; expand ordinary method bodies, while keeping impl headers and binders opaque.
+;; The prepared root the program uses for OWNER: in a cross build, the
+;; program's own preparation's.
+;; The prepared root the program uses for OWNER: in a cross build, the
+;; program's own preparation's where it made one, else the host's.
+(defn program-root [(state (ref State))
+                    (prepared (HashMap u32 (ptr i8)))
+                    (owner u32)] (-> (Option (ptr i8)))
+  (if (= (p/cast u64 (.program-roots state)) 0)
+      (get prepared owner)
+      (match (get (load (.program-roots state)) owner)
+        (Some [value] (Some value))
+        (_ (get prepared owner)))))
+
+;; Is SITE in a module of the bundled library? The reference links such a
+;; module's compile-time code from its compile-time unit, so its expansion pass
+;; expands the module's other forms whole, from source: an impl's methods among
+;; them, which a unit never holds, even when compile-time code calls them.
+(defn library-site? [(state (ref State)) (site sources/Site)] (-> bool)
+  (loader/bundled-site? (load (.source (.engine state))) site))
+
+; A bundled module's methods are expanded here from source, as the reference
+; does; a program module's prepared methods are already expanded.
+(defn implementation! [(state (mut State))
+                       (root (ptr i8))
+                       (site sources/Site)
+                       (prepared (HashMap u32 (ptr i8)))]
+  (-> (Result (ptr i8) Error))
+  (let [context (.context state)
+        a (.alc (.locals state))
+        (mut children) (ArrayList::new [(ptr i8)] a)
+        (mut changed) false
+        (mut problem) (None [Error])]
+    (match (code/cursor (mut context) root)
+      (Err [error] (set! problem (Some (failure site error))))
+      (Ok [cursor]
+          (let [(mut cursor) cursor]
+            (loop (match (code/next! (load context) (mut cursor))
+                    (None [] (break))
+                    (Some [child]
+                          (let [owner
+                                  (match (code/source-site (load context) child)
+                                    (Ok [at]
+                                        (match (get (.owners state)
+                                                    (code/sources-key at))
+                                          (Some [owner] owner)
+                                          (_ (: 0 u32))))
+                                    (_ (: 0 u32)))
+                                _normalized
+                                  (when (and (!= owner 0)
+                                             (method-form? (mut context) child))
+                                    (expansion! (mut state)
+                                                0
+                                                "coil.binding.normalize-method"
+                                                1)
+                                    0)
+                                value
+                                  (cond (= owner 0) (Ok [(ptr i8) Error] child)
+                                        (library-site? state site)
+                                          (function-mode! (mut state)
+                                                          owner
+                                                          true)
+                                        :else
+                                          (match (program-root state
+                                                               prepared
+                                                               owner)
+                                            ; as for a top-level function: a program method's preparation is its staged expansion
+                                            (Some [value]
+                                                  (Ok [(ptr i8) Error] value))
+                                            (_ (function! (mut state) owner))))]
+                            (match value
+                              (Err [error] (set! problem (Some error)) (break))
+                              (Ok [value]
+                                  (when (!= child value) (set! changed true))
+                                  (push! (mut children) value))))))))))
+    (let [result
+            (match problem
+              (Some [error] (Err [(ptr i8) Error] error))
+              (_ (if (not changed)
+                     (Ok [(ptr i8) Error] root)
+                     (match (code/list! (mut context)
+                                        root
+                                        (slice children)
+                                        false)
+                       (Ok [value]
+                           (Ok (code/inherit! (mut context) root value)))
+                       (Err [error] (Err (failure site error)))))))]
+      (free! (mut children))
+      result)))
+
+(defn preparation-error [(error prepare/Error)] (-> Error)
+  (match error
+    (prepare/Build [error] (Build error))
+    (prepare/Invocation [site error] (Invocation site error))
+    (prepare/At [site message] (At site message))
+    (prepare/Incomplete [site message] (Incomplete site message))))
+
+; A compilation failure caused by a declaration no generation has made yet.
+(defn waiting? [(error Error)] (-> bool)
+  (match error
+    (Build [error] (prepare/waiting-build? error))
+    (Invocation [_ (engine/Build [error])] (prepare/waiting-build? error))
+    ; A reflected type a later form may still generate, as the reference
+    ; retries such a top-level macro once later forms have run.
+    (Invocation [_ (engine/Fault [fault])]
+                (match (.cause fault) (code/Unscoped [_ _ _] true) (_ false)))
+    (Incomplete [_ _] true)
+    (_ false)))
+
+(defn logical-file [(owners (HashMap u32 u32)) (file u32)] (-> u32)
+  (modules/logical-file owners file))
+
+(defn metadata-form? [(tree syntax/Tree) (text (slice u8)) (node u32)] (-> bool)
+  ; A top-level atom is no call: it passes through, for the declaration checks
+  ; that report it after the program's layouts, as the original orders them.
+  (if (!= (.tag (imports/at tree node)) 5)
+      true
+      (let [head (.first (imports/at tree node))
+            text
+              (if (syntax/symbol? (imports/at tree head))
+                  (imports/symbol-name tree text head)
+                  "")]
+        (or (and (!= (declarations/kind text) 0) (!= text "meta"))
+            (= text "module")
+            (= text "import")
+            (= text "export")
+            (= text "export-c")
+            (and (= text "register-derive") (!= (imports/next tree head) 0))
+            (= text "defderive")
+            (= text "provide-core")
+            (= text "reader-provider")
+            (= text "defdyn-marker")
+            ; retirements are core forms too, never macro calls
+            (= text "retire-alias")
+            (= text "retire-trait")
+            (= text "retire-impl")
+            (= text "retire-inherent")
+            (= text "retire-defn")
+            (= text "retire-struct")
+            (= text "retire-sum")
+            (= text "retire-def")
+            (= text "retire-const")))))
+
+; Flatten only declaration groups. Function bodies and declaration headers stay
+; opaque until their respective semantic passes choose how to expand them.
+(defn declaration-forms! [(state (mut State))
+                          (root (ptr i8))
+                          (site sources/Site)]
+  (-> (Result (ptr i8) Error))
+  (let [context (.context state)
+        a (.alc (.locals state))
+        (mut pending) (ArrayList::new [(ptr i8)] a)
+        (mut forms) (ArrayList::new [(ptr i8)] a)
+        (mut problem) (None [Error])]
+    (push! (mut pending) root)
+    (loop (when (= (len pending) 0) (break))
+      (let [current (get pending (- (len pending) 1))]
+        (pop! (mut pending))
+        (if (match (first (mut context) current)
+              (Some [head] (name? (load context) head "do"))
+              (_ false))
+            (match (code/cursor (mut context) current)
+              (Err [error] (set! problem (Some (failure site error))) (break))
+              (Ok [cursor]
+                  (let [(mut cursor) cursor
+                        start (len pending)]
+                    (code/next! (load context) (mut cursor))
+                    (loop (match (code/next! (load context) (mut cursor))
+                            (Some [child] (push! (mut pending) child))
+                            (_ (break))))
+                    (let [count (- (len pending) start)]
+                      (for i (range 0 (/ count 2))
+                        (let [left (+ start i)
+                              right (- (- (len pending) 1) i)
+                              value (get pending left)]
+                          (set! (mut pending) left (get pending right))
+                          (set! (mut pending) right value)))))))
+            (push! (mut forms) current))))
+    (let [result
+            (match problem
+              (Some [error] (Err [(ptr i8) Error] error))
+              (_ (match (code/list! (mut context) root (slice forms) false)
+                   (Ok [value] (Ok [(ptr i8) Error] value))
+                   (Err [error] (Err [(ptr i8) Error] (failure site error))))))]
+      (free! (mut pending))
+      (free! (mut forms))
+      result)))
+
+; One engine survives every declaration batch. Appended source documents remain
+; alive until all native images and Code handles close; owner IDs never change.
+(defn top-needed? [(source loader/Session)] (-> bool)
+  (let [(mut needed) false]
+    (for form (.forms (.graph source))
+      (let [file (get (.files (.store source)) (cast i64 (.file form)))]
+        (match (.tree file)
+          (Some [tree]
+                (when (not (metadata-form? tree
+                                           (slice (.bytes file))
+                                           (.node form)))
+                  (set! needed true)
+                  (break)))
+          (_ 0))))
+    needed))
+
+; Meta output follows the ordinary expansion batch. Project the completed
+; forms back into each retained logical file with a stable linear counting pass.
+(defn group-forms! [(forms (mut (ArrayList modules/Form)))
+                    (owners (HashMap u32 u32))
+                    (files i64)] (-> void)
+  (modules/group-forms! (mut forms) owners files))
+
+; True when the program had top-level generators to run: the graph's forms are
+; then in load order, each generated declaration in its generator's place.
+;; The module of the program's entry, or 0.
+(defn entry-module [(source loader/Session)] (-> u32)
+  (block :entry
+    (for file (.contexts (.graph source))
+      (match (get (.contexts (.graph source)) file)
+        (Some [context] (when (.root context) (break :entry (.module context))))
+        (_ 0)))
+    (: 0 u32)))
+
+;; ERROR, raised by a form of module M, with what brought M into the program.
+(defn explained [(a (dyn Allocator))
+                 (source loader/Session)
+                 (phases phases/Phases)
+                 (m u32)
+                 (error Error)] (-> Error)
+  (match error
+    (At [site message] (At site (phases/explain a source phases m message)))
+    (Incomplete [site message]
+                (Incomplete site (phases/explain a source phases m message)))
+    (Invocation [site (engine/Fault [fault])]
+                (match (.cause fault)
+                  (code/Reported [message]
+                                 (match (code/message! a
+                                                       (phases/explain a
+                                                                       source
+                                                                       phases
+                                                                       m
+                                                                       (.text message)))
+                                   (Some [note]
+                                         (let [(mut fault) fault]
+                                           (set! (.cause fault)
+                                                 (code/Reported note))
+                                           (Invocation site
+                                                       (engine/Fault fault))))
+                                   (_ error)))
+                  (_ error)))
+    (_ error)))
+
+(defn top-level! [(state (mut State))
+                  (prepared (mut prepare/Prepared))
+                  (owners (mut (HashMap u32 u32)))
+                  (files i64)]
+  (-> (Result bool Error))
+  (if (not (top-needed? (load (.source (.engine state)))))
+      (Ok false)
+      (let [source (.source (.engine state))
+            context (.context state)
+            a (.alc (.locals state))
+            (mut work) (ArrayList::new [modules/Form] a)
+            (mut metas) (ArrayList::new [modules/Form] a)
+            (mut next-meta) (: 0 i64)
+            (mut output) (ArrayList::new [modules/Form] a)
+            (mut problem) (None [Error])
+            (mut deferred) (ArrayList::new [modules/Form] a)
+            (mut deferred-error) (None [Error])
+            (mut generations) (: 0 u64)
+            (mut retried) (: 0 u64)
+            invocation (.invocation (.engine state))
+            saved-exports (.exports invocation)
+            program-machine (.machine (.engine state))
+            (mut initial-exports)
+              (match (.table source)
+                (Some [table] (.exports table))
+                (_ (HashMap::new-scalar [u64 bool] a)))
+            (mut exports-owned) false]
+        ; Generators share the batch's input exports, as in the reference. Retain
+        ; that existing map across rebuilds without cloning it or other bindings.
+        (set! (.exports invocation)
+              (p/cast (ptr (HashMap u64 bool)) (mut initial-exports)))
+        (for i (range 1 (len (.declarations (.index source))))
+          (let [decl (get (.declarations (.index source)) i)]
+            (when (= (.kind decl) 18)
+              (set! (mut (.owners state))
+                    (code/sources-key (sources/Site
+                                        :file (.file decl)
+                                        :node (.node decl)))
+                    (cast u32 i)))))
+        (let [(mut ordered)
+                (modules/load-order-forms (.graph source)
+                                          (.symbols source)
+                                          a
+                                          true)]
+          (for i (range 0 (len ordered))
+            (push! (mut work) (get ordered (- (- (len ordered) 1) i))))
+          (free! (mut ordered)))
+        (loop
+          ; A top-level macro whose closure names a declaration a later form
+          ; generates waits; the forms after it run first, and it retries once
+          ; they have generated something. Without progress its error stands.
+          (when (and (= (len work) 0)
+                     (>= next-meta (len metas))
+                     (> (len deferred) 0))
+            (if (> generations retried)
+                (do
+                  (set! retried generations)
+                  (for i (range 0 (len deferred))
+                    (push! (mut work) (get deferred (- (- (len deferred) 1) i))))
+                  (clear! (mut deferred))
+                  (match deferred-error
+                    (Some [error] (free-error! a error))
+                    (_ 0))
+                  (set! deferred-error (None [Error])))
+                (do
+                  (set! problem deferred-error)
+                  (set! deferred-error (None [Error]))
+                  (break))))
+          (when (and (= (len work) 0) (>= next-meta (len metas))) (break))
+          (let [run-meta (= (len work) 0)
+                form
+                  (if run-meta
+                      (get metas next-meta)
+                      (get work (- (len work) 1)))
+                file (get (.files (.store source)) (cast i64 (.file form)))
+                tree
+                  (match (.tree file)
+                    (Some [tree] tree)
+                    (_ (zeroed syntax/Tree)))
+                site (sources/Site :file (.file form) :node (.node form))]
+            (if run-meta (set! next-meta (+ next-meta 1)) (pop! (mut work)))
+            (when (and (not run-meta)
+                       (= (imports/symbol-name tree
+                                               (slice (.bytes file))
+                                               (.first (imports/at tree
+                                                                   (.node form))))
+                          "meta"))
+              (push! (mut metas) form)
+              (continue))
+            ; `()` has no head to look a macro up by.
+            (when (and (not run-meta)
+                       (= (.tag (imports/at tree (.node form))) 5)
+                       (= (.first (imports/at tree (.node form))) 0))
+              (set! problem
+                    (Some (At site
+                              "`()` is not a top-level form: a form needs a head")))
+              (break))
+            ; A form that is no list with a symbol head is no call: the program's
+            ; parse reports it.
+            (if (or (metadata-form? tree (slice (.bytes file)) (.node form))
+                    (and (not run-meta)
+                         (let [node (imports/at tree (.node form))
+                               head
+                                 (if (= (.tag node) 5) (.first node) (: 0 u32))]
+                           (or (= head 0)
+                               (not (syntax/symbol? (imports/at tree head)))))))
+                (push! (mut output) form)
+                (let [root (code/pointer (load context) site)]
+                  (set! (.module state) (.module form))
+                  ; a module only compile-time code uses is the host's: its forms expand for the host
+                  (when (!= (p/cast u64 (.phases state)) 0)
+                    (set! (.machine (.engine state))
+                          (if (phases/host? (load (.phases state))
+                                            (.module form))
+                              (target/host-question program-machine)
+                              program-machine)))
+                  (match (block :expand
+                           (when run-meta
+                             (when (>= (.calls state) (.limit state))
+                               (break
+                                 :expand
+                                   (Err [(ptr i8) Error]
+                                        (At site
+                                            "macro expansion limit exhausted"))))
+                             (set! (.calls state) (+ (.calls state) 1))
+                             ; meta elaboration: the (meta …) forms through the final resolve
+                             (trace/pending-begin! "frontend.check.meta-elaboration")
+                             (break
+                               :expand
+                                 (match (meta! (mut state) form root site)
+                                   (Ok [value]
+                                       (declaration-forms! (mut state)
+                                                           value
+                                                           site))
+                                   (Err [error] (Err [(ptr i8) Error] error)))))
+                           (let [head
+                                   (match (first (mut context) root)
+                                     (Some [head] head)
+                                     (_ (break
+                                          :expand
+                                            (Err [(ptr i8) Error]
+                                                 (At site
+                                                     "expected a top-level metaprogram call")))))
+                                 owner (resolve state head)]
+                             (when (= owner 0)
+                               (let [head-site
+                                       (.first (imports/at tree (.node form)))
+                                     (mut message) (StrBuf::new a)]
+                                 (format! (mut message)
+                                          "top-level macro '{}' is not in scope here; import the module that defines it"
+                                          (imports/symbol-name tree
+                                                               (slice (.bytes file))
+                                                               head-site))
+                                 (break
+                                   :expand
+                                     (Err [(ptr i8) Error]
+                                          (At (sources/Site
+                                                :file (.file form)
+                                                :node head-site)
+                                              (str message))))))
+                             (when (>= (.calls state) (.limit state))
+                               (break
+                                 :expand
+                                   (Err [(ptr i8) Error]
+                                        (At site
+                                            "macro expansion limit exhausted"))))
+                             (clear! (mut (.arguments state)))
+                             (let [(mut cursor)
+                                     (match (code/cursor (mut context) root)
+                                       (Ok [cursor] cursor)
+                                       (Err [error]
+                                            (break
+                                              :expand
+                                                (Err [(ptr i8) Error]
+                                                     (failure site error)))))]
+                               (code/next! (load context) (mut cursor))
+                               (loop (match (code/next! (load context)
+                                                        (mut cursor))
+                                       (Some [arg]
+                                             (push! (mut (.arguments state))
+                                                    arg))
+                                       (_ (break)))))
+                             (set! (.calls state) (+ (.calls state) 1))
+                             (match (invoke! (mut state)
+                                             owner
+                                             (slice (.arguments state))
+                                             site
+                                             root)
+                               (Ok [value]
+                                   (match (cycle (mut state)
+                                                 owner
+                                                 root
+                                                 value
+                                                 site)
+                                     (Some [error] (Err [(ptr i8) Error] error))
+                                     (_ (declaration-forms! (mut state)
+                                                            value
+                                                            site))))
+                               (Err [error] (Err [(ptr i8) Error] error)))))
+                    (Err [error]
+                         (if (and (not run-meta) (waiting? error))
+                             (do
+                               (push! (mut deferred) form)
+                               (match deferred-error
+                                 (None [] (set! deferred-error (Some error)))
+                                 (_ (free-error! a error))))
+                             (set! problem
+                                   (Some (if (= (p/cast u64 (.phases state)) 0)
+                                             error
+                                             (explained a
+                                                        (load source)
+                                                        (load (.phases state))
+                                                        (.module form)
+                                                        error))))))
+                    (Ok [forest]
+                        (match (block
+                                 :publish
+                                   (let [name
+                                           (get (.modules (.graph source))
+                                                (cast i64 (.module form)))
+                                         module
+                                           (if (= name 0)
+                                               ""
+                                               (names/spelling (.symbols source)
+                                                               name))
+                                         normalized
+                                           (match (derive/forest! (mut context)
+                                                                  forest
+                                                                  module
+                                                                  site)
+                                             (Ok [value] value)
+                                             (Err [error]
+                                                  (break
+                                                    :publish
+                                                      (Err [bool Error]
+                                                           (derive-error site
+                                                                         error)))))
+                                         document
+                                           (match (material/materialize-forms! (mut context)
+                                                                               normalized
+                                                                               a
+                                                                               1000000)
+                                             (Ok [document] document)
+                                             (Err [error]
+                                                  (break
+                                                    :publish
+                                                      (Err [bool Error]
+                                                           (failure site error)))))
+                                         generated
+                                           (match (sources/adopt-tree! (mut (.store source))
+                                                                       "<generated-declarations>"
+                                                                       (.source document)
+                                                                       (.tree document))
+                                             (Some [file] file)
+                                             (_ (break
+                                                  :publish
+                                                    (Err [bool Error]
+                                                         (At site
+                                                             "generated source capacity exhausted")))))
+                                         original
+                                           (logical-file (load owners)
+                                                         (.file form))
+                                         start
+                                           (len (.declarations (.index source)))
+                                         (mut added)
+                                           (ArrayList::new [modules/Form] a)]
+                                     (set! (mut owners) generated original)
+                                     (modules/inherit-file! (mut (.graph source))
+                                                            generated
+                                                            original)
+                                     (prepare/own! (mut prepared)
+                                                   (mut (.engine state)))
+                                     (let [file
+                                             (get (.files (.store source))
+                                                  (cast i64 generated))
+                                           tree (.tree document)
+                                           (mut node)
+                                             (.first (get (.nodes tree) 0))
+                                           (mut error) (None [Error])]
+                                       (loop (when (= node 0) (break))
+                                         (let [head
+                                                 (.first (imports/at tree node))
+                                               text
+                                                 (imports/symbol-name tree
+                                                                      (slice (.bytes file))
+                                                                      head)]
+                                           (if (or (= text "module")
+                                                   (= text "import"))
+                                               (set! error
+                                                     (Some (At site
+                                                               "generated module/import processing is not implemented")))
+                                               (match (declarations/collect-form! (mut (.index source))
+                                                                                  (mut (.symbols source))
+                                                                                  (.module form)
+                                                                                  generated
+                                                                                  tree
+                                                                                  (slice (.bytes file))
+                                                                                  node)
+                                                 (Err [message]
+                                                      (set! error
+                                                            (Some (At site
+                                                                      message))))
+                                                 (Ok [_]
+                                                     (let [entry
+                                                             (modules/Form
+                                                               :file generated
+                                                               :node node
+                                                               :module
+                                                                 (.module form))]
+                                                       (push! (mut added) entry)
+                                                       (push! (mut (.forms (.graph source)))
+                                                              entry))))))
+                                         (when (match error
+                                                 (Some [_] true)
+                                                 (_ false))
+                                           (break))
+                                         (set! node
+                                               (.next (imports/at tree node))))
+                                       (match error
+                                         (Some [error]
+                                               (free! (mut added))
+                                               (break
+                                                 :publish
+                                                   (Err [bool Error] error)))
+                                         (_ 0)))
+                                     (for i (range start
+                                                   (len (.declarations (.index source))))
+                                       (let [decl
+                                               (get (.declarations (.index source))
+                                                    i)]
+                                         (when (= (.kind decl) 18)
+                                           (set! (mut (.owners state))
+                                                 (code/sources-key (sources/Site
+                                                                     :file
+                                                                       (.file decl)
+                                                                     :node
+                                                                       (.node decl)))
+                                                 (cast u32 i)))))
+                                     (let [ready
+                                             (block :ready
+                                               (match (code/admit! (mut context)
+                                                                   generated)
+                                                 (Err [error]
+                                                      (break
+                                                        :ready
+                                                          (Err [bool Error]
+                                                               (failure site
+                                                                        error))))
+                                                 (_ 0))
+                                               (match (bindings/build-round a
+                                                                            (mut (.symbols source))
+                                                                            (.graph source)
+                                                                            (.store source))
+                                                 (Err [diag]
+                                                      (break
+                                                        :ready
+                                                          (Err [bool Error]
+                                                               (Build (compiler/Body (bodies/Source diag))))))
+                                                 (Ok [table]
+                                                     (match (.table source)
+                                                       (Some [old]
+                                                             (let [(mut old) old]
+                                                               (when (not exports-owned)
+                                                                 (set! (.exports old)
+                                                                       (HashMap::new-scalar [u64
+                                                                                             bool]
+                                                                                            a))
+                                                                 (set! exports-owned
+                                                                       true))
+                                                               (bindings/free-table! (mut old))))
+                                                       (_ 0))
+                                                     (set! (.table source)
+                                                           (Some table))))
+                                               (match (prepare/refresh! (mut prepared)
+                                                                        (mut (.engine state))
+                                                                        start)
+                                                 (Err [error]
+                                                      (break
+                                                        :ready
+                                                          (Err [bool Error]
+                                                               (preparation-error error))))
+                                                 (_ 0))
+                                               (match (prepare/all! (mut prepared)
+                                                                    (mut (.engine state))
+                                                                    (mut context)
+                                                                    (- (.limit state)
+                                                                       (.calls state)))
+                                                 (Err [error]
+                                                      (Err [bool Error]
+                                                           (preparation-error error)))
+                                                 (Ok [count]
+                                                     (set! (.calls state)
+                                                           (+ (.calls state)
+                                                              count))
+                                                     (Ok [bool Error] true))))]
+                                       (match ready
+                                         (Ok [_]
+                                             (set! generations
+                                                   (+ generations 1))
+                                             (for i (range 0 (len added))
+                                               (push! (mut work)
+                                                      (get added
+                                                           (- (- (len added) 1)
+                                                              i)))))
+                                         (_ 0))
+                                       (free! (mut added))
+                                       ready)))
+                          (Ok [_] 0)
+                          (Err [error] (set! problem (Some error)))))))))
+          (when (match problem (Some [_] true) (_ false)) (break)))
+        (when (match problem (None [] true) (_ false))
+          (free! (mut (.forms (.graph source))))
+          (set! (.forms (.graph source)) output)
+          (set! output (ArrayList::new [modules/Form] a)))
+        (set! (.exports invocation) saved-exports)
+        (set! (.machine (.engine state)) program-machine)
+        (when exports-owned (free! (mut initial-exports)))
+        (free! (mut work))
+        (free! (mut metas))
+        (free! (mut output))
+        (free! (mut deferred))
+        (match deferred-error (Some [error] (free-error! a error)) (_ 0))
+        (match problem (Some [error] (Err error)) (_ (Ok true))))))
+
+; Forest projection is explicit: an expression returning a list is not a file.
+(defstruct Span [(start u32) (count u32)])
+
+(defstruct Slots [(ranges (ArrayList Span)) (forms (ArrayList u32))])
+
+; File projection uses an index pool, not an ordering requirement on the
+; authoritative forms. A transform may interleave modules from one source.
+(defn spans [(source loader/Session) (owners (HashMap u32 u32)) (files i64)]
+  (-> Slots)
+  (let [a (.alc (.files (.store source)))
+        (mut ranges) (ArrayList::new [Span] a)
+        (mut slots) (ArrayList::new [u32] a)
+        (mut total) (: 0 u32)]
+    (for _ (range 0 files) (push! (mut ranges) (zeroed Span)))
+    (for form (.forms (.graph source))
+      (let [range
+              (elem (mut ranges) (cast i64 (logical-file owners (.file form))))]
+        (set! (.count range) (+ (.count range) 1))))
+    (for i (range 0 files)
+      (let [range (elem (mut ranges) i)
+            count (.count range)]
+        (set! (.start range) total)
+        (set! total (+ total count))
+        (set! (.count range) 0)))
+    (for _ (range 0 (cast i64 total)) (push! (mut slots) (: 0 u32)))
+    (for i (range 0 (len (.forms (.graph source))))
+      (let [form (get (.forms (.graph source)) i)
+            range
+              (elem (mut ranges) (cast i64 (logical-file owners (.file form))))]
+        (set! (mut slots)
+              (cast i64 (+ (.start range) (.count range)))
+              (cast u32 i))
+        (set! (.count range) (+ (.count range) 1))))
+    (Slots :ranges ranges :forms slots)))
+
+; Function declarations are indexed before body preparation. Their surface
+; wrapper still belongs to the ordinary binding macro, and whole-program
+; after-expand callbacks must see its actual core-form result.
+(defn normalize-definition! [(state (mut State))
+                             (root (ptr i8))
+                             (site sources/Site)]
+  (-> (Result (ptr i8) Error))
+  (try (let [context (.context state)
+             head
+               (match (first (mut context) root)
+                 (Some [head] head)
+                 (_ (break :try (Ok root))))]
+         (when (not (name? (load context) head "defn")) (break :try (Ok root)))
+         (clear! (mut (.locals state)))
+         (let [owner (resolve state head)]
+           (when (= owner 0) (break :try (Ok root)))
+           (when (>= (.calls state) (.limit state))
+             (break :try (Err (At site "macro expansion limit exhausted"))))
+           (let [a (.alc (.locals state))
+                 (mut args) (ArrayList::new [(ptr i8)] a)
+                 (mut cursor)
+                   (match (code/cursor (mut context) root)
+                     (Ok [cursor] cursor)
+                     (Err [error] (break :try (Err (failure site error)))))]
+             (code/next! (load context) (mut cursor))
+             (loop (match (code/next! (load context) (mut cursor))
+                     (Some [value] (push! (mut args) value))
+                     (_ (break))))
+             (set! (.calls state) (+ (.calls state) 1))
+             (let [result (invoke! (mut state) owner (slice args) site root)]
+               (free! (mut args))
+               (match result
+                 (Err [error] (Err error))
+                 (Ok [value]
+                     (if (match (first (mut context) value)
+                           (Some [head] (name? (load context) head "defn*"))
+                           (_ false))
+                         (Ok value)
+                         (Err (At site
+                                  "function declaration normalization must produce one defn* form")))))))))))
+
+;; Is OWNER a runtime function (no Code in its signature, not foreign), whose
+;; prepared root is still the written form? Its macro calls expand at staging; a
+;; metaprogram's Code-signature calls are judged by its own preparation.
+(defn unprepared-runtime? [(state (ref State)) (owner u32)] (-> bool)
+  (match (get (.functions (.signatures (.engine state))) owner)
+    (Some [sig]
+          (and (not (signatures/foreign? sig))
+               (not (signatures/metaprogram? (load (.model (.engine state)))
+                                             (.signatures (.engine state))
+                                             sig))))
+    (_ false)))
+
+;; A bundled function a metaprogram's closure prepared without expanding: the
+;; reference's compile-time unit holds it already expanded, outside the counted
+;; pass, so its expansions here neither count nor trace.
+(defn tower-function! [(state (mut State)) (owner u32)]
+  (-> (Result (ptr i8) Error))
+  (let [count (.expansions state)
+        trace (.trace state)]
+    (set! (.trace state) (p/cast (ptr i8) 0))
+    (let [result (function! (mut state) owner)]
+      (set! (.expansions state) count)
+      (set! (.trace state) trace)
+      result)))
+
+; One top-level form of the program, expanded as the program keeps it.
+(defn stage-form! [(state (mut State))
+                   (form modules/Form)
+                   (prepared (HashMap u32 (ptr i8)))]
+  (-> (Result (ptr i8) Error))
+  (let [context (.context state)
+        site (sources/Site :file (.file form) :node (.node form))
+        root (code/pointer (load context) site)]
+    (match (match (get (.owners state) (code/sources-key site))
+             (Some [owner]
+                   (match (program-root state prepared owner)
+                     ; A bundled runtime function a preparation checked without
+                     ; expanding anything is still the written form: its macro calls
+                     ; expand here. A program function's preparation is its staged
+                     ; expansion: the Code calls its check kept are physical calls,
+                     ; as the reference's typed staging leaves them.
+                     (Some [value]
+                           (if (and (= value root)
+                                    (unprepared-runtime? (load state) owner)
+                                    (library-site? (load state) site))
+                               (tower-function! (mut state) owner)
+                               (Ok [(ptr i8) Error] value)))
+                     (_ (match (get (.functions (.signatures (.engine state)))
+                                    owner)
+                          (Some [sig]
+                                (if (signatures/foreign? sig)
+                                    (Ok [(ptr i8) Error] root)
+                                    (function! (mut state) owner)))
+                          (_ (Err [(ptr i8) Error] (Build (compiler/State))))))))
+             (_ (match (first (.context state) root)
+                  (Some [head]
+                        (cond (name? (load (.context state)) head "impl")
+                                (implementation! (mut state) root site prepared)
+                              (or (name? (load (.context state)) head "const")
+                                  (name? (load (.context state)) head "def"))
+                                (initializer! (mut state)
+                                              root
+                                              site
+                                              (.module form))
+                              (name? (load (.context state))
+                                     head
+                                     "static-assert")
+                                (assertion! (mut state)
+                                            root
+                                            site
+                                            (.module form))
+                              :else (Ok [(ptr i8) Error] root)))
+                  (_ (Ok [(ptr i8) Error] root)))))
+      (Ok [value]
+          (set! (.module state) (.module form))
+          (normalize-definition! (mut state) value site))
+      (Err [error] (Err error)))))
+
+; Every form is expanded in the reference's load order, as its expansion pass
+; walks the program: the prelude's and each imported module's forms before the
+; forms of the module that imports them. ORDERED says the graph's forms are in
+; that order already. VALUES holds each form's expansion, by its index in the
+; graph's forms.
+(defn stage-forms! [(state (mut State))
+                    (prepared (HashMap u32 (ptr i8)))
+                    (ordered bool)
+                    (values (mut (ArrayList (ptr i8))))] (-> (Option Error))
+  (let [source (.source (.engine state))
+        a (.alc (.locals state))
+        forms (.forms (.graph source))
+        (mut positions) (HashMap::new-scalar [u64 u32] a)
+        ; Top-level generation leaves the forms in load order, each generated
+        ; declaration where its generator stood.
+        (mut order)
+          (if ordered
+              (let [(mut copy) (ArrayList::new [modules/Form] a)]
+                (extend! (mut copy) (.data forms) (len forms))
+                copy)
+              (modules/depth-first-forms (.graph source) (.symbols source) a))
+        (mut problem) (None [Error])]
+    (for i (range 0 (len forms))
+      (push! (mut values) (p/cast (ptr i8) 0))
+      (let [form (get forms i)]
+        (set! (mut positions)
+              (code/sources-key (sources/Site
+                                  :file (.file form)
+                                  :node (.node form)))
+              (cast u32 i))))
+    ; A form the walk does not reach keeps its place after the ones it does.
+    (let [(mut reached) (HashMap::new-scalar [u64 bool] a)]
+      (for form order
+        (set! (mut reached)
+              (code/sources-key (sources/Site
+                                  :file (.file form)
+                                  :node (.node form)))
+              true))
+      (for i (range 0 (len forms))
+        (let [form (get forms i)]
+          (when (not (contains? reached
+                                (code/sources-key (sources/Site
+                                                    :file (.file form)
+                                                    :node (.node form)))))
+            (push! (mut order) form))))
+      (free! (mut reached)))
+    (for form order
+      (match (get positions
+                  (code/sources-key (sources/Site
+                                      :file (.file form)
+                                      :node (.node form))))
+        (Some [at]
+              ; Raw reader inputs have no syntax; their file reports that itself.
+              (when (and (= (p/cast u64 (get values (cast i64 at))) 0)
+                         (match (.tree (get (.files (.store source))
+                                            (cast i64 (.file form))))
+                           (Some [_] true)
+                           (_ false)))
+                (match (stage-form! (mut state) form prepared)
+                  (Ok [value] (set! (mut values) (cast i64 at) value))
+                  (Err [error] (set! problem (Some error)) (break)))))
+        (_ 0)))
+    (free! (mut positions))
+    (free! (mut order))
+    problem))
+
+(defn stage-file! [(state (mut State))
+                   (file u32)
+                   (range Span)
+                   (slots (ArrayList u32))
+                   (values (ArrayList (ptr i8)))] (-> (Result (ptr i8) Error))
+  (block
+    :file
+      (let [source (.source (.engine state))
+            context (.context state)
+            a (.alc (.locals state))
+            (mut children) (ArrayList::new [(ptr i8)] a)
+            (mut changed) false
+            (mut original-node)
+              (.first (get (.nodes (code/tree (load context) file)) 0))]
+        (when (and (= (.count range) 0)
+                   (not (contains? (.contexts (.graph source))
+                                   (modules/logical-file (.source-files (.graph source))
+                                                         file))))
+          (free! (mut children))
+          (break
+            :file
+              (Ok [(ptr i8) Error]
+                  (code/pointer (load context)
+                                (sources/Site :file file :node 0)))))
+        (for i (range 0 (cast i64 (.count range)))
+          (let [at (cast i64 (get slots (+ (cast i64 (.start range)) i)))
+                form (get (.forms (.graph source)) at)
+                root
+                  (code/pointer (load context)
+                                (sources/Site
+                                  :file (.file form)
+                                  :node (.node form)))
+                value (get values at)]
+            (when (or (!= (.file form) file) (!= (.node form) original-node))
+              (set! changed true))
+            (set! original-node
+                  (.next (imports/at (code/tree (load context) file)
+                                     original-node)))
+            (when (!= value root) (set! changed true))
+            (push! (mut children) value)))
+        (when (!= original-node 0) (set! changed true))
+        (let [result
+                (let [root
+                        (code/pointer (load context)
+                                      (sources/Site :file file :node 0))]
+                  (if (not changed)
+                      (Ok [(ptr i8) Error] root)
+                      (match (code/list! (mut context)
+                                         root
+                                         (slice children)
+                                         false)
+                        (Ok [value]
+                            (Ok (code/inherit! (mut context) root value)))
+                        (Err [error]
+                             (Err (failure (sources/Site :file file :node 0)
+                                           error))))))]
+          (free! (mut children))
+          result))))
+
+; Source lowering needs the binding library even when no user macro appears.
+; Admission happens only for candidate match forms, and this temporary context
+; is released before native staging starts.
+(defn source-patterns! [(source (mut loader/Session))] (-> (Result bool Error))
+  (let [a (.alc (.files (.store source)))
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)]
+    (let [answer
+            (block :scan
+              (for f (range 0 (len (.files (.store source))))
+                (when (not (contains? (.contexts (.graph source))
+                                      (modules/logical-file (.source-files (.graph source))
+                                                            (cast u32 f))))
+                  (continue))
+                (let [file (get (.files (.store source)) f)]
+                  (match (.tree file)
+                    (Some [tree]
+                          (for i (range 1 (len (.nodes tree)))
+                            (let [node (get (.nodes tree) i)]
+                              (when (and (= (.tag node) 5)
+                                         (= (imports/symbol-name tree
+                                                                 (slice (.bytes file))
+                                                                 (.first node))
+                                            "match"))
+                                (let [site
+                                        (sources/Site
+                                          :file (cast u32 f)
+                                          :node (cast u32 i))]
+                                  (match (code/admit! (mut context)
+                                                      (cast u32 f))
+                                    (Err [error]
+                                         (break
+                                           :scan
+                                             (Err [bool Error]
+                                                  (failure site error))))
+                                    (_ 0))
+                                  (match (patterns/needed! (mut context)
+                                                           (code/pointer context
+                                                                         site))
+                                    (Ok [true]
+                                        (break :scan (Ok [bool Error] true)))
+                                    (Err [error]
+                                         (break
+                                           :scan
+                                             (Err [bool Error]
+                                                  (Invocation site
+                                                              (patterns/failure context
+                                                                                (patterns/Pattern error))))))
+                                    (_ 0)))))))
+                    (_ 0))))
+              (Ok [bool Error] false))]
+      (code/close! (mut context))
+      answer)))
+
+(defstruct RemovedDirective [(ordinal u32) (form modules/Form)])
+
+; Keep only removed directives for rollback, rather than cloning the form list.
+; Restore backwards into its retained capacity so unread entries cannot move.
+(defn restore-directives! [(forms (mut (ArrayList modules/Form)))
+                           (removed (slice RemovedDirective))] (-> void)
+  (when (> (len removed) 0)
+    (let [(mut read) (- (len (load forms)) 1)
+          (mut directive) (- (len removed) 1)]
+      (for _ removed (push! (mut forms) (zeroed modules/Form)))
+      (for step (range 0 (len (load forms)))
+        (let [at (- (- (len (load forms)) 1) step)]
+          (if (and (>= directive 0)
+                   (= (cast i64 (.ordinal (get removed directive))) at))
+              (do
+                (set! (mut forms) at (.form (get removed directive)))
+                (set! directive (- directive 1)))
+              (do
+                (set! (mut forms) at (get (load forms) read))
+                (set! read (- read 1))))))
+      (assert (= read -1))
+      (assert (= directive -1)))))
+
+; Commit rewritten files only after staging engines close. Module IDs, catalog
+; names and loaded-file IDs remain stable; only form/import node IDs are rebuilt.
+(defn raw-session-retained! [(source (mut loader/Session))
+                             (program-machine target/Machine)
+                             (limit u32)
+                             (retained (ptr retained/State))]
+  (-> (Result u32 Error))
+  ; the expansion rounds over the whole program
+  (let [span
+          (trace/span-begin "frontend.expand.stage3-rounds"
+                            (p/cast (ptr scratch/ScratchArena) 0))
+        result
+          (raw-session-expanded! (mut source) program-machine limit retained)]
+    (trace/span-end span)
+    result))
+
+(defn raw-session-expanded! [(source (mut loader/Session))
+                             (program-machine target/Machine)
+                             (limit u32)
+                             (retained (ptr retained/State))]
+  (-> (Result u32 Error))
+  ; Expansion runs code inside the compiler, so it is compiled for the host.
+  (let [machine (target/host program-machine)
+        a (.alc (.files (.store source)))
+        (mut model) (types/new a)
+        (mut sigs) (signatures/new a)
+        (mut problem) (None [Error])
+        (mut count) (: 0 u32)
+        (mut directives) false]
+    (when (or (not (target/present? (.handle machine)))
+              (match (.table source) (None [] true) (_ false)))
+      (set! problem (Some (Build (compiler/State)))))
+    ; Retirements a submission states directly, outside any transform.
+    (when (match problem (None [] true) (_ false))
+      (match (retirement/apply! a (mut (.graph source)) (.store source))
+        (Err [diag]
+             (set! problem (Some (Build (compiler/Body (bodies/Source diag))))))
+        (Ok [true]
+            (declarations/free-index! (mut (.index source)))
+            (set! (.index source) (declarations/new a))
+            (match (frontend/collect! (mut (.index source))
+                                      (mut (.symbols source))
+                                      (.graph source)
+                                      (.store source))
+              (Err [diag]
+                   (set! problem
+                         (Some (Build (compiler/Body (bodies/Source diag))))))
+              (Ok [_]
+                  (match (bindings/build a
+                                         (mut (.symbols source))
+                                         (.graph source)
+                                         (.store source))
+                    (Err [diag]
+                         (set! problem
+                               (Some (Build (compiler/Body (bodies/Source diag))))))
+                    (Ok [table]
+                        (match (.table source)
+                          (Some [old]
+                                (let [(mut old) old]
+                                  (bindings/free-table! (mut old))))
+                          (_ 0))
+                        (set! (.table source) (Some table)))))))
+        (_ 0)))
+    (when (match problem (None [] true) (_ false))
+      (match (derive-lowering/session! (mut source))
+        (Ok [_] 0)
+        (Err [error]
+             (set! problem
+                   (Some (match error
+                           (derive-lowering/Source [diag]
+                                                   (Build (compiler/Body (bodies/Source diag))))
+                           (derive-lowering/Syntax [error]
+                                                   (derive-error (sources/Site
+                                                                   :file 0
+                                                                   :node 0)
+                                                                 error))))))))
+    (when (match problem (None [] true) (_ false))
+      (match (if (= (len (.annotations (.index source))) 0)
+                 (compiler/supported-mode (load source) true)
+                 (compiler/supported-syntax (load source) true))
+        (Some [error] (set! problem (Some (Build error))))
+        (_ 0)))
+    (when (match problem (None [] true) (_ false))
+      (match (signatures/build-mode! (mut model)
+                                     (mut (.symbols source))
+                                     (compiler/environment (load source))
+                                     (target/word-bits machine)
+                                     true)
+        (Ok [table] (signatures/free-table! (mut sigs)) (set! sigs table))
+        (Err [error] (set! problem (Some (Build (compiler/Signatures error)))))))
+    (let [(mut any) false]
+      (for decl (.declarations (.index source))
+        (when (= (.kind decl) 18) (set! any true) (break)))
+      (for owner (.functions sigs)
+        (match (get (.functions sigs) owner)
+          (Some [sig]
+                (when (signatures/code-macro? model sigs sig) (set! any true)))
+          (_ 0)))
+      (when (match problem (None [] true) (_ false))
+        (match (if any (Ok [bool Error] false) (source-patterns! (mut source)))
+          (Err [error] (set! problem (Some error)))
+          (Ok [needed]
+              (when needed (set! any true))
+              ; Any Code-producing metaprogram can introduce patterns dynamically.
+              ; Resolve this language dependency before executing user code, so
+              ; loading never restarts a metaprogram or repeats its side effects.
+              (let [binding (names/find (.symbols source) "coil.binding")]
+                (when (and any
+                           (or (!= (modules/lookup (.graph source) binding) 0)
+                               (!= (catalog/lookup (.catalog source) binding) 0)))
+                  (let [start (len (.declarations (.index source)))]
+                    (for namespace ["coil.binding" "coil.binding.runtime"]
+                      (let [id
+                              (match (names/intern! (mut (.symbols source))
+                                                    namespace)
+                                (Some [id] id)
+                                (_ (set! problem
+                                         (Some (Build (compiler/State))))
+                                   (break)))]
+                        (match (loader/require! (mut source)
+                                                id
+                                                (sources/Site :file 0 :node 0))
+                          (Err [error]
+                               (set! problem
+                                     (Some (match error
+                                             (loader/Diagnostic [diag]
+                                                                (Build (compiler/Body (bodies/Source diag))))
+                                             (_ (At (sources/Site
+                                                      :file 0
+                                                      :node 0)
+                                                    "cannot load the pattern binding library dependency")))))
+                               (break))
+                          (_ 0))))
+                    (when (and (> (len (.declarations (.index source))) start)
+                               (match problem (None [] true) (_ false)))
+                      (match (signatures/extend-mode! (mut sigs)
+                                                      (mut model)
+                                                      (mut (.symbols source))
+                                                      (compiler/environment (load source))
+                                                      start
+                                                      (target/word-bits machine)
+                                                      true)
+                        (Err [error]
+                             (set! problem
+                                   (Some (Build (compiler/Signatures error)))))
+                        (_ 0)))))))))
+      ; A signature still waiting on a declaration is its own function's
+      ; error: the final build reports it with the program's other diagnostics.
+      (when (and any (match problem (None [] true) (_ false)))
+        (let [(mut context)
+                (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+              (mut invocation)
+                (runtime/new (p/cast (ptr code/Context) (mut context)))
+              original-files (len (.files (.store source)))
+              (mut prepared) (prepare/new (load source) sigs a)
+              (mut state)
+                (State
+                  :engine
+                    (engine/new-index (p/cast (ptr loader/Session) source)
+                                      (.index prepared)
+                                      (p/cast (ptr types/Table) (mut model))
+                                      (.signatures prepared)
+                                      machine
+                                      (p/cast (ptr runtime/Invocation)
+                                              (mut invocation))
+                                      a)
+                  :context (p/cast (ptr code/Context) (mut context))
+                  :prepared (p/cast (ptr prepare/Prepared) (mut prepared))
+                  :dependencies (HashMap::new-scalar [u32 bool] a)
+                  :module 0
+                  :calls 0
+                  :limit limit
+                  :expansions 0
+                  :trace (trace-request)
+                  :authored (p/cast (ptr signatures/Table) (mut sigs))
+                  :locals (ArrayList::new [(ptr i8)] a)
+                  :arguments (ArrayList::new [(ptr i8)] a)
+                  :owners (HashMap::new-scalar [u64 u32] a)
+                  :phases (p/cast (ptr phases/Phases) 0)
+                  :program-roots (p/cast (ptr (HashMap u32 (ptr i8))) 0))
+              crossing (target/cross-question? machine)
+              (mut program-prepared) (prepare/new (load source) sigs a)
+              ; the authored declarations, before preparation rewrites any of them
+              (mut authored-declarations)
+                (let [(mut copy) (ArrayList::new [declarations/Declaration] a)]
+                  (when crossing
+                    (extend! (mut copy)
+                             (.data (.declarations (.index source)))
+                             (len (.declarations (.index source)))))
+                  copy)
+              (mut cross)
+                (if crossing
+                    (phases/analyze! a
+                                     (load source)
+                                     model
+                                     sigs
+                                     (entry-module (load source)))
+                    (zeroed phases/Phases))
+              _phases
+                (when crossing
+                  (set! (.phases state)
+                        (p/cast (ptr phases/Phases) (mut cross))))
+              (mut output) (sources/new a)
+              (mut ranges) (ArrayList::new [Span] a)
+              (mut slots) (ArrayList::new [u32] a)
+              (mut file-owners) (HashMap::new-scalar [u32 u32] a)
+              (mut forms) (ArrayList::new [modules/Form] a)
+              (mut edges) (ArrayList::new [modules/Edge] a)
+              (mut edge-index) (HashMap::new-scalar [u64 u32] a)
+              (mut values) (ArrayList::new [(ptr i8)] a)
+              (mut ordered) false
+              (mut removed-directives) (ArrayList::new [RemovedDirective] a)
+              (mut registration-error) (None [Error])]
+          (set! (.retained invocation) retained)
+          (for file (.source-files (.graph source))
+            (match (get (.source-files (.graph source)) file)
+              (Some [owner] (set! (mut file-owners) file owner))
+              (_ 0)))
+          (extend! (mut edges)
+                   (.data (.edges (.graph source)))
+                   (len (.edges (.graph source))))
+          (for i (range 0 (len edges))
+            (let [import (.import (get edges i))]
+              (set! (mut edge-index)
+                    (code/sources-key (sources/Site
+                                        :file (.file import)
+                                        :node (.node import)))
+                    (cast u32 i))))
+          (for file (range 0 original-files)
+            (when (match (.tree (get (.files (.store source)) file))
+                    (None [] true)
+                    (_ false))
+              (continue))
+            (match (code/admit! (mut context) (cast u32 file))
+              (Ok [_] 0)
+              (Err [error]
+                   (set! problem
+                         (Some (failure (sources/Site
+                                          :file (cast u32 file)
+                                          :node 0)
+                                        error)))
+                   (break))))
+          (when (match problem (None [] true) (_ false))
+            (match (prepare/all! (mut prepared)
+                                 (mut (.engine state))
+                                 (mut context)
+                                 limit)
+              (Ok [calls] (set! (.calls state) calls))
+              (Err [error]
+                   (set! problem
+                         (Some (match error
+                                 (prepare/Build [error] (Build error))
+                                 (prepare/Invocation [site error]
+                                                     (Invocation site error))
+                                 (prepare/At [site message] (At site message))
+                                 (prepare/Incomplete [site message]
+                                                     (At site message))))))))
+          (when (match problem (None [] true) (_ false))
+            (match (top-level! (mut state)
+                               (mut prepared)
+                               (mut file-owners)
+                               original-files)
+              (Err [error] (set! problem (Some error)))
+              (Ok [ran] (set! ordered ran))))
+          ; A function whose host preparation asked a target question: the
+          ; program's copy is prepared again, answering for the target.
+          (when (and crossing (match problem (None [] true) (_ false)))
+            (prepare/close! (mut program-prepared))
+            (set! program-prepared
+                  (prepare/new (load source) (.signatures (.engine state)) a))
+            ; it starts from the host's view: what its preparation rewrote stays rewritten
+            (set! (.index program-prepared) (.index (.engine state)))
+            (set! (.program program-prepared) true)
+            (set! (.host program-prepared)
+                  (p/cast (ptr prepare/Prepared) (mut prepared)))
+            ; it owns copies of the index and signatures, where each such function
+            ; has its authored declaration and signature back
+            (let [index (.index (.engine state))
+                  signatures (.signatures (.engine state))]
+              (prepare/own! (mut program-prepared) (mut (.engine state)))
+              (set! (.index (.engine state)) index)
+              (set! (.signatures (.engine state)) signatures))
+            (let [(mut owners) (ArrayList::new [u32] a)]
+              (for owner (.roots prepared)
+                (let [decl
+                        (get (.declarations (.index source)) (cast i64 owner))
+                      eligible
+                        (match (get (.functions sigs) owner)
+                          (Some [authored]
+                                (and (contains? (.sensitive prepared) owner)
+                                     (not (signatures/foreign? authored))
+                                     (not (signatures/metaprogram? model
+                                                                   sigs
+                                                                   authored))
+                                     (not (phases/host? cross (.module decl)))
+                                     (< (cast i64 owner)
+                                        (len authored-declarations))))
+                          (_ false))]
+                  (if eligible
+                      (match (get (.functions sigs) owner)
+                        (Some [authored]
+                              (set! (mut (.functions (.signatures program-prepared)))
+                                    owner
+                                    authored)
+                              (for i (range 0 (cast i64 (.count authored)))
+                                (let [at (+ (cast i64 (.start authored)) i)]
+                                  (when (and (< at (len (.parameters sigs)))
+                                             (< at
+                                                (len (.parameters (.signatures program-prepared)))))
+                                    (set! (mut (.parameters (.signatures program-prepared)))
+                                          at
+                                          (get (.parameters sigs) at)))))
+                              (set! (mut (.declarations (.index program-prepared)))
+                                    (cast i64 owner)
+                                    (get authored-declarations (cast i64 owner)))
+                              (push! (mut owners) owner))
+                        (_ 0))
+                      (match (get (.roots prepared) owner)
+                        (Some [root]
+                              (set! (mut (.roots program-prepared)) owner root))
+                        (_ 0)))))
+              (for owner owners
+                (when (match problem (Some [_] true) (_ false)) (break))
+                (when (not (contains? (.roots program-prepared) owner))
+                  (match (prepare/closure! (mut program-prepared)
+                                           (mut (.engine state))
+                                           (mut context)
+                                           (- limit (.calls state))
+                                           owner)
+                    (Ok [calls] (set! (.calls state) (+ (.calls state) calls)))
+                    (Err [error]
+                         (set! problem (Some (preparation-error error)))))))
+              (free! (mut owners)))
+            ; Its rewritten forms grew the session's tables of anonymous functions,
+            ; which every index holds by value: the host's view takes the grown ones.
+            (set! (.lambdas (.index prepared)) (.lambdas (.index source)))
+            (set! (.members (.index prepared)) (.members (.index source)))
+            (set! (.index (.engine state)) (.index prepared))
+            (set! (.program-roots state)
+                  (p/cast (ptr (HashMap u32 (ptr i8)))
+                          (mut (.roots program-prepared)))))
+          (when (match problem (None [] true) (_ false))
+            (match (fields/build! (mut model)
+                                  (mut (.symbols source))
+                                  (compiler/environment (load source))
+                                  (target/word-bits machine))
+              (Ok [table]
+                  (let [(mut table) table] (fields/free-table! (mut table))))
+              (Err [error]
+                   (set! problem (Some (Build (compiler/Signatures error)))))))
+          (when (match problem (None [] true) (_ false))
+            (match (prepare/pending-error prepared)
+              (Some [error] (set! problem (Some (preparation-error error))))
+              (_ 0)))
+          (when (match problem (None [] true) (_ false))
+            (match (registry/gather! (mut (.derivations (.engine state)))
+                                     (compiler/environment-index (load source)
+                                                                 (.index (.engine state)))
+                                     model
+                                     (.signatures (.engine state))
+                                     original-files
+                                     false)
+              (Ok [collection]
+                  (set! directives (.directives collection))
+                  (match (.pending collection)
+                    (Some [(registry/Invalid [site message])]
+                          (set! registration-error (Some (At site message))))
+                    (_ 0))
+                  (set! (.registrations-final (.engine state)) true))
+              (Err [(registry/Invalid [site message])]
+                   (set! problem (Some (At site message))))))
+          (when (and directives (match problem (None [] true) (_ false)))
+            (let [(mut kept) (: 0 i64)
+                  (mut ordinal) (: 0 u32)]
+              (for form (.forms (.graph source))
+                (let [file
+                        (get (.files (.store source)) (cast i64 (.file form)))
+                      tree
+                        (match (.tree file)
+                          (Some [tree] tree)
+                          (_ (zeroed syntax/Tree)))
+                      head (.first (imports/at tree (.node form)))
+                      position ordinal]
+                  (set! ordinal (+ ordinal 1))
+                  (when (= (imports/symbol-name tree (slice (.bytes file)) head)
+                           "register-derive")
+                    (push! (mut removed-directives)
+                           (RemovedDirective :ordinal position :form form))
+                    (continue))
+                  (set! (mut (.forms (.graph source))) kept form)
+                  (set! kept (+ kept 1))))
+              (loop (when (<= (len (.forms (.graph source))) kept) (break))
+                (pop! (mut (.forms (.graph source)))))))
+          (when (match problem (None [] true) (_ false))
+            (let [grouped (spans (load source) file-owners original-files)]
+              (set! ranges (.ranges grouped))
+              (set! slots (.forms grouped)))
+            (extend! (mut forms)
+                     (.data (.forms (.graph source)))
+                     (len (.forms (.graph source))))
+            (for owner (.functions (.signatures (.engine state)))
+              (let [decl (get (.declarations (.index source)) (cast i64 owner))]
+                (set! (mut (.owners state))
+                      (code/sources-key (sources/Site
+                                          :file (.file decl)
+                                          :node (.node decl)))
+                      owner))))
+          (when (match problem (None [] true) (_ false))
+            (match (stage-forms! (mut state)
+                                 (.roots prepared)
+                                 ordered
+                                 (mut values))
+              (Some [error] (set! problem (Some error)))
+              (_ 0)))
+          (for file (range 0 original-files)
+            (when (match problem (Some [_] true) (_ false)) (break))
+            (let [range (get ranges file)
+                  original (get (.files (.store source)) file)]
+              ; Raw reader inputs are registered sources, outside the syntax
+              ; graph. Preserve their file IDs and leases without staging them.
+              (when (match (.tree original) (None [] true) (_ false))
+                (if (!= (.count range) 0)
+                    (set! problem
+                          (Some (At (sources/Site :file (cast u32 file) :node 0)
+                                    "program source has no syntax tree")))
+                    (match (sources/share! (mut output)
+                                           (mut (.store source))
+                                           (cast u32 file))
+                      (Ok [id] (assert-eq id (cast u32 file)))
+                      (_ (set! problem
+                               (Some (At (sources/Site
+                                           :file (cast u32 file)
+                                           :node 0)
+                                         "source sharing capacity exhausted"))))))
+                (continue))
+              (match (stage-file! (mut state)
+                                  (cast u32 file)
+                                  range
+                                  slots
+                                  values)
+                (Err [error] (set! problem (Some error)))
+                (Ok [root]
+                    (if (= root
+                           (code/pointer context
+                                         (sources/Site
+                                           :file (cast u32 file)
+                                           :node 0)))
+                        (match (sources/share! (mut output)
+                                               (mut (.store source))
+                                               (cast u32 file))
+                          (Ok [id] (assert-eq id (cast u32 file)))
+                          (_ (set! problem
+                                   (Some (At (sources/Site
+                                               :file (cast u32 file)
+                                               :node 0)
+                                             "source sharing capacity exhausted")))))
+                        (match (material/materialize-forms! (mut context)
+                                                            root
+                                                            a
+                                                            1000000)
+                          (Err [error]
+                               (set! problem
+                                     (Some (failure (sources/Site
+                                                      :file (cast u32 file)
+                                                      :node 0)
+                                                    error))))
+                          (Ok [document]
+                              (let [tree (.tree document)
+                                    text (slice (.source document))
+                                    (mut node) (.first (get (.nodes tree) 0))]
+                                (for ordinal (range 0 (cast i64 (.count range)))
+                                  (let [at
+                                          (cast i64
+                                                (get slots
+                                                     (+ (cast i64
+                                                              (.start range))
+                                                        ordinal)))
+                                        old (get forms at)]
+                                    (assert (!= node 0))
+                                    (set! (.node (elem (mut forms) at)) node)
+                                    (set! (.file (elem (mut forms) at))
+                                          (cast u32 file))
+                                    (match (get edge-index
+                                                (code/sources-key (sources/Site
+                                                                    :file
+                                                                      (.file old)
+                                                                    :node
+                                                                      (.node old))))
+                                      (Some [edge]
+                                            (match (imports/parse (mut (.symbols source))
+                                                                  tree
+                                                                  text
+                                                                  (cast u32
+                                                                        file)
+                                                                  node)
+                                              (Ok [import]
+                                                  (set! (.import (elem (mut edges)
+                                                                       (cast i64
+                                                                             edge)))
+                                                        import))
+                                              (_ (set! problem
+                                                       (Some (At (sources/Site
+                                                                   :file
+                                                                     (cast u32
+                                                                           file)
+                                                                   :node
+                                                                     (.node old))
+                                                                 "rewritten import is invalid"))))))
+                                      (_ 0))
+                                    (set! node
+                                          (.next (get (.nodes tree)
+                                                      (cast i64 node))))))
+                                (assert-eq node (: 0 u32))
+                                ; The expanded document stands for the authored file: its
+                                ; root's origin names that file, which debug information
+                                ; and other position consumers resolve positions into.
+                                (when (and (!= (p/cast u64 (.context tree)) 0)
+                                           (not (lexical/retain-origin! (.context tree)
+                                                                        0
+                                                                        (p/cast (ptr sources/Store)
+                                                                                (mut (.store source)))
+                                                                        (Some (sources/Site
+                                                                                :file
+                                                                                  (cast u32
+                                                                                        file)
+                                                                                :node
+                                                                                  0)))))
+                                  (set! problem
+                                        (Some (At (sources/Site
+                                                    :file (cast u32 file)
+                                                    :node 0)
+                                                  "generated source capacity exhausted")))))
+                              (let [(mut path) (StrBuf::new a)]
+                                (push-str! (mut path) "<expanded>/")
+                                (push-str! (mut path) (slice (.path original)))
+                                (match (sources/adopt-tree! (mut output)
+                                                            (str path)
+                                                            (.source document)
+                                                            (.tree document))
+                                  (Some [id] (assert-eq id (cast u32 file)))
+                                  (_ (set! problem
+                                           (Some (At (sources/Site
+                                                       :file (cast u32 file)
+                                                       :node 0)
+                                                     "generated source capacity exhausted")))))
+                                (free! (mut path))))))))))
+          ; An unresolved authored trait is a final expansion error. Earlier
+          ; native body effects and faults take precedence over this diagnostic.
+          (when (match problem (None [] true) (_ false))
+            (set! problem registration-error))
+          (set! count (.calls state))
+          (match (engine/close! (mut (.engine state)))
+            (Ok [_] 0)
+            (Err [error]
+                 (match problem
+                   (None [] (set! problem (Some (Build error))))
+                   (_ (compiler/free-error! a error)))))
+          (prepare/close! (mut prepared))
+          (prepare/close! (mut program-prepared))
+          (runtime/close! (mut invocation))
+          (code/close! (mut context))
+          (free! (mut (.locals state)))
+          (free! (mut (.arguments state)))
+          (free! (mut (.owners state)))
+          (free! (mut (.dependencies state)))
+          (free! (mut edge-index))
+          (free! (mut ranges))
+          (free! (mut slots))
+          (free! (mut file-owners))
+          (when (match problem (Some [_] true) (_ false))
+            (restore-directives! (mut (.forms (.graph source)))
+                                 (slice removed-directives)))
+          (free! (mut removed-directives))
+          (when (and (or directives (> count 0))
+                     (match problem (None [] true) (_ false)))
+            (match (.table source)
+              (Some [table]
+                    (let [(mut old) table] (bindings/free-table! (mut old))))
+              (_ 0))
+            (set! (.table source) (None [bindings/Table]))
+            (declarations/free-index! (mut (.index source)))
+            (set! (.index source) (declarations/new a))
+            (sources/free-store! (mut (.store source)))
+            (set! (.store source) output)
+            (set! output (sources/new a))
+            (free! (mut (.source-files (.graph source))))
+            (set! (.source-files (.graph source))
+                  (HashMap::new-scalar [u32 u32] a))
+            (free! (mut (.forms (.graph source))))
+            (set! (.forms (.graph source)) forms)
+            (set! forms (ArrayList::new [modules/Form] a))
+            (free! (mut (.edges (.graph source))))
+            (set! (.edges (.graph source)) edges)
+            (set! edges (ArrayList::new [modules/Edge] a))
+            (match (frontend/collect! (mut (.index source))
+                                      (mut (.symbols source))
+                                      (.graph source)
+                                      (.store source))
+              (Ok [_] 0)
+              (Err [diag]
+                   (set! problem
+                         (Some (Build (compiler/Body (bodies/Source diag)))))))
+            (when (match problem (None [] true) (_ false))
+              (match (bindings/build-round a
+                                           (mut (.symbols source))
+                                           (.graph source)
+                                           (.store source))
+                (Ok [table] (set! (.table source) (Some table)))
+                (Err [diag]
+                     (set! problem
+                           (Some (Build (compiler/Body (bodies/Source diag)))))))))
+          (sources/free-store! (mut output))
+          (free! (mut forms))
+          (free! (mut edges))
+          (when crossing (phases/free-phases! (mut cross)))
+          (free! (mut authored-declarations)))))
+    ; The reference parses the whole expanded program before checking any of
+    ; it; its first parse error is the only diagnostic.
+    (when (match problem (None [] true) (_ false))
+      (match (source-parse/first-error (compiler/environment (load source)))
+        (Some [diag]
+              (set! problem (Some (Build (compiler/Body (bodies/Source diag))))))
+        (_ 0)))
+    ; Then it registers the program's declarations; one it cannot register is
+    ; the only diagnostic.
+    (when (match problem (None [] true) (_ false))
+      (match (declaration-setup/first-error (compiler/environment (load source)))
+        (Some [diag]
+              (set! problem (Some (Build (compiler/Body (bodies/Source diag))))))
+        (_ 0)))
+    (when (match problem (None [] true) (_ false))
+      (match (if (= (len (.annotations (.index source))) 0)
+                 (compiler/supported (load source))
+                 (compiler/supported-syntax (load source) false))
+        (Some [error] (set! problem (Some (Build error))))
+        (_ 0)))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    ; Preparing what expansion needs reads declarations the reference would
+    ; first parse: a build error there that a declaration's parse error
+    ; explains reports the parse error, as the reference does.
+    (match problem
+      (Some [(Build [error])]
+            (match (match (source-parse/first-unexpanded-error (compiler/environment (load source)))
+                     (Some [diag] (Some diag))
+                     (_ (declaration-setup/first-error (compiler/environment (load source)))))
+              (Some [diag]
+                    (compiler/free-error! (.alc (.files (.store source))) error)
+                    (Err (Build (compiler/Body (bodies/Source diag)))))
+              (_ (Err (Build error)))))
+      (Some [error] (Err error))
+      (_ (Ok count)))))
+
+(defn session! [(source (mut loader/Session))
+                (machine target/Machine)
+                (limit u32)] (-> (Result u32 Error))
+  (session-retained! (mut source) machine limit (p/cast (ptr retained/State) 0)))
+
+(defn session-retained! [(source (mut loader/Session))
+                         (machine target/Machine)
+                         (limit u32)
+                         (retained (ptr retained/State))]
+  (-> (Result u32 Error))
+  (pipeline/session! (mut source) machine limit retained))
+
+; The cold-build owner can keep a checked generation through final emission.
+(defn session-prepared! [(source (mut loader/Session))
+                         (machine target/Machine)
+                         (limit u32)
+                         (retained (ptr retained/State))
+                         (prepared (mut compiler/Prepared))]
+  (-> (Result u32 Error))
+  (pipeline/session-prepared! (mut source)
+                              machine
+                              limit
+                              retained
+                              (mut prepared)))

@@ -1,0 +1,27 @@
+# A tiny language: ML's `let … in`, blocks of `let` statements, sums, numbers and names.
+syntax
+start Expr
+space Whitespace
+word NameChar
+group "(" ")" Paren
+precedence Expr Sum Atom ;
+printwords "abcdefghijklmnopqrstuvwxyz0123456789_" ;
+
+fragment NameChar = [a-z0-9_] ;
+fragment Kw = ("let" | "in") !NameChar ;
+token Var = !Kw [a-z_] NameChar* ;
+token Bind = !Kw [a-z_] NameChar* ;
+token Num = [0-9]+ ;
+
+rule Expr
+  = "let" Bind "=" Expr "in" Expr -> Let(name, init, body)
+  | "{" BlockItem* "}" -> Block(items)
+  | Sum
+  ;
+rule BlockItem = "let" Bind "=" Expr ";" -> LetStmt(name, init) | Expr ;
+infix Sum over Atom  left "+" Add ;
+rule Atom
+  = Num
+  | Var
+  | "(" Expr ")" -> Paren(inner)
+  ;

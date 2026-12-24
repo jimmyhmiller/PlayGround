@@ -1,0 +1,13 @@
+(deftrait Ct [Self Elem] (sz [(c Self)] (-> i64)))
+
+(defstruct IntBox [(v i64)])
+
+(impl Ct IntBox
+  (sz [(c IntBox)] (-> i64)
+    1))
+
+(defn just-size [(C Ct)] [(c C)] (-> i64)
+  (sz c))
+
+(defn main [] (-> i64)
+  (just-size (IntBox :v 3)))

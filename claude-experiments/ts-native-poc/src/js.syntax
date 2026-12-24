@@ -1,0 +1,648 @@
+# JavaScript: ES2023 scripts and modules, as a scannerless PEG.
+# A bundler needs the program's structure and tolerates leniency about programs that
+# are already invalid, so early errors that depend on semantics are not modelled.
+syntax
+start Program
+space Space
+newline LineEnd
+word IdPart
+flags noin gen await jsx ts notyped nocond ;
+keep noin ;
+group "(" ")" Paren
+opaque OptMember OptIndex OptCall Coalesce ;
+nomix Coalesce Or And ;
+keeplevel Call
+keepforbid CallExpr OptCall ;
+printwords "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$\\" high ;
+apart "+" "+" "-" "-" "/" "/" "<" "!" ;
+# `?.` before a digit is a conditional's `?` and a number: `a?.5:b`.
+notbefore "?." "0123456789" ;
+apartdigits "." ;
+softclose "}" ;
+breaks ";" "{" "}" ;
+precedence Seq AssignExpr AssignBase Cond Binary Unary Exp Update NewBare Call New Primary ;
+
+# ---------------------------------------------------------------- bytes
+
+fragment LineEnd = [\n\r] | " " | " " ;
+fragment LineComment = "//" (!LineEnd .)* ;
+fragment HtmlOpen = "<!--" (!LineEnd .)* ;
+# Annex B: `-->` opens a comment when only space and comments precede it on its line.
+fragment HtmlClose = @linestart "-->" (!LineEnd .)* ;
+fragment UnicodeSpace = &[\x80-\xff] ( " " | "﻿" | " " | " " | " " | " "
+                      | " " | " " | " " | " " | " " | " " | " "
+                      | " " | " " | " " | "　" | " " | " " ) ;
+fragment InlineSpace = [ \t\x0b\x0c] | UnicodeSpace ;
+fragment Space = ([ \t\n\r\x0b\x0c] | LineComment | BlockComment | UnicodeSpace | HtmlOpen | HtmlClose)* ;
+
+fragment UnicodeEsc = "\\u" (HexDigit HexDigit HexDigit HexDigit | "{" HexDigit+ "}") ;
+fragment IdStart = [a-zA-Z_$] | UnicodeEsc | !InlineSpace !LineEnd [\x80-\xff] ;
+fragment IdPart = [a-zA-Z0-9_$] | UnicodeEsc | !InlineSpace !LineEnd [\x80-\xff] ;
+fragment Reserved = ("break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
+                   | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false"
+                   | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new"
+                   | "null" | "return" | "super" | "switch" | "this" | "throw" | "true" | "try"
+                   | "typeof" | "var" | "void" | "while" | "with") !IdPart ;
+
+# Each identifier role is its own node kind, so later languages never confuse a
+# binding, a reference, a property name and a label.
+token Ident = !Reserved IdStart IdPart* ;
+token BindName = !Reserved IdStart IdPart* ;
+token LabelName = !Reserved IdStart IdPart* ;
+token PropName = IdStart IdPart* ;
+token PrivateName = "#" IdStart IdPart* ;
+
+fragment Digits = [0-9]+ ("_" [0-9]+)* ;
+fragment Exponent = [eE] [+\-]? Digits ;
+token Num = ( ("0x" | "0X") HexDigit (HexDigit | "_")* "n"?
+            | ("0b" | "0B") [01_]+ "n"?
+            | ("0o" | "0O") [0-7_]+ "n"?
+            | "0" [0-7]+ ![0-9eE_n]
+            | Digits "n"
+            | Digits "." Digits? Exponent?
+            | "." Digits Exponent?
+            | Digits Exponent?
+            ) !IdStart ;
+
+fragment StrEsc = "\\" ("\r\n" | .) ;
+token Str = "\"" (StrEsc | [^"\\\n\r])* "\"" | "'" (StrEsc | [^'\\\n\r])* "'" ;
+
+fragment TplChars = (StrEsc | "$" !"{" | [^`$\\])* ;
+token TemplateFull = "`" TplChars "`" ;
+token TemplateHead = "`" TplChars "${" ;
+token TemplateMiddle = "}" TplChars "${" ;
+token TemplateTail = "}" TplChars "`" ;
+
+fragment RegexClass = "[" ("\\" !LineEnd . | [^\]\\\n\r])* "]" ;
+fragment RegexChar = "\\" !LineEnd . | RegexClass | [^/\[\\\n\r] ;
+token Regex = "/" !"*" !"/" RegexChar+ "/" IdPart* ;
+
+token AssignOp = ">>>=" | "<<=" | ">>=" | "**=" | "&&=" | "||=" | "??=" | "+=" | "-=" | "*=" | "/="
+               | "%=" | "&=" | "|=" | "^=" | "=" !("=" | ">") ;
+
+token Hashbang = "#!" (!LineEnd .)* ;
+
+hidden rule Semi prints soft ";" = ";" | &"}" | @eof | @nl ;
+
+# ---------------------------------------------------------------- program
+
+rule Program = Hashbang? Stmt* -> Program(hashbang, body) ;
+
+rule Stmt
+  = Block
+  | "var" with(-noin) Declarator,+ Semi -> VarDecl(declarators)
+  | LexicalDecl
+  | UsingDecl
+  | FunctionDecl
+  | ClassDecl
+  | if(ts) Decorators ClassDecl -> TsDecoratedClass
+  | ";" -> Empty
+  | "if" "(" with(-noin) Seq ")" Stmt ("else" Stmt)? -> If(test, yes, no)
+  | "do" Stmt "while" "(" with(-noin) Seq ")" ";"? -> DoWhile(body, test, semi)
+  | "while" "(" with(-noin) Seq ")" Stmt -> While(test, body)
+  | ForStmt
+  | "continue" (@nonl LabelName)? Semi -> Continue(label)
+  | "break" (@nonl LabelName)? Semi -> Break(label)
+  | "return" (@nonl with(-noin) Seq)? Semi -> Return(value)
+  | "with" "(" with(-noin) Seq ")" Stmt -> With(object, body)
+  | "switch" "(" with(-noin) Seq ")" "{" with(-noin) SwitchCase* "}" -> Switch(subject, cases)
+  | "throw" @nonl with(-noin) Seq Semi -> Throw(value)
+  | "try" TryBlock CatchClause? ("finally" TryBlock)? -> Try(block, handler, finalizer)
+  | "debugger" Semi -> Debugger
+  | ImportDecl
+  | ExportDecl
+  | if(ts) TsDeclaration -> TsErased
+  | if(ts) TsEnumDecl
+  | if(ts) TsNamespaceDecl
+  | LabelName ":" Stmt -> Labeled(label, body)
+  | !("{" | "function" | "class" | "let" "[" | "async" @nonl "function") with(-noin) Seq Semi -> ExprStmt(expr)
+  ;
+
+rule Block = "{" with(-noin) Stmt* "}" -> Block(stmts) ;
+
+rule LexicalDecl
+  = "let" with(-noin) Declarator,+ Semi -> LetDecl(declarators)
+  | "const" with(-noin) Declarator,+ Semi -> ConstDecl(declarators)
+  ;
+
+rule Declarator = BindTarget AotBindingMarker AotAnn? ("=" Assign)? -> Declarator(target, annotation, init) ;
+
+# Explicit resource management: `using` and `await using` declare when a name follows on the same
+# line, as esbuild reads them; otherwise `using` is a name. Their bindings must be names with initial
+# values, which the early errors check. They cannot be exported.
+rule UsingDecl
+  = "using" @nonl &BindName with(-noin) Declarator,+ Semi -> UsingDecl(declarators)
+  | if(await) "await" @nonl "using" @nonl &BindName with(-noin) Declarator,+ Semi -> AwaitUsingDecl(declarators)
+  ;
+
+rule SwitchCase
+  = "case" Seq ":" Stmt* -> Case(test, stmts)
+  | "default" ":" Stmt* -> Default(stmts)
+  ;
+
+rule TryBlock = "{" with(-noin) Stmt* "}" -> TryBlock(stmts) ;
+rule CatchClause = "catch" CatchHead? TryBlock -> Catch(param, body) ;
+rule CatchHead = "(" BindTarget TsAnn ")" -> CatchHead(target) ;
+
+rule ForStmt
+  = "for" "(" ForInit? ";" with(-noin) Seq? ";" with(-noin) Seq? ")" Stmt -> For(init, test, update, body)
+  | "for" "(" ForLeft "in" with(-noin) Seq ")" Stmt -> ForIn(left, right, body)
+  | "for" "await"? "(" ForLeft "of" with(-noin) Assign ")" Stmt -> ForOf(await, left, right, body)
+  ;
+
+rule ForInit
+  = "var" with(noin) Declarator,+ -> VarInit(declarators)
+  | "let" with(noin) Declarator,+ -> LetInit(declarators)
+  | "const" with(noin) Declarator,+ -> ConstInit(declarators)
+  | "using" @nonl &BindName with(noin) Declarator,+ -> UsingInit(declarators)
+  | if(await) "await" @nonl "using" @nonl &BindName with(noin) Declarator,+ -> AwaitUsingInit(declarators)
+  | with(noin) Seq
+  ;
+
+rule ForLeft
+  = "var" BindTarget "=" with(noin) Assign -> VarLeftInit(target, init)
+  | "var" BindTarget -> VarLeft(target)
+  | "let" BindTarget -> LetLeft(target)
+  | "const" BindTarget -> ConstLeft(target)
+  # `for (using of x)` loops over `x` with `using` as the target.
+  | "using" @nonl !"of" &BindName BindTarget -> UsingLeft(target)
+  | if(await) "await" @nonl "using" @nonl &BindName BindTarget -> AwaitUsingLeft(target)
+  | Call
+  ;
+
+# ---------------------------------------------------------------- bindings
+
+rule BindTarget = BindName | ArrayPattern | ObjectPattern ;
+rule BindElement = BindTarget ("=" with(-noin) Assign)? -> BindElement(target, init) ;
+
+rule ArrayPattern = "[" PatternSlot* "]" -> ArrayPattern(slots) ;
+rule PatternSlot
+  = "," -> PatHole
+  | "..." BindTarget &"]" -> PatRest(target)
+  | BindElement "," -> PatItem(element)
+  | BindElement &"]" -> PatLast(element)
+  ;
+
+rule ObjectPattern = "{" PatternProp,* "}" -> ObjectPattern(props) ;
+rule PatternProp
+  = "..." BindTarget &"}" -> PatPropRest(target)
+  | PropKey ":" BindElement -> PatProp(key, value)
+  | BindName ("=" with(-noin) Assign)? -> PatShort(name, init)
+  ;
+
+# ---------------------------------------------------------------- functions
+
+rule Params = "(" TsThisParam Param,* ")" -> Params(items) ;
+rule Param
+  = "..." BindTarget TsAnn &")" -> RestParam
+  | if(ts) Decorators ParamCore -> TsDecoratedParam(decorators, param)
+  | ParamCore
+  ;
+rule ParamCore
+  = if(ts) TsParamMods BindTarget TsBindSuffix ("=" with(-noin) Assign)? -> TsParamProp(target, init)
+  | BindTarget AotBindingMarker AotAnn? ("=" with(-noin) Assign)? -> Param(target, annotation, init)
+  ;
+
+rule FuncBody = "{" with(-noin -notyped) Stmt* "}" -> FuncBody(stmts) ;
+
+rule FunctionDecl
+  = "async" @nonl "function" "*" BindName TsTypeParams with(gen await -noin) Params TsAnn with(gen await -noin) FuncBody -> AsyncGenDecl(name, params, body)
+  | "async" @nonl "function" BindName TsTypeParams with(await -gen -noin) Params TsAnn with(await -gen -noin) FuncBody -> AsyncFuncDecl(name, params, body)
+  | "function" "*" BindName TsTypeParams with(gen -await -noin) Params TsAnn with(gen -await -noin) FuncBody -> GenDecl(name, params, body)
+  | "function" BindName TsTypeParams with(-gen -await -noin) Params AotAnn? with(-gen -await -noin) FuncBody -> FuncDecl(name, params, annotation, body)
+  ;
+
+rule FunctionExpr
+  = "async" @nonl "function" "*" BindName? TsTypeParams with(gen await -noin) Params TsAnn with(gen await -noin) FuncBody -> AsyncGenExpr(name, params, body)
+  | "async" @nonl "function" BindName? TsTypeParams with(await -gen -noin) Params TsAnn with(await -gen -noin) FuncBody -> AsyncFuncExpr(name, params, body)
+  | "function" "*" BindName? TsTypeParams with(gen -await -noin) Params TsAnn with(gen -await -noin) FuncBody -> GenExpr(name, params, body)
+  | "function" BindName? TsTypeParams with(-gen -await -noin) Params TsAnn with(-gen -await -noin) FuncBody -> FuncExpr(name, params, body)
+  ;
+
+rule ArrowParams = Params | BindName ;
+rule ArrowBody = with(-gen -await) FuncBody | !"{" Assign -> ExprBody(expr) ;
+rule AsyncArrowBody = with(await -gen) FuncBody | !"{" with(await) Assign -> ExprBody ;
+
+rule PropKey
+  = PropName | Str | Num | PrivateName
+  | "[" with(-noin) Assign "]" -> Computed(expr)
+  ;
+
+rule MethodDef
+  = "async" @nonl "*" PropKey TsOptional TsTypeParams with(gen await -noin) Params TsAnn with(gen await -noin) FuncBody -> AsyncGenMethod(key, params, body)
+  | "async" @nonl PropKey TsOptional TsTypeParams with(await -gen -noin) Params TsAnn with(await -gen -noin) FuncBody -> AsyncMethod(key, params, body)
+  | "*" PropKey TsOptional TsTypeParams with(gen -await -noin) Params TsAnn with(gen -await -noin) FuncBody -> GenMethod(key, params, body)
+  | "get" PropKey TsOptional TsTypeParams with(-gen -await -noin) Params TsAnn with(-gen -await -noin) FuncBody -> Getter(key, params, body)
+  | "set" PropKey TsOptional TsTypeParams with(-gen -await -noin) Params TsAnn with(-gen -await -noin) FuncBody -> Setter(key, params, body)
+  | PropKey TsOptional TsTypeParams with(-gen -await -noin) Params TsAnn with(-gen -await -noin) FuncBody -> Method(key, params, body)
+  ;
+
+# ---------------------------------------------------------------- classes
+
+rule ClassHeritage = "extends" Call TsHeritageArgs -> ClassHeritage(superclass) ;
+rule ClassBody = "{" ClassMember* "}" -> ClassBody(members) ;
+
+rule ClassDecl = TsAbstract "class" BindName TsTypeParams ClassHeritage? TsImplements ClassBody -> ClassDecl(name, heritage, body) ;
+rule ClassExpr = TsAbstract "class" (!TsImplementsNext BindName)? TsTypeParams ClassHeritage? TsImplements ClassBody -> ClassExpr(name, heritage, body) ;
+
+rule ClassMember
+  = ";" -> ClassEmpty
+  | if(ts) TsMemberSignature -> TsErased
+  | if(ts) Decorators ClassMemberBody -> TsDecoratedMember(decorators, member)
+  | ClassMemberBody
+  ;
+rule ClassMemberBody
+  = "static" with(-gen -await -noin) FuncBody -> StaticBlock
+  | TsMods "static" TsMods MethodDef -> StaticMethod(method)
+  | TsMods MethodDef
+  | TsMods "static" TsMods PropKey TsBindSuffix ("=" with(-gen -await -noin) Assign)? Semi -> StaticField(key, init)
+  | TsMods PropKey TsBindSuffix ("=" with(-gen -await -noin) Assign)? Semi -> Field(key, init)
+  ;
+
+# ---------------------------------------------------------------- modules
+
+rule ModuleName = PropName | Str ;
+
+rule ImportDecl
+  = if(ts) TsTypeImport -> TsErased
+  | if(ts) TsImportEquals
+  | "import" Str Attributes? Semi -> ImportBare(from, attributes)
+  | "import" ImportClause "from" Str Attributes? Semi -> Import(clause, from, attributes)
+  ;
+# Import attributes (ES2025): `with { type: "json" }`, each key once (an early error checks).
+rule Attributes = "with" "{" Attribute,* "}" -> Attributes(entries) ;
+rule Attribute = ModuleName ":" Str -> Attribute(key, value) ;
+rule ImportClause
+  = BindName "," ImportRest -> ImportDefaultAnd(name, rest)
+  | BindName -> ImportDefault(name)
+  | ImportRest
+  ;
+rule ImportRest
+  = "*" "as" BindName -> ImportNamespace(name)
+  | "{" ImportSpec,* "}" -> ImportNamed(specs)
+  ;
+rule ImportSpec
+  = if(ts) TsTypeSpec -> TsErased
+  | ModuleName "as" BindName -> ImportAs(imported, name)
+  | BindName -> ImportName(name)
+  ;
+
+rule ExportDecl
+  = if(ts) TsTypeExport -> TsErased
+  | if(ts) "export" "=" with(-noin) Assign Semi -> TsExportAssign
+  | if(ts) "export" TsEnumDecl -> TsExportEnum
+  | if(ts) "export" TsNamespaceDecl -> TsExportNamespace
+  | if(ts) "export" TsImportEquals -> TsExportImport
+  | "export" "*" "from" Str Attributes? Semi -> ExportAll(from, attributes)
+  | "export" "*" "as" ModuleName "from" Str Attributes? Semi -> ExportAllAs(name, from, attributes)
+  | "export" "{" ExportSpec,* "}" "from" Str Attributes? Semi -> ExportFrom(specs, from, attributes)
+  | "export" "{" ExportSpec,* "}" Semi -> ExportNamed(specs)
+  | if(ts) Decorators "export" ClassDecl -> TsDecoratedExport
+  | if(ts) "export" Decorators ClassDecl -> TsExportDecorated
+  | if(ts) Decorators "export" "default" ClassExpr -> TsDecoratedDefault
+  | if(ts) "export" "default" Decorators ClassExpr -> TsDefaultDecorated
+  | "export" "default" FunctionDefault -> ExportDefaultDecl(decl)
+  | "export" "default" !("function" | "class" | "async" @nonl "function") Assign Semi -> ExportDefault(value)
+  | "export" "var" with(-noin) Declarator,+ Semi -> ExportVar(declarators)
+  | "export" LexicalDecl -> ExportLexical(decl)
+  | "export" FunctionDecl -> ExportFunction(decl)
+  | "export" ClassDecl -> ExportClass(decl)
+  ;
+rule FunctionDefault = FunctionExpr | ClassExpr ;
+rule ExportSpec
+  = if(ts) TsTypeSpec -> TsErased
+  | ModuleName "as" ModuleName -> ExportAs(local, exported)
+  | ModuleName -> ExportName(local)
+  ;
+
+# ---------------------------------------------------------------- expressions
+
+postfix Seq over Assign  "," Assign -> Seq ;
+
+memo rule Assign = AssignExpr ;
+rule AssignExpr
+  = "async" @nonl TsTypeParams ArrowParams TsArrowReturn @nonl "=>" AsyncArrowBody -> AsyncArrow
+  | TsTypeParams ArrowParams TsArrowReturn @nonl "=>" ArrowBody -> Arrow
+  | if(gen) "yield" @nonl "*" Assign -> YieldStar(value)
+  | if(gen) "yield" (@nonl Assign)? -> Yield(value)
+  | AssignBase
+  ;
+suffix AssignBase over Cond  AssignOp Assign -> Assignment(target, op, value) ;
+suffix Cond over Binary  "?" with(-noin) CondThen ":" Assign -> Cond(test, yes, no) ;
+# In TypeScript `a ? (b) : c => d` could be an arrow with a return type, and only what follows can
+# say. If no `:` comes after, look again with return types off.
+rule CondThen = Assign &":" | if(ts) with(notyped) Assign ;
+
+infix Binary over Unary
+  left "||" Or
+  left "&&" And
+  left "??" Coalesce
+  left "|" BitOr
+  left "^" BitXor
+  left "&" BitAnd
+  left "==" Eq "!=" Ne "===" StrictEq "!==" StrictNe
+  left "<" Lt ">" Gt "<=" Le ">=" Ge "instanceof" InstanceOf unless(noin) "in" In
+       drop if(ts) @nonl "as" TsType drop if(ts) @nonl "satisfies" TsType
+  left "<<" Shl ">>>" Ushr ">>" Shr
+  left "+" Add "-" Sub
+  left "*" Mul "/" Div "%" Mod
+  ;
+
+rule Unary
+  = "!" Unary -> Not(value)
+  | "~" Unary -> BitNot(value)
+  | "+" Unary -> Pos(value)
+  | "-" Unary -> Neg(value)
+  | "typeof" Unary -> TypeOf(value)
+  | "void" Unary -> Void(value)
+  | "delete" Unary -> Delete(value)
+  | if(await) "await" Unary -> Await(value)
+  | if(ts) unless(jsx) TsLt TsType TsGt Unary
+  | Exp
+  ;
+
+suffix Exp over Update  "**" Unary -> Pow ;
+
+rule Update
+  = "++" Unary -> PreInc(target)
+  | "--" Unary -> PreDec(target)
+  | PostUpdate
+  ;
+suffix PostUpdate over Call
+  @nonl "++" -> PostInc(target)
+  | @nonl "--" -> PostDec(target)
+  ;
+
+postfix Call over New
+  "." PropMember -> Member(object, property)
+  | "[" with(-noin) Seq "]" -> Index(object, index)
+  | TsCallTypeArgs Args -> CallExpr(callee, args)
+  | TsCallTypeArgs Template -> Tagged(tag, template)
+  | if(ts) @nonl "!"
+  | if(ts) TsTypeArgs TsInstantiationEnd
+  | "?." TsCallTypeArgs "(" with(-noin) Arg,* ")" -> OptCall(callee, args)
+  | "?." "[" with(-noin) Seq "]" -> OptIndex(object, index)
+  | "?." !Digit PropMember -> OptMember(object, property)
+  ;
+rule PropMember = PropName | PrivateName ;
+
+rule Args = "(" with(-noin -notyped) Arg,* ")" -> Args(items) ;
+rule Arg = "..." with(-noin) Assign -> Spread(value) | with(-noin) Assign ;
+
+memo postfix NewCallee over NewBase
+  "." PropMember -> Member
+  | "[" with(-noin) Seq "]" -> Index
+  | Template -> Tagged
+  | if(ts) @nonl "!"
+  ;
+rule NewBase = New | Primary ;
+
+rule New
+  = "new" "." "target" -> NewTarget
+  | "new" ~NewCallee TsHeritageArgs Args -> NewExpr(callee, args)
+  | NewBare
+  | Primary
+  ;
+# Its own precedence level: `new a` followed by `.b` must print as `(new a).b`.
+rule NewBare = "new" ~NewCallee TsBareNewArgs -> NewNoArgs ;
+
+rule Primary
+  = "this" -> This
+  | "null" -> Null
+  | "true" -> True
+  | "false" -> False
+  | "super" -> Super
+  | "import" "." "meta" -> ImportMeta
+  | "import" "(" with(-noin) Assign ("," with(-noin) Assign)? ","? ")" -> ImportCall(source, options, comma)
+  | Num
+  | Str
+  | Template
+  | Regex
+  | ArrayLit
+  | ObjectLit
+  | FunctionExpr
+  | ClassExpr
+  | "(" with(-noin -notyped) Seq ")" -> Paren(expr)
+  | PrivateName
+  | if(ts) Decorators ClassExpr -> TsDecoratedClassExpr
+  | if(jsx) JsxNode
+  | Ident
+  ;
+
+rule Template = TemplateFull | TemplateHead with(-noin) Seq TemplateRest* TemplateTail -> Template ;
+rule TemplateRest = TemplateMiddle with(-noin) Seq -> TemplatePart(middle, expr) ;
+
+rule ArrayLit = "[" ArraySlot* "]" -> ArrayLit(slots) ;
+rule ArraySlot
+  = "," -> Hole
+  | Arg "," -> Elem(value)
+  | Arg &"]" -> ElemLast(value)
+  ;
+
+rule ObjectLit = "{" ObjectProp,* "}" -> ObjectLit(props) ;
+rule ObjectProp
+  = "..." with(-noin) Assign -> SpreadProp(value)
+  | MethodDef
+  | PropKey ":" with(-noin) Assign -> Prop(key, value)
+  | Ident "=" with(-noin) Assign -> CoverInit(name, value)
+  | Ident -> Shorthand(name)
+  ;
+
+# ---------------------------------------------------------------- JSX
+
+# A tag that is a string: lower case, or with a dash. Anything else is a reference, and is an
+# ordinary Ident or Member, so scopes, renaming and tree shaking need to know nothing about JSX.
+fragment JsxPart = IdPart | "-" ;
+fragment JsxEnd = ">" ;
+token JsxName = IdStart JsxPart* ;
+token JsxTagText = [a-z] JsxPart* | IdStart IdPart* "-" JsxPart* ;
+token JsxStr = "\"" [^"]* "\"" | "'" [^']* "'" ;
+# esbuild only warns about a stray `>` or `}` in text, so they are text.
+raw token JsxText = [^{<]+ ;
+
+# Text may begin with `=` or `>`, so the `>` that ends a tag is not the first half of `>=`.
+hidden rule JsxGt prints ">" = JsxEnd ;
+
+rule JsxNode
+  = "<" JsxGt JsxChild* "<" "/" JsxGt -> JsxFragment
+  | "<" JsxTag JsxTypeArgs JsxAttr* JsxRest -> JsxElement(tag, attrs, rest)
+  ;
+rule JsxRest
+  = "/" JsxGt -> JsxSelfClose
+  | JsxGt JsxChild* "<" "/" JsxTag JsxGt -> JsxClose
+  ;
+rule JsxTag
+  = JsxName ":" JsxName -> JsxNs
+  | JsxTagText !"."
+  | JsxDotted
+  ;
+memo postfix JsxDotted over JsxRoot  "." PropMember -> Member ;
+rule JsxRoot = "this" -> This | Ident ;
+rule JsxAttr
+  = "{" "..." with(-noin) Assign "}" -> JsxSpreadAttr
+  | JsxAttrName ("=" JsxAttrValue)? -> JsxAttr
+  ;
+rule JsxAttrName = JsxName ":" JsxName -> JsxNs | JsxName ;
+rule JsxAttrValue = JsxStr | "{" with(-noin) Assign "}" -> JsxValue | JsxNode ;
+rule JsxChild
+  = JsxText
+  | "{" "..." with(-noin) Assign "}" -> JsxSpreadChild
+  | "{" with(-noin) Seq? "}" -> JsxContainer
+  | !("<" "/") JsxNode
+  ;
+
+# ---------------------------------------------------------------- TypeScript
+
+# Types say nothing at run time, so they are hidden rules: they are parsed, and leave no node. What
+# does exist at run time (enums, namespaces, parameter properties) has nodes for ts.rules to lower.
+fragment TsOpen = "<" ;
+hidden rule TsLt = TsOpen ;
+hidden rule TsGt = JsxEnd ;
+
+rule AotAnn = if(ts) ":" TsReturn -> AotType ;
+hidden rule AotBindingMarker = (if(ts) ("?" | "!"))? ;
+
+hidden rule TsAnn = (if(ts) ":" TsReturn)? ;
+hidden rule TsArrowReturn = (if(ts) unless(notyped) ":" TsReturn)? ;
+hidden rule TsOptional = (if(ts) "?")? ;
+hidden rule TsBindSuffix = (if(ts) ("?" | "!"))? TsAnn ;
+hidden rule TsThisParam = (if(ts) "this" TsAnn ","?)? ;
+hidden rule TsTypeParams = (if(ts) TsLt TsTypeParam,+ TsGt)? ;
+hidden rule TsTypeParam = (("const" | "in" | "out") &PropName)* PropName ("extends" TsType)? ("=" TsType)? ;
+hidden rule TsTypeArgs = TsLt TsType,+ TsGt ;
+hidden rule TsHeritageArgs = (if(ts) TsTypeArgs)? ;
+hidden rule TsCallTypeArgs = (if(ts) TsTypeArgs &("(" | "`"))? ;
+# A generic component's type arguments, `<Field<Customer> …>`: types, so erased.
+hidden rule JsxTypeArgs = (if(ts) TsTypeArgs)? ;
+hidden rule TsBareNewArgs = (if(ts) TsTypeArgs TsInstantiationEnd)? ;
+hidden rule TsImplements = (if(ts) "implements" TsNamedType,+)? ;
+hidden rule TsImplementsNext = if(ts) "implements" PropName ;
+hidden rule TsAbstract = (if(ts) "abstract" @nonl &"class")? ;
+hidden rule TsNamedType = TsEntity TsTypeArgs? ;
+hidden rule TsEntity = PropName ("." PropName)* ;
+
+# `a<b>` with no call after it is an instantiation unless what follows could continue an expression.
+hidden rule TsInstantiationEnd
+  = !("<" | ">" | "+" | "-")
+    (@nl | "in" | "instanceof" | "as" | "satisfies"
+    | !(PropName | Num | Str | PrivateName | "[" | "{" | "(" | "~" | "!" | "/" | "`"))
+  ;
+
+hidden rule TsReturn
+  = "asserts" @nonl PropName (@nonl "is" TsType)?
+  | PropName @nonl "is" TsType
+  | TsType
+  ;
+hidden rule TsType = TsFunctionType | TsUnion (@nonl "extends" TsCheck "?" TsType ":" TsType)? ;
+# In the check of a conditional type, `infer U extends X ?` has X as U's constraint. Elsewhere, a `?`
+# after X would make `U extends X ? …` the conditional type.
+hidden rule TsCheck = with(nocond) TsCheckBody ;
+hidden rule TsCheckBody = TsFunctionType | TsUnion ;
+hidden rule TsFunctionType
+  = ("abstract" @nonl)? "new" TsTypeParams Params "=>" TsReturn
+  | TsTypeParams Params "=>" TsReturn
+  ;
+hidden rule TsUnion = "|"? TsIntersection ("|" TsIntersection)* ;
+hidden rule TsIntersection = "&"? TsOperator ("&" TsOperator)* ;
+hidden rule TsOperator
+  = ("keyof" | "unique" | "readonly") TsOperator
+  | "infer" PropName ("extends" TsCheckBody (if(nocond) | !"?"))?
+  | TsPostfixType
+  ;
+hidden rule TsPostfixType = TsPrimaryType (@nonl "[" TsType? "]")* ;
+hidden rule TsPrimaryType
+  = "(" with(-nocond) TsType ")"
+  | "[" TsTupleElem,* "]"
+  | TsMappedType
+  | TsObjectType
+  | "typeof" (TsImportType | TsEntity (@nonl TsTypeArgs)?)
+  | TsImportType
+  | TemplateFull
+  | TemplateHead TsType (TemplateMiddle TsType)* TemplateTail
+  | Str
+  | Num
+  | "-" Num
+  | TsEntity (@nonl TsTypeArgs)?
+  ;
+hidden rule TsImportType = "import" "(" TsType ("," Assign)? ")" ("." TsEntity)? TsTypeArgs? ;
+hidden rule TsTupleElem = "..."? (PropName "?"? ":")? TsType "?"? ;
+hidden rule TsObjectType = "{" (TsTypeMember ("," | ";")?)* "}" ;
+hidden rule TsMappedType
+  = "{" (("+" | "-")? "readonly")? "[" PropName "in" TsType ("as" TsType)? "]" (("+" | "-")? "?")? TsAnn ";"? "}"
+  ;
+# What can follow a word in a member if that word is the member's name, and not a modifier.
+hidden rule TsKeyEnd = "?" | "!" | ":" | "=" | "(" | "<" | "," | ";" | "}" ;
+hidden rule TsTypeMember
+  = ("readonly" !TsKeyEnd)? "[" PropName ":" TsType "]" TsAnn
+  | "new" TsTypeParams Params TsAnn
+  | TsTypeParams Params TsAnn
+  | ("readonly" !TsKeyEnd)? (("get" | "set") !TsKeyEnd)? PropKey "?"? (TsTypeParams Params TsAnn | TsAnn)
+  ;
+
+# ---- statements with nothing in them at run time
+hidden rule TsDeclaration
+  = "type" @nonl PropName TsTypeParams "=" TsType Semi
+  | TsInterface
+  | "declare" @nonl &TsAmbientStart TsAmbient
+  | TsOverload
+  ;
+hidden rule TsInterface = "interface" @nonl PropName TsTypeParams ("extends" TsNamedType,+)? TsObjectType ;
+hidden rule TsAmbientStart
+  = "const" | "let" | "var" | "function" | "class" | "enum" | "namespace" | "module" | "global"
+  | "type" | "interface" | "abstract" | "async"
+  ;
+hidden rule TsAmbient
+  = "global" Block
+  | ("namespace" | "module") (Str | TsEntity) (Block | Semi)
+  | Stmt
+  ;
+hidden rule TsOverload = ("async" @nonl)? "function" "*"? PropName TsTypeParams Params TsAnn Semi ;
+
+hidden rule TsTypeImport
+  = "import" "type" ImportClause "from" Str Attributes? Semi
+  | "import" "type" BindName "=" (JsxDotted | "require" "(" Str ")") Semi
+  ;
+hidden rule TsTypeSpec = "type" !("," | "}" | "as" ("," | "}")) ModuleName ("as" ModuleName)? ;
+hidden rule TsTypeExport
+  = "export" "type" "{" ExportSpec,* "}" ("from" Str Attributes?)? Semi
+  | "export" "type" "*" ("as" ModuleName)? "from" Str Attributes? Semi
+  | "export" "as" "namespace" PropName Semi
+  | "export" TsDeclaration
+  | "export" "default" (TsInterface | ("async" @nonl)? "function" "*"? PropName? TsTypeParams Params TsAnn Semi)
+  ;
+
+# ---- class members with nothing in them at run time
+hidden rule TsMods = (if(ts) (TsAccess !TsKeyEnd)*)? ;
+hidden rule TsAccess = "public" | "private" | "protected" | "readonly" | "override" ;
+hidden rule TsAnyMods = ((TsAccess | "static") !TsKeyEnd)* ;
+hidden rule TsParamMods = (TsAccess !TsKeyEnd)+ ;
+hidden rule TsMemberSignature
+  = TsAnyMods ("declare" | "abstract") !TsKeyEnd TsAnyMods ("async" @nonl)? "*"? (("get" | "set") !TsKeyEnd)?
+    PropKey ("?" | "!")? (TsTypeParams Params)? TsAnn ("=" Assign)? !"{" Semi
+  | TsAnyMods "[" PropName ":" TsType "]" TsAnn Semi
+  | TsAnyMods ("async" @nonl)? "*"? (("get" | "set") !TsKeyEnd)? PropKey "?"? TsTypeParams Params TsAnn !"{" Semi
+  ;
+
+# ---- what is left at run time
+hidden rule TsConstMod = ("const" @nonl)? ;
+rule TsEnumDecl = TsConstMod "enum" BindName "{" TsEnumMember,* "}" -> TsEnum(name, members) ;
+rule TsEnumMember = PropKey ("=" with(-noin) Assign)? -> TsEnumMember(key, init) ;
+hidden rule TsNamespaceWord = ("namespace" | "module") @nonl &PropName ;
+rule TsNamespaceDecl = TsNamespaceWord BindName TsNamespaceBody -> TsNamespace ;
+rule TsNamespaceBody
+  = "{" with(-noin) Stmt* "}" -> TsNamespaceBlock
+  | "." BindName TsNamespaceBody -> TsNamespaceNested
+  ;
+rule TsImportEquals
+  = "import" BindName "=" "require" "(" Str ")" Semi -> TsImportRequire
+  | "import" BindName "=" JsxDotted Semi -> TsImportAlias
+  ;
+
+# ---- decorators, as TypeScript's experimentalDecorators has them
+rule Decorators = Decorator+ ;
+rule Decorator = "@" DecoratorExpr -> Decorator(expr) ;
+rule DecoratorExpr = "(" with(-noin) Seq ")" -> Paren | DecoratorCall ;
+memo postfix DecoratorCall over Ident
+  "." PropMember -> Member
+  | TsCallTypeArgs Args -> CallExpr(callee, args)
+  ;

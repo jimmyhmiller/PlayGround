@@ -1,0 +1,7 @@
+(import "coil.cc" :as cc)
+
+(defn apply-twice [(f (fnptr (cc/C) [i64] i64)) (x i64)] (-> i64)
+  (call-ptr f (call-ptr f x)))
+
+(defn main [] (-> i64)
+  (apply-twice (fn [n] (* n n)) 3))

@@ -1,0 +1,128 @@
+(module rewrite.tests.llvm_partition)
+(import "rewrite.llvm_partition" :as partition)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+
+(deftest partition-affinity-eligibility-keeps-unsupported-ir-on-serial-backend
+  (let [a (malloc-allocator)
+        ctx (partition/LLVMContextCreate)]
+    (for source ["define i32 @f() { ret i32 42 }"
+                 "@a = alias i32 (), ptr @f\ndefine i32 @f() { ret i32 42 }"
+                 "@a = global ptr blockaddress(@f, %label)\ndefine i32 @f() { entry: br label %label\nlabel: ret i32 42 }"
+                 "$group = comdat any\ndefine i32 @f() comdat($group) { ret i32 42 }"
+                 "define weak i32 @f() { ret i32 42 }"
+                 "module asm \"# opaque asm\"\ndefine i32 @f() { ret i32 42 }"
+                 "define i32 @\"f,a\"() { ret i32 42 }"]
+      (let [buffer
+              (target/LLVMCreateMemoryBufferWithMemoryRangeCopy (p/cast (ptr i8)
+                                                                        (data source))
+                                                                (cast usize
+                                                                      (len source))
+                                                                c"eligibility")
+            (mut module) (target/null)
+            (mut message) (target/null)]
+        (assert-eq (partition/LLVMParseIRInContext ctx
+                                                   buffer
+                                                   (mut module)
+                                                   (mut message))
+                   0)
+        (when (target/present? message) (partition/LLVMDisposeMessage message))
+        (assert-eq (partition/splittable? module "build/unit")
+                   (= source "define i32 @f() { ret i32 42 }"))
+        (assert (not (partition/splittable? module "build/with,comma/unit")))
+        (partition/LLVMDisposeModule module)))
+    (partition/LLVMContextDispose ctx)))
+
+(import "rewrite.artifacts" :as artifacts)
+(import "coil.process" :as process)
+(import "coil.str" :use [StrBuf format!])
+
+(defn execute-native! [(source (slice u8))] (-> void)
+  (let [a (malloc-allocator)
+        ctx (partition/LLVMContextCreate)
+        buffer
+          (target/LLVMCreateMemoryBufferWithMemoryRangeCopy (p/cast (ptr i8)
+                                                                    (data source))
+                                                            (cast usize
+                                                                  (len source))
+                                                            c"fallback")
+        (mut module) (target/null)
+        (mut message) (target/null)
+        (mut machine) (zeroed target/Machine)
+        (mut output) (StrBuf::new a)]
+    (assert-eq (partition/LLVMParseIRInContext ctx
+                                               buffer
+                                               (mut module)
+                                               (mut message))
+               0)
+    (when (target/present? message) (partition/LLVMDisposeMessage message))
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (target/configure! machine module)
+    (format! (mut output) "build/partition-fallback-{}" (process/id))
+    (match (target/output! machine a module (target/BitcodeOutput))
+      (Err [error]
+           (println "{}" (.message error))
+           (target/free-error! a error)
+           (assert false))
+      (Ok [serialized]
+          (match (artifacts/publish-backend! a
+                                             serialized
+                                             (str output)
+                                             false
+                                             "cc"
+                                             4
+                                             2)
+            (Ok [_] 0)
+            (Err [error]
+                 (println "{}" (.message error))
+                 (target/free-error! a error)
+                 (assert false)))
+          (target/LLVMDisposeMemoryBuffer serialized)))
+    (let [child (p/alloc-stack process/Child)]
+      (store! child (zeroed process/Child))
+      (match (process/Child::spawn a
+                                   child
+                                   (str output)
+                                   []
+                                   (process/Inherit)
+                                   (process/Inherit)
+                                   (process/Inherit))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (process/Child::wait child)
+        (Ok [status] (assert-eq status (process/Exited 42)))
+        (_ (assert false)))
+      (process/Child::close child))
+    (artifacts/remove-file! a (str output))
+    (free! (mut output))
+    (target/close! (mut machine))
+    (partition/LLVMDisposeModule module)
+    (partition/LLVMContextDispose ctx)))
+
+(deftest native-alias-and-computed-block-address-retain-identity-through-serial-fallback
+  (execute-native! "@slot = global ptr blockaddress(@body, %target)
+                @alias = alias i32 (), ptr @body
+                define i32 @body() { entry: %address = load ptr, ptr @slot
+                  indirectbr ptr %address, [label %target]
+                target: ret i32 42 }
+                define i32 @main() { %value = call i32 @alias() ret i32 %value }"))
+
+(deftest partitioned-native-globals-and-function-pointers-share-identity
+  (execute-native! "@counter = internal global i32 0
+                    @callback = internal global ptr @step
+                    define internal i32 @step(i32 %x) {
+                      %before = load volatile i32, ptr @counter
+                      %after = add i32 %x, %before
+                      store volatile i32 %after, ptr @counter
+                      ret i32 %after }
+                    define internal i32 @apply(i32 %x) {
+                      %callback = load volatile ptr, ptr @callback
+                      %value = call i32 %callback(i32 %x)
+                      ret i32 %value }
+                    define i32 @main() {
+                      %first = call i32 @apply(i32 20)
+                      %second = call i32 @apply(i32 22)
+                      ret i32 %second }"))

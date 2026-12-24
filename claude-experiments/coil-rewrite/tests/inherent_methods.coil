@@ -1,0 +1,290 @@
+(module rewrite.tests.inherent_methods)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.inherent_methods" :as methods)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defstruct Fixture
+  [(source loader/Session)
+   (model types/Table)
+   (sigs signatures/Table)
+   (impls impl/Table)
+   (methods methods/Table)])
+
+(defn fixture [(text (slice u8))] (-> Fixture)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut model) (types/new a)
+        sigs
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (signatures/new a))))
+        impls
+          (match (impl/build! (mut model)
+                              (mut (.symbols source))
+                              (environment source)
+                              64)
+            (Ok [table] table)
+            (_ (do (assert false) (impl/new a))))
+        methods
+          (match (methods/build! model (environment source) sigs impls false)
+            (Ok [table] table)
+            (_ (do (assert false) (methods/new a))))]
+    (Fixture
+      :source source
+      :model model
+      :sigs sigs
+      :impls impls
+      :methods methods)))
+
+(defn free-fixture! [(f (mut Fixture))] (-> void)
+  (methods/free-table! (mut (.methods f)))
+  (impl/free-table! (mut (.impls f)))
+  (signatures/free-table! (mut (.sigs f)))
+  (types/free-table! (mut (.model f)))
+  (loader/free-session! (mut (.source f))))
+
+(defn owner [(f Fixture) (name (slice u8))] (-> u32)
+  (declarations/lookup (.index (.source f))
+                       0
+                       (names/find (.symbols (.source f)) name)))
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (_ (do (assert false) 0))))
+
+(defn selected [(answer methods/Answer)] (-> u32)
+  (match answer (methods/Found [method _ _] method) (_ (do (assert false) 0))))
+
+(defn ask [(f (mut Fixture))
+           (work (mut methods/Work))
+           (name (slice u8))
+           (type u32)] (-> methods/Answer)
+  (match (methods/resolve! (mut work)
+                           (mut (.model f))
+                           (.methods f)
+                           (.impls f)
+                           (names/find (.symbols (.source f)) name)
+                           0
+                           type)
+    (Ok [answer] answer)
+    (_ (do (assert false) (methods/Missing)))))
+
+(deftest inherent-selection-filters-methods-before-ordering-target-patterns
+  (let [(mut f)
+          (fixture "(defstruct Box [T] [(value T)])
+          (impl [T] (Box T) (get [(item (ref (Box T)))] (-> i64) 1))
+          (impl (Box i64) (other [(item (Box i64))] (-> i64) 2))")
+        (mut work) (methods/new-work (malloc-allocator))
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        box
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [integer])
+        getter (selected (ask (mut f) (mut work) "get" box))
+        other (selected (ask (mut f) (mut work) "other" box))]
+    (assert (!= getter other))
+    (assert-eq (.implementation (get (.entries (.methods f)) 0)) (: 1 u32))
+    (assert-eq getter (.method (get (.entries (.methods f)) 0)))
+    (methods/free-work! (mut work))
+    (free-fixture! (mut f))))
+
+(deftest inherent-receivers-specialize-and-prefer-pointer-methods-before-peeling
+  (let [(mut f)
+          (fixture "(defstruct Box [T] [(value T)])
+          (impl [T] (Box T) (get [(db (ptr (Box T)))] (-> i64) 1))
+          (impl (Box i64) (get [(db (Box i64))] (-> i64) 2))
+          (impl [T] (ptr T) (get [(db (ptr T))] (-> i64) 3))")
+        (mut work) (methods/new-work (malloc-allocator))
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        boolean (key (mut (.model f)) k/BOOL 0 [])
+        yes
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [integer])
+        no
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [boolean])
+        pointer (key (mut (.model f)) k/POINTER 0 [yes])]
+    (assert-eq (selected (ask (mut f) (mut work) "get" yes))
+               (.method (get (.entries (.methods f)) 1)))
+    (assert-eq (selected (ask (mut f) (mut work) "get" no))
+               (.method (get (.entries (.methods f)) 0)))
+    (assert-eq (selected (ask (mut f) (mut work) "get" pointer))
+               (.method (get (.entries (.methods f)) 2)))
+    (methods/free-work! (mut work))
+    (free-fixture! (mut f))))
+
+(deftest inherent-associated-functions-require-the-resolved-owner-family
+  (let [(mut f)
+          (fixture "(defstruct Box [T] [(value T)]) (defstruct Other [])
+          (impl [T] (Box T) (new [] (-> i64) 42)
+            (named [(self i64)] (-> i64) self))")
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        box
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Box"))
+               [integer])
+        other (key (mut (.model f)) k/NOMINAL (cast u64 (owner f "Other")) [])
+        name (names/find (.symbols (.source f)) "new")]
+    (assert (not (.receiver (get (.entries (.methods f)) 0))))
+    (assert (not (.receiver (get (.entries (.methods f)) 1))))
+    (assert-eq (selected (methods/associated (.model f)
+                                             (.methods f)
+                                             (.impls f)
+                                             name
+                                             box))
+               (.method (get (.entries (.methods f)) 0)))
+    (match (methods/associated (.model f) (.methods f) (.impls f) name other)
+      (methods/Missing [] 0)
+      (_ (assert false)))
+    (match (methods/associated (.model f) (.methods f) (.impls f) name 0)
+      (methods/Missing [] 0)
+      (_ (assert false)))
+    (free-fixture! (mut f))))
+
+(deftest unordered-inherent-overlaps-report-both-methods
+  (let [(mut f)
+          (fixture "(defstruct Pair [A B] [])
+          (impl [B] (Pair i64 B) (get [(x (Pair i64 B))] (-> i64) 1))
+          (impl [A] (Pair A bool) (get [(x (Pair A bool))] (-> i64) 2))")
+        (mut work) (methods/new-work (malloc-allocator))
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        boolean (key (mut (.model f)) k/BOOL 0 [])
+        pair
+          (key (mut (.model f))
+               k/APPLICATION
+               (cast u64 (owner f "Pair"))
+               [integer boolean])]
+    (match (ask (mut f) (mut work) "get" pair)
+      (methods/Ambiguous [first second]
+                         (assert (!= first 0))
+                         (assert (!= second 0))
+                         (assert (!= first second)))
+      (_ (assert false)))
+    (methods/free-work! (mut work))
+    (free-fixture! (mut f))))
+
+(deftest inherent-duplicate-methods-are-rejected
+  (for text ["(defstruct Box [T] []) (impl [T] (Box T) (get [(x (Box T))] (-> i64) 1))
+              (impl [U] (Box U) (get [(x (Box U))] (-> i64) 2))"
+             "(defstruct Box [T] []) (impl [T] (Box T) (new [] (-> i64) 1))
+              (impl (Box i64) (new [] (-> i64) 2))"
+             "(defstruct Box []) (impl Box (get [(x Box)] (-> i64) 1))
+              (impl Box (get [] (-> i64) 2))"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut impls)
+            (match (impl/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                64)
+              (Ok [table] table)
+              (_ (do (assert false) (impl/new a))))]
+      (match (methods/build! model (environment source) sigs impls false)
+        (Err [error]
+             (match error (methods/Duplicate [_ _] 0) (_ (assert false))))
+        (Ok [table]
+            (let [(mut table) table] (methods/free-table! (mut table)))
+            (assert false)))
+      (impl/free-table! (mut impls))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest inherent-array-fallback-borrows-a-slice-after-array-methods-miss
+  (let [(mut f)
+          (fixture "(impl [T] (slice T) (get [(items (slice T))] (-> i64) 42))")
+        (mut work) (methods/new-work (malloc-allocator))
+        integer (key (mut (.model f)) k/SIGNED 64 [])
+        count (key (mut (.model f)) k/INTEGER-CONSTANT 4 [integer])
+        array (key (mut (.model f)) k/ARRAY 0 [integer count])]
+    (match (ask (mut f) (mut work) "get" array)
+      (methods/Found [method _ receiver]
+                     (assert (!= method 0))
+                     (assert-eq (.kind (get (.nodes (.model f))
+                                            (cast i64 receiver)))
+                                k/SLICE))
+      (_ (assert false)))
+    (methods/free-work! (mut work))
+    (free-fixture! (mut f))))
+
+(deftest semantic-context-owns-the-inherent-index-with-trait-metadata
+  (let [(mut f)
+          (fixture "(defstruct Box [T] [])
+          (impl [T] (Box T) (new [] (-> i64) 1) (value [(db (Box T))] (-> i64) 42))")
+        (mut context)
+          (match (traits/build! (mut (.model f))
+                                (mut (.symbols (.source f)))
+                                (environment (.source f))
+                                (.sigs f)
+                                64)
+            (Ok [context] context)
+            (_ (do (assert false) (zeroed traits/Context))))]
+    (assert (.ready context))
+    (assert-eq (len (.entries (.inherent context))) 2)
+    (assert-eq (len (.entries (.methods context))) 1)
+    (traits/free-context! (mut context))
+    (free-fixture! (mut f))))
+
+(deftest inherent-qualifiers-do-not-match-an-unimported-type-by-short-spelling
+  (let [(mut f)
+          (fixture "(module first) (defstruct Box []) (impl Box (new [] (-> i64) 42))
+                          (module second) (defstruct Box []) (impl Box (new [] (-> i64) 7))")
+        symbols (.symbols (.source f))
+        name (names/find symbols "Box")
+        first
+          (declarations/lookup (.index (.source f))
+                               (modules/lookup (.graph (.source f))
+                                               (names/find symbols "first"))
+                               name)
+        second
+          (declarations/lookup (.index (.source f))
+                               (modules/lookup (.graph (.source f))
+                                               (names/find symbols "second"))
+                               name)
+        one (key (mut (.model f)) k/NOMINAL (cast u64 first) [])
+        two (key (mut (.model f)) k/NOMINAL (cast u64 second) [])
+        method (names/find symbols "new")]
+    (assert (!= first second))
+    (assert-eq (selected (methods/associated (.model f)
+                                             (.methods f)
+                                             (.impls f)
+                                             method
+                                             one))
+               (.method (get (.entries (.methods f)) 0)))
+    (assert-eq (selected (methods/associated (.model f)
+                                             (.methods f)
+                                             (.impls f)
+                                             method
+                                             two))
+               (.method (get (.entries (.methods f)) 1)))
+    (free-fixture! (mut f))))

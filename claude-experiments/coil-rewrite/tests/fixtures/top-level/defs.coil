@@ -1,0 +1,13 @@
+(module defs)
+
+(export generate)
+
+(defn helper [] (-> i64)
+  8)
+
+(defn generate [(name Code)] (-> Code)
+  `(do
+     (defn helper [] (-> i64)
+       1)
+     (defn ~name [] (-> i64)
+       (helper))))

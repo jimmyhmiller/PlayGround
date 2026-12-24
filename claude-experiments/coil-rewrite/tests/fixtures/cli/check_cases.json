@@ -1,0 +1,125 @@
+[
+  {
+    "name": "check-help",
+    "command": "check",
+    "argv": [
+      "--help"
+    ],
+    "files": {},
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-no-input",
+    "command": "check",
+    "argv": [],
+    "files": {},
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-unknown",
+    "command": "check",
+    "argv": [
+      "--wat"
+    ],
+    "files": {},
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-plain",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn main [] (-> i64) 42)\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-project",
+    "command": "check",
+    "argv": [],
+    "files": {
+      "Coil.toml": "[package]\nname=\"app\"\nentry=\"src/main.coil\"\n",
+      "src/main.coil": "(module app.main)\n(defn main [] (-> i64) 42)\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-invalid-body",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn main [] (-> i64) \"wrong\")\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-unused-invalid-body",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn main [] (-> i64) 42)\n(defn bad [] (-> i64) \"wrong\")\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-library-no-main",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn library [] (-> i64) 42)\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-unused-invalid-llvm",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defprimitive raw :llvm-ir)\n(defn unused [] (-> i64) (raw i64 [] \"ret i64 %missing\"))\n(defn main [] (-> i64) 42)\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-unused-generic-valid",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn main [] (-> i64) 42)\n(defn generic [T] [(x T)] (-> T) x)\n"
+    },
+    "execute": false,
+    "run_args": []
+  },
+  {
+    "name": "check-unused-generic-invalid",
+    "command": "check",
+    "argv": [
+      "a.coil"
+    ],
+    "files": {
+      "a.coil": "(defn main [] (-> i64) 42)\n(defn generic [T] [(x T)] (-> i64) \"wrong\")\n"
+    },
+    "execute": false,
+    "run_args": []
+  }
+]

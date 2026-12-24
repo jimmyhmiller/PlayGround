@@ -1,0 +1,7 @@
+(module g2)
+(import "g2.lib" :as lib)
+(import "g2.other" :use [Wide])
+
+(defn mk [T N] [(b (lib/Buf T N))] (-> i64) 0)
+(defn mk2 [T M] [(b T)] (-> i64) (lib/make [T M] b))
+(defn mk3 [W] [(w (Wide W))] (-> i64) 0)

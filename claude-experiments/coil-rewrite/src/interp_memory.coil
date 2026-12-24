@@ -1,0 +1,421 @@
+(module rewrite.interp_memory)
+(import "coil.primitive" :as p)
+(import "coil.mem" :use [bits->f64 f64-bits])
+(import "coil.io" :as io :use [stderr])
+(import "coil.cc" :as cc)
+
+;; The bytecode interpreter's value and memory model, ported from the original
+;; compiler's interp.coil. Every value is one i64 cell: an integer kept sign- or
+;; zero-extended from its width, a float's bit pattern (an f32 is its 32 bits,
+;; zero-extended), a pointer, or the ADDRESS of an aggregate's bytes. Memory is
+;; real process memory: pointers are host addresses and loads and stores touch
+;; them directly.
+
+(extern interp-libc.malloc :as "malloc" :cc (cc/C) [isize] (-> (ptr i8)))
+
+(extern interp-libc.calloc :as "calloc" :cc (cc/C) [isize isize] (-> (ptr i8)))
+
+(extern interp-libc.realloc
+        :as
+        "realloc"
+        :cc
+        (cc/C)
+        [(ptr i8) isize]
+        (-> (ptr i8)))
+
+(extern interp-libc.free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern interp-libc.memmove
+        :as
+        "memmove"
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) isize]
+        (-> (ptr i8)))
+
+(extern interp-libc.memset
+        :as
+        "memset"
+        :cc
+        (cc/C)
+        [(ptr i8) i32 isize]
+        (-> (ptr i8)))
+
+(extern interp-libc.exit :as "exit" :cc (cc/C) [i32] (-> void))
+
+(extern interp-libc.fmod :as "fmod" :cc (cc/C) [f64 f64] (-> f64))
+
+(extern interp-libc.fmodf :as "fmodf" :cc (cc/C) [f32 f32] (-> f32))
+
+;; ============================ hard errors ====================================
+;; Anything the interpreter cannot do stops the process with a message, as the
+;; original's idie does: never a silent sentinel.
+(defn idie [(message (slice u8))] (-> i64)
+  (fmt (stderr) "interp: {}\n" message)
+  (interp-libc.exit (: 1 i32))
+  0)
+
+(defn idie2 [(message (slice u8)) (what (slice u8))] (-> i64)
+  (fmt (stderr) "interp: {}{}\n" message what)
+  (interp-libc.exit (: 1 i32))
+  0)
+
+(defn malloc! [(size i64)] (-> i64)
+  (let [block
+          (p/cast i64
+                  (interp-libc.malloc (p/cast isize (if (< size 1) 1 size))))]
+    (when (= block 0) (idie "out of memory"))
+    block))
+
+(defn calloc! [(size i64)] (-> i64)
+  (let [block
+          (p/cast i64
+                  (interp-libc.calloc 1 (p/cast isize (if (< size 1) 1 size))))]
+    (when (= block 0) (idie "out of memory"))
+    block))
+
+(defn free! [(block i64)] (-> void)
+  (when (!= block 0) (interp-libc.free (p/cast (ptr i8) block))))
+
+(defn realloc! [(block i64) (size i64)] (-> i64)
+  (let [grown
+          (p/cast i64
+                  (interp-libc.realloc (p/cast (ptr i8) block)
+                                       (p/cast isize (if (< size 1) 1 size))))]
+    (when (= grown 0) (idie "out of memory"))
+    grown))
+
+;; ============================ memory ========================================
+;; Interpreter addresses may point into packed structs; every access is an
+;; unaligned one (the compiler lowers all loads and stores with alignment 1).
+(defn mem-load [(addr i64) (size i64) (signed bool)] (-> i64)
+  (cond (= size 8) (load (p/cast (ptr i64) addr))
+        (= size 4)
+          (if signed
+              (cast i64 (load (p/cast (ptr i32) addr)))
+              (cast i64 (load (p/cast (ptr u32) addr))))
+        (= size 1)
+          (if signed
+              (cast i64 (load (p/cast (ptr i8) addr)))
+              (cast i64 (load (p/cast (ptr u8) addr))))
+        (= size 2)
+          (if signed
+              (cast i64 (load (p/cast (ptr i16) addr)))
+              (cast i64 (load (p/cast (ptr u16) addr))))
+        :else (do (idie "mem-load: bad size") 0)))
+
+(defn mem-store [(addr i64) (value i64) (size i64)] (-> void)
+  (cond (= size 8) (store! (p/cast (ptr i64) addr) value)
+        (= size 4) (store! (p/cast (ptr u32) addr) (p/cast u32 value))
+        (= size 1) (store! (p/cast (ptr u8) addr) (p/cast u8 value))
+        (= size 2) (store! (p/cast (ptr u16) addr) (p/cast u16 value))
+        :else (do (idie "mem-store: bad size") 0)))
+
+(defn memzero [(addr i64) (n i64)] (-> void)
+  (when (> n 0) (interp-libc.memset (p/cast (ptr i8) addr) 0 (p/cast isize n))))
+
+;; Overlapping copies (a value stored onto itself) keep their bytes.
+(defn memcopy [(dst i64) (src i64) (n i64)] (-> void)
+  (when (and (> n 0) (!= dst src))
+    (interp-libc.memmove (p/cast (ptr i8) dst)
+                         (p/cast (ptr i8) src)
+                         (p/cast isize n))))
+
+(defn align-up [(n i64) (al i64)] (-> i64)
+  (if (<= al 1) n (* (/ (+ n (- al 1)) al) al)))
+
+;; ============================ frame memory ==================================
+;; A call's dynamic frame memory: `alloc-stack` slots and `alloc-stack-bytes`
+;; blocks, and inline IR temporaries, all living until the call returns. A chain
+;; of malloc'd chunks, bump-allocated in order; an address handed out never
+;; moves. Each chunk begins with the address of the one before it. A frame
+;; starts with no chunk at all; chunks start small and double up to 64 KiB.
+(defstruct FrameMem [(chunk i64) (off i64) (cap i64)])
+
+(defn frame-new [] (-> FrameMem)
+  (FrameMem
+    :chunk 0
+    :off 0
+    :cap 0))
+
+(defn frame-new-chunk! [(fm (mut FrameMem)) (need i64)] (-> void)
+  (let [grown
+          (cond (= (.cap fm) 0) 1024
+                (>= (.cap fm) 65536) 65536
+                :else (* (.cap fm) 2))
+        cap (if (> (+ need 16) grown) (+ need 16) grown)
+        chunk (malloc! cap)]
+    (store! (p/cast (ptr i64) chunk) (.chunk fm))
+    (set! (.chunk fm) chunk)
+    (set! (.off fm) 16)
+    (set! (.cap fm) cap)))
+
+;; `size` bytes aligned to `align`, a real host address valid until the frame ends.
+(defn frame-alloc [(fm (mut FrameMem)) (size i64) (align i64)] (-> i64)
+  (let [al (if (<= align 1) 1 align)]
+    (when (or (= (.chunk fm) 0)
+              (> (+ (align-up (+ (.chunk fm) (.off fm)) al) size)
+                 (+ (.chunk fm) (.cap fm))))
+      (frame-new-chunk! (mut fm) (+ size al)))
+    (let [at (align-up (+ (.chunk fm) (.off fm)) al)]
+      (set! (.off fm) (- (+ at size) (.chunk fm)))
+      at)))
+
+(defn frame-free! [(fm (mut FrameMem))] (-> void)
+  (loop (when (= (.chunk fm) 0) (break))
+    (let [prev (load (p/cast (ptr i64) (.chunk fm)))]
+      (free! (.chunk fm))
+      (set! (.chunk fm) prev))))
+
+;; ============================ floats ========================================
+(defn bits->f32 [(b i64)] (-> f32)
+  (let [cell (p/alloc-stack u32)]
+    (store! cell (p/cast u32 b))
+    (load (p/cast (ptr f32) cell))))
+
+(defn f32->bits [(x f32)] (-> i64)
+  (let [cell (p/alloc-stack f32)]
+    (store! cell x)
+    (cast i64 (load (p/cast (ptr u32) cell)))))
+
+(defn f64->bits [(x f64)] (-> i64)
+  (f64-bits x))
+
+(defn bits->double [(b i64)] (-> f64)
+  (bits->f64 b))
+
+;; The binary64 bits of an f32 value's bits, and the reverse (round to nearest).
+(defn f64-bits->f32-bits [(b i64)] (-> i64)
+  (f32->bits (cast f32 (bits->f64 b))))
+
+(defn f32-bits->f64-bits [(b i64)] (-> i64)
+  (f64-bits (cast f64 (bits->f32 b))))
+
+;; ============================ integers ======================================
+;; Canonicalize `v` to exact iN width (values are sign/zero extended from bit
+;; N-1). A no-op for 64-bit, the common case.
+(defn canon-int [(v i64) (bits i64) (signed bool)] (-> i64)
+  (cond (>= bits 64) v
+        (<= bits 0) 0
+        signed (let [shift (- 64 bits)] (p/ishr (p/ishl v shift) shift))
+        :else (p/iand v (- (p/ishl 1 bits) 1))))
+
+(defn ult [(a i64) (b i64)] (-> bool)
+  (< (p/ixor a (p/ishl 1 63)) (p/ixor b (p/ishl 1 63))))
+
+(defn ule [(a i64) (b i64)] (-> bool)
+  (<= (p/ixor a (p/ishl 1 63)) (p/ixor b (p/ishl 1 63))))
+
+(defn b01 [(x bool)] (-> i64)
+  (if x 1 0))
+
+(defn lshr [(v i64) (n i64)] (-> i64)
+  (p/cast i64 (p/ishr (p/cast u64 v) (p/cast u64 n))))
+
+;; clz (op 1), ctz (2), popcount (3) and bswap (4) of a `bits`-wide value.
+(defn int-unary [(op i64) (bits i64) (signed bool) (v i64)] (-> i64)
+  (let [x (canon-int v bits false)]
+    (cond (= op 0) (canon-int (p/ixor v -1) bits signed)
+          (= op 1)
+            (let [(mut n) 0
+                  (mut y) x]
+              (loop (when (or (>= n bits)
+                              (!= (p/iand y (p/ishl 1 (- bits 1))) 0))
+                      (break))
+                (set! n (+ n 1))
+                (set! y (p/ishl y 1)))
+              n)
+          (= op 2)
+            (let [(mut n) 0
+                  (mut y) x]
+              (loop (when (or (>= n bits) (!= (p/iand y 1) 0)) (break))
+                (set! n (+ n 1))
+                (set! y (lshr y 1)))
+              n)
+          (= op 3)
+            (let [(mut n) 0
+                  (mut y) x]
+              (loop (when (= y 0) (break))
+                (set! y (p/iand y (- y 1)))
+                (set! n (+ n 1)))
+              n)
+          (= op 4)
+            (let [(mut out) 0
+                  (mut i) 0]
+              (loop (when (>= (* i 8) bits) (break))
+                (set! out (p/ior (p/ishl out 8) (p/iand (lshr x (* i 8)) 255)))
+                (set! i (+ i 1)))
+              (canon-int out bits signed))
+          :else (do (idie "bad integer unary operation") 0))))
+
+(defn umulhi [(l i64) (r i64) (bits i64)] (-> i64)
+  (let [(mut lo) 0
+        (mut hi) 0
+        (mut xlo) (canon-int l bits false)
+        (mut xhi) 0
+        (mut y) (canon-int r bits false)
+        (mut i) 0]
+    (loop (when (>= i bits) (break))
+      (when (!= (p/iand y 1) 0)
+        (let [old lo]
+          (set! lo (canon-int (+ lo xlo) bits false))
+          (set! hi (canon-int (+ (+ hi xhi) (if (ult lo old) 1 0)) bits false))))
+      (set! xhi
+            (canon-int (p/ior (p/ishl xhi 1) (lshr xlo (- bits 1))) bits false))
+      (set! xlo (canon-int (p/ishl xlo 1) bits false))
+      (set! y (lshr y 1))
+      (set! i (+ i 1)))
+    hi))
+
+(defn mulhi [(l i64) (r i64) (bits i64) (signed bool)] (-> i64)
+  (let [(mut h) (umulhi l r bits)]
+    (when signed
+      (let [sign (p/ishl 1 (- bits 1))
+            ul (canon-int l bits false)
+            ur (canon-int r bits false)]
+        (when (!= (p/iand ul sign) 0) (set! h (canon-int (- h ur) bits false)))
+        (when (!= (p/iand ur sign) 0) (set! h (canon-int (- h ul) bits false)))))
+    (canon-int h bits signed)))
+
+;; Whether `op` (35 add, 36 sub, 37 mul) overflows `bits` bits.
+(defn overflow? [(op i64) (l i64) (r i64) (bits i64) (signed bool)] (-> i64)
+  (let [ul (canon-int l bits false)
+        ur (canon-int r bits false)
+        result
+          (canon-int (cond (= op 35) (+ ul ur)
+                           (= op 36) (- ul ur)
+                           :else (* ul ur))
+                     bits
+                     false)]
+    (if signed
+        (let [sign (p/ishl 1 (- bits 1))
+              ls (!= (p/iand ul sign) 0)
+              rs (!= (p/iand ur sign) 0)
+              os (!= (p/iand result sign) 0)]
+          (cond (= op 35) (b01 (and (= ls rs) (!= os ls)))
+                (= op 36) (b01 (and (!= ls rs) (!= os ls)))
+                :else
+                  (let [high (mulhi l r bits true)
+                        expected (if os -1 0)]
+                    (b01 (!= (canon-int high bits true)
+                             (canon-int expected bits true))))))
+        (cond (= op 35) (b01 (ult result ul))
+              (= op 36) (b01 (ult ul ur))
+              :else (b01 (!= (umulhi ul ur bits) 0))))))
+
+;; Signed division as the AArch64 hardware does it: a zero divisor gives zero
+;; and the most negative value divided by -1 is itself, with no trap.
+(defn sdiv [(l i64) (r i64)] (-> i64)
+  (cond (= r 0) 0 (and (= r -1) (= l (p/ishl 1 63))) l :else (p/idiv l r)))
+
+(defn srem [(l i64) (r i64)] (-> i64)
+  (cond (= r 0) l (= r -1) 0 :else (p/irem l r)))
+
+(defn udiv [(l i64) (r i64)] (-> i64)
+  (if (= r 0) 0 (p/cast i64 (p/udiv (p/cast u64 l) (p/cast u64 r)))))
+
+(defn urem [(l i64) (r i64)] (-> i64)
+  (if (= r 0) l (p/cast i64 (p/urem (p/cast u64 l) (p/cast u64 r)))))
+
+;; An integer BINARY operation (rewrite.scalar_ops numbering) on canonical
+;; operands of `bits` bits, producing a canonical result. Shifts take the count
+;; modulo the operand width beyond it, as AArch64's shift instructions do.
+(defn int-binary [(op i64) (bits i64) (signed bool) (l i64) (r i64)] (-> i64)
+  (if (>= op 16)
+      (cond (= op 16) (b01 (if signed (< l r) (ult l r)))
+            (= op 17) (b01 (if signed (<= l r) (ule l r)))
+            (= op 18) (b01 (if signed (> l r) (ult r l)))
+            (= op 19) (b01 (if signed (>= l r) (ule r l)))
+            (= op 20) (b01 (= l r))
+            (= op 21) (b01 (!= l r))
+            (or (= op 32) (= op 33))
+              (let [n (p/cast i64 (p/urem (p/cast u64 r) (p/cast u64 bits)))
+                    x (canon-int l bits false)]
+                (canon-int (if (= n 0)
+                               x
+                               (if (= op 32)
+                                   (p/ior (p/ishl x n) (lshr x (- bits n)))
+                                   (p/ior (lshr x n) (p/ishl x (- bits n)))))
+                           bits
+                           signed))
+            (= op 34) (mulhi l r bits signed)
+            (or (= op 35) (= op 36) (= op 37)) (overflow? op l r bits signed)
+            :else (do (idie "bad integer binary operation") 0))
+      (canon-int (cond (= op 0) (+ l r)
+                       (= op 1) (- l r)
+                       (= op 2) (* l r)
+                       (= op 3) (if signed (sdiv l r) (udiv l r))
+                       (= op 4) (if signed (srem l r) (urem l r))
+                       (= op 5)
+                         (udiv (canon-int l bits false)
+                               (canon-int r bits false))
+                       (= op 6)
+                         (urem (canon-int l bits false)
+                               (canon-int r bits false))
+                       (= op 7) (p/iand l r)
+                       (= op 8) (p/ior l r)
+                       (= op 9) (p/ixor l r)
+                       (= op 10)
+                         (let [n (p/iand r (- (max-shift bits) 1))]
+                           (p/ishl l n))
+                       (= op 11)
+                         (let [n (p/iand r (- (max-shift bits) 1))]
+                           (if signed
+                               (p/ishr l n)
+                               (lshr (canon-int l bits false) n)))
+                       :else (do (idie "bad integer binary operation") 0))
+                 bits
+                 signed)))
+
+(defn max-shift [(bits i64)] (-> i64)
+  (if (<= bits 32) 32 64))
+
+(defn float-binary [(op i64) (bits i64) (l i64) (r i64)] (-> i64)
+  (if (= bits 32)
+      (let [x (bits->f32 l)
+            y (bits->f32 r)]
+        (cond (= op 0) (f32->bits (p/fadd x y))
+              (= op 1) (f32->bits (p/fsub x y))
+              (= op 2) (f32->bits (p/fmul x y))
+              (= op 3) (f32->bits (p/fdiv x y))
+              (= op 4) (f32->bits (interp-libc.fmodf x y))
+              (= op 16) (b01 (p/fcmp-lt x y))
+              (= op 17) (b01 (p/fcmp-le x y))
+              (= op 18) (b01 (p/fcmp-gt x y))
+              (= op 19) (b01 (p/fcmp-ge x y))
+              (= op 20) (b01 (p/fcmp-eq x y))
+              (= op 21) (b01 (p/fcmp-ne x y))
+              :else (do (idie "bad float binary operation") 0)))
+      (let [x (bits->f64 l)
+            y (bits->f64 r)]
+        (cond (= op 0) (f64-bits (p/fadd x y))
+              (= op 1) (f64-bits (p/fsub x y))
+              (= op 2) (f64-bits (p/fmul x y))
+              (= op 3) (f64-bits (p/fdiv x y))
+              (= op 4) (f64-bits (interp-libc.fmod x y))
+              (= op 16) (b01 (p/fcmp-lt x y))
+              (= op 17) (b01 (p/fcmp-le x y))
+              (= op 18) (b01 (p/fcmp-gt x y))
+              (= op 19) (b01 (p/fcmp-ge x y))
+              (= op 20) (b01 (p/fcmp-eq x y))
+              (= op 21) (b01 (p/fcmp-ne x y))
+              :else (do (idie "bad float binary operation") 0)))))
+
+;; Integer and float conversions: fbytes is a float's width in bytes.
+(defn int->float [(v i64) (fbytes i64) (signed bool)] (-> i64)
+  (if signed
+      (if (= fbytes 4) (f32->bits (cast f32 v)) (f64-bits (cast f64 v)))
+      (if (= fbytes 4)
+          (f32->bits (cast f32 (p/cast u64 v)))
+          (f64-bits (cast f64 (p/cast u64 v))))))
+
+(defn float->int [(v i64) (fbytes i64) (bits i64) (signed bool)] (-> i64)
+  (let [x (if (= fbytes 4) (cast f64 (bits->f32 v)) (bits->f64 v))]
+    (if signed
+        (canon-int (cast i64 x) bits true)
+        (canon-int (p/cast i64 (cast u64 x)) bits false))))
+
+(defn float->float [(v i64) (to i64) (from i64)] (-> i64)
+  (cond (= to from) v
+        (= to 8) (f64-bits (cast f64 (bits->f32 v)))
+        :else (f32->bits (cast f32 (bits->f64 v)))))

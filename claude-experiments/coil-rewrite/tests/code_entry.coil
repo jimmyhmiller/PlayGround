@@ -1,0 +1,46 @@
+(module rewrite.tests.code_entry)
+(import "rewrite.code_entry" :as entry)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+
+(defn arity [(source (slice u8))] (-> i64)
+  (let [a (malloc-allocator)
+        (mut tree)
+          (match (syntax/read-source a a source (reader/default-reader-config))
+            (Ok [tree] tree)
+            (_ (assert false) (zeroed syntax/Tree)))
+        found (entry/find-main tree source)
+        result
+          (if (= found 0)
+              -1
+              (match (entry/main-arity tree source found)
+                (Some [count] (cast i64 count))
+                (_ -1)))]
+    (syntax/free-tree! (mut tree))
+    result))
+
+(deftest public-code-main-signatures-are-recognized-without-reading-bodies
+  (assert-eq (arity "(module app) (defn main [] (-> Code) `(hello))") 0)
+  (assert-eq (arity "(defn* main [(x Code) (y Code)] (-> Code) (foreign-syntax x))")
+             2)
+  (assert-eq (arity "(defn main [(:positional x Code)] (-> Code) x)") 1)
+  (assert-eq (arity "(defn main [& (rest Code)] (-> Code) rest)") 2)
+  (assert-eq (arity "(defn main [(a Code) (b Code) (c Code) (d Code) (e Code) (f Code) (g Code) (h Code) (i Code)] (-> Code) a)")
+             9))
+
+(deftest ordinary-or-incomplete-main-signatures-stay-on-the-native-path
+  (for source ["(defn main [] (-> i64) 42)"
+               "(defn main [(x Code)] (-> i64) 42)"
+               "(defn main [(x Code) (n i64)] (-> Code) x)"
+               "(defn main [T] [(x Code)] (-> Code) x)"
+               "(defn helper [] (-> Code) `42)"
+               "(defn main [] (-> Code Code) `42)"
+               "(defn main [(x Code extra)] (-> Code) x)"
+               "(defn main [] Code `42)"
+               "(defn main [] (-> CodeBuilder) x)"
+               "(defn main [] )"
+               "(main)"
+               "42"]
+    (assert-eq (arity source) -1)))

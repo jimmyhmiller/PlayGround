@@ -1,0 +1,14 @@
+;; A comptime call that grows a heap collection calls realloc with the target's size type.
+(module t.w3)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defn grow [] (-> i64)
+  (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (for i (range 0 100) (push! (mut l) i))
+    (len l)))
+
+(const N (comptime (grow)))
+
+(defn main [] (-> i64)
+  (+ N (grow)))

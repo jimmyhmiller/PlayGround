@@ -1,0 +1,2489 @@
+(module rewrite.tests.code_primitives)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.modules" :as modules)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.code" :as code)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.sources" :as sources)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; Native execution has the recorded bootstrap dladdr/callptr limitation.
+(deftest public-code-primitives-return-values-and-unwind-first-faults
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "input"
+                                   (sources/copy-bytes a "(answer 42)")
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          number
+            (match (code/number! (mut context) root 42 false)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          name
+            (match (code/atom! (mut context) root 1 "answer")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          form
+            (match (code/list! (mut context) root [name number] false)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          generated
+            (match (code/list! (mut context) root [form] false)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut mode) 0]
+        (for source ["(defprimitive at :code-nth) (defprimitive int :code-int) (defprimitive count :code-count)
+                    (defprimitive same :icmp-eq) (defprimitive sym? :code-sym?)
+                    (defn stage [(c Code)] (-> i64) (let [f (at c 0)]
+                      (if (sym? (at f 0)) (if (same (count f) 2) (int (at f 1)) 0) 0)))"
+                     "(defprimitive at :code-nth) (defprimitive int :code-int)
+                    (extern abort [] (-> never))
+                    (defn bad [(c Code)] (-> i64) (int (at c 20)))
+                    (defn stage [(c Code)] (-> i64) (bad c) (abort))"
+                     "(defprimitive at :code-nth) (defprimitive int :code-int) (extern abort [] (-> never))
+                    (defn bad [(c Code)] (-> never) (int (at c 20)) (abort))
+                    (defn stage [(c Code)] (-> i64) (bad c))"
+                     "(defprimitive at :code-nth) (defprimitive int :code-int) (defprimitive address :fnptr-of)
+                    (defprimitive invoke :call-ptr) (extern abort [] (-> never))
+                    (defn bad [(c Code)] (-> never) (int (at c 20)) (abort))
+                    (defn stage [(c Code)] (-> i64) (invoke (address bad) c))"
+                     "(defprimitive at :code-nth) (defn stage [(c Code)] (-> i64) (loop (at c 20) (continue)))"
+                     "(defprimitive at :code-nth) (defprimitive int :code-int)
+                    (defprimitive raw :llvm-ir) (defprimitive address :fnptr-of)
+                    (defn bad [(c Code)] (-> i64) (int (at c 20)))
+                    (defn stage [(c Code)] (-> i64)
+                      (raw i64 [(address bad) c] \"declare void @abort()\\n%v = call i64 $0(ptr $1)\\ncall void @abort()\\nret i64 %v\"))"
+                     "(defprimitive at :code-nth) (defprimitive int :code-int)
+                    (defprimitive raw :llvm-ir) (defprimitive address :fnptr-of)
+                    (defn bad [(unused (ptr i8)) (c Code)] (-> i64) (int (at c 20)))
+                    (defn stage [(c Code)] (-> i64)
+                      (raw i64 [(address bad) c] \"%v = musttail call i64 $0(ptr $0, ptr $1)\\nret i64 %v\"))"]
+          (let [(mut executable) (zeroed jit/Session)
+                (mut s) (from-source source)
+                owner
+                  (declarations/lookup (.index s)
+                                       0
+                                       (names/find (.symbols s) "stage"))]
+            (runtime/begin! (mut invocation))
+            (match (jit/open-native! (mut executable) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (runtime/attach! (mut executable)
+                                    a
+                                    (p/cast (ptr runtime/Invocation)
+                                            (mut invocation)))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (compiler/jit-function! (mut s) owner machine executable)
+              (Ok [_] 0)
+              (Err [error]
+                   (match error
+                     (compiler/Target [e]
+                                      (println "{}: {}" (.phase e) (.message e)))
+                     (_ (println "compile error")))
+                   (compiler/free-error! a error)
+                   (assert false)))
+            (loader/free-session! (mut s))
+            (let [address
+                    (match (jit/lookup! executable a c"rewrite.entry")
+                      (Ok [p] p)
+                      (_ (do (assert false) (: 0 u64))))
+                  f
+                    (p/cast (fnptr (cc/C) [(ptr i8)] i64)
+                            (p/cast (ptr i8) address))
+                  value (p/call-ptr f (if (= mode 0) generated root))
+                  answer (runtime/finish invocation value)]
+              (match answer
+                (Ok [value] (assert-eq mode 0) (assert-eq value 42))
+                (Err [fault]
+                     (assert (> mode 0))
+                     (assert (!= (.owner fault) 0))
+                     (assert-eq (.operation fault) (: 4 u32))
+                     (match (.cause fault)
+                       (code/Index [origin at n]
+                                   (match origin
+                                     (Some [site] (assert-eq (.file site) file))
+                                     (_ (assert false)))
+                                   (assert-eq at 20)
+                                   (assert-eq n (: 1 u32)))
+                       (_ (assert false))))))
+            (set! mode (+ mode 1))
+            (match (jit/close! (mut executable) a)
+              (Ok [_] 0)
+              (_ (assert false))))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest code-symbol-results-borrow-text-and-predicates-use-reader-shape
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "input"
+                                   (sources/copy-bytes a
+                                                       "[answer :key 42 1.5 \"text\" c\"bytes\"]")
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          name
+            (match (code/atom! (mut context) root 1 "answer")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          key
+            (match (code/atom! (mut context) root 10 "key")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          integer
+            (match (code/number! (mut context) root 42 false)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          floating
+            (match (code/number! (mut context) root 4609434218613702656 true)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          string
+            (match (code/atom! (mut context) root 2 "text")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          cstring
+            (match (code/atom! (mut context) root 3 "bytes")
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          form
+            (match (code/list! (mut context)
+                               root
+                               [name key integer floating string cstring]
+                               true)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut executable) (zeroed jit/Session)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (p/offsetof runtime/Invocation failed) 0)
+      (assert-eq (p/offsetof runtime/Invocation length) 8)
+      (let [(mut s)
+              (from-source "(defprimitive at :code-nth) (defprimitive sym :code-sym)
+              (defprimitive kw :code-keyword-name) (defprimitive list? :code-list?) (defprimitive vec? :code-vector?)
+              (defprimitive sym? :code-sym?) (defprimitive kw? :code-keyword?) (defprimitive int? :code-int?)
+              (defprimitive float? :code-float?) (defprimitive string? :code-string?)
+              (defprimitive bits :code-float-bits) (defprimitive same :icmp-eq)
+              (defn helper [(c Code)] (-> (slice u8))
+                (if (list? c) (if (vec? c) (if (sym? (at c 0)) (if (kw? (at c 1))
+                  (if (int? (at c 2)) (if (float? (at c 3)) (if (string? (at c 4))
+                    (if (string? (at c 5)) (kw (at c 1)) (sym (at c 0))) (kw (at c 1))) (kw (at c 1)))
+                    (kw (at c 1))) (kw (at c 1))) (kw (at c 1))) (kw (at c 1))) (kw (at c 1))))
+              (defn stage [(c Code)] (-> (slice u8))
+                (if (same (bits (at c 3)) 4609434218613702656) (helper c) (kw (at c 1))))")
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] 0)
+          (Err [error]
+               (match error
+                 (compiler/Target [e]
+                                  (println "{}: {}" (.phase e) (.message e)))
+                 (_ (println "compile error")))
+               (compiler/free-error! a error)
+               (assert false)))
+        (loader/free-session! (mut s)))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f
+              (p/cast (fnptr (cc/C) [(ptr i8)] (slice u8))
+                      (p/cast (ptr i8) address))
+            value (p/call-ptr f form)]
+        (match (runtime/finish invocation value)
+          (Ok [text] (assert-eq text "answer"))
+          (_ (assert false))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest never-main-adapter-returns-metaprogram-fault-without-aborting-host
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut executable) (zeroed jit/Session)
+          (mut s)
+            (from-source "(defprimitive int :code-int) (defprimitive zero :zeroed)
+                    (extern abort [] (-> never)) (defn main [] (-> never) (int (zero Code)) (abort))")]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit! (mut s) 0 machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"main")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f
+              (p/cast (fnptr (cc/C) [i32 (ptr (ptr i8))] i32)
+                      (p/cast (ptr i8) address))
+            value (p/call-ptr f 0 (p/cast (ptr (ptr i8)) 0))]
+        (match (runtime/finish invocation value)
+          (Ok [_] (assert false))
+          (Err [fault]
+               (assert-eq (.operation fault) (: 6 u32))
+               (match (.cause fault)
+                 (code/InvalidHandle [] 0)
+                 (_ (assert false))))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest code-child-tail-recursion-descends-deep-syntax-without-child-index-growth
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)
+          (mut store) (sources/new a)]
+      (reserve! (mut (.bytes text)) 200002)
+      (for _ (range 0 100000) (push-str! (mut text) "("))
+      (push-str! (mut text) "42")
+      (for _ (range 0 100000) (push-str! (mut text) ")"))
+      (let [file
+              (match (sources/adopt! (mut store)
+                                     a
+                                     "deep"
+                                     (sources/copy-bytes a (str text))
+                                     (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [p] p)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)
+            (mut s)
+              (from-source "(defprimitive list? :code-list?) (defprimitive at :code-nth)
+                      (defn stage [(c Code)] (-> Code) (if (list? c) (stage (at c 0)) c))")
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (runtime/attach! (mut executable)
+                                a
+                                (p/cast (ptr runtime/Invocation)
+                                        (mut invocation)))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] 0)
+          (Err [error]
+               (match error
+                 (compiler/Target [e]
+                                  (println "{}: {}" (.phase e) (.message e)))
+                 (_ (println "compile error")))
+               (compiler/free-error! a error)
+               (assert false)))
+        (loader/free-session! (mut s))
+        (let [address
+                (match (jit/lookup! executable a c"rewrite.entry")
+                  (Ok [p] p)
+                  (_ (do (assert false) (: 0 u64))))
+              f
+                (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                        (p/cast (ptr i8) address))
+              value (p/call-ptr f root)]
+          (match (runtime/finish invocation value)
+            (Ok [node]
+                (match (code/integer context node)
+                  (Ok [n] (assert-eq n 42))
+                  (_ (assert false))))
+            (_ (assert false))))
+        (assert-eq (len (.children context)) 0)
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))
+        (code/close! (mut context)))
+      (free! (mut text))
+      (sources/free-store! (mut store)))))
+
+(defn observe :cc (cc/C) [(counter (ptr i64))] (-> i64)
+  (store! counter (+ (load counter) 1))
+  (load counter))
+
+(deftest helper-callback-guards-preserve-loop-phis-and-stop-later-effects
+  (for level [(: 0 u32) 2]
+    (for mode [(: 0 i64) 1]
+      (let [bad (= mode 1)
+            a (malloc-allocator)
+            (mut store) (sources/new a)
+            file
+              (match (sources/adopt! (mut store)
+                                     a
+                                     "input"
+                                     (sources/copy-bytes a "(answer 42)")
+                                     (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [p] p)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)
+            counter (p/alloc-stack i64)]
+        (store! counter 0)
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (runtime/attach! (mut executable)
+                                a
+                                (p/cast (ptr runtime/Invocation)
+                                        (mut invocation)))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/bind! executable
+                          a
+                          c"meta.observe"
+                          (p/cast u64 (p/cast (ptr i8) (p/fnptr-of observe)))
+                          true)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [(mut s)
+                (from-source "(defprimitive at :code-nth) (defprimitive int :code-int)
+                  (defprimitive raw :llvm-ir) (defprimitive address :fnptr-of)
+                  (defn read [(c Code)] (-> i64) (int c))
+                  (defn stage [(c Code) (counter (ptr i64))] (-> i64)
+                    (raw i64 [(address read) c counter]
+                      \"declare i64 @meta.observe(ptr)\\nentry:\\nbr label %loop\\nloop:\\n%i = phi i64 [0, %entry], [%n, %loop]\\n%a = call i64 @meta.observe(ptr $2)\\n%v = call i64 $0(ptr $1)\\n%b = call i64 @meta.observe(ptr $2)\\n%n = add i64 %i, 1\\n%more = icmp slt i64 %n, 2\\nbr i1 %more, label %loop, label %done\\ndone:\\nret i64 %v\"))")
+              owner
+                (declarations/lookup (.index s)
+                                     0
+                                     (names/find (.symbols s) "stage"))]
+          (match (compiler/jit-function! (mut s) owner machine executable)
+            (Ok [_] 0)
+            (Err [error]
+                 (match error
+                   (compiler/Target [e]
+                                    (println "{}: {}" (.phase e) (.message e)))
+                   (_ (println "compile error")))
+                 (compiler/free-error! a error)
+                 (assert false)))
+          (loader/free-session! (mut s)))
+        (let [form
+                (match (code/nth! (mut context) root 0)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              node
+                (match (code/nth! (mut context) form (if bad 0 1))
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              address
+                (match (jit/lookup! executable a c"rewrite.entry")
+                  (Ok [p] p)
+                  (_ (do (assert false) (: 0 u64))))
+              f
+                (p/cast (fnptr (cc/C) [(ptr i8) (ptr i64)] i64)
+                        (p/cast (ptr i8) address))
+              value (p/call-ptr f node counter)]
+          (match (runtime/finish invocation value)
+            (Ok [n]
+                (assert (not bad))
+                (assert-eq n 42)
+                (assert-eq (load counter) 4))
+            (Err [fault]
+                 (assert bad)
+                 (assert-eq (.operation fault) (: 6 u32))
+                 (assert-eq (load counter) 1)
+                 (assert-eq (p/call-ptr f node counter) 0)
+                 (assert-eq (load counter) 1))))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))
+        (code/close! (mut context))
+        (sources/free-store! (mut store))))))
+
+(deftest compiled-structural-code-equality-validates-both-operands
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut roots) (ArrayList::new [(ptr i8)] a)
+          expected
+            [true true true true false true false true false true false false]
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut executable) (zeroed jit/Session)]
+      (for text ["name :key 42 1.5 0.0 \"text\" c\"text\" (a [1 :k] ()) [a] 'a () (a b)"
+                 "name :key 0x2a 1.50 -0.0 \"text\" \"text\" (a [1 :k] ()) (a) (quote a) [] (a)"]
+        (let [file
+                (match (sources/adopt! (mut store)
+                                       a
+                                       "equality"
+                                       (sources/copy-bytes a text)
+                                       (reader/default-reader-config))
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))]
+          (push! (mut roots)
+                 (match (code/admit! (mut context) file)
+                   (Ok [p] p)
+                   (_ (do (assert false) (p/cast (ptr i8) 0)))))))
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut s)
+              (from-source "(defprimitive same :code-eq)
+                (defn stage [(a Code) (b Code)] (-> i64) (if (same a b) 42 0))")
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (loader/free-session! (mut s)))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f
+              (p/cast (fnptr (cc/C) [(ptr i8) (ptr i8)] i64)
+                      (p/cast (ptr i8) address))]
+        (for i (range 0 12)
+          (let [left
+                  (match (code/nth! (mut context) (get roots 0) i)
+                    (Ok [p] p)
+                    (_ (do (assert false) (get roots 0))))
+                right
+                  (match (code/nth! (mut context) (get roots 1) i)
+                    (Ok [p] p)
+                    (_ (do (assert false) (get roots 1))))
+                value (p/call-ptr f left right)]
+            (match (runtime/finish invocation value)
+              (Ok [n] (assert-eq n (if (get expected i) 42 0)))
+              (_ (assert false)))))
+        (let [(mut items) (ArrayList::new [(ptr i8)] a)]
+          (for i (range 0 12)
+            (push! (mut items)
+                   (match (code/nth! (mut context) (get roots 0) i)
+                     (Ok [p] p)
+                     (_ (do (assert false) (get roots 0))))))
+          (let [generated
+                  (match (code/list! (mut context)
+                                     (get roots 0)
+                                     (slice items)
+                                     false)
+                    (Ok [p] p)
+                    (_ (do (assert false) (get roots 0))))
+                value (p/call-ptr f generated (get roots 0))]
+            (match (runtime/finish invocation value)
+              (Ok [n] (assert-eq n 42))
+              (_ (assert false)))
+            (assert-eq (p/call-ptr f generated generated) 42))
+          (free! (mut items)))
+        (let [value (p/call-ptr f (get roots 0) (p/cast (ptr i8) 0))]
+          (match (runtime/finish invocation value)
+            (Err [fault]
+                 (assert-eq (.operation fault) (: 10 u32))
+                 (match (.cause fault)
+                   (code/InvalidHandle [] 0)
+                   (_ (assert false))))
+            (_ (assert false)))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (free! (mut roots))
+      (sources/free-store! (mut store)))))
+
+(deftest native-done-lists-alias-builder-state-through-tail-recursive-growth
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "builder input"
+                                   (sources/copy-bytes a "42")
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut executable) (zeroed jit/Session)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut s)
+              (from-source "(defprimitive new :code-list-new) (defprimitive push :code-list-push!)
+                (defprimitive done :code-list-done) (defprimitive count :code-count)
+                (defprimitive same :icmp-eq) (defprimitive sub :isub)
+                (defprimitive zero :zeroed) (extern abort [] (-> never))
+                (defn fill [(b CodeBuilder) (c Code) (n i64)] (-> CodeBuilder)
+                  (if (same n 0) b (fill (push b c) c (sub n 1))))
+                (defn stage [(c Code)] (-> Code)
+                  (if (same (count c) 0) (let [b (zero CodeBuilder)] (push b c) (abort))
+                  (let [b (new) empty (done b)]
+                    (push b c)
+                    (let [one (done b)] (fill b c 100000)
+                      (if (same (count empty) 100001) (if (same (count one) 100001) one c) c)))))")
+            owner
+              (declarations/lookup (.index s)
+                                   0
+                                   (names/find (.symbols s) "stage"))]
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (loader/free-session! (mut s)))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f
+              (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                      (p/cast (ptr i8) address))
+            value (p/call-ptr f root)]
+        (match (runtime/finish invocation value)
+          (Ok [list]
+              (match (code/nth! (mut context) list 0)
+                (Ok [p] (assert-eq p root))
+                (_ (assert false)))
+              (match (code/origin-of context list)
+                (Ok [(None [])] 0)
+                (_ (assert false))))
+          (_ (assert false)))
+        (runtime/begin! (mut invocation))
+        (let [empty
+                (match (code/list! (mut context) root [] false)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              value (p/call-ptr f empty)]
+          (match (runtime/finish invocation value)
+            (Err [fault]
+                 (assert-eq (.operation fault) (: 61 u32))
+                 (match (.cause fault)
+                   (code/InvalidBuilder [] 0)
+                   (_ (assert false))))
+            (_ (assert false)))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest native-code-slices-and-rest-traverse-wide-source-with-one-shared-index
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut text) (StrBuf::new a)]
+      (push! (mut text) (: 40 u8))
+      (for _ (range 0 99999) (push-str! (mut text) "0 "))
+      (push-str! (mut text) "42)")
+      (let [file
+              (match (sources/adopt! (mut store)
+                                     a
+                                     "wide source"
+                                     (sources/copy-bytes a (str text))
+                                     (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [p] p)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            input
+              (match (code/nth! (mut context) root 0)
+                (Ok [p] p)
+                (_ (do (assert false) root)))
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (runtime/attach! (mut executable)
+                                a
+                                (p/cast (ptr runtime/Invocation)
+                                        (mut invocation)))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [(mut s)
+                (from-source "(defprimitive window :code-slice) (defprimitive rest :code-rest)
+                  (defprimitive count :code-count) (defprimitive at :code-nth) (defprimitive int :code-int)
+                  (defprimitive same :icmp-eq) (extern abort [] (-> never))
+                  (defn last [(c Code)] (-> i64)
+                    (if (same (count c) 1) (int (at c 0)) (last (rest c))))
+                  (defn stage [(c Code)] (-> i64)
+                    (if (same (count c) 0) (do (window c -1 0) (abort))
+                      (last (window c 0 (count c)))))")
+              owner
+                (declarations/lookup (.index s)
+                                     0
+                                     (names/find (.symbols s) "stage"))]
+          (match (compiler/jit-function! (mut s) owner machine executable)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (loader/free-session! (mut s)))
+        (let [address
+                (match (jit/lookup! executable a c"rewrite.entry")
+                  (Ok [p] p)
+                  (_ (do (assert false) (: 0 u64))))
+              f (p/cast (fnptr (cc/C) [(ptr i8)] i64) (p/cast (ptr i8) address))
+              value (p/call-ptr f input)]
+          (match (runtime/finish invocation value)
+            (Ok [n] (assert-eq n 42))
+            (_ (assert false)))
+          (assert-eq (len (.children context)) 100000)
+          (assert-eq (len (.indices context)) 1)
+          (let [builder
+                  (match (code/builder! (mut context))
+                    (Ok [p] p)
+                    (_ (do (assert false) input)))
+                leaf
+                  (match (code/nth! (mut context) input 99999)
+                    (Ok [p] p)
+                    (_ (do (assert false) input)))]
+            (for _ (range 0 3)
+              (match (code/push! (mut context) builder leaf)
+                (Ok [_] 0)
+                (_ (assert false))))
+            (let [live
+                    (match (code/freeze! (mut context) builder)
+                      (Ok [p] p)
+                      (_ (do (assert false) input)))
+                  value (p/call-ptr f live)]
+              (match (runtime/finish invocation value)
+                (Ok [n] (assert-eq n 42))
+                (_ (assert false)))))
+          (runtime/begin! (mut invocation))
+          (let [empty
+                  (match (code/slice! (mut context) input 0 0)
+                    (Ok [p] p)
+                    (_ (do (assert false) input)))
+                value (p/call-ptr f empty)]
+            (match (runtime/finish invocation value)
+              (Err [fault]
+                   (assert-eq (.operation fault) (: 63 u32))
+                   (match (.cause fault)
+                     (code/Slice [origin lo hi n]
+                                 (assert-eq lo -1)
+                                 (assert-eq hi 0)
+                                 (assert-eq n (: 0 u32))
+                                 (match origin
+                                   (Some [site] (assert-eq (.file site) file))
+                                   (_ (assert false))))
+                     (_ (assert false))))
+              (_ (assert false)))))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))
+        (code/close! (mut context)))
+      (free! (mut text))
+      (sources/free-store! (mut store)))))
+
+(deftest imported-compiler-syntax-outlives-the-frontend-and-jit-session
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          dummy
+            (match (sources/add! (mut store)
+                                 a
+                                 "input"
+                                 "0"
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut executable) (zeroed jit/Session)
+          (mut s)
+            (from-source "(defprimitive int :code-int)\n(defn stage [(c Code)] (-> i64) (int c))\n(defn constant [] (-> i64) 42)")
+          imported
+            (match (code/import-source! (mut context) (mut (.store s)) 0)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          form
+            (match (code/nth! (mut context) imported 2)
+              (Ok [p] p)
+              (_ (do (assert false) imported)))
+          number
+            (match (code/nth! (mut context) form 4)
+              (Ok [p] p)
+              (_ (do (assert false) imported)))
+          owner
+            (declarations/lookup (.index s) 0 (names/find (.symbols s) "stage"))]
+      (match (code/import-source! (mut context) (mut (.store s)) 0)
+        (Ok [p] (assert-eq p imported))
+        (_ (assert false)))
+      (assert-eq (len (.files store)) 2)
+      (match (code/origin-of context number)
+        (Ok [(Some [site])]
+            (assert-eq (.file site) (: 1 u32))
+            (match (sources/node store site)
+              (Some [node]
+                    (match (sources/location store
+                                             (.file site)
+                                             (cast i64 (.lo node)))
+                      (Some [position] (assert-eq (.line position) (: 3 u32)))
+                      (_ (assert false))))
+              (_ (assert false))))
+        (_ (assert false)))
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (for _ (range 0 32)
+        (match (sources/add! (mut store)
+                             a
+                             "later input"
+                             "0"
+                             (reader/default-reader-config))
+          (Ok [_] 0)
+          (_ (assert false))))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f (p/cast (fnptr (cc/C) [(ptr i8)] i64) (p/cast (ptr i8) address))
+            value (p/call-ptr f number)]
+        (match (runtime/finish invocation value)
+          (Ok [n] (assert-eq n 42))
+          (_ (assert false))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (match (code/integer context number)
+        (Ok [n] (assert-eq n 42))
+        (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest native-quotes-capture-lexical-modules-and-freshen-after-frontend-closure
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          dummy
+            (match (sources/add! (mut store)
+                                 a
+                                 "prefix"
+                                 "0"
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut retained) (p/cast (ptr i8) 0)
+          (mut mode) 0]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for source ["(module quote.first) (defn stage [] (-> Code) '(x [42 :key]))"
+                   "(module quote.second) (defn stage [] (-> Code) (quote (x [42 :key])))"
+                   "(module quote.generic) (export make)
+                    (defn make [T] [(unused T)] (-> Code) '(x [42 :key]))
+                    (module quote.caller) (import \"quote.generic\" :use [make])
+                    (defn stage [] (-> Code) (do (make 0) (make true)))"]
+        (let [(mut s) (from-source source)
+              (mut executable) (zeroed jit/Session)
+              owner
+                (declarations/lookup (.index s)
+                                     (if (= mode 2) 2 1)
+                                     (names/find (.symbols s) "stage"))]
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (runtime/attach! (mut executable)
+                                  a
+                                  (p/cast (ptr runtime/Invocation)
+                                          (mut invocation)))
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (compiler/jit-function! (mut s) owner machine executable)
+            (Ok [_] 0)
+            (Err [e] (compiler/free-error! a e) (assert false)))
+          (loader/free-session! (mut s))
+          (for _ (range 0 32)
+            (match (sources/add! (mut store)
+                                 a
+                                 "growth"
+                                 "0"
+                                 (reader/default-reader-config))
+              (Ok [_] 0)
+              (_ (assert false))))
+          (runtime/begin! (mut invocation))
+          (let [address
+                  (match (jit/lookup! executable a c"rewrite.entry")
+                    (Ok [p] p)
+                    (_ (do (assert false) (: 0 u64))))
+                f (p/cast (fnptr (cc/C) [] (ptr i8)) (p/cast (ptr i8) address))
+                one (p/call-ptr f)
+                two (p/call-ptr f)]
+            (match (runtime/finish invocation one)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (let [first
+                    (match (code/identity context one)
+                      (Ok [(Some [id])] id)
+                      (_ (do (assert false) (zeroed code/Identity))))
+                  second
+                    (match (code/identity context two)
+                      (Ok [(Some [id])] id)
+                      (_ (do (assert false) (zeroed code/Identity))))]
+              (assert (!= (.scope first) (.scope second)))
+              (assert-eq (code/definition-module first)
+                         (cond (= mode 0) "quote.first"
+                               (= mode 1) "quote.second"
+                               :else "quote.generic")))
+            (match (code/equal? (mut context) one two)
+              (Ok [same] (assert same))
+              (_ (assert false)))
+            (when (!= (p/cast u64 retained) 0)
+              (match (code/equal? (mut context) retained one)
+                (Ok [same] (assert same))
+                (_ (assert false))))
+            (set! retained one))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+          (assert-eq (len (.quotes context)) (+ mode 1))
+          (set! mode (+ mode 1))))
+      (match (code/count! (mut context) retained)
+        (Ok [n] (assert-eq n 2))
+        (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest native-quote-faults-return-before-following-helper-side-effects
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut executable) (zeroed jit/Session)
+          (mut s)
+            (from-source "(defprimitive raw :llvm-ir)
+            (defn stage [] (-> i64) (do '(x) (raw i64 [] \"declare void @abort()\\ncall void @abort()\\nret i64 42\")))")
+          owner
+            (declarations/lookup (.index s) 0 (names/find (.symbols s) "stage"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (set! (.introduction context) (: 18446744073709551615 u64))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f (p/cast (fnptr (cc/C) [] i64) (p/cast (ptr i8) address))
+            value (p/call-ptr f)]
+        (assert-eq value 0)
+        (match (runtime/finish invocation value)
+          (Err [fault]
+               (assert-eq (.operation fault) runtime/QUOTE)
+               (assert (!= (.owner fault) 0))
+               (assert (!= (.site fault) 0))
+               (match (.cause fault) (code/Capacity [] 0) (_ (assert false))))
+          (_ (assert false))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest native-identifier-comparison-and-context-preserving-container-replacement
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)
+          (mut s)
+            (from-source "(module identifiers) (defprimitive at :code-nth) (defprimitive free? :free-identifier=?)
+            (defprimitive bound? :bound-identifier=?) (defprimitive replace :code-list-like)
+            (defprimitive vector? :code-vector?) (defprimitive equal :code-eq)
+            (defn stage [] (-> i64)
+              (let [one '(x x) two '(x) prototype '[] result (replace prototype one)]
+                (if (and (free? (at one 0) (at two 0)) (not (bound? (at one 0) (at two 0)))
+                         (bound? (at one 0) (at one 1)) (vector? result)
+                         (equal (at result 0) (at one 0))) 42 0)))")
+          owner
+            (declarations/lookup (.index s) 1 (names/find (.symbols s) "stage"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f (p/cast (fnptr (cc/C) [] i64) (p/cast (ptr i8) address))
+            value (p/call-ptr f)]
+        (match (runtime/finish invocation value)
+          (Ok [n] (assert-eq n 42))
+          (_ (assert false))))
+      (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest native-explicit-identifiers-accept-owned-text-code-and-generic-name-operands
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)
+          (mut s)
+            (from-source "(module explicit_identifiers)
+            (defprimitive mint :fresh-identifier) (defprimitive derive :datum->syntax)
+            (defprimitive strip :syntax->datum) (defprimitive bound? :bound-identifier=?)
+            (defprimitive free? :free-identifier=?)
+            (defn fresh [T] [(name T)] (-> Code) (mint name))
+            (defn stage [] (-> Code)
+              (let [(mut name) \"temporary\" one (fresh name) same (derive one name)
+                    data (strip one) again (fresh 'temporary) string-code (fresh '\"temporary\")
+                    from-scalar (derive '42 \"temporary\")]
+                (if (and (bound? one same) (not (free? one again))
+                         (not (bound? one string-code)) (bound? data from-scalar)) one 'failed)))")
+          owner
+            (declarations/lookup (.index s) 1 (names/find (.symbols s) "stage"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            f (p/cast (fnptr (cc/C) [] (ptr i8)) (p/cast (ptr i8) address))
+            value (p/call-ptr f)]
+        (match (runtime/finish invocation value) (Ok [_] 0) (_ (assert false)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (match (code/text context value)
+          (Ok [name] (assert-eq name "temporary"))
+          (_ (assert false)))
+        (match (code/identity context value)
+          (Ok [(Some [id])]
+              (assert-eq (.origin id) (: 2 u8))
+              (assert-eq (code/definition-module id) ""))
+          (_ (assert false))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.tests.type_fixtures" :use [environment])
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+; This exercises the typed conversion boundary directly. Quasiquote planning
+; will supply this IR node; no source spelling bypasses semantic checking.
+(deftest native-unquote-conversion-preserves-scalars-and-copies-borrowed-text
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "input"
+                                 "42"
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          input
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut mode) 0]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      ; The pinned bootstrap omits Darwin's narrow C extension contract at O2
+      ; (coil-bugs/narrow-c-arguments-omit-extension-contract). Keep the host
+      ; boundary word-sized; the checked cast still feeds an i8/u8 into UNQUOTE.
+      (for source ["(defprimitive narrow :cast) (defn stage [(x i64)] (-> i8) (narrow i8 x))"
+                   "(defprimitive narrow :cast) (defn stage [(x i64)] (-> u8) (narrow u8 x))"
+                   "(defn stage [(x u64)] (-> u64) x)"
+                   "(defn stage [(x bool)] (-> bool) x)"
+                   "(defn stage [(x f32)] (-> f32) x)"
+                   "(defn stage [(x f64)] (-> f64) x)"
+                   "(defn stage [(x (slice u8))] (-> (slice u8)) x)"
+                   "(defn stage [(x Code)] (-> Code) x)"
+                   "(defn stage [(x CodeBuilder)] (-> CodeBuilder) x)"
+                   "(defprimitive raw :llvm-ir) (defn stage [(x (ptr i64))] (-> (ptr i64))
+                      (raw (ptr i64) [x] \"store i64 42, ptr $0\\nret ptr $0\"))"]
+        (let [(mut s) (from-source source)
+              (mut model) (types/new a)
+              (mut sigs)
+                (match (signatures/build! (mut model)
+                                          (mut (.symbols s))
+                                          (environment s)
+                                          64)
+                  (Ok [v] v)
+                  (_ (do (assert false) (zeroed signatures/Table))))
+              owner
+                (declarations/lookup (.index s)
+                                     0
+                                     (names/find (.symbols s) "stage"))
+              (mut body)
+                (match (ir/check! (mut model)
+                                  (mut (.symbols s))
+                                  (environment s)
+                                  sigs
+                                  owner
+                                  64)
+                  (Ok [v] v)
+                  (_ (do (assert false) (zeroed ir/Body))))
+              code-type
+                (match (types/intern! (mut model) k/CODE 0 [])
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))
+              start (cast u32 (len (.operands body)))
+              (mut state) (zeroed llvm/Lowerer)
+              (mut executable) (zeroed jit/Session)]
+          (push! (mut (.operands body)) (.root body))
+          (set! (.root body) (cast u32 (len (.nodes body))))
+          (push! (mut (.nodes body))
+                 (ir/Node
+                   :kind ir/UNQUOTE
+                   :type code-type
+                   :site 1
+                   :start start
+                   :count 1
+                   :payload 0))
+          (let [(mut sig)
+                  (match (get (.functions sigs) owner)
+                    (Some [v] v)
+                    (_ (zeroed signatures/Signature)))]
+            (set! (.result sig) code-type)
+            (set! (mut (.functions sigs)) owner sig))
+          (match (llvm/init! (mut state)
+                             (p/cast (ptr types/Table) (mut model))
+                             a)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (let [(mut module)
+                  (LLVMModuleCreateWithNameInContext c"unquote"
+                                                     (.context state))
+                (mut functions) (emit/new-functions a module)]
+            (target/configure! machine module)
+            (set! (.meta functions) true)
+            (match (emit/emit-with-functions! (mut state)
+                                              module
+                                              sigs
+                                              body
+                                              c"convert"
+                                              (mut functions))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (emit/free-functions! (mut functions))
+            (match (jit/open-native! (mut executable) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (runtime/attach! (mut executable)
+                                    a
+                                    (p/cast (ptr runtime/Invocation)
+                                            (mut invocation)))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (target/prepare! machine a module)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (jit/add! executable a (mut state) (mut module))
+              (Ok [_] 0)
+              (_ (assert false))))
+          (llvm/close! (mut state))
+          (ir/free-body! (mut body))
+          (signatures/free-table! (mut sigs))
+          (types/free-table! (mut model))
+          (loader/free-session! (mut s))
+          (runtime/begin! (mut invocation))
+          (let [address
+                  (match (jit/lookup! executable a c"convert")
+                    (Ok [p] (p/cast (ptr i8) p))
+                    (_ (do (assert false) (p/cast (ptr i8) 0))))
+                (mut bytes) (sources/copy-bytes a "borrowed")
+                builder
+                  (match (code/builder! (mut context))
+                    (Ok [p] p)
+                    (_ (do (assert false) input)))
+                effect (p/alloc-stack i64)
+                value
+                  (cond (= mode 0)
+                          (p/call-ptr (p/cast (fnptr (cc/C) [i64] (ptr i8))
+                                              address)
+                                      (: -2 i64))
+                        (= mode 1)
+                          (p/call-ptr (p/cast (fnptr (cc/C) [i64] (ptr i8))
+                                              address)
+                                      (: 254 i64))
+                        (= mode 2)
+                          (p/call-ptr (p/cast (fnptr (cc/C) [u64] (ptr i8))
+                                              address)
+                                      (: 18446744073709551615 u64))
+                        (= mode 3)
+                          (p/call-ptr (p/cast (fnptr (cc/C) [bool] (ptr i8))
+                                              address)
+                                      true)
+                        (= mode 4)
+                          (p/call-ptr (p/cast (fnptr (cc/C) [f32] (ptr i8))
+                                              address)
+                                      (: 1.5 f32))
+                        (= mode 5)
+                          (p/call-ptr (p/cast (fnptr (cc/C) [f64] (ptr i8))
+                                              address)
+                                      -0.0)
+                        (= mode 6)
+                          (p/call-ptr (p/cast (fnptr (cc/C)
+                                                     [(slice u8)]
+                                                     (ptr i8))
+                                              address)
+                                      (slice bytes))
+                        (= mode 9)
+                          (do
+                            (store! effect 0)
+                            (p/call-ptr (p/cast (fnptr (cc/C)
+                                                       [(ptr i64)]
+                                                       (ptr i8))
+                                                address)
+                                        effect))
+                        :else
+                          (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                                              address)
+                                      (if (= mode 8) builder input)))]
+            (free! (mut bytes))
+            (match (jit/close! (mut executable) a)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (if (= mode 9)
+                (do
+                  (assert-eq (load effect) 42)
+                  (assert-eq (p/cast u64 value) (: 0 u64))
+                  (match (runtime/finish invocation value)
+                    (Err [fault]
+                         (assert-eq (.site fault) (: 1 u32))
+                         (match (.cause fault)
+                           (code/Unquote [] 0)
+                           (_ (assert false))))
+                    (_ (assert false))))
+                (do
+                  (match (runtime/finish invocation value)
+                    (Ok [_] 0)
+                    (Err [fault]
+                         (println "unquote mode={} level={} op={} failed"
+                                  mode
+                                  level
+                                  (.operation fault))
+                         (assert false)))
+                  (cond (< mode 3)
+                          (match (code/integer context value)
+                            (Ok [n]
+                                (when (!= n
+                                          (cond (= mode 0) -2
+                                                (= mode 1) 254
+                                                :else -1))
+                                  (println "unquote transport mismatch mode={} level={} value={}"
+                                           mode
+                                           level
+                                           n))
+                                (assert-eq n
+                                           (cond (= mode 0) -2
+                                                 (= mode 1) 254
+                                                 :else -1)))
+                            (_ (assert false)))
+                        (or (= mode 3) (= mode 6))
+                          (match (code/text context value)
+                            (Ok [text]
+                                (assert-eq text
+                                           (if (= mode 3) "true" "borrowed")))
+                            (_ (assert false)))
+                        (or (= mode 4) (= mode 5))
+                          (match (code/float-bits context value)
+                            (Ok [bits]
+                                (assert-eq bits
+                                           (if (= mode 4)
+                                               (: 4609434218613702656 i64)
+                                               (: -9223372036854775808 i64))))
+                            (_ (assert false)))
+                        (= mode 7) (assert-eq value input)
+                        (= mode 8)
+                          (match (code/count! (mut context) value)
+                            (Ok [n] (assert-eq n 0))
+                            (_ (assert false)))
+                        :else 0))))
+          (set! mode (+ mode 1))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.code_ops" :as codeops)
+
+(deftest native-quasi-builder-calls-construct-shared-splices-and-guard-faults
+  (for level [(: 0 u32) 2]
+    (for shape (range 0 2)
+      (let [a (malloc-allocator)
+            (mut store) (sources/new a)
+            (mut text) (StrBuf::new a)
+            (mut model) (types/new a)
+            (mut state) (zeroed llvm/Lowerer)
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)]
+        (push-str! (mut text) "(")
+        (for _ (range 0 64) (push-str! (mut text) "42 "))
+        (push-str! (mut text) ")")
+        (let [file
+                (match (sources/add! (mut store)
+                                     a
+                                     "quasiquote input"
+                                     (str text)
+                                     (reader/default-reader-config))
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))
+              (mut context)
+                (code/new (p/cast (ptr sources/Store) (mut store)) a)
+              root
+                (match (code/admit! (mut context) file)
+                  (Ok [p] p)
+                  (_ (do (assert false) (p/cast (ptr i8) 0))))
+              items
+                (match (code/nth! (mut context) root 0)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              scalar
+                (match (code/nth! (mut context) items 0)
+                  (Ok [p] p)
+                  (_ (do (assert false) root)))
+              (mut invocation)
+                (runtime/new (p/cast (ptr code/Context) (mut context)))]
+          (match (target/open-native! (mut machine) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (llvm/init! (mut state)
+                             (p/cast (ptr types/Table) (mut model))
+                             a)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (let [ctx (.context state)
+                pointer (llvm/LLVMPointerTypeInContext ctx 0)
+                integer (llvm/LLVMIntTypeInContext ctx 64)
+                zero (meta/LLVMConstInt integer 0 0)
+                null (meta/LLVMConstNull pointer)
+                parameters [pointer pointer pointer]
+                signature
+                  (llvm/LLVMFunctionType pointer
+                                         (data (: parameters (slice (ptr i8))))
+                                         3
+                                         0)
+                (mut module)
+                  (LLVMModuleCreateWithNameInContext c"quasi-builder" ctx)
+                function (emit/LLVMAddFunction module c"construct" signature)
+                builder (emit/LLVMCreateBuilderInContext ctx)
+                (mut error) (p/cast (ptr i8) 0)]
+            (target/configure! machine module)
+            (meta/LLVMPositionBuilderAtEnd builder
+                                           (emit/LLVMAppendBasicBlockInContext ctx
+                                                                               function
+                                                                               c"entry"))
+            (let [raw
+                    (meta/call! ctx
+                                module
+                                builder
+                                codeops/QQ-NEW
+                                null
+                                zero
+                                zero
+                                10
+                                1)]
+              (meta/guard! ctx module builder function (mut error))
+              (let [handle (meta/LLVMBuildIntToPtr builder raw pointer c"")]
+                (meta/call! ctx
+                            module
+                            builder
+                            codeops/QQ-PUSH
+                            handle
+                            (meta/LLVMBuildPtrToInt builder
+                                                    (emit/LLVMGetParam function
+                                                                       0)
+                                                    integer
+                                                    c"")
+                            zero
+                            11
+                            1)
+                (meta/guard! ctx module builder function (mut error))
+                (meta/call! ctx
+                            module
+                            builder
+                            codeops/QQ-SPLICE
+                            handle
+                            (meta/LLVMBuildPtrToInt builder
+                                                    (emit/LLVMGetParam function
+                                                                       1)
+                                                    integer
+                                                    c"")
+                            zero
+                            12
+                            1)
+                (meta/guard! ctx module builder function (mut error))
+                (let [result
+                        (meta/call! ctx
+                                    module
+                                    builder
+                                    (if (= shape 1)
+                                        codeops/QQ-VECTOR
+                                        codeops/QQ-LIST)
+                                    handle
+                                    zero
+                                    zero
+                                    13
+                                    1)]
+                  (meta/guard! ctx module builder function (mut error))
+                  (emit/LLVMBuildStore builder
+                                       (meta/LLVMConstInt integer 42 0)
+                                       (emit/LLVMGetParam function 2))
+                  (emit/LLVMBuildRet builder
+                                     (meta/LLVMBuildIntToPtr builder
+                                                             result
+                                                             pointer
+                                                             c"")))))
+            (emit/LLVMDisposeBuilder builder)
+            (match (jit/open-native! (mut executable) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (runtime/attach! (mut executable)
+                                    a
+                                    (p/cast (ptr runtime/Invocation)
+                                            (mut invocation)))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (target/prepare! machine a module)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (jit/add! executable a (mut state) (mut module))
+              (Ok [_] 0)
+              (_ (assert false))))
+          (llvm/close! (mut state))
+          (types/free-table! (mut model))
+          (free! (mut text))
+          (let [address
+                  (match (jit/lookup! executable a c"construct")
+                    (Ok [p] (p/cast (ptr i8) p))
+                    (_ (do (assert false) (p/cast (ptr i8) 0))))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i8) (ptr i8) (ptr i64)] (ptr i8))
+                          address)
+                effect (p/alloc-stack i64)]
+            (store! effect 0)
+            (let [value (p/call-ptr function scalar items effect)]
+              (assert-eq (load effect) 42)
+              (match (runtime/finish invocation value)
+                (Ok [_] 0)
+                (_ (assert false)))
+              (store! effect 0)
+              (runtime/begin! (mut invocation))
+              (assert-eq (p/cast u64 (p/call-ptr function scalar scalar effect))
+                         (: 0 u64))
+              (assert-eq (load effect) 0)
+              (match (.fault invocation)
+                (Some [fault]
+                      (assert-eq (.site fault) (: 12 u32))
+                      (match (.cause fault)
+                        (code/Expected [_] 0)
+                        (_ (assert false))))
+                (_ (assert false)))
+              (match (jit/close! (mut executable) a)
+                (Ok [_] 0)
+                (_ (assert false)))
+              (match (code/tag context value)
+                (Ok [tag] (assert-eq tag (if (= shape 1) (: 6 u32) 5)))
+                (_ (assert false)))
+              (match (code/count! (mut context) value)
+                (Ok [n] (assert-eq n 65))
+                (_ (assert false)))
+              (let [last
+                      (match (code/nth! (mut context) value 64)
+                        (Ok [p] p)
+                        (_ (do (assert false) scalar)))]
+                (match (code/integer context last)
+                  (Ok [n] (assert-eq n 42))
+                  (_ (assert false))))))
+          (target/close! (mut machine))
+          (code/close! (mut context))
+          (sources/free-store! (mut store)))))))
+
+(deftest source-quasiquote-executes-unquotes-with-one-literal-scope-after-frontend-closure
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "input"
+                                 "(42 43)"
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          input
+            (match (code/nth! (mut context) root 0)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)
+          (mut s)
+            (from-source "(module source_quasiquote)
+            (defn stage [(input Code)] (-> Code) `(x ~input ~(: -2 i8) ~(: 1.5 f32) ~true ~\"owned\" ~@input [x] 99))")
+          owner
+            (declarations/lookup (.index s) 1 (names/find (.symbols s) "stage"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (Err [error]
+             (match error
+               (compiler/Body [e]
+                              (match e
+                                (ir/Source [d]
+                                           (let [diag d]
+                                             (println "body: {}" (.msg diag))))
+                                (ir/Unsupported [owner site]
+                                                (println "body unsupported {}:{}"
+                                                         owner
+                                                         site))
+                                (_ (println "body error"))))
+               (compiler/Lowering [owner e]
+                                  (match e
+                                    (emit/Invalid [node]
+                                                  (println "native invalid {}:{}"
+                                                           owner
+                                                           node))
+                                    (_ (println "native error"))))
+               (_ (println "compile error")))
+             (compiler/free-error! a error)
+             (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            function
+              (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                      (p/cast (ptr i8) address))
+            one (p/call-ptr function input)
+            two (p/call-ptr function input)]
+        (match (runtime/finish invocation one) (Ok [_] 0) (_ (assert false)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (match (code/count! (mut context) one)
+          (Ok [n] (assert-eq n 10))
+          (_ (assert false)))
+        (let [x
+                (match (code/nth! (mut context) one 0)
+                  (Ok [p] p)
+                  (_ (do (assert false) one)))
+              next-x
+                (match (code/nth! (mut context) two 0)
+                  (Ok [p] p)
+                  (_ (do (assert false) one)))
+              vector
+                (match (code/nth! (mut context) one 8)
+                  (Ok [p] p)
+                  (_ (do (assert false) one)))
+              nested-x
+                (match (code/nth! (mut context) vector 0)
+                  (Ok [p] p)
+                  (_ (do (assert false) one)))
+              number
+                (match (code/nth! (mut context) one 9)
+                  (Ok [p] p)
+                  (_ (do (assert false) one)))
+              next-number
+                (match (code/nth! (mut context) two 9)
+                  (Ok [p] p)
+                  (_ (do (assert false) one)))]
+          (match (code/identifier-equal? context x nested-x false)
+            (Ok [same] (assert same))
+            (_ (assert false)))
+          (match (code/identifier-equal? context x next-x false)
+            (Ok [same] (assert (not same)))
+            (_ (assert false)))
+          (match (code/identity context x)
+            (Ok [(Some [id])]
+                (assert-eq (code/definition-module id) "source_quasiquote"))
+            (_ (assert false)))
+          (assert-eq number next-number)
+          (match (code/identity context number)
+            (Ok [(Some [id])]
+                (assert-eq (.scope id) (: 0 u64))
+                (assert-eq (code/definition-module id) "source_quasiquote"))
+            (_ (assert false)))
+          (let [negative
+                  (match (code/nth! (mut context) one 2) (Ok [p] p) (_ one))
+                text (match (code/nth! (mut context) one 5) (Ok [p] p) (_ one))]
+            (match (code/integer context negative)
+              (Ok [n] (assert-eq n -2))
+              (_ (assert false)))
+            (match (code/text context text)
+              (Ok [s] (assert-eq s "owned"))
+              (_ (assert false))))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest source-quasiquote-splices-snapshot-before-later-effects-and-keep-the-shared-scope
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "input"
+                                 "42"
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [p] p)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          scalar
+            (match (code/nth! (mut context) root 0)
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          input
+            (match (code/builder! (mut context))
+              (Ok [p] p)
+              (_ (do (assert false) root)))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)
+          (mut s)
+            (from-source "(module source_splices) (defprimitive done :code-list-done) (defprimitive push :code-list-push!)
+            (defn stage [(input CodeBuilder)] (-> Code)
+              (let [items (done input)] `(head ~@items ~(do (push input '77) 'tail) head)))")
+          owner
+            (declarations/lookup (.index s) 1 (names/find (.symbols s) "stage"))]
+      (for _ (range 0 64)
+        (match (code/push! (mut context) input scalar)
+          (Ok [_] 0)
+          (_ (assert false))))
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            function
+              (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                      (p/cast (ptr i8) address))
+            value (p/call-ptr function input)]
+        (match (runtime/finish invocation value) (Ok [_] 0) (_ (assert false)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (match (code/count! (mut context) value)
+          (Ok [n] (assert-eq n 67))
+          (_ (assert false)))
+        (let [first
+                (match (code/nth! (mut context) value 0) (Ok [p] p) (_ value))
+              last
+                (match (code/nth! (mut context) value 66) (Ok [p] p) (_ value))
+              end-of-splice
+                (match (code/nth! (mut context) value 64) (Ok [p] p) (_ value))
+              done
+                (match (code/freeze! (mut context) input) (Ok [p] p) (_ value))]
+          (match (code/identifier-equal? context first last false)
+            (Ok [same] (assert same))
+            (_ (assert false)))
+          (match (code/integer context end-of-splice)
+            (Ok [n] (assert-eq n 42))
+            (_ (assert false)))
+          (match (code/count! (mut context) done)
+            (Ok [n] (assert-eq n 65))
+            (_ (assert false)))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest source-quasiquote-generic-unquotes-and-original-nesting-behavior
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)
+          (mut s)
+            (from-source "(module source_generic_quasiquote) (defprimitive same :code-eq)
+            (defn make [T] [(x T)] (-> Code) `[~x])
+            (defn stage [] (-> Code)
+              (let [one (make 42) two (make true) nested (quasiquote (quasiquote ((unquote 3))))]
+                (if (same nested '(quasiquote (3))) `(ok ~one ~two) 'failed)))")
+          owner
+            (declarations/lookup (.index s) 1 (names/find (.symbols s) "stage"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            function
+              (p/cast (fnptr (cc/C) [] (ptr i8)) (p/cast (ptr i8) address))
+            value (p/call-ptr function)]
+        (match (runtime/finish invocation value) (Ok [_] 0) (_ (assert false)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (let [head
+                (match (code/nth! (mut context) value 0) (Ok [p] p) (_ value))
+              vector
+                (match (code/nth! (mut context) value 1) (Ok [p] p) (_ value))
+              number
+                (match (code/nth! (mut context) vector 0) (Ok [p] p) (_ value))]
+          (match (code/text context head)
+            (Ok [s] (assert-eq s "ok"))
+            (_ (assert false)))
+          (match (code/tag context vector)
+            (Ok [tag] (assert-eq tag (: 6 u32)))
+            (_ (assert false)))
+          (match (code/integer context number)
+            (Ok [n] (assert-eq n 42))
+            (_ (assert false)))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest source-quasiquote-failures-match-evaluation-order-and-suppress-later-work
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut mode) 0]
+      (for source ["(extern abort [] (-> never)) (defn stage [(p (ptr i64))] (-> Code) (quasiquote (unquote-splicing (abort))))"
+                   "(defprimitive raw :llvm-ir) (defn stage [(p (ptr i64))] (-> Code)
+                      `(before ~@(raw i64 [p] \"store i64 42, ptr $0\\nret i64 7\") after))"
+                   "(defn stage [(p (ptr i64))] (-> Code) `(before ~@'42 after))"
+                   "(defprimitive raw :llvm-ir) (defn stage [(p (ptr i64))] (-> Code)
+                      (quasiquote (unquote (raw (ptr i64) [p] \"store i64 42, ptr $0\\nret ptr $0\"))))"]
+        (let [(mut store) (sources/new a)
+              (mut context)
+                (code/new (p/cast (ptr sources/Store) (mut store)) a)
+              (mut invocation)
+                (runtime/new (p/cast (ptr code/Context) (mut context)))
+              (mut executable) (zeroed jit/Session)
+              (mut machine) (zeroed target/Machine)
+              (mut s) (from-source source)
+              owner
+                (declarations/lookup (.index s)
+                                     0
+                                     (names/find (.symbols s) "stage"))]
+          (match (target/open-native! (mut machine) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (runtime/attach! (mut executable)
+                                  a
+                                  (p/cast (ptr runtime/Invocation)
+                                          (mut invocation)))
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (compiler/jit-function! (mut s) owner machine executable)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (loader/free-session! (mut s))
+          (let [address
+                  (match (jit/lookup! executable a c"rewrite.entry")
+                    (Ok [p] p)
+                    (_ (do (assert false) (: 0 u64))))
+                function
+                  (p/cast (fnptr (cc/C) [(ptr i64)] (ptr i8))
+                          (p/cast (ptr i8) address))
+                effect (p/alloc-stack i64)]
+            (store! effect 0)
+            (assert-eq (p/cast u64 (p/call-ptr function effect)) (: 0 u64))
+            (assert-eq (load effect) (if (or (= mode 1) (= mode 3)) 42 0))
+            (match (.fault invocation)
+              (Some [fault]
+                    (assert (!= (.site fault) 0))
+                    (match (.cause fault)
+                      (code/SpliceContext [] (assert-eq mode 0))
+                      (code/Splice [] (assert-eq mode 1))
+                      (code/Expected [_] (assert-eq mode 2))
+                      (code/Unquote [] (assert-eq mode 3))
+                      (_ (assert false))))
+              (_ (assert false))))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+          (target/close! (mut machine))
+          (code/close! (mut context))
+          (sources/free-store! (mut store)))
+        (set! mode (+ mode 1))))))
+
+(deftest native-macro-completion-freezes-returned-builders-and-rejects-cycles
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          input
+            (match (code/builder! (mut context))
+              (Ok [v] v)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          live (match (code/freeze! (mut context) input) (Ok [v] v) (_ input))
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut executable) (zeroed jit/Session)
+          (mut machine) (zeroed target/Machine)
+          (mut s)
+            (from-source "(module completion) (defprimitive done :code-list-done)
+            (defn stage [(input CodeBuilder)] (-> Code)
+              (let [items (done input)] `[head ~items ~items]))")
+          owner
+            (declarations/lookup (.index s) 1 (names/find (.symbols s) "stage"))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (jit/open-native! (mut executable) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (runtime/attach! (mut executable)
+                              a
+                              (p/cast (ptr runtime/Invocation) (mut invocation)))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/jit-function! (mut s) owner machine executable)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (loader/free-session! (mut s))
+      (let [address
+              (match (jit/lookup! executable a c"rewrite.entry")
+                (Ok [p] p)
+                (_ (do (assert false) (: 0 u64))))
+            function
+              (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                      (p/cast (ptr i8) address))
+            returned (p/call-ptr function input)
+            result
+              (match (runtime/finish-code! (mut invocation) returned)
+                (Ok [v] v)
+                (_ (do (assert false) returned)))
+            first
+              (match (code/nth! (mut context) result 1) (Ok [v] v) (_ result))
+            second
+              (match (code/nth! (mut context) result 2) (Ok [v] v) (_ result))
+            head
+              (match (code/nth! (mut context) result 0) (Ok [v] v) (_ result))]
+        (assert-eq first second)
+        (match (code/push! (mut context) input head)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (code/count! (mut context) live)
+          (Ok [n] (assert-eq n 1))
+          (_ (assert false)))
+        (match (code/count! (mut context) first)
+          (Ok [n] (assert-eq n 0))
+          (_ (assert false)))
+        (match (code/push! (mut context) input live)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [cyclic (p/call-ptr function input)]
+          (match (runtime/finish-code! (mut invocation) cyclic)
+            (Err [error]
+                 (match error
+                   (runtime/Syntax [error]
+                                   (match error
+                                     (code/Cyclic [_] 0)
+                                     (_ (assert false))))
+                   (_ (assert false))))
+            (_ (assert false))))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (match (code/text context head)
+          (Ok [name] (assert-eq name "head"))
+          (_ (assert false)))
+        (match (code/identity context head)
+          (Ok [(Some [id])]
+              (assert-eq (code/definition-module id) "completion"))
+          (_ (assert false)))
+        (match (code/count! (mut context) first)
+          (Ok [n] (assert-eq n 0))
+          (_ (assert false))))
+      (target/close! (mut machine))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+; Fixtures attach semantic context directly to owned syntax before compilation.
+; Projection from returned Code is a separate, still unfinished expansion stage.
+(defn mark-name! [(session (mut loader/Session))
+                  (name (slice u8))
+                  (ordinal i64)
+                  (scope u64)
+                  (module (slice u8))
+                  (provenance u8)] (-> void)
+  (let [file (elem (mut (.files (.store session))) 0)
+        (mut tree)
+          (match (.tree file)
+            (Some [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        (mut index) (: 0 i64)
+        (mut found) false]
+    (for i (range 1 (len (.nodes tree)))
+      (let [node (get (.nodes tree) i)]
+        (when (and (syntax/symbol? node)
+                   (= (syntax/text tree (slice (.bytes file)) node) name))
+          (when (= index ordinal)
+            (assert (syntax/set-context! (mut tree)
+                                         (cast u32 i)
+                                         scope
+                                         module
+                                         provenance
+                                         0
+                                         (= provenance 3)))
+            (set! found true)
+            (break))
+          (set! index (+ index 1)))))
+    (assert found)
+    (set! (.tree file) (Some tree))))
+
+(defn recollect! [(session (mut loader/Session))] (-> void)
+  (declarations/free-index! (mut (.index session)))
+  (set! (.index session) (declarations/new (malloc-allocator)))
+  (match (frontend/collect! (mut (.index session))
+                            (mut (.symbols session))
+                            (.graph session)
+                            (.store session))
+    (Ok [_] 0)
+    (_ (assert false)))
+  (match (.table session)
+    (Some [table] (let [(mut owned) table] (bindings/free-table! (mut owned))))
+    (_ 0))
+  (match (bindings/build (malloc-allocator)
+                         (mut (.symbols session))
+                         (.graph session)
+                         (.store session))
+    (Ok [table] (set! (.table session) (Some table)))
+    (_ (assert false))))
+
+(deftest typed-native-locals-use-scopes-and-modules-without-capturing-caller-names
+  (for level [(: 0 u32) 2]
+    (for mode [0 1 2 3]
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)
+            (mut s)
+              (from-source (if (= mode 3)
+                               "(defn run [(x i64) (x i64)] (-> i64) x)"
+                               "(defn run [(x i64)] (-> i64) (let [x 7] x))"))
+            owner
+              (declarations/lookup (.index s) 0 (names/find (.symbols s) "run"))]
+        (when (!= mode 2) (mark-name! (mut s) "x" 0 10 "definition.a" 1))
+        (mark-name! (mut s)
+                    "x"
+                    1
+                    (if (= mode 0) 10 11)
+                    (if (= mode 0) "definition.b" "definition.a")
+                    1)
+        (when (!= mode 2)
+          (mark-name! (mut s) "x" 2 (if (= mode 1) 11 10) "definition.a" 4))
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (loader/free-session! (mut s))
+        (let [address
+                (match (jit/lookup! executable a c"rewrite.entry")
+                  (Ok [p] p)
+                  (_ (do (assert false) (: 0 u64))))
+              value
+                (if (= mode 3)
+                    (p/call-ptr (p/cast (fnptr (cc/C) [i64 i64] i64)
+                                        (p/cast (ptr i8) address))
+                                42
+                                7)
+                    (p/call-ptr (p/cast (fnptr (cc/C) [i64] i64)
+                                        (p/cast (ptr i8) address))
+                                42))]
+          (assert-eq value (if (= mode 1) 7 42)))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))))))
+
+(deftest typed-call-lookup-honors-definition-module-and-rejects-unbound-identities
+  (for level [(: 0 u32) 2]
+    (for mode [0 1 2 3 4]
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)
+            (mut s)
+              (from-source "(module definition) (defn helper [] (-> i64) 42)
+              (module caller) (defn helper [] (-> i64) 7) (defn run [] (-> i64) (helper))")
+            owner
+              (declarations/lookup (.index s) 2 (names/find (.symbols s) "run"))]
+        (mark-name! (mut s)
+                    "helper"
+                    2
+                    (if (or (= mode 1) (= mode 4)) 0 10)
+                    (cond (= mode 2) "" (= mode 3) "missing" :else "definition")
+                    (if (= mode 4) 3 1))
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/open-native! (mut executable) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (compiler/jit-function! (mut s) owner machine executable)
+          (Ok [_]
+              (assert (< mode 2))
+              (let [address
+                      (match (jit/lookup! executable a c"rewrite.entry")
+                        (Ok [p] p)
+                        (_ (do (assert false) (: 0 u64))))
+                    value
+                      (p/call-ptr (p/cast (fnptr (cc/C) [] i64)
+                                          (p/cast (ptr i8) address)))]
+                (assert-eq value (if (= mode 0) 42 7))))
+          (Err [error] (assert (>= mode 2)) (compiler/free-error! a error)))
+        (loader/free-session! (mut s))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))))))
+
+(deftest introduced-global-binders-shadow-free-globals-by-complete-identity
+  (for level [(: 0 u32) 2]
+    (for mode [0 1 2 3 4]
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)
+            (mut s)
+              (from-source "(module definition) (defn helper [] (-> i64) 8)
+              (module caller) (defn helper [] (-> i64) 17)
+              (defn helper [] (-> i64) 1) (defn run [] (-> i64) (helper))")
+            definition
+              (cond (= mode 3) "" (= mode 4) "missing" :else "definition")]
+        (match (names/intern! (mut (.symbols s)) "")
+          (Some [_] 0)
+          (_ (assert false)))
+        (mark-name! (mut s) "helper" 2 10 definition 1)
+        (mark-name! (mut s)
+                    "helper"
+                    3
+                    (if (= mode 1) 11 10)
+                    (if (= mode 2) "caller" definition)
+                    1)
+        (recollect! (mut s))
+        (match (compiler/supported s)
+          (None [] 0)
+          (Some [error] (compiler/free-error! a error) (assert false)))
+        (let [owner
+                (declarations/lookup (.index s)
+                                     2
+                                     (names/find (.symbols s) "run"))]
+          (match (target/open-native! (mut machine) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (compiler/jit-function! (mut s) owner machine executable)
+            (Ok [_] 0)
+            (Err [error] (compiler/free-error! a error) (assert false)))
+          (loader/free-session! (mut s))
+          (let [address
+                  (match (jit/lookup! executable a c"rewrite.entry")
+                    (Ok [p] p)
+                    (_ (do (assert false) (: 0 u64))))]
+            (assert-eq (p/call-ptr (p/cast (fnptr (cc/C) [] i64)
+                                           (p/cast (ptr i8) address)))
+                       (cond (= mode 1) 8 (= mode 2) 17 :else 1))))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))))))
+
+(deftest introduced-nominal-types-resolve-before-definition-site-free-types
+  (for level [(: 0 u32) 2]
+    (for mode [0 1 2 3 4]
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut executable) (zeroed jit/Session)
+            (mut s)
+              (from-source "(module definition) (defstruct Secret [(v (array i8 8))])
+              (module caller) (defstruct Secret [(v (array i8 16))])
+              (defstruct Secret [(v i8)]) (defn run [] (-> i64) (sizeof Secret))")
+            definition
+              (cond (= mode 3) "" (= mode 4) "missing" :else "definition")]
+        (match (names/intern! (mut (.symbols s)) "")
+          (Some [_] 0)
+          (_ (assert false)))
+        (mark-name! (mut s) "Secret" 2 10 definition 1)
+        (mark-name! (mut s)
+                    "Secret"
+                    3
+                    (if (= mode 1) 11 10)
+                    (if (= mode 2) "caller" definition)
+                    1)
+        (recollect! (mut s))
+        (let [owner
+                (declarations/lookup (.index s)
+                                     2
+                                     (names/find (.symbols s) "run"))]
+          (match (target/open-native! (mut machine) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (compiler/jit-function! (mut s) owner machine executable)
+            (Ok [_] 0)
+            (Err [error] (compiler/free-error! a error) (assert false)))
+          (loader/free-session! (mut s))
+          (let [address
+                  (match (jit/lookup! executable a c"rewrite.entry")
+                    (Ok [p] p)
+                    (_ (do (assert false) (: 0 u64))))]
+            (assert-eq (p/call-ptr (p/cast (fnptr (cc/C) [] i64)
+                                           (p/cast (ptr i8) address)))
+                       (cond (= mode 1) 8 (= mode 2) 16 :else 1))))
+        (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+        (target/close! (mut machine))))))
+
+(deftest generated-main-requires-an-ordinary-caller-name
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for datum [false true]
+      (let [(mut s) (from-source "(defn main [] (-> i64) 42)")]
+        (mark-name! (mut s) "main" 0 (if datum 0 10) "" (if datum 3 1))
+        (recollect! (mut s))
+        (match (compiler/object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert datum))
+          (Err [error] (compiler/free-error! a error) (assert (not datum))))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest introduced-aliases-preserve-binder-and-target-identities
+  (for level [(: 0 u32) 2]
+    (for mode [0 1 2]
+      (for nominal [false true]
+        (let [a (malloc-allocator)
+              (mut machine) (zeroed target/Machine)
+              (mut executable) (zeroed jit/Session)
+              (mut s)
+                (from-source (if nominal
+                                 "(module definition) (defstruct Secret [(v (array i8 8))])
+               (module caller) (defstruct Secret [(v (array i8 16))]) (defstruct Secret [(v i8)])
+               (defalias pick Secret) (export pick) (defn run [] (-> i64) (sizeof pick))"
+                                 "(module definition) (defn helper [] (-> i64) 8)
+              (module caller) (defn helper [] (-> i64) 17) (defn helper [] (-> i64) 1)
+              (defalias pick helper) (export pick) (defn run [] (-> i64) (pick))"))
+              target-name (if nominal "Secret" "helper")]
+          (mark-name! (mut s) target-name 2 10 "definition" 1)
+          (mark-name! (mut s)
+                      target-name
+                      3
+                      (if (= mode 1) 11 10)
+                      "definition"
+                      1)
+          (for ordinal [0 1 2]
+            (mark-name! (mut s)
+                        "pick"
+                        ordinal
+                        (if (= mode 2) 0 10)
+                        (if (= mode 2) "" "definition")
+                        (if (= mode 2) 3 1)))
+          ; Datum declaration/export names are ordinary. A value reference needs
+          ; caller syntax rather than datum, so restore the final reference.
+          (when (= mode 2) (mark-name! (mut s) "pick" 2 0 "" 0))
+          (recollect! (mut s))
+          (match (compiler/supported s)
+            (None [] 0)
+            (Some [error] (compiler/free-error! a error) (assert false)))
+          (let [owner
+                  (declarations/lookup (.index s)
+                                       2
+                                       (names/find (.symbols s) "run"))]
+            (match (target/open-native! (mut machine) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (jit/open-native! (mut executable) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (compiler/jit-function! (mut s) owner machine executable)
+              (Ok [_] 0)
+              (Err [error] (compiler/free-error! a error) (assert false)))
+            (loader/free-session! (mut s))
+            (let [address
+                    (match (jit/lookup! executable a c"rewrite.entry")
+                      (Ok [p] p)
+                      (_ (do (assert false) (: 0 u64))))]
+              (assert-eq (p/call-ptr (p/cast (fnptr (cc/C) [] i64)
+                                             (p/cast (ptr i8) address)))
+                         (if (= mode 1) 8 1))))
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+          (target/close! (mut machine)))))))
+
+(deftest native-metaprogram-generates-hygienic-frontend-code-that-compiles-and-runs
+  (for level [(: 0 u32) 2]
+    (for mode [0 1 2]
+      (let [a (malloc-allocator)
+            (mut store) (sources/new a)
+            input-file
+              (match (sources/add! (mut store)
+                                   a
+                                   "caller"
+                                   "x"
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+            source-name
+              (match (code/nth! (mut context)
+                                (match (code/admit! (mut context) input-file)
+                                  (Ok [v] v)
+                                  (_ (do (assert false) (p/cast (ptr i8) 0))))
+                                0)
+                (Ok [v] v)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            input
+              (if (= mode 0)
+                  source-name
+                  (let [datum
+                          (match (code/atom! (mut context) source-name 1 "x")
+                            (Ok [v] v)
+                            (_ (do (assert false) source-name)))]
+                    (if (= mode 1)
+                        datum
+                        (match (code/syntax-to-datum! (mut context) datum)
+                          (Ok [v] v)
+                          (_ (do (assert false) datum))))))
+            (mut invocation)
+              (runtime/new (p/cast (ptr code/Context) (mut context)))
+            (mut machine) (zeroed target/Machine)
+            (mut producer) (zeroed jit/Session)
+            (mut original)
+              (from-source "(module definition)
+            (defn produce [(name Code)] (-> Code)
+              `(defn run [(~name i64)] (-> i64) (let [x 7] (helper ~name))))")
+            owner
+              (declarations/lookup (.index original)
+                                   1
+                                   (names/find (.symbols original) "produce"))
+            (mut generated) (loader/new a)]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (jit/open-native! (mut producer) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (runtime/attach! (mut producer)
+                                a
+                                (p/cast (ptr runtime/Invocation)
+                                        (mut invocation)))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (compiler/jit-function! (mut original) owner machine producer)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (loader/free-session! (mut original))
+        (let [address
+                (match (jit/lookup! producer a c"rewrite.entry")
+                  (Ok [p] p)
+                  (_ (do (assert false) (: 0 u64))))
+              returned
+                (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8)] (ptr i8))
+                                    (p/cast (ptr i8) address))
+                            input)
+              completed
+                (match (runtime/finish-code! (mut invocation) returned)
+                  (Ok [v] v)
+                  (_ (do (assert false) returned)))
+              document
+                (match (material/materialize! (mut context) completed a 10000)
+                  (Ok [v] v)
+                  (_ (do (assert false) (zeroed material/Document))))
+              library
+                (match (sources/add! (mut (.store generated))
+                                     a
+                                     "definition"
+                                     "(module definition) (defn helper [(value i64)] (-> i64) value)"
+                                     (reader/default-reader-config))
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))
+              file
+                (match (sources/adopt-tree! (mut (.store generated))
+                                            "generated.coil"
+                                            (.source document)
+                                            (.tree document))
+                  (Some [id] id)
+                  (_ (do (assert false) 0)))]
+          ; Neither Code buffers nor ORC-owned data may be borrowed by the tree.
+          (match (jit/close! (mut producer) a) (Ok [_] 0) (_ (assert false)))
+          (code/close! (mut context))
+          (sources/free-store! (mut store))
+          (for source [library file]
+            (match (modules/scan-entry! (mut (.graph generated))
+                                        (mut (.symbols generated))
+                                        (.store generated)
+                                        source)
+              (Ok [_] 0)
+              (_ (assert false))))
+          (match (frontend/collect! (mut (.index generated))
+                                    (mut (.symbols generated))
+                                    (.graph generated)
+                                    (.store generated))
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (bindings/build a
+                                 (mut (.symbols generated))
+                                 (.graph generated)
+                                 (.store generated))
+            (Ok [table] (set! (.table generated) (Some table)))
+            (_ (assert false)))
+          (let [(mut executable) (zeroed jit/Session)
+                generated-file (get (.files (.store generated)) (cast i64 file))
+                tree
+                  (match (.tree generated-file)
+                    (Some [tree] tree)
+                    (_ (do (assert false) (zeroed syntax/Tree))))
+                form (.first (get (.nodes tree) 0))
+                head (.first (get (.nodes tree) (cast i64 form)))
+                name (.next (get (.nodes tree) (cast i64 head)))
+                entry
+                  (declarations/lookup (.index generated)
+                                       0
+                                       (declarations/site-name (.symbols generated)
+                                                               tree
+                                                               (slice (.bytes generated-file))
+                                                               name))]
+            (assert (!= entry 0))
+            (assert-eq (declarations/lookup (.index generated)
+                                            0
+                                            (names/find (.symbols generated)
+                                                        "run"))
+                       0)
+            (match (jit/open-native! (mut executable) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (compiler/jit-function! (mut generated)
+                                           entry
+                                           machine
+                                           executable)
+              (Ok [_] (assert (!= mode 1)))
+              (Err [error] (compiler/free-error! a error) (assert-eq mode 1)))
+            (loader/free-session! (mut generated))
+            (when (!= mode 1)
+              (let [address
+                      (match (jit/lookup! executable a c"rewrite.entry")
+                        (Ok [p] p)
+                        (_ (do (assert false) (: 0 u64))))]
+                (assert-eq (p/call-ptr (p/cast (fnptr (cc/C) [i64] i64)
+                                               (p/cast (ptr i8) address))
+                                       42)
+                           42)))
+            (match (jit/close! (mut executable) a)
+              (Ok [_] 0)
+              (_ (assert false)))))
+        (target/close! (mut machine))))))

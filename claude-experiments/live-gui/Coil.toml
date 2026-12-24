@@ -1,0 +1,15 @@
+[package]
+name = "live-gui"
+entry = "src/platform/macos.coil"
+source-roots = ["src"]
+
+[build]
+out = "live-gui"
+
+# The app is live: it serves nREPL and takes edits while it runs.
+[dependencies]
+live = { path = "../live-coil-2" }
+
+[link]
+frameworks = ["AppKit", "QuartzCore", "Metal", "Foundation", "CoreGraphics", "CoreFoundation"]
+libs = ["objc"]

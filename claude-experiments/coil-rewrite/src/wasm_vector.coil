@@ -1,0 +1,1083 @@
+(module rewrite.wasm_vector)
+(import "rewrite.wasm_core" :use *)
+(import "rewrite.wasm_ops" :use *)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.vector_ops" :as v)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.mem" :use [f64-bits])
+(import "coil.primitive" :as p)
+
+; `primitive/vector-*` operations on the wasm backend. As the original
+; scalarizes them (vector_scalar.coil), every operation is unrolled lane by
+; lane over memory with that lowering's semantics, the arm64 backend's
+; (rewrite.a64_vector): saturation, float min/max and NaNs, round-half-even,
+; saturating float-to-integer conversion, the scan's tree order and
+; out-of-range permutation indices.
+;
+; Vector operands are spilled to frame slots, so every lane is a constant
+; offset. A lane computes in local X (left), Y (right) and I (an index), with
+; T as scratch; float lanes are their raw bits. A vector of bools whose layout
+; has fewer bytes than lanes holds one bit per lane, as LLVM stores <N x i1>.
+
+(const INT (: 0 u32))
+
+(const FLT (: 1 u32))
+
+(const BOOL (: 2 u32))
+
+(defstruct Shape
+  [(vector bool)
+   (lanes i64)
+   (kind u32)
+   (bits u64)
+   (signed bool)
+   (size i64)
+   (packed bool)
+   (bytes u64)
+   (type u32)])
+
+(defstruct R [(x u32) (y u32) (i u32) (t u32)])
+
+(defn shape [(f (mut Fn)) (type u32)] (-> Shape)
+  (let [model (.model (.view f))
+        vector (= (kind-of f type) k/VECTOR)
+        element (if vector (v/lane model type) type)
+        ek (kind-of f element)
+        lanes (if vector (v/lanes model type) 1)
+        bytes
+          (if (= (class-of f type) VOID-CLASS) (: 0 u64) (size-of (mut f) type))
+        size (if vector (cast i64 (size-of (mut f) element)) (cast i64 bytes))]
+    (Shape
+      :vector vector
+      :lanes lanes
+      :kind (cond (= ek k/FLOAT) FLT (= ek k/BOOL) BOOL :else INT)
+      :bits
+        (cond (= ek k/BOOL) 1
+              (or (integer-kind? ek) (= ek k/FLOAT))
+                (.identity (tnode f element))
+              :else 64)
+      :signed (= ek k/SIGNED)
+      :size size
+      :packed (and vector (= ek k/BOOL) (< bytes (cast u64 lanes)))
+      :bytes bytes
+      :type type)))
+
+(defn signed-lane? [(s Shape)] (-> bool)
+  (and (= (.kind s) INT) (.signed s)))
+
+(defn single? [(s Shape)] (-> bool)
+  (= (.bits s) 32))
+
+(defn usize [(s Shape)] (-> u64)
+  (cast u64 (.size s)))
+
+(defn lget! [(f (mut Fn)) (l u32)] (-> void)
+  (local-get! (mut f) l))
+
+(defn lset! [(f (mut Fn)) (l u32)] (-> void)
+  (local-set! (mut f) l))
+
+(defn const! [(f (mut Fn)) (v u64)] (-> void)
+  (i64-const! (mut f) (p/cast i64 v)))
+
+(defn and! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x83))
+
+(defn or! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x84))
+
+(defn xor! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x85))
+
+(defn shl! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x86))
+
+(defn shr-u! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x88))
+
+(defn sub! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x7D))
+
+(defn mul! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x7E))
+
+; i32 condition -> i64 0/1
+(defn bool-value! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0xAD))
+
+; select: [a b cond] -> cond ? a : b
+(defn select! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x1B))
+
+; The raw bits in local L as a float on the stack, and back.
+(defn float-of! [(f (mut Fn)) (s Shape) (l u32)] (-> void)
+  (lget! (mut f) l)
+  (if (single? s) (do (op! (mut f) 0xA7) (op! (mut f) 0xBE)) (op! (mut f) 0xBF)))
+
+(defn bits-of-float! [(f (mut Fn)) (s Shape)] (-> void)
+  (float-bits! (mut f) (single? s)))
+
+(defn float-constant [(s Shape) (value f64)] (-> u64)
+  (if (single? s) (f32-bits value) (p/cast u64 (f64-bits value))))
+
+; ---------------------------------------------------------------- lanes
+; Lane i of the vector at frame offset OFF onto the stack, canonical.
+(defn lane! [(f (mut Fn)) (s Shape) (off i64) (i i64)] (-> void)
+  (fp! (mut f))
+  (if (.packed s)
+      (let [bit (% i 8)]
+        (load! (mut f) 1 false (p/cast u64 (+ off (/ i 8))))
+        (when (> bit 0) (i64-const! (mut f) bit) (shr-u! (mut f)))
+        (const! (mut f) 1)
+        (and! (mut f)))
+      (load! (mut f)
+             (usize s)
+             (signed-lane? s)
+             (p/cast u64 (+ off (* i (.size s)))))))
+
+; Store local L as lane i of the vector at OFF.
+(defn lane-set! [(f (mut Fn)) (s Shape) (off i64) (i i64) (l u32)] (-> void)
+  (fp! (mut f))
+  (if (.packed s)
+      (let [at (p/cast u64 (+ off (/ i 8)))
+            bit (% i 8)]
+        (fp! (mut f))
+        (load! (mut f) 1 false at)
+        (i64-const! (mut f) (^ (<< 1 bit) -1))
+        (and! (mut f))
+        (lget! (mut f) l)
+        (const! (mut f) 1)
+        (and! (mut f))
+        (when (> bit 0) (i64-const! (mut f) bit) (shl! (mut f)))
+        (or! (mut f))
+        (mem-store! (mut f) 1 at))
+      (do
+        (lget! (mut f) l)
+        (mem-store! (mut f) (usize s) (p/cast u64 (+ off (* i (.size s))))))))
+
+; Lane (local IX, already known to be in range) of the vector at OFF.
+(defn lane-at! [(f (mut Fn)) (s Shape) (off i64) (ix u32)] (-> void)
+  (if (.packed s)
+      (do
+        (fp! (mut f))
+        (lget! (mut f) ix)
+        (const! (mut f) 3)
+        (shr-u! (mut f))
+        (add! (mut f))
+        (load! (mut f) 1 false (p/cast u64 off))
+        (lget! (mut f) ix)
+        (const! (mut f) 7)
+        (and! (mut f))
+        (shr-u! (mut f))
+        (const! (mut f) 1)
+        (and! (mut f)))
+      (do
+        (fp! (mut f))
+        (lget! (mut f) ix)
+        (i64-const! (mut f) (.size s))
+        (mul! (mut f))
+        (add! (mut f))
+        (load! (mut f) (usize s) (signed-lane? s) (p/cast u64 off)))))
+
+(defn lane-set-at! [(f (mut Fn)) (s Shape) (off i64) (ix u32) (l u32) (t u32)]
+  (-> void)
+  (if (.packed s)
+      (do
+        (fp! (mut f))
+        (lget! (mut f) ix)
+        (const! (mut f) 3)
+        (shr-u! (mut f))
+        (add! (mut f))
+        (local-tee! (mut f) t)
+        (lget! (mut f) t)
+        (load! (mut f) 1 false (p/cast u64 off))
+        (const! (mut f) 1)
+        (lget! (mut f) ix)
+        (const! (mut f) 7)
+        (and! (mut f))
+        (shl! (mut f))
+        (i64-const! (mut f) -1)
+        (xor! (mut f))
+        (and! (mut f))
+        (lget! (mut f) l)
+        (const! (mut f) 1)
+        (and! (mut f))
+        (lget! (mut f) ix)
+        (const! (mut f) 7)
+        (and! (mut f))
+        (shl! (mut f))
+        (or! (mut f))
+        (mem-store! (mut f) 1 (p/cast u64 off)))
+      (do
+        (fp! (mut f))
+        (lget! (mut f) ix)
+        (i64-const! (mut f) (.size s))
+        (mul! (mut f))
+        (add! (mut f))
+        (lget! (mut f) l)
+        (mem-store! (mut f) (usize s) (p/cast u64 off)))))
+
+; Element i, or element IX, of the memory a pointer value addresses.
+(defn element! [(f (mut Fn)) (s Shape) (pointer Loc) (i i64)] (-> void)
+  (let [o (base! (mut f) pointer (* i (.size s)))]
+    (load! (mut f) (usize s) (signed-lane? s) o)))
+
+(defn element-set! [(f (mut Fn)) (s Shape) (pointer Loc) (i i64) (l u32)]
+  (-> void)
+  (let [o (base! (mut f) pointer (* i (.size s)))]
+    (lget! (mut f) l)
+    (mem-store! (mut f) (usize s) o)))
+
+(defn element-at! [(f (mut Fn)) (s Shape) (pointer Loc) (ix u32)] (-> void)
+  (push-x! (mut f) pointer)
+  (lget! (mut f) ix)
+  (i64-const! (mut f) (.size s))
+  (mul! (mut f))
+  (add! (mut f))
+  (load! (mut f) (usize s) (signed-lane? s) 0))
+
+(defn element-set-at! [(f (mut Fn)) (s Shape) (pointer Loc) (ix u32) (l u32)]
+  (-> void)
+  (push-x! (mut f) pointer)
+  (lget! (mut f) ix)
+  (i64-const! (mut f) (.size s))
+  (mul! (mut f))
+  (add! (mut f))
+  (lget! (mut f) l)
+  (mem-store! (mut f) (usize s) 0))
+
+; ---------------------------------------------------------------- lane arithmetic
+; X = X OP Y per the lane shape: 0 add, 1 sub, 2 mul, 3 div.
+(defn arith! [(f (mut Fn)) (r R) (s Shape) (op u32)] (-> void)
+  (if (= (.kind s) FLT)
+      (do
+        (float-of! (mut f) s (.x r))
+        (float-of! (mut f) s (.y r))
+        (op! (mut f) (+ (if (single? s) (: 0x92 u64) 0xA0) (cast u64 op)))
+        (bits-of-float! (mut f) s))
+      (do
+        (lget! (mut f) (.x r))
+        (lget! (mut f) (.y r))
+        (op! (mut f) (cond (= op 0) 0x7C (= op 1) 0x7D :else 0x7E))
+        (canon! (mut f) (.bits s) (.signed s))))
+  (lset! (mut f) (.x r)))
+
+(defn compare! [(f (mut Fn)) (r R) (s Shape) (op u32)] (-> void)
+  (if (= (.kind s) FLT)
+      ; ordered predicates; ne is the negation of an ordered eq
+      (let [base (if (single? s) (: 0x5B u64) 0x61)]
+        (float-of! (mut f) s (.x r))
+        (float-of! (mut f) s (.y r))
+        (op! (mut f)
+             (cond (= op v/EQ) base
+                   (= op v/NE) (+ base 1)
+                   (= op v/LT) (+ base 2)
+                   (= op v/LE) (+ base 4)
+                   (= op v/GT) (+ base 3)
+                   :else (+ base 5))))
+      (let [signed (signed-lane? s)]
+        (lget! (mut f) (.x r))
+        (lget! (mut f) (.y r))
+        (op! (mut f)
+             (cond (= op v/EQ) 0x51
+                   (= op v/NE) 0x52
+                   (= op v/LT) (if signed 0x53 0x54)
+                   (= op v/LE) (if signed 0x57 0x58)
+                   (= op v/GT) (if signed 0x55 0x56)
+                   :else (if signed 0x59 0x5A)))))
+  (bool-value! (mut f))
+  (lset! (mut f) (.x r)))
+
+; The float NaN test of local L, as an i32.
+(defn nan! [(f (mut Fn)) (s Shape) (l u32)] (-> void)
+  (float-of! (mut f) s l)
+  (float-of! (mut f) s l)
+  (op! (mut f) (if (single? s) 0x5C 0x62)))
+
+; Float min/max: a NaN operand wins (the left first); equal operands combine
+; their bits, so -0 wins a min and +0 a max.
+(defn minmax! [(f (mut Fn)) (r R) (s Shape) (maximum bool)] (-> void)
+  (if (= (.kind s) FLT)
+      (let [base (if (single? s) (: 0x5B u64) 0x61)]
+        (nan! (mut f) s (.x r))
+        (op! (mut f) 0x45)
+        (block! (mut f) 0x04)
+        (nan! (mut f) s (.y r))
+        (block! (mut f) 0x04)
+        (lget! (mut f) (.y r))
+        (lset! (mut f) (.x r))
+        (op! (mut f) 0x05)
+        (float-of! (mut f) s (.x r))
+        (float-of! (mut f) s (.y r))
+        (op! (mut f) base)
+        (block! (mut f) 0x04)
+        (lget! (mut f) (.x r))
+        (lget! (mut f) (.y r))
+        (if maximum (and! (mut f)) (or! (mut f)))
+        (lset! (mut f) (.x r))
+        (op! (mut f) 0x05)
+        (lget! (mut f) (.x r))
+        (lget! (mut f) (.y r))
+        (float-of! (mut f) s (.x r))
+        (float-of! (mut f) s (.y r))
+        (op! (mut f) (if maximum (+ base 3) (+ base 2)))
+        (select! (mut f))
+        (lset! (mut f) (.x r))
+        (end! (mut f))
+        (end! (mut f))
+        (end! (mut f)))
+      (let [signed (signed-lane? s)]
+        (lget! (mut f) (.x r))
+        (lget! (mut f) (.y r))
+        (lget! (mut f) (.x r))
+        (lget! (mut f) (.y r))
+        (op! (mut f) (if maximum (if signed 0x55 0x56) (if signed 0x53 0x54)))
+        (select! (mut f))
+        (lset! (mut f) (.x r)))))
+
+(defn saturating! [(f (mut Fn)) (r R) (s Shape) (add bool)] (-> void)
+  (let [bits (.bits s)
+        sign (<< (: 1 u64) (- bits 1))
+        t (.t r)]
+    (lget! (mut f) (.x r))
+    (lget! (mut f) (.y r))
+    (op! (mut f) (if add 0x7C 0x7D))
+    (canon! (mut f) bits (.signed s))
+    (lset! (mut f) t)
+    (if (.signed s)
+        (do  ; overflow ? (x < 0 ? min : max) : t
+          (const! (mut f) (canon-value sign bits true))
+          (const! (mut f) (- sign 1))
+          (lget! (mut f) (.x r))
+          (i64-const! (mut f) 0)
+          (op! (mut f) 0x53)
+          (select! (mut f))
+          (lget! (mut f) t)
+          (lget! (mut f) (.x r))
+          (lget! (mut f) t)
+          (xor! (mut f))
+          (if add
+              (do (lget! (mut f) (.y r)) (lget! (mut f) t) (xor! (mut f)))
+              (do (lget! (mut f) (.x r)) (lget! (mut f) (.y r)) (xor! (mut f))))
+          (and! (mut f))
+          (i64-const! (mut f) 0)
+          (op! (mut f) 0x53)
+          (select! (mut f)))
+        (if add
+            (do
+              (const! (mut f)
+                      (canon-value (: 18446744073709551615 u64) bits false))
+              (lget! (mut f) t)
+              (lget! (mut f) t)
+              (lget! (mut f) (.x r))
+              (op! (mut f) 0x54)
+              (select! (mut f)))
+            (do
+              (i64-const! (mut f) 0)
+              (lget! (mut f) t)
+              (lget! (mut f) (.x r))
+              (lget! (mut f) (.y r))
+              (op! (mut f) 0x54)
+              (select! (mut f)))))
+    (lset! (mut f) (.x r))))
+
+(defn rotate! [(f (mut Fn)) (r R) (s Shape) (left bool)] (-> void)
+  (let [bits (.bits s)
+        mask (- bits 1)
+        t (.t r)]
+    ; y = n mod bits; t = -n mod bits
+    (lget! (mut f) (.y r))
+    (const! (mut f) mask)
+    (and! (mut f))
+    (lset! (mut f) (.y r))
+    (i64-const! (mut f) 0)
+    (lget! (mut f) (.y r))
+    (sub! (mut f))
+    (const! (mut f) mask)
+    (and! (mut f))
+    (lset! (mut f) t)
+    (lget! (mut f) (.x r))
+    (zero-extend! (mut f) bits)
+    (lset! (mut f) (.x r))
+    (lget! (mut f) (.x r))
+    (lget! (mut f) (if left (.y r) t))
+    (shl! (mut f))
+    (lget! (mut f) (.x r))
+    (lget! (mut f) (if left t (.y r)))
+    (shr-u! (mut f))
+    (or! (mut f))
+    (canon! (mut f) bits (.signed s))
+    (lset! (mut f) (.x r))))
+
+(defn shift! [(f (mut Fn)) (r R) (s Shape) (op u32)] (-> void)
+  (let [bits (.bits s)]
+    (lget! (mut f) (.x r))
+    (cond (= op v/SHR) (zero-extend! (mut f) bits)
+          (= op v/ASHR) (canon! (mut f) bits true)
+          :else 0)
+    (lget! (mut f) (.y r))
+    (const! (mut f) (- bits 1))
+    (and! (mut f))
+    (op! (mut f) (cond (= op v/SHL) 0x86 (= op v/SHR) 0x88 :else 0x87))
+    (canon! (mut f) bits (.signed s))
+    (lset! (mut f) (.x r))))
+
+; Reverse the 64 bits of local L in place.
+(defn reverse-bits! [(f (mut Fn)) (l u32)] (-> void)
+  (let [(mut shift) (: 1 u64)
+        masks
+          (: [0x5555555555555555 0x3333333333333333 0x0F0F0F0F0F0F0F0F
+              0x00FF00FF00FF00FF 0x0000FFFF0000FFFF]
+             (slice u64))]
+    (for mask masks
+      (lget! (mut f) l)
+      (const! (mut f) shift)
+      (shr-u! (mut f))
+      (const! (mut f) mask)
+      (and! (mut f))
+      (lget! (mut f) l)
+      (const! (mut f) mask)
+      (and! (mut f))
+      (const! (mut f) shift)
+      (shl! (mut f))
+      (or! (mut f))
+      (lset! (mut f) l)
+      (set! shift (* shift 2)))
+    (lget! (mut f) l)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x89)
+    (lset! (mut f) l)))
+
+; Integer unary OP (1 clz, 2 ctz, 3 popcount, 4 byte swap) of local X, canonical.
+(defn unary-x! [(f (mut Fn)) (r R) (op u32) (bits u64) (signed bool)] (-> void)
+  (lget! (mut f) (.x r))
+  (when (and signed (< bits 64)) (zero-extend! (mut f) bits))
+  (cond (= op 1)
+          (do
+            (op! (mut f) 0x79)
+            (when (< bits 64) (const! (mut f) (- 64 bits)) (sub! (mut f))))
+        (= op 2)
+          (do
+            (when (< bits 64)
+              (const! (mut f) (<< (: 1 u64) bits))
+              (or! (mut f)))
+            (op! (mut f) 0x7A))
+        (= op 3) (op! (mut f) 0x7B)
+        :else
+          (let [count (cast i64 (/ bits 8))
+                t (.t r)]
+            (lset! (mut f) t)
+            (i64-const! (mut f) 0)
+            (for i (range 0 count)
+              (lget! (mut f) t)
+              (when (> i 0) (i64-const! (mut f) (* i 8)) (shr-u! (mut f)))
+              (i64-const! (mut f) 255)
+              (and! (mut f))
+              (let [to (* (- (- count 1) i) 8)]
+                (when (> to 0) (i64-const! (mut f) to) (shl! (mut f))))
+              (or! (mut f)))))
+  (canon! (mut f) bits signed)
+  (lset! (mut f) (.x r)))
+
+; X = OP over lanes X (left) and Y (right) of shape s.
+(defn lane-op! [(f (mut Fn)) (r R) (s Shape) (op u32)] (-> void)
+  (let [bits (.bits s)
+        floating (= (.kind s) FLT)
+        x (.x r)
+        y (.y r)]
+    (cond (or (= op v/ADD) (= op v/REDUCE-ADD) (= op v/SCAN-ADD))
+            (arith! (mut f) r s 0)
+          (= op v/SUB) (arith! (mut f) r s 1)
+          (= op v/MUL) (arith! (mut f) r s 2)
+          (= op v/DIV) (arith! (mut f) r s 3)
+          (or (= op v/AND) (= op v/REDUCE-AND))
+            (do
+              (lget! (mut f) x)
+              (lget! (mut f) y)
+              (and! (mut f))
+              (lset! (mut f) x))
+          (or (= op v/OR) (= op v/REDUCE-OR) (= op v/SCAN-OR))
+            (do
+              (lget! (mut f) x)
+              (lget! (mut f) y)
+              (or! (mut f))
+              (lset! (mut f) x))
+          (or (= op v/XOR) (= op v/REDUCE-XOR) (= op v/SCAN-XOR))
+            (do
+              (lget! (mut f) x)
+              (lget! (mut f) y)
+              (xor! (mut f))
+              (lset! (mut f) x))
+          (or (= op v/EQ)
+              (= op v/NE)
+              (= op v/LT)
+              (= op v/LE)
+              (= op v/GT)
+              (= op v/GE))
+            (compare! (mut f) r s op)
+          (= op v/NOT)
+            (do
+              (lget! (mut f) x)
+              (if (= (.kind s) BOOL)
+                  (do (const! (mut f) 1) (xor! (mut f)))
+                  (do
+                    (i64-const! (mut f) -1)
+                    (xor! (mut f))
+                    (canon! (mut f) bits (.signed s))))
+              (lset! (mut f) x))
+          (= op v/NEG)
+            (if floating
+                (do
+                  (lget! (mut f) x)
+                  (const! (mut f) (<< (: 1 u64) (- bits 1)))
+                  (xor! (mut f))
+                  (lset! (mut f) x))
+                (do
+                  (i64-const! (mut f) 0)
+                  (lget! (mut f) x)
+                  (sub! (mut f))
+                  (canon! (mut f) bits (.signed s))
+                  (lset! (mut f) x)))
+          (= op v/IS-NAN)
+            (do (nan! (mut f) s x) (bool-value! (mut f)) (lset! (mut f) x))
+          (or (= op v/MIN) (= op v/REDUCE-MIN)) (minmax! (mut f) r s false)
+          (or (= op v/MAX) (= op v/REDUCE-MAX) (= op v/SCAN-MAX))
+            (minmax! (mut f) r s true)
+          (= op v/ABS)
+            (cond floating
+                    (do
+                      (lget! (mut f) x)
+                      (const! (mut f) (- (<< (: 1 u64) (- bits 1)) 1))
+                      (and! (mut f))
+                      (lset! (mut f) x))
+                  (.signed s)
+                    (do
+                      (i64-const! (mut f) 0)
+                      (lget! (mut f) x)
+                      (sub! (mut f))
+                      (lget! (mut f) x)
+                      (lget! (mut f) x)
+                      (i64-const! (mut f) 0)
+                      (op! (mut f) 0x53)
+                      (select! (mut f))
+                      (canon! (mut f) bits true)
+                      (lset! (mut f) x))
+                  ; an unsigned lane is never below zero
+                  :else 0)
+          (= op v/IS-FINITE)
+            (let [exponent
+                    (if (= bits 32) (: 0x7f800000 u64) 0x7ff0000000000000)]
+              (lget! (mut f) x)
+              (const! (mut f) exponent)
+              (and! (mut f))
+              (const! (mut f) exponent)
+              (op! (mut f) 0x52)
+              (bool-value! (mut f))
+              (lset! (mut f) x))
+          (= op v/ADD-SAT) (saturating! (mut f) r s true)
+          (= op v/SUB-SAT) (saturating! (mut f) r s false)
+          (= op v/BIT-REVERSE)
+            (do
+              (reverse-bits! (mut f) x)
+              (lget! (mut f) x)
+              (when (< bits 64) (const! (mut f) (- 64 bits)) (shr-u! (mut f)))
+              (canon! (mut f) bits (.signed s))
+              (lset! (mut f) x))
+          ; one instruction each, exact as the libm functions are
+          (or (= op v/SQRT)
+              (= op v/FLOOR)
+              (= op v/CEIL)
+              (= op v/TRUNC)
+              (= op v/ROUND))
+            (do
+              (float-of! (mut f) s x)
+              (op! (mut f)
+                   (+ (if (single? s) (: 0 u64) 14)
+                      (cond (= op v/SQRT) (: 0x91 u64)
+                            (= op v/FLOOR) 0x8E
+                            (= op v/CEIL) 0x8D
+                            (= op v/TRUNC) 0x8F
+                            :else 0x90)))
+              (bits-of-float! (mut f) s)
+              (lset! (mut f) x))
+          (= op v/ROTL) (rotate! (mut f) r s true)
+          (= op v/ROTR) (rotate! (mut f) r s false)
+          (= op v/POPCOUNT) (unary-x! (mut f) r 3 bits (.signed s))
+          (= op v/CLZ) (unary-x! (mut f) r 1 bits (.signed s))
+          (= op v/CTZ) (unary-x! (mut f) r 2 bits (.signed s))
+          (= op v/BSWAP) (unary-x! (mut f) r 4 bits (.signed s))
+          (or (= op v/SHL) (= op v/SHR) (= op v/ASHR)) (shift! (mut f) r s op)
+          :else (unimplemented! (mut f) op))))
+
+(defn unimplemented! [(f (mut Fn)) (op u32)] (-> void)
+  (unsupported! (mut f)
+                (concat-text (mut f)
+                             "scalar vector lowering is not implemented: "
+                             (v/name op))))
+
+; X converted from lane shape `from` to `to`. Float to integer saturates and
+; takes NaN to zero; the rest are casts.
+(defn convert! [(f (mut Fn)) (r R) (from Shape) (to Shape)] (-> void)
+  (let [x (.x r)]
+    (cond (and (= (.kind from) FLT) (!= (.kind to) FLT))
+            (let [bits (.bits to)
+                  signed (.signed to)]
+              ; i64.trunc_sat_fN_s/u: NaN is 0, and out of range saturates at 64 bits
+              (float-of! (mut f) from x)
+              (op! (mut f) 0xFC)
+              (uleb! (mut f)
+                     (+ (if (single? from) (: 4 u64) 6) (if signed (: 0 u64) 1)))
+              (when (< bits 64)
+                (let [t (.t r)
+                      high
+                        (if signed
+                            (- (<< (: 1 u64) (- bits 1)) 1)
+                            (- (<< (: 1 u64) bits) 1))
+                      low
+                        (if signed
+                            (p/isub (: 0 u64) (<< (: 1 u64) (- bits 1)))
+                            0)]
+                  (lset! (mut f) t)
+                  (const! (mut f) high)
+                  (lget! (mut f) t)
+                  (lget! (mut f) t)
+                  (const! (mut f) high)
+                  (op! (mut f) (if signed 0x55 0x56))
+                  (select! (mut f))
+                  (lset! (mut f) t)
+                  (when signed
+                    (const! (mut f) low)
+                    (lget! (mut f) t)
+                    (lget! (mut f) t)
+                    (const! (mut f) low)
+                    (op! (mut f) 0x53)
+                    (select! (mut f))
+                    (lset! (mut f) t))
+                  (lget! (mut f) t)))
+              (canon! (mut f) bits signed)
+              (lset! (mut f) x))
+          (and (= (.kind from) FLT) (= (.kind to) FLT))
+            (when (!= (.bits from) (.bits to))
+              (float-of! (mut f) from x)
+              (op! (mut f) (if (single? from) 0xBB 0xB6))
+              (bits-of-float! (mut f) to)
+              (lset! (mut f) x))
+          (= (.kind to) FLT)
+            (do
+              (lget! (mut f) x)
+              (op! (mut f)
+                   (+ (if (single? to) (: 0xB4 u64) 0xB9)
+                      (if (signed-lane? from) (: 0 u64) 1)))
+              (bits-of-float! (mut f) to)
+              (lset! (mut f) x))
+          :else
+            (do
+              (lget! (mut f) x)
+              (canon! (mut f) (.bits to) (.signed to))
+              (lset! (mut f) x)))))
+
+; ---------------------------------------------------------------- operations
+(defstruct Operands
+  [(shapes (ArrayList Shape)) (offs (ArrayList i64)) (vals (ArrayList Loc))])
+
+(defn shape-at [(o (ref Operands)) (i i64)] (-> Shape)
+  (get (.shapes o) i))
+
+(defn off-at [(o (ref Operands)) (i i64)] (-> i64)
+  (get (.offs o) i))
+
+(defn val-at [(o (ref Operands)) (i i64)] (-> Loc)
+  (get (.vals o) i))
+
+; A vector operand's bytes in a frame slot.
+(defn spill! [(f (mut Fn)) (s Shape) (value Loc)] (-> i64)
+  (if (= (.kind value) SLOT)
+      (.value value)
+      (let [off (slot! (mut f) (.bytes s) (align-of (mut f) (.type s)))]
+        (push-frame! (mut f) off)
+        (push-addr! (mut f) value)
+        (copy-bytes! (mut f) (.bytes s))
+        off)))
+
+; if (cond in X) { THEN } else { ELSE } over two lane loads into X
+(defn lane-or! [(f (mut Fn)) (r R) (test Shape) (test-off i64) (i i64)]
+  (-> void)
+  (lane! (mut f) test test-off i)
+  (op! (mut f) 0xA7)
+  (block! (mut f) 0x04))
+
+; Lane i of a vector-valued operation's result into X.
+; s0 is the first operand's shape, or the result's when there is none.
+(defn result-lane! [(f (mut Fn))
+                    (r R)
+                    (op u32)
+                    (result Shape)
+                    (s0 Shape)
+                    (o (ref Operands))
+                    (i i64)] (-> void)
+  (let [x (.x r)
+        y (.y r)
+        ix (.i r)]
+    (cond (or (= op v/WIDEN-LOW)
+              (= op v/WIDEN-HIGH)
+              (= op v/NARROW)
+              (= op v/NARROW-SAT))
+            (let [n (.lanes s0)
+                  widening (or (= op v/WIDEN-LOW) (= op v/WIDEN-HIGH))
+                  operand (if (or widening (< i n)) 0 1)
+                  index
+                    (if widening
+                        (+ i (if (= op v/WIDEN-HIGH) (.lanes result) 0))
+                        (if (< i n) i (- i n)))]
+              (lane! (mut f) s0 (off-at o operand) index)
+              (lset! (mut f) x)
+              (if (= op v/NARROW-SAT)
+                  (let [db (.bits result)
+                        signed (.signed s0)
+                        dsigned (.signed result)
+                        upper
+                          (canon-value (- (<< (: 1 u64)
+                                              (if dsigned (- db 1) db))
+                                          1)
+                                       (.bits s0)
+                                       signed)
+                        lower
+                          (canon-value (if (and signed dsigned)
+                                           (p/isub (: 0 u64)
+                                                   (<< (: 1 u64) (- db 1)))
+                                           0)
+                                       (.bits s0)
+                                       signed)]
+                    (const! (mut f) lower)
+                    (lget! (mut f) x)
+                    (lget! (mut f) x)
+                    (const! (mut f) lower)
+                    (op! (mut f) (if signed 0x53 0x54))
+                    (select! (mut f))
+                    (lset! (mut f) x)
+                    (const! (mut f) upper)
+                    (lget! (mut f) x)
+                    (lget! (mut f) x)
+                    (const! (mut f) upper)
+                    (op! (mut f) (if signed 0x55 0x56))
+                    (select! (mut f))
+                    (canon! (mut f) db dsigned)
+                    (lset! (mut f) x))
+                  (convert! (mut f) r s0 result)))
+          (= op v/IOTA)
+            (do
+              (const! (mut f)
+                      (canon-value (cast u64 i) (.bits result) (.signed result)))
+              (lset! (mut f) x))
+          (= op v/MASK-LOW)
+            (do
+              (push-x! (mut f) (val-at o 0))
+              (i64-const! (mut f) i)
+              (op! (mut f) 0x55)
+              (bool-value! (mut f))
+              (lset! (mut f) x))
+          (= op v/SPLAT) (do (push-x! (mut f) (val-at o 0)) (lset! (mut f) x))
+          (= op v/INSERT)
+            (do
+              (push-x! (mut f) (val-at o 2))
+              (lane! (mut f) s0 (off-at o 0) i)
+              (push-x! (mut f) (val-at o 1))
+              (i64-const! (mut f) i)
+              (op! (mut f) 0x51)
+              (select! (mut f))
+              (lset! (mut f) x))
+          (= op v/SELECT)
+            (do
+              (lane-or! (mut f) r s0 (off-at o 0) i)
+              (lane! (mut f) (shape-at o 1) (off-at o 1) i)
+              (lset! (mut f) x)
+              (op! (mut f) 0x05)
+              (lane! (mut f) (shape-at o 2) (off-at o 2) i)
+              (lset! (mut f) x)
+              (end! (mut f)))
+          (or (= op v/LOAD) (= op v/LOAD-ALIGNED))
+            (do (element! (mut f) result (val-at o 0) i) (lset! (mut f) x))
+          (= op v/MASKED-LOAD)
+            (do
+              (lane-or! (mut f) r (shape-at o 1) (off-at o 1) i)
+              (element! (mut f) result (val-at o 0) i)
+              (lset! (mut f) x)
+              (op! (mut f) 0x05)
+              (lane! (mut f) (shape-at o 2) (off-at o 2) i)
+              (lset! (mut f) x)
+              (end! (mut f)))
+          (= op v/GATHER)
+            (do
+              (lane-or! (mut f) r (shape-at o 2) (off-at o 2) i)
+              (lane! (mut f) (shape-at o 1) (off-at o 1) i)
+              (lset! (mut f) ix)
+              (element-at! (mut f) result (val-at o 0) ix)
+              (lset! (mut f) x)
+              (op! (mut f) 0x05)
+              (lane! (mut f) (shape-at o 3) (off-at o 3) i)
+              (lset! (mut f) x)
+              (end! (mut f)))
+          (= op v/BITS-MASK)
+            (do
+              (push-x! (mut f) (val-at o 0))
+              (when (> i 0) (i64-const! (mut f) i) (shr-u! (mut f)))
+              (const! (mut f) 1)
+              (and! (mut f))
+              (lset! (mut f) x))
+          (= op v/CONVERT)
+            (do
+              (lane! (mut f) s0 (off-at o 0) i)
+              (lset! (mut f) x)
+              (convert! (mut f) r s0 result))
+          (= op v/FMA)
+            (let [(mut lanes) (ArrayList::new [Loc] (.alc (.nodes (.body f))))]
+              (for j (range 0 3)
+                (let [slot (slot! (mut f) 8 8)]
+                  (fp! (mut f))
+                  (lane! (mut f) (shape-at o j) (off-at o j) i)
+                  (mem-store! (mut f) 8 (p/cast u64 slot))
+                  (push! (mut lanes) (loc SLOT slot))))
+              (let [value
+                      (libm-call! (mut f)
+                                  (if (single? s0) "fmaf" "fma")
+                                  (single? s0)
+                                  (slice lanes))]
+                (push-x! (mut f) value)
+                (lset! (mut f) x))
+              (free! (mut lanes)))
+          (= op v/TABLE)
+            (do
+              (lane! (mut f) (shape-at o 1) (off-at o 1) i)
+              (lset! (mut f) ix)
+              (lget! (mut f) ix)
+              (i64-const! (mut f) (.lanes s0))
+              (op! (mut f) 0x54)
+              (block! (mut f) 0x04)
+              (lane-at! (mut f) s0 (off-at o 0) ix)
+              (lset! (mut f) x)
+              (op! (mut f) 0x05)
+              (i64-const! (mut f) 0)
+              (lset! (mut f) x)
+              (end! (mut f)))
+          (= op v/SHUFFLE)
+            (let [n (.lanes s0)]
+              (lane! (mut f) (shape-at o 2) (off-at o 2) i)
+              (lset! (mut f) ix)
+              (i64-const! (mut f) 0)
+              (lset! (mut f) x)
+              (lget! (mut f) ix)
+              (i64-const! (mut f) n)
+              (op! (mut f) 0x54)
+              (block! (mut f) 0x04)
+              (lane-at! (mut f) s0 (off-at o 0) ix)
+              (lset! (mut f) x)
+              (op! (mut f) 0x05)
+              (lget! (mut f) ix)
+              (i64-const! (mut f) (* n 2))
+              (op! (mut f) 0x54)
+              (block! (mut f) 0x04)
+              (lget! (mut f) ix)
+              (i64-const! (mut f) n)
+              (sub! (mut f))
+              (lset! (mut f) ix)
+              (lane-at! (mut f) (shape-at o 1) (off-at o 1) ix)
+              (lset! (mut f) x)
+              (end! (mut f))
+              (end! (mut f)))
+          :else
+            (do
+              (lane! (mut f) s0 (off-at o 0) i)
+              (lset! (mut f) x)
+              (if (> (len (.shapes o)) 1)
+                  (let [s1 (shape-at o 1)]
+                    (if (.vector s1)
+                        (lane! (mut f) s1 (off-at o 1) i)
+                        (push-x! (mut f) (val-at o 1))))
+                  (i64-const! (mut f) 0))
+              (lset! (mut f) y)
+              (lane-op! (mut f) r s0 op)))))
+
+; A scalar result in X as the node's value.
+(defn scalar-result! [(f (mut Fn)) (id u32) (r R)] (-> void)
+  (let [slot (begin-x! (mut f))]
+    (lget! (mut f) (.x r))
+    (end-x! (mut f) id slot)))
+
+; The rank counter in local I starts at zero.
+(defn vector! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [op (.payload n)
+        count (cast i64 (.count n))
+        result (shape (mut f) (.type n))
+        a (.alc (.nodes (.body f)))
+        r
+          (R
+            :x (scratch! (mut f))
+            :y (scratch! (mut f))
+            :i (scratch! (mut f))
+            :t (scratch! (mut f)))
+        x (.x r)
+        ix (.i r)
+        (mut o)
+          (Operands
+            :shapes (ArrayList::new [Shape] a)
+            :offs (ArrayList::new [i64] a)
+            :vals (ArrayList::new [Loc] a))]
+    (for i (range 0 count)
+      (let [operand (child f n (cast u32 i))
+            s (shape (mut f) (type-of f operand))
+            value (val f operand)]
+        (push! (mut (.shapes o)) s)
+        (push! (mut (.vals o)) value)
+        (push! (mut (.offs o)) (if (.vector s) (spill! (mut f) s value) -1))))
+    (let [out
+            (if (.vector result)
+                (let [off
+                        (slot! (mut f)
+                               (.bytes result)
+                               (align-of (mut f) (.type n)))]
+                  (zero-slot! (mut f) off (.bytes result))
+                  off)
+                -1)
+          s0 (if (> count 0) (shape-at o 0) result)]
+      (when (or (= op v/COMPRESS) (= op v/COMPRESS-STORE) (= op v/EXPAND-LOAD))
+        (i64-const! (mut f) 0)
+        (lset! (mut f) ix))
+      (cond (= op v/LANES) (set-val! (mut f) id (loc IMM (.lanes s0)))
+            (v/scan? op)
+              (let [lanes (.lanes result)
+                    (mut distance) 1]
+                (push-frame! (mut f) out)
+                (push-frame! (mut f) (off-at o 0))
+                (copy-bytes! (mut f) (.bytes result))
+                ; descending stores read only values from the previous tree stage
+                (while (< distance lanes)
+                  (for j (range 0 (- lanes distance))
+                    (let [i (- (- lanes 1) j)]
+                      (lane! (mut f) result out i)
+                      (lset! (mut f) x)
+                      (lane! (mut f) result out (- i distance))
+                      (lset! (mut f) (.y r))
+                      (lane-op! (mut f) r result op)
+                      (lane-set! (mut f) result out i x)))
+                  (set! distance (* distance 2)))
+                (set-val! (mut f) id (loc SLOT out)))
+            (= op v/COMPRESS)
+              (let [lanes (.lanes result)]
+                (for i (range 0 lanes)
+                  (lane! (mut f) (shape-at o 2) (off-at o 2) i)
+                  (lset! (mut f) x)
+                  (lane-set! (mut f) result out i x))
+                (for i (range 0 lanes)
+                  (lane-or! (mut f) r (shape-at o 1) (off-at o 1) i)
+                  (lane! (mut f) s0 (off-at o 0) i)
+                  (lset! (mut f) x)
+                  (lane-set-at! (mut f) result out ix x (.t r))
+                  (lget! (mut f) ix)
+                  (i64-const! (mut f) 1)
+                  (add! (mut f))
+                  (lset! (mut f) ix)
+                  (end! (mut f)))
+                (set-val! (mut f) id (loc SLOT out)))
+            (= op v/COMPRESS-STORE)
+              (let [values (shape-at o 2)]
+                (for i (range 0 (.lanes values))
+                  (lane-or! (mut f) r (shape-at o 1) (off-at o 1) i)
+                  (lane! (mut f) values (off-at o 2) i)
+                  (lset! (mut f) x)
+                  (element-set-at! (mut f) values (val-at o 0) ix x)
+                  (lget! (mut f) ix)
+                  (i64-const! (mut f) 1)
+                  (add! (mut f))
+                  (lset! (mut f) ix)
+                  (end! (mut f)))
+                (set-val! (mut f) id (loc IMM 0)))
+            (= op v/EXPAND-LOAD)
+              (do
+                (for i (range 0 (.lanes result))
+                  (lane-or! (mut f) r (shape-at o 1) (off-at o 1) i)
+                  (element-at! (mut f) result (val-at o 0) ix)
+                  (lset! (mut f) x)
+                  (lget! (mut f) ix)
+                  (i64-const! (mut f) 1)
+                  (add! (mut f))
+                  (lset! (mut f) ix)
+                  (op! (mut f) 0x05)
+                  (lane! (mut f) (shape-at o 2) (off-at o 2) i)
+                  (lset! (mut f) x)
+                  (end! (mut f))
+                  (lane-set! (mut f) result out i x))
+                (set-val! (mut f) id (loc SLOT out)))
+            (= op v/EXTRACT)
+              (do
+                (push-x! (mut f) (val-at o 1))
+                (lset! (mut f) ix)
+                (i64-const! (mut f) 0)
+                (lset! (mut f) x)
+                (lget! (mut f) ix)
+                (i64-const! (mut f) (.lanes s0))
+                (op! (mut f) 0x54)
+                (block! (mut f) 0x04)
+                (lane-at! (mut f) s0 (off-at o 0) ix)
+                (lset! (mut f) x)
+                (end! (mut f))
+                (scalar-result! (mut f) id r))
+            (= op v/MASK-BITS)
+              (do
+                (i64-const! (mut f) 0)
+                (lset! (mut f) x)
+                (for i (range 0 (.lanes s0))
+                  (lget! (mut f) x)
+                  (lane! (mut f) s0 (off-at o 0) i)
+                  (when (> i 0) (i64-const! (mut f) i) (shl! (mut f)))
+                  (or! (mut f))
+                  (lset! (mut f) x))
+                (scalar-result! (mut f) id r))
+            (= op v/BITCAST)
+              (let [size
+                      (if (< (.bytes s0) (.bytes result))
+                          (.bytes s0)
+                          (.bytes result))]
+                (push-frame! (mut f) out)
+                (push-frame! (mut f) (off-at o 0))
+                (copy-bytes! (mut f) size)
+                (set-val! (mut f) id (loc SLOT out)))
+            (.vector result)
+              (do
+                (when (!= op v/ZERO)
+                  (for i (range 0 (.lanes result))
+                    (result-lane! (mut f) r op result s0 o i)
+                    (lane-set! (mut f) result out i x)))
+                (set-val! (mut f) id (loc SLOT out)))
+            (v/memory-store? op)
+              (let [vi (- count 1)
+                    values (shape-at o vi)
+                    masked (v/memory-masked? op)
+                    indexed (v/memory-indexed? op)]
+                (for i (range 0 (.lanes values))
+                  (when masked
+                    (let [m (if indexed 2 1)]
+                      (lane-or! (mut f) r (shape-at o m) (off-at o m) i)))
+                  (lane! (mut f) values (off-at o vi) i)
+                  (lset! (mut f) x)
+                  (if indexed
+                      (do
+                        (lane! (mut f) (shape-at o 1) (off-at o 1) i)
+                        (lset! (mut f) ix)
+                        (element-set-at! (mut f) values (val-at o 0) ix x))
+                      (element-set! (mut f) values (val-at o 0) i x))
+                  (when masked (end! (mut f))))
+                (set-val! (mut f) id (loc IMM 0)))
+            (v/reduction? op)
+              (do
+                (lane! (mut f) s0 (off-at o 0) 0)
+                (lset! (mut f) x)
+                (for i (range 1 (.lanes s0))
+                  (lane! (mut f) s0 (off-at o 0) i)
+                  (lset! (mut f) (.y r))
+                  (lane-op! (mut f) r s0 op))
+                (scalar-result! (mut f) id r))
+            :else (unimplemented! (mut f) op)))
+    (free! (mut (.shapes o)))
+    (free! (mut (.offs o)))
+    (free! (mut (.vals o)))))

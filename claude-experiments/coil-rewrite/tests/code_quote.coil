@@ -1,0 +1,623 @@
+(module rewrite.tests.code_quote)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.code" :as code)
+(import "rewrite.code_quote" :as quote)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(defn unwrap [(r (Result (ptr i8) code/Error))] (-> (ptr i8))
+  (match r (Ok [v] v) (_ (do (assert false) (p/cast (ptr i8) 0)))))
+
+(deftest plain-quote-freshens-symbols-and-containers-without-changing-data
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/adopt! (mut store)
+                                 a
+                                 "quote"
+                                 (sources/copy-bytes a
+                                                     "(x [42 :k \"s\"] 'y () [])")
+                                 (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        form (unwrap (code/nth! (mut context) root 0))
+        (mut module) (sources/copy-bytes a "definition")
+        first (unwrap (quote/evaluate! (mut context) form (slice module)))
+        second (unwrap (quote/evaluate! (mut context) form "other"))]
+    (free! (mut module))
+    (for pair [first second]
+      (match (code/equal? (mut context) form pair)
+        (Ok [v] (assert v))
+        (_ (assert false))))
+    (assert-eq (len (.identities context)) 19)
+    (match (code/origin-of context first)
+      (Ok [(Some [origin])]
+          (match (code/origin-of context form)
+            (Ok [(Some [expected])]
+                (do
+                  (assert-eq (.file origin) (.file expected))
+                  (assert-eq (.node origin) (.node expected))))
+            (_ (assert false))))
+      (_ (assert false)))
+    (match (code/identity context form) (Ok [(None [])] 0) (_ (assert false)))
+    (let [one
+            (match (code/identity context first)
+              (Ok [(Some [id])] id)
+              (_ (do (assert false) (zeroed code/Identity))))
+          two
+            (match (code/identity context second)
+              (Ok [(Some [id])] id)
+              (_ (do (assert false) (zeroed code/Identity))))
+          symbol (unwrap (code/nth! (mut context) first 0))
+          vector (unwrap (code/nth! (mut context) first 1))
+          integer (unwrap (code/nth! (mut context) vector 0))
+          original-vector (unwrap (code/nth! (mut context) form 1))
+          original-integer (unwrap (code/nth! (mut context) original-vector 0))
+          requoted (unwrap (quote/evaluate! (mut context) first "fallback"))]
+      (assert (!= (.scope one) (.scope two)))
+      (assert-eq (code/definition-module one) "definition")
+      (assert (!= (p/cast u64 integer) (p/cast u64 original-integer)))
+      (let [second-vector (unwrap (code/nth! (mut context) second 1))
+            second-integer (unwrap (code/nth! (mut context) second-vector 0))]
+        (assert-eq integer second-integer))
+      (match (code/identity context original-integer)
+        (Ok [(None [])] 0)
+        (_ (assert false)))
+      (for node [symbol vector]
+        (match (code/identity context node)
+          (Ok [(Some [id])] (assert-eq (.scope id) (.scope one)))
+          (_ (assert false))))
+      (match (code/identity context integer)
+        (Ok [(Some [id])]
+            (assert-eq (.origin id) code/AUTHORED)
+            (assert-eq (.scope id) (: 0 u64)))
+        (_ (assert false)))
+      (match (code/identity context requoted)
+        (Ok [(Some [id])]
+            (do
+              (assert (!= (.scope id) (.scope one)))
+              (assert-eq (code/definition-module id) "definition")))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (match (quote/evaluate! (mut context) form "closed")
+      (Err [(code/Closed)] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut store))))
+
+(deftest plain-quote-is-stack-safe-and-rejects-identity-exhaustion
+  (assert-eq (sizeof quote/Frame) 32)
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut text) (ArrayList::new [u8] a)]
+    (for _ (range 0 100000) (push! (mut text) (: 40 u8)))
+    (push! (mut text) (: 120 u8))
+    (for _ (range 0 100000) (push! (mut text) (: 41 u8)))
+    (let [file
+            (match (sources/adopt! (mut store)
+                                   a
+                                   "deep quote"
+                                   text
+                                   (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root (unwrap (code/admit! (mut context) file))
+          result (unwrap (quote/evaluate! (mut context) root "deep.module"))]
+      (match (code/equal? (mut context) root result)
+        (Ok [v] (assert v))
+        (_ (assert false)))
+      (assert-eq (len (.identities context)) 100002)
+      (set! (.introduction context) (: 18446744073709551615 u64))
+      (match (quote/evaluate! (mut context) root "overflow")
+        (Err [(code/Capacity)] 0)
+        (_ (assert false)))
+      (match (quote/evaluate! (mut context) (p/cast (ptr i8) 1) "invalid")
+        (Err [(code/InvalidHandle)] 0)
+        (_ (assert false)))
+      (code/close! (mut context)))
+    (sources/free-store! (mut store))))
+
+(deftest quote-registry-captures-files-deduplicates-modules-and-checks-indices
+  (let [a (malloc-allocator)
+        (mut source) (sources/new a)
+        (mut destination) (sources/new a)
+        original
+          (match (sources/add! (mut source)
+                               a
+                               "template"
+                               "(name 42)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        dummy
+          (match (sources/add! (mut destination)
+                               a
+                               "prefix"
+                               "0"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut destination)) a)
+        site (sources/Site :file original :node 1)
+        first
+          (match (quote/capture! (mut context) (mut source) site "one")
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        second
+          (match (quote/capture! (mut context) (mut source) site "two")
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (assert (!= first second))
+    (for _ (range 0 100)
+      (match (quote/capture! (mut context) (mut source) site "one")
+        (Ok [id] (assert-eq id first))
+        (_ (assert false)))
+      (match (quote/capture! (mut context) (mut source) site "two")
+        (Ok [id] (assert-eq id second))
+        (_ (assert false))))
+    (assert-eq (len (.quotes context)) 2)
+    (assert-eq (len (.files destination)) 2)
+    (match (quote/capture! (mut context)
+                           (mut source)
+                           (sources/Site :file original :node 999)
+                           "invalid")
+      (Err [(code/MissingSource)] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut source))
+    (for id [first second]
+      (let [value
+              (unwrap (quote/evaluate-template! (mut context) (cast i64 id)))]
+        (match (code/identity context value)
+          (Ok [(Some [identity])]
+              (assert-eq (code/definition-module identity)
+                         (if (= id first) "one" "two")))
+          (_ (assert false)))
+        (match (code/origin-of context value)
+          (Ok [(Some [origin])]
+              (assert-eq (.file origin) (: 1 u32))
+              (assert-eq (.node origin) (: 1 u32)))
+          (_ (assert false)))))
+    (for id [(: -1 i64) 2 4294967296]
+      (match (quote/evaluate-template! (mut context) id)
+        (Err [(code/QuoteIndex [at count])]
+             (assert-eq at id)
+             (assert-eq count (: 2 u32)))
+        (_ (assert false))))
+    (assert-eq (len (.quotes context)) 2)
+    (code/close! (mut context))
+    (sources/free-store! (mut destination))))
+
+(deftest identifier-equality-distinguishes-lexical-scopes-and-definition-modules
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "identifiers"
+                               "(x x y 42)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        form (unwrap (code/nth! (mut context) root 0))
+        first (unwrap (quote/evaluate! (mut context) form "definition"))
+        second (unwrap (quote/evaluate! (mut context) form "definition"))
+        other (unwrap (quote/evaluate! (mut context) form "other"))
+        x (unwrap (code/nth! (mut context) first 0))
+        same (unwrap (code/nth! (mut context) first 1))
+        y (unwrap (code/nth! (mut context) first 2))
+        later (unwrap (code/nth! (mut context) second 0))
+        foreign (unwrap (code/nth! (mut context) other 0))
+        source-x (unwrap (code/nth! (mut context) form 0))
+        source-same (unwrap (code/nth! (mut context) form 1))
+        number (unwrap (code/nth! (mut context) form 3))]
+    (for mode (range 0 2)
+      (let [compare-free (= mode 1)]
+        (match (code/identifier-equal? context x same compare-free)
+          (Ok [v] (assert v))
+          (_ (assert false)))
+        (match (code/identifier-equal? context
+                                       source-x
+                                       source-same
+                                       compare-free)
+          (Ok [v] (assert v))
+          (_ (assert false)))
+        (match (code/identifier-equal? context x y compare-free)
+          (Ok [v] (assert (not v)))
+          (_ (assert false)))
+        (match (code/identifier-equal? context x foreign compare-free)
+          (Ok [v] (assert (not v)))
+          (_ (assert false)))
+        (match (code/identifier-equal? context x later compare-free)
+          (Ok [v] (assert-eq v compare-free))
+          (_ (assert false)))
+        (match (code/identifier-equal? context x number compare-free)
+          (Err [(code/Expected [_])] 0)
+          (_ (assert false)))
+        (match (code/identifier-equal? context number x compare-free)
+          (Err [(code/Expected [_])] 0)
+          (_ (assert false)))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest container-replacement-keeps-prototype-context-and-snapshots-cross-file-children
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        proto-file
+          (match (sources/add! (mut store)
+                               a
+                               "prototype"
+                               "[old]"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        kids-file
+          (match (sources/add! (mut store)
+                               a
+                               "children"
+                               "(x 42)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        proto-root (unwrap (code/admit! (mut context) proto-file))
+        kids-root (unwrap (code/admit! (mut context) kids-file))
+        proto
+          (unwrap (quote/evaluate! (mut context)
+                                   (unwrap (code/nth! (mut context)
+                                                      proto-root
+                                                      0))
+                                   "definition"))
+        kids (unwrap (code/nth! (mut context) kids-root 0))
+        replacement (unwrap (code/list-like! (mut context) proto kids))
+        window (unwrap (code/slice! (mut context) replacement 0 1))
+        tail (unwrap (code/rest! (mut context) replacement))]
+    (match (code/tag context replacement)
+      (Ok [tag] (assert-eq tag (: 6 u32)))
+      (_ (assert false)))
+    (for value [replacement window tail]
+      (match (code/identity context value)
+        (Ok [(Some [id])]
+            (assert-eq (code/definition-module id) "definition")
+            (assert-eq (.scope id) (: 1 u64)))
+        (_ (assert false)))
+      (match (code/origin-of context value)
+        (Ok [(Some [origin])] (assert-eq (.file origin) proto-file))
+        (_ (assert false))))
+    (let [symbol (unwrap (code/nth! (mut context) window 0))
+          integer (unwrap (code/nth! (mut context) tail 0))
+          builder (unwrap (code/builder! (mut context)))
+          pushed (unwrap (code/push! (mut context) builder symbol))
+          list (unwrap (code/freeze! (mut context) builder))
+          snapshot (unwrap (code/list-like! (mut context) proto list))
+          expected
+            (unwrap (code/list! (mut context) proto [symbol integer] true))]
+      (match (code/equal? (mut context) replacement expected)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (match (code/text context symbol)
+        (Ok [text] (assert-eq text "x"))
+        (_ (assert false)))
+      (match (code/origin-of context symbol)
+        (Ok [(Some [origin])] (assert-eq (.file origin) kids-file))
+        (_ (assert false)))
+      (match (code/integer context integer)
+        (Ok [value] (assert-eq value 42))
+        (_ (assert false)))
+      (for _ (range 0 1000) (unwrap (code/push! (mut context) builder integer)))
+      (match (code/count! (mut context) snapshot)
+        (Ok [count] (assert-eq count 1))
+        (_ (assert false)))
+      (match (code/nth! (mut context) snapshot 0)
+        (Ok [p] (assert-eq p symbol))
+        (_ (assert false)))
+      (match (code/list-like! (mut context) symbol list)
+        (Err [(code/Expected [_])] 0)
+        (_ (assert false)))
+      (match (code/list-like! (mut context) proto integer)
+        (Err [(code/Expected [_])] 0)
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest explicit-identifiers-preserve-provenance-and-own-caller-name-bytes
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "identifier source"
+                               "(x 42 :key \"name\")"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        form (unwrap (code/nth! (mut context) root 0))
+        quoted (unwrap (quote/evaluate! (mut context) form "definition"))
+        (mut bytes) (sources/copy-bytes a "temporary")
+        fresh (unwrap (code/fresh-identifier! (mut context) (slice bytes)))
+        other (unwrap (code/fresh-identifier! (mut context) "temporary"))
+        derived
+          (unwrap (code/datum-to-syntax! (mut context) fresh (slice bytes)))
+        contextual (unwrap (code/datum-to-syntax! (mut context) quoted "x"))
+        stripped (unwrap (code/syntax-to-datum! (mut context) contextual))
+        integer (unwrap (code/nth! (mut context) form 1))
+        source-derived
+          (unwrap (code/datum-to-syntax! (mut context) integer "x"))]
+    (assert-eq (sizeof code/Identity) 24)
+    (free! (mut bytes))
+    (for item [fresh derived]
+      (match (code/text context item)
+        (Ok [name] (assert-eq name "temporary"))
+        (_ (assert false)))
+      (match (code/identity context item)
+        (Ok [(Some [id])]
+            (assert-eq (.origin id) (: 2 u8))
+            (assert-eq (code/definition-module id) ""))
+        (_ (assert false))))
+    (match (code/identifier-equal? context fresh derived false)
+      (Ok [v] (assert v))
+      (_ (assert false)))
+    (match (code/identifier-equal? context fresh other true)
+      (Ok [v] (assert (not v)))
+      (_ (assert false)))
+    (match (code/identity context contextual)
+      (Ok [(Some [id])]
+          (assert-eq (.origin id) (: 4 u8))
+          (assert-eq (.scope id) (: 1 u64))
+          (assert-eq (code/definition-module id) "definition"))
+      (_ (assert false)))
+    (for item [stripped source-derived]
+      (match (code/identity context item)
+        (Ok [(Some [id])]
+            (assert-eq (.scope id) (: 0 u64))
+            (assert-eq (code/definition-module id) "")
+            (assert-eq (.origin id) (if (= item stripped) (: 5 u8) 4)))
+        (_ (assert false))))
+    (match (code/origin-of context source-derived)
+      (Ok [(Some [site])]
+          (match (code/origin-of context integer)
+            (Ok [(Some [expected])] (assert-eq (.node site) (.node expected)))
+            (_ (assert false))))
+      (_ (assert false)))
+    (match (code/syntax-to-datum! (mut context) integer)
+      (Err [(code/Expected [_])] 0)
+      (_ (assert false)))
+    (set! (.introduction context) (: 18446744073709551615 u64))
+    (match (code/fresh-identifier! (mut context) "overflow")
+      (Err [(code/Capacity)] 0)
+      (_ (assert false)))
+    (code/close! (mut context))
+    (match (code/fresh-identifier! (mut context) "closed")
+      (Err [(code/Closed)] 0)
+      (_ (assert false)))
+    (sources/free-store! (mut store))))
+
+(deftest transport-flags-preserve-context-and-quoted-scalars-are-cached-separately
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "transport"
+                               "(42 x)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        form (unwrap (code/nth! (mut context) root 0))
+        scalar (unwrap (code/nth! (mut context) form 0))
+        authored (unwrap (quote/evaluate! (mut context) scalar "definition"))
+        again (unwrap (quote/evaluate! (mut context) scalar "definition"))
+        transported (unwrap (code/marked! (mut context) scalar true))
+        fresh (unwrap (code/fresh-identifier! (mut context) "x"))
+        carried (unwrap (code/marked! (mut context) fresh true))
+        derived (unwrap (code/datum-to-syntax! (mut context) carried "x"))
+        stripped (unwrap (code/syntax-to-datum! (mut context) carried))
+        quoted (unwrap (quote/evaluate! (mut context) carried "definition"))]
+    (assert-eq (sizeof code/Identity) 24)
+    (for _ (range 0 10000)
+      (assert-eq authored
+                 (unwrap (quote/evaluate! (mut context) scalar "definition"))))
+    (assert-eq authored again)
+    (assert (!= authored scalar))
+    (assert (!= transported scalar))
+    (assert (!= authored transported))
+    (assert-eq (unwrap (code/marked! (mut context) scalar true)) transported)
+    (assert-eq (unwrap (code/marked! (mut context) transported true))
+               transported)
+    (assert-eq (unwrap (code/marked! (mut context) authored true)) authored)
+    (match (code/identity context scalar) (Ok [(None [])] 0) (_ (assert false)))
+    (match (code/identity context authored)
+      (Ok [(Some [id])]
+          (assert-eq (.origin id) code/AUTHORED)
+          (assert-eq (.flags id) (: 0 u8))
+          (assert-eq (.scope id) (: 0 u64)))
+      (_ (assert false)))
+    (match (code/identity context transported)
+      (Ok [(Some [id])]
+          (assert-eq (.origin id) (: 0 u8))
+          (assert-eq (.flags id) (: 1 u8)))
+      (_ (assert false)))
+    (match (code/identifier-equal? context fresh carried false)
+      (Ok [same] (assert same))
+      (_ (assert false)))
+    (for item [carried derived stripped quoted]
+      (match (code/identity context item)
+        (Ok [(Some [id])] (assert-eq (.flags id) (: 1 u8)))
+        (_ (assert false))))
+    (let [builder (unwrap (code/builder! (mut context)))
+          pushed (unwrap (code/push! (mut context) builder scalar))
+          done (unwrap (code/freeze! (mut context) builder))
+          carried-list (unwrap (code/marked! (mut context) done true))
+          snapshot (unwrap (code/slice! (mut context) carried-list 0 1))]
+      (unwrap (code/push! (mut context) builder fresh))
+      (match (code/count! (mut context) carried-list)
+        (Ok [n] (assert-eq n 2))
+        (_ (assert false)))
+      (match (code/count! (mut context) snapshot)
+        (Ok [n] (assert-eq n 1))
+        (_ (assert false))))
+    (let [window (unwrap (code/marked! (mut context) form true))]
+      (match (code/nth! (mut context) window 0)
+        (Ok [child] (assert-eq child scalar))
+        (_ (assert false)))
+      (match (code/equal? (mut context) form window)
+        (Ok [same] (assert same))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest quasiquote-literals-share-only-scalars-and-validate-the-shared-scope
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "literals"
+                               "x 42"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        symbol (unwrap (code/nth! (mut context) root 0))
+        number (unwrap (code/nth! (mut context) root 1))
+        symbol-id
+          (match (quote/register! (mut context) symbol "definition")
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        number-id
+          (match (quote/register! (mut context) number "definition")
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        other-id
+          (match (quote/register! (mut context) number "other")
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        one
+          (match (code/fresh-scope! (mut context))
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u64))))
+        two
+          (match (code/fresh-scope! (mut context))
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u64))))
+        x
+          (unwrap (quote/scoped-literal! (mut context) (cast i64 symbol-id) one))
+        same
+          (unwrap (quote/scoped-literal! (mut context) (cast i64 symbol-id) one))
+        later
+          (unwrap (quote/scoped-literal! (mut context) (cast i64 symbol-id) two))
+        n
+          (unwrap (quote/scoped-literal! (mut context) (cast i64 number-id) one))
+        again
+          (unwrap (quote/scoped-literal! (mut context) (cast i64 number-id) two))
+        other
+          (unwrap (quote/scoped-literal! (mut context) (cast i64 other-id) two))]
+    (assert-eq (sizeof code/QuoteTemplate) 32)
+    (match (code/identifier-equal? context x same false)
+      (Ok [v] (assert v))
+      (_ (assert false)))
+    (match (code/identifier-equal? context x later false)
+      (Ok [v] (assert (not v)))
+      (_ (assert false)))
+    (assert-eq n again)
+    (assert (!= n other))
+    (match (code/identity context n)
+      (Ok [(Some [id])]
+          (assert-eq (.scope id) (: 0 u64))
+          (assert-eq (code/definition-module id) "definition"))
+      (_ (assert false)))
+    (match (code/identity context other)
+      (Ok [(Some [id])] (assert-eq (code/definition-module id) "other"))
+      (_ (assert false)))
+    (match (quote/scoped-literal! (mut context) (cast i64 number-id) 0)
+      (Err [(code/InvalidScope [_])] 0)
+      (_ (assert false)))
+    (match (quote/scoped-literal! (mut context) (cast i64 number-id) (+ two 1))
+      (Err [(code/InvalidScope [_])] 0)
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest frontend-identities-survive-code-admission-and-reserve-introduction-scopes
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "generated"
+                               "x x"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut tree)
+          (match (.tree (get (.files store) (cast i64 file)))
+            (Some [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))]
+    (assert (syntax/set-context! (mut tree)
+                                 1
+                                 100
+                                 "definition"
+                                 code/AUTHORED
+                                 1
+                                 false))
+    (assert (syntax/set-context! (mut tree)
+                                 2
+                                 100
+                                 "definition"
+                                 code/DERIVED
+                                 0
+                                 false))
+    (set! (.tree (elem (mut (.files store)) (cast i64 file))) (Some tree))
+    (let [(mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root (unwrap (code/admit! (mut context) file))
+          one (unwrap (code/nth! (mut context) root 0))
+          two (unwrap (code/nth! (mut context) root 1))
+          carried (unwrap (code/marked! (mut context) two true))
+          fresh (unwrap (code/fresh-identifier! (mut context) "x"))
+          datum (unwrap (code/atom! (mut context) one 1 "x"))
+          derived (unwrap (code/datum-to-syntax! (mut context) datum "x"))
+          stripped (unwrap (code/syntax-to-datum! (mut context) datum))]
+      (match (code/identity context one)
+        (Ok [(Some [id])]
+            (assert-eq (.scope id) (: 100 u64))
+            (assert-eq (.flags id) (: 1 u8))
+            (assert-eq (code/definition-module id) "definition"))
+        (_ (assert false)))
+      (match (code/identity context fresh)
+        (Ok [(Some [id])] (assert-eq (.scope id) (: 101 u64)))
+        (_ (assert false)))
+      (match (code/identity context carried)
+        (Ok [(Some [id])]
+            (assert-eq (.scope id) (: 100 u64))
+            (assert-eq (.flags id) (: 1 u8))
+            (assert-eq (code/definition-module id) "definition"))
+        (_ (assert false)))
+      (match (code/identifier-equal? context one two false)
+        (Ok [v] (assert v))
+        (_ (assert false)))
+      (match (code/identifier-equal? context datum derived false)
+        (Ok [v] (assert v))
+        (_ (assert false)))
+      (match (code/identifier-equal? context datum stripped false)
+        (Ok [v] (assert (not v)))
+        (_ (assert false)))
+      (match (code/identity context derived)
+        (Ok [(Some [id])] (assert (.datum id)))
+        (_ (assert false)))
+      (match (code/identity context stripped)
+        (Ok [(Some [id])] (assert (not (.datum id))))
+        (_ (assert false)))
+      (code/close! (mut context)))
+    (sources/free-store! (mut store))))

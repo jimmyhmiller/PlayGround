@@ -1,0 +1,10 @@
+[package]
+name = "rewrite"
+entry = "src/main.coil"
+source-roots = ["src", "tests"]
+
+[native-dependencies]
+llvm = { flags-command = "llvm-config --ldflags --libs --system-libs" }
+
+[link]
+libs = ["LTO", "curl"]

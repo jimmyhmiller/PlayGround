@@ -1,0 +1,1747 @@
+(module rewrite.wasm_ops)
+(import "rewrite.wasm_core" :use *)
+(import "rewrite.native_bytes" :as bytes)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.constant_values" :as constants)
+(import "rewrite.scalar_ops" :as ops)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.declarations" :as declarations)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; Lowering of the wasm backend's value nodes: scalar arithmetic, memory,
+; aggregates, text, static data, trait objects, bit fields and calls.
+
+; ---------------------------------------------------------------- scalars
+(defn integer-literal! [(f (mut Fn)) (id u32) (type u32) (value u64)] (-> void)
+  (if (wide? f type)
+      (unsupported! (mut f) "a 128-bit integer reached the wasm backend")
+      (set-val! (mut f) id (integer-imm f type value))))
+
+; The float binary op 0..3 (add sub mul div) opcode.
+(defn float-op [(op u32) (single bool)] (-> u64)
+  (+ (if single (: 0x92 u64) 0xA0) (cast u64 op)))
+
+; Ordered comparisons (false on NaN), as LLVM's fcmp o-predicates: 16 lt 17 le 18 gt 19 ge 20 eq.
+(defn float-compare [(op u32) (single bool)] (-> u64)
+  (let [base (if single (: 0x5B u64) 0x61)]
+    (cond (= op 16) (+ base 2)
+          (= op 17) (+ base 4)
+          (= op 18) (+ base 3)
+          (= op 19) (+ base 5)
+          :else base)))
+
+(defn int-compare [(op u32) (signed bool)] (-> u64)
+  (cond (= op 16) (if signed 0x53 0x54)
+        (= op 17) (if signed 0x57 0x58)
+        (= op 18) (if signed 0x55 0x56)
+        (= op 19) (if signed 0x59 0x5A)
+        (= op 20) 0x51
+        :else 0x52))
+
+; A call of a libm function on float operands already evaluated; its bits.
+(defn libm-call! [(f (mut Fn))
+                  (name (slice u8))
+                  (single bool)
+                  (values (slice Loc))] (-> Loc)
+  (let [a (.a (load (.unit f)))
+        (mut keys) (ArrayList::new [u64] a)
+        (mut types) (ArrayList::new [u8] a)
+        key (| KEY-FLOAT (if single (: 32 u64) 64))
+        vt (if single (: 0x7D u8) 0x7C)]
+    (for _ values (push! (mut keys) key) (push! (mut types) vt))
+    (push! (mut keys) key)
+    (push! (mut types) vt)
+    (let [index (libc-import! (mut f) name (slice keys) (slice types))
+          slot (slot! (mut f) 8 8)]
+      (free! (mut keys))
+      (free! (mut types))
+      (fp! (mut f))
+      (for v values (push-float! (mut f) v single))
+      (call-import! (mut f) index)
+      (float-bits! (mut f) single)
+      (mem-store! (mut f) 8 (p/cast u64 slot))
+      (loc SLOT slot))))
+
+(defn binary! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [l (child f n 0)
+        r (child f n 1)
+        operand (type-of f l)
+        op (.payload n)
+        kind (kind-of f operand)
+        lv (val f l)
+        rv (val f r)]
+    (cond (= kind k/FLOAT)
+            (let [single (f32? f operand)]
+              (cond (ops/comparison? op)
+                      (let [slot (begin-x! (mut f))]
+                        (push-float! (mut f) lv single)
+                        (push-float! (mut f) rv single)
+                        (if (= op 21)
+                            ; ordered not-equal: lt | gt (false when either side is NaN)
+                            (do
+                              (op! (mut f) (float-compare 16 single))
+                              (push-float! (mut f) lv single)
+                              (push-float! (mut f) rv single)
+                              (op! (mut f) (float-compare 18 single))
+                              (op! (mut f) 0x72))
+                            (op! (mut f) (float-compare op single)))
+                        (op! (mut f) 0xAD)
+                        (end-x! (mut f) id slot))
+                    ; frem is C fmod: wasm has no float remainder instruction
+                    (= op 4)
+                      (set-val! (mut f)
+                                id
+                                (libm-call! (mut f)
+                                            (if single "fmodf" "fmod")
+                                            single
+                                            (: [lv rv] (slice Loc))))
+                    (> op 4) (internal! (mut f) "unsupported float binary op")
+                    :else
+                      (let [slot (begin-x! (mut f))]
+                        (push-float! (mut f) lv single)
+                        (push-float! (mut f) rv single)
+                        (op! (mut f) (float-op op single))
+                        (float-bits! (mut f) single)
+                        (end-x! (mut f) id slot))))
+          (wide? f operand)
+            (unsupported! (mut f)
+                          "128-bit integer arithmetic reached the wasm backend")
+          :else
+            (let [bits (bits-of f operand)
+                  signed (= kind k/SIGNED)]
+              (cond (ops/comparison? op)
+                      (let [slot (begin-x! (mut f))]
+                        (push-x! (mut f) lv)
+                        (push-x! (mut f) rv)
+                        (op! (mut f) (int-compare op signed))
+                        (op! (mut f) 0xAD)
+                        (end-x! (mut f) id slot))
+                    (ops/special? op) (special! (mut f) id op lv rv bits signed)
+                    :else
+                      (let [slot (begin-x! (mut f))]
+                        (if (or (= op 5) (= op 6))
+                            ; unsigned division of the operands' low bits
+                            (do
+                              (push-x! (mut f) lv)
+                              (when signed (zero-extend! (mut f) bits))
+                              (push-x! (mut f) rv)
+                              (when signed (zero-extend! (mut f) bits))
+                              (op! (mut f) (if (= op 5) 0x80 0x82)))
+                            (do
+                              (push-x! (mut f) lv)
+                              (push-x! (mut f) rv)
+                              (op! (mut f)
+                                   (cond (= op 0) 0x7C
+                                         (= op 1) 0x7D
+                                         (= op 2) 0x7E
+                                         (= op 3) (if signed 0x7F 0x80)
+                                         (= op 4) (if signed 0x81 0x82)
+                                         (= op 7) 0x83
+                                         (= op 8) 0x84
+                                         (= op 9) 0x85
+                                         (= op 10) 0x86
+                                         :else (if signed 0x87 0x88)))))
+                        (canon! (mut f) bits signed)
+                        (end-x! (mut f) id slot)))))))
+
+; The high 64 bits of the unsigned 128-bit product of locals A and B onto the stack.
+(defn umulhi! [(f (mut Fn)) (a u32) (b u32)] (-> void)
+  (let [u (scratch! (mut f))
+        v (scratch! (mut f))
+        mask (: 4294967295 i64)]
+    ; u = a_hi * b_lo + ((a_lo * b_lo) >> 32)
+    (local-get! (mut f) a)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (local-get! (mut f) b)
+    (i64-const! (mut f) mask)
+    (op! (mut f) 0x83)
+    (op! (mut f) 0x7E)
+    (local-get! (mut f) a)
+    (i64-const! (mut f) mask)
+    (op! (mut f) 0x83)
+    (local-get! (mut f) b)
+    (i64-const! (mut f) mask)
+    (op! (mut f) 0x83)
+    (op! (mut f) 0x7E)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (add! (mut f))
+    (local-set! (mut f) u)
+    ; v = a_lo * b_hi + (u & mask)
+    (local-get! (mut f) a)
+    (i64-const! (mut f) mask)
+    (op! (mut f) 0x83)
+    (local-get! (mut f) b)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (op! (mut f) 0x7E)
+    (local-get! (mut f) u)
+    (i64-const! (mut f) mask)
+    (op! (mut f) 0x83)
+    (add! (mut f))
+    (local-set! (mut f) v)
+    ; hi = a_hi * b_hi + (u >> 32) + (v >> 32)
+    (local-get! (mut f) a)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (local-get! (mut f) b)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (op! (mut f) 0x7E)
+    (local-get! (mut f) u)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (add! (mut f))
+    (local-get! (mut f) v)
+    (i64-const! (mut f) 32)
+    (op! (mut f) 0x88)
+    (add! (mut f))))
+
+; The high 64 bits of the signed product: umulhi - (a < 0 ? b : 0) - (b < 0 ? a : 0).
+(defn mulhi! [(f (mut Fn)) (a u32) (b u32) (signed bool)] (-> void)
+  (umulhi! (mut f) a b)
+  (when signed
+    (local-get! (mut f) b)
+    (local-get! (mut f) a)
+    (i64-const! (mut f) 63)
+    (op! (mut f) 0x87)
+    (op! (mut f) 0x83)
+    (op! (mut f) 0x7D)
+    (local-get! (mut f) a)
+    (local-get! (mut f) b)
+    (i64-const! (mut f) 63)
+    (op! (mut f) 0x87)
+    (op! (mut f) 0x83)
+    (op! (mut f) 0x7D)))
+
+; rotl/rotr, the high product half, and the overflow predicates at width bits.
+(defn special! [(f (mut Fn))
+                (id u32)
+                (op u32)
+                (lv Loc)
+                (rv Loc)
+                (bits u64)
+                (signed bool)] (-> void)
+  (let [a (scratch! (mut f))
+        b (scratch! (mut f))]
+    (push-x! (mut f) lv)
+    (local-set! (mut f) a)
+    (push-x! (mut f) rv)
+    (local-set! (mut f) b)
+    (let [slot (begin-x! (mut f))]
+      (cond (or (= op 32) (= op 33))
+              (cond (= bits 64)
+                      (do
+                        (local-get! (mut f) a)
+                        (local-get! (mut f) b)
+                        (op! (mut f) (if (= op 32) 0x89 0x8A)))
+                    (= bits 32)
+                      (do
+                        (local-get! (mut f) a)
+                        (op! (mut f) 0xA7)
+                        (local-get! (mut f) b)
+                        (op! (mut f) 0xA7)
+                        (op! (mut f) (if (= op 32) 0x77 0x78))
+                        (op! (mut f) (if signed 0xAC 0xAD)))
+                    :else
+                      (let [width (p/cast i64 bits)]
+                        ; x = low bits of a; n = b mod bits
+                        (local-get! (mut f) a)
+                        (zero-extend! (mut f) bits)
+                        (local-set! (mut f) a)
+                        (local-get! (mut f) b)
+                        (i64-const! (mut f) width)
+                        (op! (mut f) 0x82)
+                        (local-set! (mut f) b)
+                        (local-get! (mut f) a)
+                        (local-get! (mut f) b)
+                        (op! (mut f) (if (= op 32) 0x86 0x88))
+                        (local-get! (mut f) a)
+                        (i64-const! (mut f) width)
+                        (local-get! (mut f) b)
+                        (op! (mut f) 0x7D)
+                        (op! (mut f) (if (= op 32) 0x88 0x86))
+                        (op! (mut f) 0x84)
+                        (canon! (mut f) bits signed)))
+            (= op 34)
+              (cond (= bits 64) (mulhi! (mut f) a b signed)
+                    (<= bits 32)
+                      (do
+                        (local-get! (mut f) a)
+                        (local-get! (mut f) b)
+                        (op! (mut f) 0x7E)
+                        (i64-const! (mut f) (p/cast i64 bits))
+                        (op! (mut f) (if signed 0x87 0x88))
+                        (canon! (mut f) bits signed))
+                    :else
+                      ; (lo >> bits) | (hi << (64 - bits))
+                      (do
+                        (local-get! (mut f) a)
+                        (local-get! (mut f) b)
+                        (op! (mut f) 0x7E)
+                        (i64-const! (mut f) (p/cast i64 bits))
+                        (op! (mut f) 0x88)
+                        (mulhi! (mut f) a b signed)
+                        (i64-const! (mut f) (p/cast i64 (- 64 bits)))
+                        (op! (mut f) 0x86)
+                        (op! (mut f) 0x84)
+                        (canon! (mut f) bits signed)))
+            (= op 37)
+              (if (<= bits 32)
+                  (let [product (scratch! (mut f))]
+                    (local-get! (mut f) a)
+                    (local-get! (mut f) b)
+                    (op! (mut f) 0x7E)
+                    (local-tee! (mut f) product)
+                    (canon! (mut f) bits signed)
+                    (local-get! (mut f) product)
+                    (op! (mut f) 0x52)
+                    (op! (mut f) 0xAD))
+                  (let [low (scratch! (mut f))]
+                    (local-get! (mut f) a)
+                    (local-get! (mut f) b)
+                    (op! (mut f) 0x7E)
+                    (local-set! (mut f) low)
+                    ; the high half differs from the low half's sign (or zero)
+                    (mulhi! (mut f) a b signed)
+                    (if signed
+                        (do
+                          (local-get! (mut f) low)
+                          (i64-const! (mut f) 63)
+                          (op! (mut f) 0x87))
+                        (i64-const! (mut f) 0))
+                    (op! (mut f) 0x52)
+                    (when (< bits 64)
+                      (local-get! (mut f) low)
+                      (canon! (mut f) bits signed)
+                      (local-get! (mut f) low)
+                      (op! (mut f) 0x52)
+                      (op! (mut f) 0x72))
+                    (op! (mut f) 0xAD)))
+            :else
+              (if (= bits 64)
+                  (do
+                    (cond (and signed (= op 35))
+                            ; ((a ^ r) & (b ^ r)) < 0, r = a + b
+                            (do
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) b)
+                              (add! (mut f))
+                              (op! (mut f) 0x85)
+                              (local-get! (mut f) b)
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) b)
+                              (add! (mut f))
+                              (op! (mut f) 0x85)
+                              (op! (mut f) 0x83)
+                              (i64-const! (mut f) 0)
+                              (op! (mut f) 0x53))
+                          signed
+                            ; ((a ^ b) & (a ^ r)) < 0, r = a - b
+                            (do
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) b)
+                              (op! (mut f) 0x85)
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) b)
+                              (op! (mut f) 0x7D)
+                              (op! (mut f) 0x85)
+                              (op! (mut f) 0x83)
+                              (i64-const! (mut f) 0)
+                              (op! (mut f) 0x53))
+                          (= op 35)
+                            (do
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) b)
+                              (add! (mut f))
+                              (local-get! (mut f) a)
+                              (op! (mut f) 0x54))
+                          :else
+                            (do
+                              (local-get! (mut f) a)
+                              (local-get! (mut f) b)
+                              (op! (mut f) 0x54)))
+                    (op! (mut f) 0xAD))
+                  (let [r (scratch! (mut f))]
+                    (local-get! (mut f) a)
+                    (local-get! (mut f) b)
+                    (op! (mut f) (if (= op 35) 0x7C 0x7D))
+                    (local-tee! (mut f) r)
+                    (canon! (mut f) bits signed)
+                    (local-get! (mut f) r)
+                    (op! (mut f) 0x52)
+                    (op! (mut f) 0xAD))))
+      (end-x! (mut f) id slot))))
+
+; Integer unary OP (0 not, 1 clz, 2 ctz, 3 popcount, 4 byte swap).
+(defn unary! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [type (.type n)
+        op (.payload n)
+        value (val f (child f n 0))]
+    (if (wide? f type)
+        (unsupported! (mut f)
+                      "128-bit integer arithmetic reached the wasm backend")
+        (let [bits (bits-of f type)
+              signed (signed-type? f type)
+              slot (begin-x! (mut f))]
+          (cond (= op 0)
+                  (do
+                    (push-x! (mut f) value)
+                    (i64-const! (mut f) -1)
+                    (op! (mut f) 0x85))
+                (= op 1)
+                  (do
+                    (push-x! (mut f) value)
+                    (zero-extend! (mut f) bits)
+                    (op! (mut f) 0x79)
+                    (when (< bits 64)
+                      (i64-const! (mut f) (p/cast i64 (- 64 bits)))
+                      (op! (mut f) 0x7D)))
+                (= op 2)
+                  (do
+                    (push-x! (mut f) value)
+                    (zero-extend! (mut f) bits)
+                    (when (< bits 64)
+                      (i64-const! (mut f) (p/cast i64 (<< (: 1 u64) bits)))
+                      (op! (mut f) 0x84))
+                    (op! (mut f) 0x7A))
+                (= op 3)
+                  (do
+                    (push-x! (mut f) value)
+                    (zero-extend! (mut f) bits)
+                    (op! (mut f) 0x7B))
+                :else
+                  (let [count (cast i64 (/ bits 8))]
+                    (i64-const! (mut f) 0)
+                    (for i (range 0 count)
+                      (push-x! (mut f) value)
+                      (when (> i 0)
+                        (i64-const! (mut f) (* i 8))
+                        (op! (mut f) 0x88))
+                      (i64-const! (mut f) 255)
+                      (op! (mut f) 0x83)
+                      (let [to (* (- (- count 1) i) 8)]
+                        (when (> to 0)
+                          (i64-const! (mut f) to)
+                          (op! (mut f) 0x86)))
+                      (op! (mut f) 0x84))))
+          (canon! (mut f) bits signed)
+          (end-x! (mut f) id slot)))))
+
+; The LLVM backend's cast semantics on the canonical i64: integer widths
+; re-extend from the target width; float -> integer truncates toward zero,
+; saturating; integer -> float honours the source's signedness.
+(defn cast! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [source (child f n 0)
+        from (type-of f source)
+        to (.type n)
+        fk (kind-of f from)
+        tk (kind-of f to)
+        value (val f source)]
+    (cond (or (wide? f from) (wide? f to))
+            (unsupported! (mut f)
+                          "a 128-bit integer conversion reached the wasm backend")
+          (or (= (class-of f from) MEM-CLASS) (= (class-of f to) MEM-CLASS))
+            (if (= from to)
+                (set-val! (mut f) id value)
+                (internal! (mut f)
+                           "a cast between memory types reached the wasm backend"))
+          (and (= fk k/FLOAT) (= tk k/FLOAT))
+            (let [a (f32? f from)
+                  b (f32? f to)]
+              (if (= a b)
+                  (set-val! (mut f) id value)
+                  (let [slot (begin-x! (mut f))]
+                    (push-float! (mut f) value a)
+                    (op! (mut f) (if a 0xBB 0xB6))
+                    (float-bits! (mut f) b)
+                    (end-x! (mut f) id slot))))
+          (= tk k/FLOAT)
+            (let [b (f32? f to)
+                  slot (begin-x! (mut f))
+                  signed (= fk k/SIGNED)]
+              (push-x! (mut f) value)
+              (op! (mut f) (+ (if b (: 0xB4 u64) 0xB9) (if signed (: 0 u64) 1)))
+              (float-bits! (mut f) b)
+              (end-x! (mut f) id slot))
+          (= fk k/FLOAT)
+            (let [a (f32? f from)
+                  slot (begin-x! (mut f))
+                  signed (= tk k/SIGNED)]
+              (push-float! (mut f) value a)
+              ; i64.trunc_sat_f32_s/_u (4/5), i64.trunc_sat_f64_s/_u (6/7)
+              (op! (mut f) 0xFC)
+              (uleb! (mut f) (+ (if a (: 4 u64) 6) (if signed (: 0 u64) 1)))
+              (canon! (mut f) (bits-of f to) signed)
+              (end-x! (mut f) id slot))
+          (or (= tk k/POINTER)
+              (= tk k/FUNCTION)
+              (= tk k/REFERENCE)
+              (= tk k/MUTABLE-REFERENCE))
+            (if (and (integer-kind? fk) (< (bits-of f from) 64))
+                (if (= (.kind value) IMM)
+                    (set-val! (mut f)
+                              id
+                              (loc IMM
+                                   (p/cast i64
+                                           (canon-value (p/cast u64
+                                                                (.value value))
+                                                        (bits-of f from)
+                                                        false))))
+                    (let [slot (begin-x! (mut f))]
+                      (push-x! (mut f) value)
+                      (zero-extend! (mut f) (bits-of f from))
+                      (end-x! (mut f) id slot)))
+                (set-val! (mut f) id value))
+          :else
+            (let [bits (bits-of f to)
+                  signed (= tk k/SIGNED)]
+              (if (= (.kind value) IMM)
+                  (set-val! (mut f)
+                            id
+                            (loc IMM
+                                 (p/cast i64
+                                         (canon-value (p/cast u64
+                                                              (.value value))
+                                                      bits
+                                                      signed))))
+                  (if (and (= (bits-of f from) bits) (= signed (= fk k/SIGNED)))
+                      (set-val! (mut f) id value)
+                      (let [slot (begin-x! (mut f))]
+                        (push-x! (mut f) value)
+                        (canon! (mut f) bits signed)
+                        (end-x! (mut f) id slot))))))))
+
+; ---------------------------------------------------------------- memory
+(defn load-node! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (set-val! (mut f) id (load-from! (mut f) (.type n) (val f (child f n 0)) 0)))
+
+(defn store-node! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [place (child f n 0)]
+    (store-to! (mut f)
+               (pointee f (type-of f place))
+               (val f (child f n 1))
+               (val f place)
+               0)
+    (set-val! (mut f) id (loc IMM 0))))
+
+(defn alloc! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [target (pointee f (.type n))]
+    (if (= (.count n) 0)
+        (set-val! (mut f)
+                  id
+                  (loc FRAME
+                       (slot! (mut f)
+                              (size-of (mut f) target)
+                              (align-of (mut f) target))))
+        ; alloc-stack-bytes: $sp moves down by the count rounded up to 16; the
+        ; epilogue resets $sp from the frame base, so the block lives until return
+        (do
+          (sp-get! (mut f))
+          (push-x! (mut f) (val f (child f n 0)))
+          (i64-const! (mut f) 15)
+          (add! (mut f))
+          (i64-const! (mut f) -16)
+          (op! (mut f) 0x83)
+          (op! (mut f) 0x7D)
+          (sp-set! (mut f))
+          (let [slot (begin-x! (mut f))]
+            (sp-get! (mut f))
+            (end-x! (mut f) id slot))))))
+
+(defn borrow! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [source (child f n 0)
+        value (val f source)
+        type (type-of f source)
+        mode (.payload n)]
+    (cond (or (= mode 0) (= mode 2) (= mode 4)) (set-val! (mut f) id value)
+          (and (= mode 1) (= (.kind value) SLOT))
+            (set-val! (mut f) id (loc FRAME (.value value)))
+          (and (= mode 1) (= (.kind value) INDIRECT))
+            (set-val! (mut f) id (loc SLOT (.value value)))
+          (and (= mode 1) (= (.kind value) DATA))
+            (set-val! (mut f) id (loc DADDR (.value value)))
+          :else
+            (let [off (slot-for! (mut f) type)]
+              (move-to-slot! (mut f) type value off)
+              (set-val! (mut f) id (loc FRAME off))))))
+
+(defn field! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [base (child f n 0)
+        parent (pointee f (type-of f base))]
+    (offset-pointer! (mut f)
+                     id
+                     (val f base)
+                     (field-offset (mut f) parent 0 (.payload n)))))
+
+(defn index! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [base (child f n 0)
+        storage (pointee f (type-of f base))
+        element (if (= (.payload n) 1) (get (targs f storage) 0) storage)
+        stride (cast i64 (size-of (mut f) element))
+        index (val f (child f n 1))
+        pointer (val f base)]
+    (cond (and (= (.kind index) IMM)
+               (or (= (.kind pointer) FRAME) (= (.kind pointer) DADDR)))
+            (set-val! (mut f)
+                      id
+                      (loc (.kind pointer)
+                           (+ (.value pointer) (* (.value index) stride))))
+          :else
+            (let [slot (begin-x! (mut f))]
+              (push-x! (mut f) pointer)
+              (push-x! (mut f) index)
+              (i64-const! (mut f) stride)
+              (op! (mut f) 0x7E)
+              (add! (mut f))
+              (end-x! (mut f) id slot)))))
+
+(defn payload! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [src (operand f (.payload n))
+        tag (operand f (+ (.payload n) 1))
+        ordinal (operand f (+ (.payload n) 2))
+        root (pointee f (type-of f src))]
+    (offset-pointer! (mut f)
+                     id
+                     (val f src)
+                     (field-offset (mut f) root tag ordinal))))
+
+; ---------------------------------------------------------------- aggregates
+(defn struct! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [type (.type n)
+        size (size-of (mut f) type)
+        slot (slot! (mut f) size (align-of (mut f) type))
+        members (variant-types f type 0)]
+    (when (explicit-type? f type) (zero-slot! (mut f) slot size))
+    (for i (range 0 (cast i64 (.count n)))
+      (let [ordinal (operand f (+ (.payload n) (cast u32 i)))]
+        (store-to! (mut f)
+                   (get members (cast i64 ordinal))
+                   (val f (child f n (cast u32 i)))
+                   (loc FRAME slot)
+                   (field-offset (mut f) type 0 ordinal))))
+    (set-val! (mut f) id (loc SLOT slot))))
+
+(defn sum! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [type (.type n)
+        slot (slot! (mut f) (size-of (mut f) type) (align-of (mut f) type))
+        ordinal (operand f (.payload n))
+        members (variant-types f type ordinal)]
+    (fp! (mut f))
+    (i64-const! (mut f) (cast i64 ordinal))
+    (mem-store! (mut f) 4 (p/cast u64 slot))
+    (for i (range 0 (cast i64 (.count n)))
+      (let [field (operand f (+ (.payload n) 1 (cast u32 i)))]
+        (store-to! (mut f)
+                   (get members (cast i64 field))
+                   (val f (child f n (cast u32 i)))
+                   (loc FRAME slot)
+                   (field-offset (mut f) type ordinal field))))
+    (set-val! (mut f) id (loc SLOT slot))))
+
+(defn array! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [type (.type n)
+        element (get (targs f type) 0)
+        stride (cast i64 (size-of (mut f) element))
+        slot (slot! (mut f) (size-of (mut f) type) (align-of (mut f) type))]
+    (for i (range 0 (cast i64 (.count n)))
+      (store-to! (mut f)
+                 element
+                 (val f (child f n (cast u32 i)))
+                 (loc FRAME slot)
+                 (* i stride)))
+    (set-val! (mut f) id (loc SLOT slot))))
+
+(defn zeroed! [(f (mut Fn)) (id u32) (type u32)] (-> void)
+  (if (= (class-of f type) MEM-CLASS)
+      (let [size (size-of (mut f) type)
+            slot (slot! (mut f) size (align-of (mut f) type))]
+        (zero-slot! (mut f) slot size)
+        (set-val! (mut f) id (loc SLOT slot)))
+      (set-val! (mut f) id (loc IMM 0))))
+
+(defn slice-of! [(f (mut Fn)) (id u32) (pointer Loc) (count u64)] (-> void)
+  (let [slot (slot! (mut f) 16 8)]
+    (fp! (mut f))
+    (push-x! (mut f) pointer)
+    (mem-store! (mut f) 8 (p/cast u64 slot))
+    (fp! (mut f))
+    (i64-const! (mut f) (p/cast i64 count))
+    (mem-store! (mut f) 8 (p/cast u64 (+ slot 8)))
+    (set-val! (mut f) id (loc SLOT slot))))
+
+(defn array-slice! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [source (child f n 0)
+        from (type-of f source)
+        model (.model (.view f))
+        array (ir/array-type model from)
+        extent (.identity (tnode f (get (targs f array) 1)))
+        value (val f source)]
+    (if (ir/array? model from)
+        ; a by-value array is spilled to fresh storage, as the LLVM backend does
+        (let [off (slot! (mut f) (size-of (mut f) from) (align-of (mut f) from))]
+          (move-to-slot! (mut f) from value off)
+          (slice-of! (mut f) id (loc FRAME off) extent))
+        (slice-of! (mut f) id value extent))))
+
+; ---------------------------------------------------------------- text
+(defn text-value! [(f (mut Fn)) (id u32) (content (slice u8)) (cstring bool)]
+  (-> void)
+  (let [unit (.unit f)
+        at (intern! (mut unit) content)]
+    (if cstring
+        (set-val! (mut f) id (loc DADDR at))
+        (slice-of! (mut f) id (loc DADDR at) (cast u64 (len content))))))
+
+(defn keyword! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [type (.type n)
+        slot (slot! (mut f) (size-of (mut f) type) (align-of (mut f) type))
+        content (text f (.payload n))
+        unit (.unit f)
+        data (intern! (mut unit) content)
+        at (+ slot (field-offset (mut f) type 0 0))]
+    (fp! (mut f))
+    (i64-const! (mut f) 0)
+    (mem-store! (mut f) 4 (p/cast u64 slot))
+    (fp! (mut f))
+    (push-data! (mut f) data)
+    (mem-store! (mut f) 8 (p/cast u64 at))
+    (fp! (mut f))
+    (i64-const! (mut f) (len content))
+    (mem-store! (mut f) 8 (p/cast u64 (+ at 8)))
+    (set-val! (mut f) id (loc SLOT slot))))
+
+(defn linker-name [(f (ref Fn)) (start u32)] (-> (ArrayList u8))
+  (let [size (operand f start)
+        (mut name) (ArrayList::new [u8] (.alc (.nodes (.body f))))]
+    (for i (range 0 (cast i64 size))
+      (push! (mut name) (ir/linker-byte (.body f) start (cast u32 i))))
+    name))
+
+; The address of a named static: this module is fully linked, so the symbol
+; must be one it defines (checked when the module is built).
+(defn linker-address! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [(mut name) (linker-name f (.payload n))
+        unit (.unit f)
+        index (named-index! (mut unit) (slice name))]
+    (free! (mut name))
+    (set-val! (mut f) id (loc NAMED (cast i64 index)))))
+
+; ---------------------------------------------------------------- static data
+(defn put-scalar! [(f (mut Fn)) (at u64) (type u32) (low u64) (high u64)]
+  (-> void)
+  (let [unit (.unit f)]
+    (if (wide? f type)
+        (do
+          (put-bytes! (mut unit) at low 8)
+          (put-bytes! (mut unit) (+ at 8) high 8))
+        (put-bytes! (mut unit) at low (store-bytes (mut f) type)))))
+
+; A data word holding a named static's address, written once statics are placed.
+(defn put-named! [(f (mut Fn)) (at u64) (name (slice u8))] (-> void)
+  (let [unit (.unit f)
+        index (named-index! (mut unit) name)]
+    (push! (mut (.pending unit)) (Pending :at at :named index))))
+
+; The table slot a constant function reference names.
+(defn constant-function! [(f (mut Fn)) (reference u32) (type u32)] (-> i64)
+  (match (get (.object-functions (.view f)) reference)
+    (Some [instance] (function-slot! (mut f) instance))
+    (_ (internal-type! (mut f)
+                       "a constant names a function that was never requested, of type"
+                       type)
+       0)))
+
+; One data cell per constant object; cycles resolve through the map.
+(defn object-offset! [(f (mut Fn)) (id u32)] (-> i64)
+  (let [unit (.unit f)]
+    (match (get (.objects (load unit)) id)
+      (Some [at]
+            ; the function addresses it holds are this code's too
+            (match (get (.object-spans (load unit)) id)
+              (Some [span]
+                    (when (!= (& span 4294967295) 0) (set! (.table f) true))
+                    (for i (range 0 (cast i64 (& span 4294967295)))
+                      (push! (mut (.refs f))
+                             (get (.object-refs (load unit))
+                                  (+ (cast i64 (>> span 32)) i)))))
+              (_ 0))
+            at)
+      (_ (let [table (load (.constants (.model (.view f))))
+               object (get (.objects table) (cast i64 id))
+               root (constants/item table (.root object))
+               size
+                 (cond (= (.kind root) constants/ARRAY)
+                         (* (cast u64 (.count root))
+                            (size-of (mut f) (.type root)))
+                       (= (.kind root) constants/BYTES-ITEM)
+                         (cast u64 (len (constants/run table root)))
+                       :else (size-of (mut f) (.type root)))
+               alignment
+                 (if (= (.kind root) constants/BYTES-ITEM)
+                     (: 1 u64)
+                     (align-of (mut f) (.type root)))
+               at (data-cell! (mut unit) size alignment)]
+           (set! (mut (.objects unit)) id at)
+           (let [first (len (.refs f))]
+             (write-item! (mut f) (cast u64 at) (.root object))
+             (let [start (cast u64 (len (.object-refs (load unit))))]
+               (for i (range first (len (.refs f)))
+                 (push! (mut (.object-refs unit)) (get (.refs f) i)))
+               (set! (mut (.object-spans unit))
+                     id
+                     (| (<< start 32) (cast u64 (- (len (.refs f)) first))))))
+           at)))))
+
+(defn write-item! [(f (mut Fn)) (at u64) (id u32)] (-> void)
+  (let [table (load (.constants (.model (.view f))))
+        item (constants/item table id)
+        kind (.kind item)
+        unit (.unit f)]
+    (cond (= kind constants/SCALAR)
+            (put-scalar! (mut f) at (.type item) (.low item) (.high item))
+          (= kind constants/BYTES-ITEM)
+            (let [content (constants/run table item)]
+              (for i (range 0 (len content))
+                (set! (mut (.data unit)) (+ (cast i64 at) i) (get content i))))
+          (= kind constants/NULL) 0
+          ; an absolute address a def wrote as an integer
+          (= kind constants/ADDRESS) (put-bytes! (mut unit) at (.low item) 8)
+          (= kind constants/POINTER)
+            (put-address! (mut unit)
+                          at
+                          (object-offset! (mut f) (cast u32 (.low item))))
+          (= kind constants/FUNCTION)
+            (put-bytes! (mut unit)
+                        at
+                        (p/cast u64
+                                (constant-function! (mut f)
+                                                    (cast u32 (.low item))
+                                                    (.type item)))
+                        8)
+          (= kind constants/SLICE)
+            (do
+              (when (!= (.count item) 0)
+                (put-address! (mut unit)
+                              at
+                              (object-offset! (mut f) (cast u32 (.low item)))))
+              (put-bytes! (mut unit) (+ at 8) (.high item) 8))
+          (= kind constants/ARRAY)
+            (let [stride (size-of (mut f) (.type item))]
+              (for i (range 0 (cast i64 (.count item)))
+                (write-item! (mut f)
+                             (+ at (* (cast u64 i) stride))
+                             (constants/item-child table item (cast u32 i)))))
+          (or (= kind constants/STRUCT) (= kind constants/VARIANT))
+            (let [variant
+                    (if (= kind constants/VARIANT)
+                        (cast u32 (.low item))
+                        (: 0 u32))]
+              (when (= kind constants/VARIANT)
+                (put-bytes! (mut unit) at (.low item) 4))
+              (for i (range 0 (cast i64 (.count item)))
+                (write-item! (mut f)
+                             (+ at
+                                (cast u64
+                                      (field-offset (mut f)
+                                                    (.type item)
+                                                    variant
+                                                    (cast u32 i))))
+                             (constants/item-child table item (cast u32 i)))))
+          :else
+            (let [(mut text) (StrBuf::new (.a (load unit)))]
+              (format! (mut text) "a constant item of unknown kind {}" kind)
+              (let [what (owned-message! (mut f) (mut text))]
+                (internal! (mut f) what))))))
+
+; Fold a scalar initializer expression to its canonical bits.
+(defn fold! [(f (mut Fn)) (id u32)] (-> (Option u64))
+  (block
+    :fold
+      (let [n (node f id)
+            kind (.kind n)
+            type (.type n)]
+        (cond (= kind ir/INTEGER)
+                (Some (canon-value (.identity (tnode f (.payload n)))
+                                   (bits-of f type)
+                                   (signed-type? f type)))
+              (= kind ir/BOOLEAN) (Some (cast u64 (.payload n)))
+              (= kind ir/CONST-PARAMETER)
+                (Some (canon-value (.identity (tnode f (.payload n)))
+                                   (bits-of f type)
+                                   (signed-type? f type)))
+              (= kind ir/FLOAT)
+                (Some (float-bits f type (.identity (tnode f (.payload n)))))
+              (and (= kind ir/WIDE-INTEGER) (not (wide? f type)))
+                (Some (canon-value (.low (ir/wide-integer (.body f) n))
+                                   (bits-of f type)
+                                   (signed-type? f type)))
+              (= kind ir/ASCRIPTION) (fold! (mut f) (child f n 0))
+              (= kind ir/ZEROED) (Some 0)
+              (ir/constant? kind)
+                (match (ir/constant-data (.model (.view f)) n)
+                  (Some [value]
+                        (if (or (constants/object-value? value)
+                                (constants/byte-value? value))
+                            (None)
+                            (Some (.low value))))
+                  (_ (None)))
+              (= kind ir/CAST)
+                (let [from (type-of f (child f n 0))
+                      value
+                        (match (fold! (mut f) (child f n 0))
+                          (Some [v] v)
+                          (_ (break :fold (None))))]
+                  (if (and (= (class-of f from) X-CLASS)
+                           (= (class-of f type) X-CLASS))
+                      (Some (if (pointer-kind? (kind-of f type))
+                                (if (and (integer-kind? (kind-of f from))
+                                         (< (bits-of f from) 64))
+                                    (canon-value value (bits-of f from) false)
+                                    value)
+                                (canon-value value
+                                             (bits-of f type)
+                                             (signed-type? f type))))
+                      (None)))
+              (and (= kind ir/UNARY)
+                   (= (.payload n) 0)
+                   (= (class-of f type) X-CLASS))
+                (match (fold! (mut f) (child f n 0))
+                  (Some [v]
+                        (Some (canon-value (^ v (: 18446744073709551615 u64))
+                                           (bits-of f type)
+                                           (signed-type? f type))))
+                  (_ (None)))
+              (and (= kind ir/BINARY) (not (ops/special? (.payload n))))
+                (let [operand (type-of f (child f n 0))
+                      l
+                        (match (fold! (mut f) (child f n 0))
+                          (Some [v] v)
+                          (_ (break :fold (None))))
+                      r
+                        (match (fold! (mut f) (child f n 1))
+                          (Some [v] v)
+                          (_ (break :fold (None))))
+                      op (.payload n)
+                      signed (signed-type? f operand)
+                      bits (bits-of f operand)
+                      sl (p/cast i64 l)
+                      sr (p/cast i64 r)]
+                  (when (not (= (class-of f operand) X-CLASS))
+                    (break :fold (None)))
+                  (when (and (or (= op 3) (= op 4) (= op 5) (= op 6)) (= r 0))
+                    (break :fold (None)))
+                  (if (ops/comparison? op)
+                      (Some (if (cond (= op 16) (if signed (< sl sr) (< l r))
+                                      (= op 17) (if signed (<= sl sr) (<= l r))
+                                      (= op 18) (if signed (> sl sr) (> l r))
+                                      (= op 19) (if signed (>= sl sr) (>= l r))
+                                      (= op 20) (= l r)
+                                      :else (!= l r))
+                                1
+                                0))
+                      (Some (canon-value (cond (= op 0) (p/iadd l r)
+                                               (= op 1) (p/isub l r)
+                                               (= op 2) (p/imul l r)
+                                               (= op 3)
+                                                 (if signed
+                                                     (p/cast u64 (/ sl sr))
+                                                     (/ l r))
+                                               (= op 4)
+                                                 (if signed
+                                                     (p/cast u64 (% sl sr))
+                                                     (% l r))
+                                               (= op 5)
+                                                 (/ (canon-value l bits false)
+                                                    (canon-value r bits false))
+                                               (= op 6)
+                                                 (% (canon-value l bits false)
+                                                    (canon-value r bits false))
+                                               (= op 7) (& l r)
+                                               (= op 8) (| l r)
+                                               (= op 9) (^ l r)
+                                               (= op 10) (<< l (& r 63))
+                                               :else
+                                                 (if signed
+                                                     (p/cast u64
+                                                             (>> sl
+                                                                 (p/cast i64
+                                                                         (& r
+                                                                            63))))
+                                                     (>> l (& r 63))))
+                                         bits
+                                         signed))))
+              :else (None)))))
+
+; Write an initializer expression tree into data at offset AT.
+(defn write-node! [(f (mut Fn)) (at u64) (id u32)] (-> void)
+  (let [n (node f id)
+        kind (.kind n)
+        type (.type n)
+        unit (.unit f)]
+    (cond (or (= kind ir/ZEROED) (= kind ir/EMPTY-SLICE)) 0
+          (= kind ir/ASCRIPTION) (write-node! (mut f) at (child f n 0))
+          (or (= kind ir/STRING) (= kind ir/CSTRING))
+            (let [content (text f (.payload n))
+                  target (intern! (mut unit) content)]
+              (put-address! (mut unit) at target)
+              (when (= kind ir/STRING)
+                (put-bytes! (mut unit) (+ at 8) (cast u64 (len content)) 8)))
+          (= kind ir/FUNCTION-ADDRESS)
+            (put-bytes! (mut unit)
+                        at
+                        (p/cast u64 (function-slot! (mut f) (.payload n)))
+                        8)
+          (= kind ir/LINKER-ADDRESS)
+            (let [(mut name) (linker-name f (.payload n))]
+              (put-named! (mut f) at (slice name))
+              (free! (mut name)))
+          (= kind ir/STRUCT)
+            (for i (range 0 (cast i64 (.count n)))
+              (write-node! (mut f)
+                           (+ at
+                              (cast u64
+                                    (field-offset (mut f)
+                                                  type
+                                                  0
+                                                  (operand f
+                                                           (+ (.payload n)
+                                                              (cast u32 i))))))
+                           (child f n (cast u32 i))))
+          (= kind ir/SUM)
+            (let [ordinal (operand f (.payload n))]
+              (put-bytes! (mut unit) at (cast u64 ordinal) 4)
+              (for i (range 0 (cast i64 (.count n)))
+                (write-node! (mut f)
+                             (+ at
+                                (cast u64
+                                      (field-offset (mut f)
+                                                    type
+                                                    ordinal
+                                                    (operand f
+                                                             (+ (.payload n)
+                                                                1
+                                                                (cast u32 i))))))
+                             (child f n (cast u32 i)))))
+          ; a sparse array: written elements at their indices, zeros elsewhere
+          (= kind ir/STATIC-ELEMENTS)
+            (let [stride (size-of (mut f) (get (targs f type) 0))]
+              (for i (range 0 (cast i64 (.count n)))
+                (write-node! (mut f)
+                             (+ at
+                                (* (cast u64
+                                         (ir/element-index (.body f)
+                                                           n
+                                                           (cast u32 i)))
+                                   stride))
+                             (child f n (cast u32 i)))))
+          (= kind ir/ARRAY)
+            (let [stride (size-of (mut f) (get (targs f type) 0))]
+              (for i (range 0 (cast i64 (.count n)))
+                (write-node! (mut f)
+                             (+ at (* (cast u64 i) stride))
+                             (child f n (cast u32 i)))))
+          (and (ir/constant? kind)
+               (match (ir/constant-data (.model (.view f)) n)
+                 (Some [value]
+                       (or (constants/object-value? value)
+                           (constants/byte-value? value)))
+                 (_ false)))
+            (let [value
+                    (match (ir/constant-data (.model (.view f)) n)
+                      (Some [value] value)
+                      (_ (zeroed constants/Value)))
+                  table (load (.constants (.model (.view f))))]
+              (if (constants/byte-value? value)
+                  (let [content
+                          (match (constants/bytes table value)
+                            (Some [t] t)
+                            (_ ""))
+                        target (intern! (mut unit) content)]
+                    (put-address! (mut unit) at target)
+                    (when (not (ir/text-type? (.model (.view f)) type true))
+                      (put-bytes! (mut unit)
+                                  (+ at 8)
+                                  (cast u64 (len content))
+                                  8)))
+                  (if (= (.type value) type)
+                      (write-item! (mut f)
+                                   at
+                                   (.root (get (.objects table)
+                                               (cast i64 (.low value)))))
+                      (put-address! (mut unit)
+                                    at
+                                    (object-offset! (mut f)
+                                                    (cast u32 (.low value)))))))
+          (and (= kind ir/WIDE-INTEGER) (wide? f type))
+            (let [literal (ir/wide-integer (.body f) n)]
+              (put-scalar! (mut f) at type (.low literal) (.high literal)))
+          (and (or (= kind ir/INTEGER) (= kind ir/CONST-PARAMETER))
+               (wide? f type))
+            (let [value (.identity (tnode f (.payload n)))]
+              (put-scalar! (mut f)
+                           at
+                           type
+                           value
+                           (canon-value (if (< (p/cast i64 value) 0)
+                                            (: 18446744073709551615 u64)
+                                            0)
+                                        (- (.identity (tnode f type)) 64)
+                                        (signed-type? f type))))
+          (and (ir/constant? kind) (wide? f type))
+            (match (ir/constant-data (.model (.view f)) n)
+              (Some [value]
+                    (put-scalar! (mut f) at type (.low value) (.high value)))
+              (_ 0))
+          :else
+            (match (fold! (mut f) id)
+              (Some [value] (put-scalar! (mut f) at type value 0))
+              (_ (fail! (mut f) "def initializer is not a link-time constant"))))))
+
+; alloc-static: one zero-initialised cell in the data segment per site (or per
+; `:as` symbol), holding its initializer; its address is a constant, so every
+; execution yields the same cell.
+(defn static! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [target (pointee f (.type n))
+        unit (.unit f)
+        at
+          (data-cell! (mut unit)
+                      (size-of (mut f) target)
+                      (align-of (mut f) target))]
+    (match (ir/static-symbol (.body f) n)
+      (Some [start]
+            (let [(mut name) (linker-name f start)
+                  index (named-index! (mut unit) (slice name))]
+              (free! (mut name))
+              (if (>= (.offset (get (.named unit) (cast i64 index))) 0)
+                  (fail! (mut f) "duplicate static storage symbol")
+                  (set! (.offset (elem (mut (.named unit)) (cast i64 index)))
+                        at))))
+      (_ 0))
+    (when (= (.count n) 1) (write-node! (mut f) (cast u64 at) (child f n 0)))
+    (set-val! (mut f) id (loc DADDR at))))
+
+(defn constant! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (match (ir/constant-data (.model (.view f)) n)
+    (None []
+          (internal-type! (mut f)
+                          "a constant has no compile-time value, of type"
+                          (.type n)))
+    (Some [value]
+          (let [type (.type n)
+                table (load (.constants (.model (.view f))))]
+            (cond (constants/byte-value? value)
+                    (text-value! (mut f)
+                                 id
+                                 (match (constants/bytes table value)
+                                   (Some [t] t)
+                                   (_ ""))
+                                 (ir/text-type? (.model (.view f)) type true))
+                  (constants/object-value? value)
+                    (let [object (get (.objects table) (cast i64 (.low value)))
+                          at (object-offset! (mut f) (cast u32 (.low value)))]
+                      (if (= type (.type value))
+                          (if (or (.writable object)
+                                  (!= (class-of f type) MEM-CLASS))
+                              (set-val! (mut f)
+                                        id
+                                        (load-from! (mut f)
+                                                    type
+                                                    (loc DADDR at)
+                                                    0))
+                              (set-val! (mut f) id (loc DATA at)))
+                          (set-val! (mut f) id (loc DADDR at))))
+                  (wide? f type)
+                    (unsupported! (mut f)
+                                  "a 128-bit integer constant reached the wasm backend")
+                  (= (class-of f type) X-CLASS)
+                    (set-val! (mut f) id (integer-imm f type (.low value)))
+                  :else
+                    (set-val! (mut f) id (loc IMM (p/cast i64 (.low value)))))))))
+
+; ---------------------------------------------------------------- trait objects
+; A dyn value is { data pointer, vtable pointer }; the vtable, in the data
+; segment, holds one function pointer (table slot) per method.
+(defn make-dyn! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [unit (.unit f)
+        count (- (cast i64 (.count n)) 1)
+        table
+          (data-cell! (mut unit) (cast u64 (* 8 (if (> count 0) count 1))) 8)
+        slot (slot! (mut f) 16 8)]
+    (for i (range 0 count)
+      (let [target (val f (child f n (cast u32 (+ i 1))))]
+        (if (= (.kind target) FUNC)
+            (put-bytes! (mut unit)
+                        (cast u64 (+ table (* 8 i)))
+                        (p/cast u64 (.value target))
+                        8)
+            (fail! (mut f) "make-dyn: a method entry is not a function address"))))
+    (fp! (mut f))
+    (push-x! (mut f) (val f (child f n 0)))
+    (mem-store! (mut f) 8 (p/cast u64 slot))
+    (fp! (mut f))
+    (push-data! (mut f) table)
+    (mem-store! (mut f) 8 (p/cast u64 (+ slot 8)))
+    (set-val! (mut f) id (loc SLOT slot))))
+
+(defn dynamic-method! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [slot (begin-x! (mut f))]
+    (push-addr! (mut f) (val f (child f n 0)))
+    (load! (mut f) 8 false 8)
+    (load! (mut f) 8 false (* 8 (cast u64 (.payload n))))
+    (end-x! (mut f) id slot)))
+
+(defn dynamic-data! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [slot (begin-x! (mut f))]
+    (push-addr! (mut f) (val f (child f n 0)))
+    (load! (mut f) 8 false 0)
+    (end-x! (mut f) id slot)))
+
+; ---------------------------------------------------------------- bit fields
+; Raw unsigned integer of N (1..8) bytes at POINTER + OFF onto the stack.
+(defn push-raw! [(f (mut Fn)) (pointer Loc) (off i64) (n u64)] (-> void)
+  (if (or (= n 1) (= n 2) (= n 4) (= n 8))
+      (let [o (base! (mut f) pointer off)] (load! (mut f) n false o))
+      (let [(mut at) n]
+        (i64-const! (mut f) 0)
+        (while (> at 0)
+          (let [chunk (cond (>= at 4) (: 4 u64) (>= at 2) 2 :else 1)
+                start (- at chunk)]
+            (i64-const! (mut f) (cast i64 (* chunk 8)))
+            (op! (mut f) 0x86)
+            (let [o (base! (mut f) pointer (+ off (cast i64 start)))]
+              (load! (mut f) chunk false o))
+            (op! (mut f) 0x84)
+            (set! at start))))))
+
+; Store the i64 in LOCAL as N raw bytes at POINTER + OFF.
+(defn store-raw! [(f (mut Fn)) (pointer Loc) (off i64) (n u64) (local u32)]
+  (-> void)
+  (if (or (= n 1) (= n 2) (= n 4) (= n 8))
+      (let [o (base! (mut f) pointer off)]
+        (local-get! (mut f) local)
+        (mem-store! (mut f) n o))
+      (let [(mut at) (: 0 u64)]
+        (while (< at n)
+          (let [left (- n at)
+                chunk (cond (>= left 4) (: 4 u64) (>= left 2) 2 :else 1)
+                o (base! (mut f) pointer (+ off (cast i64 at)))]
+            (local-get! (mut f) local)
+            (when (> at 0)
+              (i64-const! (mut f) (cast i64 (* at 8)))
+              (op! (mut f) 0x88))
+            (mem-store! (mut f) chunk o)
+            (set! at (+ at chunk)))))))
+
+; A bit-struct field. A backing wider than 64 bits is accessed through the
+; 64-bit word holding the field, as the original's bits-window!.
+(defn bits! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [base (child f n 0)
+        parent (pointee f (type-of f base))
+        source (.source (.view f))
+        owner (cast u32 (.identity (tnode f parent)))
+        layout
+          (match (get (.bits source) owner)
+            (Some [bits] bits)
+            (_ (zeroed fields/BitLayout)))
+        field-low
+          (cast u64
+                (get (.bit-offsets source)
+                     (+ (cast i64 (.start layout)) (cast i64 (.payload n)))))
+        width (bits-of f (.type n))
+        backing (cast u64 (.backing layout))
+        total (/ (+ backing 7) 8)
+        window
+          (if (<= total 8)
+              (: 0 u64)
+              (let [word (* (/ field-low 64) 8)
+                    last (- total 8)]
+                (if (< word last) word last)))
+        low (- field-low (* window 8))
+        bytes (if (<= total 8) total 8)
+        pointer (val f base)
+        delta (cast i64 window)]
+    (if (> (+ low width) 64)
+        (unsupported! (mut f)
+                      "a bit field that crosses a 64-bit word of its backing is not supported by the wasm backend")
+        (if (= (.kind n) ir/BIT-GET)
+            (let [slot (begin-x! (mut f))]
+              (push-raw! (mut f) pointer delta bytes)
+              (when (> low 0)
+                (i64-const! (mut f) (cast i64 low))
+                (op! (mut f) 0x88))
+              (canon! (mut f) width (signed-type? f (.type n)))
+              (end-x! (mut f) id slot))
+            ; container = (container & ~(mask << low)) | ((value & mask) << low)
+            (let [value (val f (child f n 1))
+                  word (scratch! (mut f))
+                  mask
+                    (if (>= width 64)
+                        (: 18446744073709551615 u64)
+                        (- (<< (: 1 u64) width) 1))]
+              (push-raw! (mut f) pointer delta bytes)
+              (i64-const! (mut f)
+                          (p/cast i64
+                                  (^ (<< mask low) (: 18446744073709551615 u64))))
+              (op! (mut f) 0x83)
+              (push-x! (mut f) value)
+              (i64-const! (mut f) (p/cast i64 mask))
+              (op! (mut f) 0x83)
+              (when (> low 0)
+                (i64-const! (mut f) (cast i64 low))
+                (op! (mut f) 0x86))
+              (op! (mut f) 0x84)
+              (local-set! (mut f) word)
+              (store-raw! (mut f) pointer delta bytes word)
+              (set-val! (mut f) id value))))))
+
+; ---------------------------------------------------------------- calls
+(defstruct Arg [(value Loc) (type u32) (pointer bool)])
+
+(const DIRECT (: 0 u32))
+
+(const IMPORTED (: 1 u32))
+
+(const POINTER (: 2 u32))
+
+(defstruct Target [(kind u32) (index u32) (pointer Loc)])
+
+; The pointer to an argument's bytes: a pointer argument is one; a memory value is addressed.
+(defn bytes-pointer [(arg Arg)] (-> Loc)
+  (let [value (.value arg)]
+    (if (.pointer arg)
+        value
+        (cond (= (.kind value) SLOT) (loc FRAME (.value value))
+              (= (.kind value) DATA) (loc DADDR (.value value))
+              (= (.kind value) INDIRECT) (loc SLOT (.value value))
+              :else value))))
+
+; Push one argument of declared type TYPE as the C ABI carries it. COPY: the
+; callee may be C, which owns its byval copy.
+(defn push-argument! [(f (mut Fn)) (arg Arg) (type u32) (copy bool)] (-> void)
+  (let [c (abi (mut f) type)
+        class (class-of f type)]
+    (cond (= (.kind c) ABI-EMPTY) 0
+          (and (= (.kind c) ABI-SCALAR) (!= class MEM-CLASS))
+            (do (push-x! (mut f) (.value arg)) (canon->c! (mut f) type))
+          (= (.kind c) ABI-SCALAR)
+            (do
+              (push-loaded! (mut f) (.type c) (bytes-pointer arg) 0)
+              (canon->c! (mut f) (.type c)))
+          (and (.pointer arg) (not copy)) (push-x! (mut f) (.value arg))
+          :else
+            (let [size (size-of (mut f) type)
+                  slot (slot! (mut f) size (align-of (mut f) type))]
+              (push-frame! (mut f) slot)
+              (push-at! (mut f) (bytes-pointer arg) 0)
+              (copy-bytes! (mut f) size)
+              (push-frame! (mut f) slot)))))
+
+; The bytes a scalar takes in the va_list buffer: an integer of 32 bits or
+; fewer, or an f32, is 4 (LLVM legalizes narrower integers to i32), else 8.
+(defn vararg-size [(f (ref Fn)) (type u32)] (-> u64)
+  (let [vt (valtype f type)] (if (or (= vt 0x7F) (= vt 0x7D)) 4 8)))
+
+; The variadic arguments, stored where the callee's va_list reads them: each at
+; its natural size and alignment in a frame buffer, a single-element struct as
+; its element, an empty one not at all, any other aggregate as a pointer to a
+; copy. Pushes the buffer's address, or 0 when it is empty.
+(defn push-varargs! [(f (mut Fn)) (args (slice Arg)) (from i64)] (-> void)
+  (let [(mut off) (: 0 u64)
+        (mut offs) (ArrayList::new [u64] (.a (load (.unit f))))]
+    (for i (range from (len args))
+      (let [arg (get args i)
+            c (abi (mut f) (.type arg))
+            size
+              (cond (= (.kind c) ABI-SCALAR) (vararg-size f (.type c))
+                    (= (.kind c) ABI-EMPTY) 0
+                    :else 8)]
+        (when (!= size 0) (set! off (* (/ (+ off (- size 1)) size) size)))
+        (push! (mut offs) off)
+        (set! off (+ off size))))
+    (if (= off 0)
+        (i64-const! (mut f) 0)
+        (let [buffer (slot! (mut f) off 16)]
+          (for i (range from (len args))
+            (let [arg (get args i)
+                  c (abi (mut f) (.type arg))
+                  at (+ buffer (cast i64 (get offs (- i from))))]
+              (cond (= (.kind c) ABI-SCALAR)
+                      (do
+                        (fp! (mut f))
+                        (if (!= (class-of f (.type arg)) MEM-CLASS)
+                            (push-x! (mut f) (.value arg))
+                            (push-loaded! (mut f)
+                                          (.type c)
+                                          (bytes-pointer arg)
+                                          0))
+                        (mem-store! (mut f)
+                                    (vararg-size f (.type c))
+                                    (p/cast u64 at)))
+                    (= (.kind c) ABI-EMPTY) 0
+                    :else
+                      (let [size (size-of (mut f) (.type arg))
+                            copy
+                              (slot! (mut f)
+                                     size
+                                     (align-of (mut f) (.type arg)))]
+                        (push-frame! (mut f) copy)
+                        (push-at! (mut f) (bytes-pointer arg) 0)
+                        (copy-bytes! (mut f) size)
+                        (fp! (mut f))
+                        (push-frame! (mut f) copy)
+                        (mem-store! (mut f) 8 (p/cast u64 at))))))
+          (push-frame! (mut f) buffer)))
+    (free! (mut offs))))
+
+; One call under the C ABI: PARAMS are the declared parameter types, and
+; arguments past them are variadic.
+(defn call! [(f (mut Fn))
+             (id u32)
+             (params (slice u32))
+             (args (slice Arg))
+             (result u32)
+             (variadic bool)
+             (target Target)
+             (copy bool)] (-> void)
+  (let [r (abi (mut f) result)
+        never (never? f result)
+        scalar (and (= (.kind r) ABI-SCALAR) (not never))
+        sret (and (= (.kind r) ABI-INDIRECT) (not never))
+        slot
+          (cond scalar (slot-for! (mut f) result)
+                sret (slot-for! (mut f) result)
+                :else -1)]
+    (when (and (> (len args) (len params)) (not variadic))
+      (internal! (mut f)
+                 "call passes more arguments than a non-variadic callee takes"))
+    (when scalar (fp! (mut f)))
+    (when sret (push-frame! (mut f) slot))
+    (for j (range 0 (len params))
+      (when (< j (len args))
+        (push-argument! (mut f) (get args j) (get params j) copy)))
+    (when variadic (push-varargs! (mut f) args (len params)))
+    (cond (= (.kind target) DIRECT) (call-ordinal! (mut f) (.index target))
+          (= (.kind target) IMPORTED) (call-import! (mut f) (.index target))
+          :else
+            (do
+              (set! (.table f) true)
+              (push-x! (mut f) (.pointer target))
+              (op! (mut f) 0x11)
+              (uleb! (mut f) (cast u64 (.index target)))
+              (uleb! (mut f) 0)))
+    (cond never
+            (do
+              (trap! (mut f))
+              (set! (.terminated f) true)
+              (set-val! (mut f) id (none)))
+          scalar
+            (do
+              (c->canon! (mut f) (.type r))
+              (mem-store! (mut f) 8 (p/cast u64 slot))
+              (set-val! (mut f) id (loc SLOT slot)))
+          sret (set-val! (mut f) id (loc SLOT slot))
+          (= (class-of f result) VOID-CLASS) (set-val! (mut f) id (none))
+          ; an empty aggregate result: fresh storage
+          :else (set-val! (mut f) id (loc SLOT (slot-for! (mut f) result))))))
+
+; A call in tail position the caller's frame cannot reach (llvm_tail's proof),
+; as LLVM's musttail: the arguments are pushed, the frame is released, and
+; return_call leaves this function; an aggregate result is written through the
+; caller's own result pointer.
+(defn tail-call! [(f (mut Fn))
+                  (id u32)
+                  (params (slice u32))
+                  (args (slice Arg))
+                  (result u32)
+                  (target Target)] (-> void)
+  (when (= (.kind (abi (mut f) result)) ABI-INDIRECT) (local-get! (mut f) 0))
+  (for j (range 0 (len params))
+    (push-argument! (mut f) (get args j) (get params j) false))
+  (when (= (.kind target) POINTER)
+    (set! (.table f) true)
+    (push-x! (mut f) (.pointer target)))
+  (release-frame! (mut f))
+  (cond (= (.kind target) DIRECT) (return-call-ordinal! (mut f) (.index target))
+        (= (.kind target) IMPORTED)
+          (return-call-import! (mut f) (.index target))
+        :else
+          (do
+            (op! (mut f) 0x13)
+            (uleb! (mut f) (cast u64 (.index target)))
+            (uleb! (mut f) 0)))
+  (set! (.terminated f) true)
+  (set-val! (mut f) id (none)))
+
+; The arguments of a direct call, by the callee's declared parameters.
+(defn call-arguments! [(f (mut Fn))
+                       (n ir/Node)
+                       (sig signatures/Signature)
+                       (args (mut (ArrayList Arg)))] (-> void)
+  (let [sigs (.sigs (.view f))
+        model (.model (.view f))]
+    (for i (range 0 (cast i64 (.count n)))
+      (let [value (val f (child f n (cast u32 i)))]
+        (if (< i (cast i64 (.count sig)))
+            (let [parameter
+                    (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+                  type (.type parameter)]
+              ; aggregates arrive as references (by address) unless copied by value
+              (push! (mut args)
+                     (Arg
+                       :value value
+                       :type type
+                       :pointer
+                         (and (ir/aggregate? model type)
+                              (not (signatures/copy-value? parameter))))))
+            (push! (mut args)
+                   (Arg
+                     :value value
+                     :type (type-of f (child f n (cast u32 i)))
+                     :pointer false)))))))
+
+; The callee of a direct call: an extern whose symbol this program defines is the definition.
+(defn call-target! [(f (mut Fn)) (callee u32)] (-> Target)
+  (let [unit (.unit f)]
+    (if (and (foreign-instance? f callee)
+             (match (interposed f callee) (None [] true) (_ false)))
+        (Target
+          :kind IMPORTED
+          :index (foreign-import! (mut f) callee)
+          :pointer (none))
+        (Target
+          :kind DIRECT
+          :index
+            (function-ordinal! (mut unit)
+                               (match (interposed f callee)
+                                 (Some [d] d)
+                                 (_ callee)))
+          :pointer (none)))))
+
+(defn direct-tail-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [sig (sig-of f (.payload n))
+        a (.alc (.nodes (.body f)))
+        (mut params) (ArrayList::new [u32] a)
+        (mut args) (ArrayList::new [Arg] a)]
+    (sig-params f sig (mut params))
+    (call-arguments! (mut f) n sig (mut args))
+    (tail-call! (mut f)
+                id
+                (slice params)
+                (slice args)
+                (.result sig)
+                (call-target! (mut f) (.payload n)))
+    (free! (mut params))
+    (free! (mut args))))
+
+(defn indirect-tail-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [pointer (child f n 0)
+        parts (targs f (type-of f pointer))
+        a (.alc (.nodes (.body f)))
+        (mut params) (ArrayList::new [u32] a)
+        (mut args) (ArrayList::new [Arg] a)
+        result (get parts (- (len parts) 1))]
+    (for i (range 1 (- (len parts) 1)) (push! (mut params) (get parts i)))
+    (for i (range 1 (cast i64 (.count n)))
+      (push! (mut args)
+             (Arg
+               :value (val f (child f n (cast u32 i)))
+               :type (get parts i)
+               :pointer false)))
+    (let [typeidx (type-index-of! (mut f) (slice params) result false)]
+      (tail-call! (mut f)
+                  id
+                  (slice params)
+                  (slice args)
+                  result
+                  (Target
+                    :kind POINTER
+                    :index typeidx
+                    :pointer (val f pointer))))
+    (free! (mut params))
+    (free! (mut args))))
+
+(defn direct-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [callee (.payload n)
+        sig (sig-of f callee)
+        sigs (.sigs (.view f))
+        model (.model (.view f))
+        a (.alc (.nodes (.body f)))
+        (mut params) (ArrayList::new [u32] a)
+        (mut args) (ArrayList::new [Arg] a)
+        foreign (foreign-instance? f callee)]
+    (sig-params f sig (mut params))
+    (for i (range 0 (cast i64 (.count n)))
+      (let [value (val f (child f n (cast u32 i)))]
+        (if (< i (cast i64 (.count sig)))
+            (let [parameter
+                    (get (.parameters sigs) (+ (cast i64 (.start sig)) i))
+                  type (.type parameter)]
+              ; aggregates arrive as references (by address) unless copied by value
+              (push! (mut args)
+                     (Arg
+                       :value value
+                       :type type
+                       :pointer
+                         (and (ir/aggregate? model type)
+                              (not (signatures/copy-value? parameter))))))
+            (push! (mut args)
+                   (Arg
+                     :value value
+                     :type (type-of f (child f n (cast u32 i)))
+                     :pointer false)))))
+    (if (and foreign (match (interposed f callee) (None [] true) (_ false)))
+        (let [index (foreign-import! (mut f) callee)]
+          (call! (mut f)
+                 id
+                 (slice params)
+                 (slice args)
+                 (.result sig)
+                 (signatures/c-variadic? sig)
+                 (Target
+                   :kind IMPORTED
+                   :index index
+                   :pointer (none))
+                 true))
+        (let [unit (.unit f)
+              definition (match (interposed f callee) (Some [d] d) (_ callee))
+              ordinal (function-ordinal! (mut unit) definition)]
+          (call! (mut f)
+                 id
+                 (slice params)
+                 (slice args)
+                 (.result sig)
+                 false
+                 (Target
+                   :kind DIRECT
+                   :index ordinal
+                   :pointer (none))
+                 foreign)))
+    (free! (mut params))
+    (free! (mut args))))
+
+(defn indirect-call! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [pointer (child f n 0)
+        type (type-of f pointer)
+        parts (targs f type)
+        a (.alc (.nodes (.body f)))
+        (mut params) (ArrayList::new [u32] a)
+        (mut args) (ArrayList::new [Arg] a)
+        result (get parts (- (len parts) 1))]
+    (for i (range 1 (- (len parts) 1)) (push! (mut params) (get parts i)))
+    (for i (range 1 (cast i64 (.count n)))
+      (push! (mut args)
+             (Arg
+               :value (val f (child f n (cast u32 i)))
+               :type (get parts i)
+               :pointer false)))
+    (let [typeidx (type-index-of! (mut f) (slice params) result false)]
+      (call! (mut f)
+             id
+             (slice params)
+             (slice args)
+             result
+             false
+             (Target
+               :kind POINTER
+               :index typeidx
+               :pointer (val f pointer))
+             true))
+    (free! (mut params))
+    (free! (mut args))))
+
+; heap: the malloc import, typed as C's void *malloc(size_t)
+(defn heap! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [index
+          (libc-import! (mut f)
+                        "malloc"
+                        (: [(| KEY-INT 64) KEY-POINTER] (slice u64))
+                        (: [(: 0x7E u8) (: 0x7E u8)] (slice u8)))
+        slot (begin-x! (mut f))]
+    (i64-const! (mut f) (p/cast i64 (size-of (mut f) (pointee f (.type n)))))
+    (call-import! (mut f) index)
+    (end-x! (mut f) id slot)))
+
+; void free(void *)
+(defn free-node! [(f (mut Fn)) (id u32) (n ir/Node)] (-> void)
+  (let [index
+          (libc-import! (mut f)
+                        "free"
+                        (: [KEY-POINTER KEY-VOID] (slice u64))
+                        (: [(: 0x7E u8) (: 0 u8)] (slice u8)))]
+    (push-x! (mut f) (val f (child f n 0)))
+    (call-import! (mut f) index)
+    (set-val! (mut f) id (loc IMM 0))))
+
+; ---------------------------------------------------------------- cleanups
+(defn cleanup-first [(f (ref Fn)) (id u32) (before bool)] (-> u32)
+  (match (get (.heads f) (declarations/key id (if before (: 1 u32) (: 0 u32))))
+    (Some [entry] entry)
+    (_ 0)))
+
+(defn owner-address! [(f (mut Fn)) (owner flow/Owner)] (-> void)
+  (let [kind (p/udiv (.key owner) 4294967296)
+        index (cast u32 (.key owner))
+        model (.model (.view f))]
+    (if (= kind 1)
+        ; an aggregate parameter the IR borrows is a pointer; one copied by
+        ; value is the callee's own memory
+        (let [value (get (.params f) (cast i64 index))
+              sig (.sig f)
+              parameter
+                (get (.parameters (.sigs (.view f)))
+                     (+ (cast i64 (.start sig)) (cast i64 index)))]
+          (if (and (ir/aggregate? model (.type owner))
+                   (not (signatures/copy-value? parameter)))
+              (push-x! (mut f) value)
+              (spill-address! (mut f) (.type owner) value false)))
+        (let [type (type-of f index)
+              value (val f index)]
+          (if (and (ir/reference? model type)
+                   (= (pointee f type) (.type owner)))
+              (push-x! (mut f) value)
+              (spill-address! (mut f) (.type owner) value false))))))
+
+; Run the destructor glue of every owner planned to drop at this node.
+(defn cleanup! [(f (mut Fn)) (id u32) (before bool)] (-> void)
+  (when (!= (p/cast u64 (.plan f)) 0)
+    (let [(mut entry) (cleanup-first f id before)
+          plan (.plan f)]
+      (loop (when (= entry 0) (break))
+        (let [action (get (.cleanups (load plan)) (- (cast i64 entry) 1))
+              owner (get (.owners (load plan)) (cast i64 (.owner action)))
+              unit (.unit f)]
+          (owner-address! (mut f) owner)
+          (call-ordinal! (mut f) (glue-ordinal! (mut unit) (.type owner)))
+          (set! entry (get (.next f) (cast i64 entry))))))))
+
+(defn index-cleanups! [(f (mut Fn))] (-> void)
+  (when (!= (p/cast u64 (.plan f)) 0)
+    (let [plan (.plan f)
+          cleanups (.cleanups (load plan))
+          count (len cleanups)]
+      (when (> count 0)
+        (push! (mut (.next f)) (: 0 u32))
+        (for _ (range 0 count) (push! (mut (.next f)) (: 0 u32)))
+        (for i (range 0 count)
+          (let [index (- (- count 1) i)
+                action (get cleanups index)
+                key
+                  (declarations/key (.node action)
+                                    (if (.before action) (: 1 u32) (: 0 u32)))
+                prior
+                  (match (get (.heads f) key)
+                    (Some [entry] entry)
+                    (_ (: 0 u32)))]
+            (set! (mut (.next f)) (+ index 1) prior)
+            (set! (mut (.heads f)) key (cast u32 (+ index 1)))))))))

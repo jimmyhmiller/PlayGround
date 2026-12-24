@@ -1,0 +1,281 @@
+(module rewrite.tests.llvm_helpers)
+(import "rewrite.llvm_helpers" :as helpers)
+(import "rewrite.llvm_target" :as target)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr StrBuf format!])
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.artifacts" :as artifacts)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMContextCreate :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMContextDispose :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGetFirstFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetLinkage :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMCountBasicBlocks :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMPrintModuleToString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetValueName2 :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(defn count [(module (ptr i8))] (-> i64)
+  (let [(mut function) (LLVMGetFirstFunction module)
+        (mut n) 0]
+    (loop (when (not (target/present? function)) (break))
+      (set! n (+ n 1))
+      (set! function (LLVMGetNextFunction function)))
+    n))
+
+(defn get-helper [(registry (mut helpers/Registry))
+                  (body (slice u8))
+                  (result (slice u8))
+                  (types (slice (slice u8)))] (-> (ptr i8))
+  (match (helpers/get! (mut registry) body result types)
+    (Ok [function] function)
+    (Err [error]
+         (println "{}: {}" (.phase error) (.message error))
+         (target/free-error! (malloc-allocator) error)
+         (assert false)
+         (target/null))))
+
+(defn verify [(module (ptr i8))] (-> void)
+  (match (target/verify! (malloc-allocator) module)
+    (Ok [_] 0)
+    (Err [error]
+         (println "{}" (.message error))
+         (target/free-error! (malloc-allocator) error)
+         (assert false))))
+
+(deftest interned-helpers-link-once-and-preserve-internal-definitions
+  (let [a (malloc-allocator)
+        context (LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"helpers" context)
+        (mut registry) (helpers/new a module)
+        first (get-helper (mut registry) "ret $ret $0" "i64" ["i64"])]
+    (assert-eq (LLVMGetLinkage first) 8)
+    (assert-eq (LLVMCountBasicBlocks first) 1)
+    (for i (range 0 1000)
+      (assert-eq (get-helper (mut registry) "ret i64 %0" "i64" ["i64"]) first))
+    (assert-eq (count module) 1)
+    (assert-eq (len (.handles registry)) 2)
+    (assert-eq (len (.entries (.keys registry))) 2)
+    (let [second (get-helper (mut registry) "ret $ret $0" "i32" ["i32"])]
+      (assert (!= first second))
+      (assert-eq (LLVMCountBasicBlocks second) 1))
+    (assert-eq (count module) 2)
+    (verify module)
+    (helpers/free-registry! (mut registry))
+    ; Registry owns no LLVM handles or modules.
+    (verify module)
+    (helpers/LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+;; IR LLVM cannot parse publishes nothing and leaves the destination as it was.
+(deftest parse-failures-do-not-publish-or-mutate-destination
+  (let [a (malloc-allocator)
+        context (LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"failures" context)
+        (mut registry) (helpers/new a module)
+        before (LLVMPrintModuleToString module)]
+    (match (helpers/get! (mut registry) "ret $ret %missing" "i64" [])
+      (Ok [_] (assert false))
+      (Err [error]
+           (assert-eq (.phase error) "llvm-ir parse")
+           (assert (> (len (.message error)) 0))
+           (target/free-error! a error)))
+    (let [after (LLVMPrintModuleToString module)]
+      (assert-eq (from-cstr before) (from-cstr after))
+      (helpers/LLVMDisposeMessage after))
+    (assert (not (.failed registry)))
+    (assert-eq (len (.handles registry)) 1)
+    (assert-eq (len (.entries (.keys registry))) 1)
+    (get-helper (mut registry) "ret $ret 42" "i64" [])
+    (verify module)
+    (helpers/LLVMDisposeMessage before)
+    (helpers/free-registry! (mut registry))
+    (helpers/LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+;; IR that parses but does not verify is the program module's to reject: as in
+;; the reference, the module is verified once, after lowering.
+(deftest unverifiable-helpers-fail-module-verification
+  (let [a (malloc-allocator)
+        context (LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"unverified" context)
+        (mut registry) (helpers/new a module)]
+    (match (helpers/get! (mut registry)
+                         "br label %next\nnext:\n%x = phi i64 [ 0, %next ]\nret i64 %x"
+                         "i64"
+                         [])
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (match (target/verify! a module)
+      (Ok [_] (assert false))
+      (Err [error]
+           (assert-eq (.phase error) "verify")
+           (assert (> (len (.message error)) 0))
+           (target/free-error! a error)))
+    (helpers/free-registry! (mut registry))
+    (helpers/LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+(deftest slice-and-intrinsic-helpers-share-declarations
+  (let [a (malloc-allocator)
+        context (LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"intrinsics" context)
+        (mut registry) (helpers/new a module)]
+    (get-helper (mut registry)
+                "%s0 = insertvalue $ret undef, $t0 $0, 0\n%s1 = insertvalue $ret %s0, $t1 $1, 1\nret $ret %s1"
+                "{ ptr, i64 }"
+                ["ptr" "i64"])
+    (get-helper (mut registry)
+                "%d = extractvalue $t0 $0, 0\nret $ret %d"
+                "ptr"
+                ["{ ptr, i64 }"])
+    (get-helper (mut registry)
+                "declare i64 @llvm.ctpop.i64(i64)\n%r = call $ret @llvm.ctpop.i64($t0 $0)\nret $ret %r"
+                "i64"
+                ["i64"])
+    (get-helper (mut registry)
+                "declare i64 @llvm.ctpop.i64(i64)\n%r = call $ret @llvm.ctpop.i64($t0 $0)\n%n = add i64 %r, 1\nret $ret %n"
+                "i64"
+                ["i64"])
+    (assert-eq (count module) 5)
+    (verify module)
+    (helpers/free-registry! (mut registry))
+    (helpers/LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+(deftest helper-names-avoid-existing-functions-globals-aliases-and-ifuncs
+  (let [a (malloc-allocator)
+        context (LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"names" context)
+        (mut registry) (helpers/new a module)]
+    ; Top-level definitions in template text are accepted by the original too.
+    (get-helper (mut registry)
+                "ret void\n}\n@__coil_llvm_ir_1 = global i64 0\n@__coil_llvm_ir_2 = alias i64, ptr @__coil_llvm_ir_1\n@__coil_llvm_ir_3 = ifunc i64 (), ptr @resolver\ndefine ptr @resolver() { ret ptr @target }\ndefine i64 @target() { ret i64 0 }\ndefine i64 @__coil_llvm_ir_4() {\nret i64 0"
+                "void"
+                [])
+    (let [function (get-helper (mut registry) "ret $ret 42" "i64" [])
+          (mut length) (: 0 usize)
+          name (LLVMGetValueName2 function (mut length))]
+      (assert-eq (slice::new (p/cast (ptr u8) name) (p/cast i64 length))
+                 "__coil_llvm_ir_5"))
+    (verify module)
+    (helpers/free-registry! (mut registry))
+    (helpers/LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+(deftest link-errors-are-owned-diagnostics-and-poison-the-registry
+  (let [a (malloc-allocator)
+        context (LLVMContextCreate)
+        module (LLVMModuleCreateWithNameInContext c"link-error" context)
+        (mut registry) (helpers/new a module)
+        (mut previous) (helpers/Capture :text (StrBuf::new a))
+        saved-handler (helpers/LLVMContextGetDiagnosticHandler context)
+        saved-context (helpers/LLVMContextGetDiagnosticContext context)]
+    (helpers/LLVMContextSetDiagnosticHandler context
+                                             (p/fnptr-of helpers/diagnostic)
+                                             (p/cast (ptr i8) (mut previous)))
+    (let [old-context (helpers/LLVMContextGetDiagnosticContext context)]
+      (get-helper (mut registry)
+                  "ret void\n}\ndefine i64 @duplicate() {\nret i64 1"
+                  "void"
+                  [])
+      (match (helpers/get! (mut registry)
+                           "ret void\n}\ndefine i64 @duplicate() {\nret i64 2"
+                           "void"
+                           [])
+        (Ok [_] (assert false))
+        (Err [error]
+             (assert-eq (.phase error) "llvm-ir link")
+             (assert (> (len (.message error)) 0))
+             (target/free-error! a error)))
+      (assert (.failed registry))
+      (assert-eq (helpers/LLVMContextGetDiagnosticContext context) old-context))
+    (assert-eq (str (.text previous)) "")
+    (match (helpers/get! (mut registry)
+                         "ret void\n}\ndefine i64 @duplicate() {\nret i64 1"
+                         "void"
+                         [])
+      (Ok [_] (assert false))
+      (Err [error]
+           (assert-eq (.phase error) "llvm-ir")
+           (target/free-error! a error)))
+    (helpers/free-registry! (mut registry))
+    (helpers/LLVMContextSetDiagnosticHandler context
+                                             saved-handler
+                                             saved-context)
+    (free! (mut (.text previous)))
+    (helpers/LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+(deftest linked-helpers-produce-native-objects-at-o0-and-o2
+  (let [a (malloc-allocator)]
+    (for level [(: 0 u32) (: 2 u32)]
+      (let [context (LLVMContextCreate)
+            module (LLVMModuleCreateWithNameInContext c"native-helper" context)
+            (mut machine) (zeroed target/Machine)
+            (mut registry) (helpers/new a module)
+            (mut path) (StrBuf::new a)]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (Err [error] (target/free-error! a error) (assert false)))
+        (target/configure! machine module)
+        (let [helper
+                (get-helper (mut registry)
+                            "declare i64 @llvm.ctpop.i64(i64)\n%bits = call $ret @llvm.ctpop.i64($t0 $0)\n%answer = sub $ret %bits, 22\nret $ret %answer"
+                            "i64"
+                            ["i64"])
+              i32 (llvm/LLVMIntTypeInContext context 32)
+              i64 (llvm/LLVMIntTypeInContext context 64)
+              fn-type (llvm/LLVMFunctionType i32 (p/cast (ptr (ptr i8)) 0) 0 0)
+              main (emit/LLVMAddFunction module c"main" fn-type)
+              builder (emit/LLVMCreateBuilderInContext context)
+              block (emit/LLVMAppendBasicBlockInContext context main c"entry")
+              arg (p/alloc-stack (ptr i8))]
+          (store! arg (emit/LLVMConstInt i64 18446744073709551615 0))
+          (emit/LLVMPositionBuilderAtEnd builder block)
+          (let [answer
+                  (emit/LLVMBuildCall2 builder
+                                       (emit/LLVMGlobalGetValueType helper)
+                                       helper
+                                       arg
+                                       1
+                                       c"answer")
+                status (emit/LLVMBuildCast builder 30 answer i32 c"status")]
+            (emit/LLVMBuildRet builder status))
+          (emit/LLVMDisposeBuilder builder))
+        ; Handles are used only before optimization; LLVM owns definitions.
+        (helpers/free-registry! (mut registry))
+        (format! (mut path) "build/helpers-native-O{}" level)
+        (match (target/object! machine a module)
+          (Err [error]
+               (println "{}: {}" (.phase error) (.message error))
+               (target/free-error! a error)
+               (assert false))
+          (Ok [buffer]
+              (match (artifacts/publish! a buffer (str path) false "cc")
+                (Ok [_] 0)
+                (Err [error]
+                     (println "{}" (.message error))
+                     (target/free-error! a error)
+                     (assert false)))
+              (target/LLVMDisposeMemoryBuffer buffer)))
+        (free! (mut path))
+        (target/close! (mut machine))
+        (helpers/LLVMDisposeModule module)
+        (LLVMContextDispose context)))))

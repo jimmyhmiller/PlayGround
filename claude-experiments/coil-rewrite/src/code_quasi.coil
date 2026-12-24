@@ -1,0 +1,153 @@
+(module rewrite.code_quasi)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.code_unquote" :as unquote)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.sources" :as sources)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(const SHARE-THRESHOLD (: 32 u32))
+
+(defn open-state [(context (ref code/Context)) (handle (ptr i8))]
+  (-> (Result (ptr storage/QuasiBuilder) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (match (storage/quasi-state (.generated context) handle)
+      (Some [state] (if (.sealed state) (Err (code/InvalidBuilder)) (Ok state)))
+      (_ (Err (code/InvalidBuilder))))))
+
+(defn new! [(context (mut code/Context))] (-> (Result (ptr i8) code/Error))
+  (if (= (p/cast u64 (.store context)) 0)
+      (Err (code/Closed))
+      (match (storage/quasi! (mut (.generated context)))
+        (Some [builder] (Ok builder))
+        (_ (Err (code/Capacity))))))
+
+(defn room? [(state (ptr storage/QuasiBuilder)) (extra u32)] (-> bool)
+  (<= (+ (+ (cast u64 (.total state)) (cast u64 (.count (.run state))))
+         (cast u64 extra))
+      4294967295))
+
+(defn push! [(context (mut code/Context)) (handle (ptr i8)) (item (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [state (try! (open-state context handle))]
+         (when (not (room? state 1)) (break :try (Err (code/Capacity))))
+         (let [value
+                 (try! (unquote/convert! (mut context)
+                                         ops/UNQUOTE-CODE
+                                         item
+                                         0
+                                         0))
+               carried (try! (code/marked! (mut context) value true))]
+           (if (storage/push! (mut (.generated context))
+                              (p/cast (ptr storage/Builder) (mut (.run state)))
+                              carried)
+               (Ok handle)
+               (Err (code/Capacity)))))))
+
+(defn close-run! [(context (mut code/Context))
+                  (state (ptr storage/QuasiBuilder))]
+  (-> (Result bool code/Error))
+  (try
+    (when (> (.count (.run state)) 0)
+      (let [part
+              (try! (code/publish! (mut context)
+                                   (None [sources/Site])
+                                   storage/ARRAY-VIEW
+                                   (p/cast u64 (.items (.run state)))
+                                   (.count (.run state))))]
+        (when (not (storage/push! (mut (.generated context))
+                                  (p/cast (ptr storage/Builder)
+                                          (mut (.parts state)))
+                                  part))
+          (break :try (Err (code/Capacity))))
+        (set! (.total state) (+ (.total state) (.count (.run state))))
+        (set! (.run state) (zeroed storage/Builder))))
+    (Ok true)))
+
+(defn short-splice! [(context (mut code/Context))
+                     (state (ptr storage/QuasiBuilder))
+                     (items (ptr i8))]
+  (-> (Result bool code/Error))
+  (try
+    (let [(mut input) (try! (code/cursor (mut context) items))]
+      (loop (match (code/next! context (mut input))
+              (None [] (break))
+              (Some [item]
+                    (let [carried (try! (code/marked! (mut context) item true))]
+                      (when (not (storage/push! (mut (.generated context))
+                                                (p/cast (ptr storage/Builder)
+                                                        (mut (.run state)))
+                                                carried))
+                        (break :try (Err (code/Capacity)))))))))
+    (Ok true)))
+
+(defn splice! [(context (mut code/Context)) (handle (ptr i8)) (items (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [state (try! (open-state context handle))
+             items
+               (try! (unquote/convert! (mut context) ops/UNQUOTE-CODE items 0 0))
+             count (try! (code/count! (mut context) items))]
+         (when (not (room? state (cast u32 count)))
+           (break :try (Err (code/Capacity))))
+         (if (< count (cast i64 SHARE-THRESHOLD))
+             (let [before (.count (.run state))
+                   result (short-splice! (mut context) state items)]
+               (match result
+                 (Ok [_] (Ok handle))
+                 (Err [error] (set! (.count (.run state)) before) (Err error))))
+             (do
+               (try! (close-run! (mut context) state))
+               (let [joined
+                       (match (storage/code-node (.generated context) items)
+                         (Some [node] (= (storage/kind node) storage/JOINED))
+                         (_ false))
+                     part
+                       (if joined
+                           items
+                           (try! (code/slice! (mut context) items 0 count)))]
+                 (when (not (storage/push! (mut (.generated context))
+                                           (p/cast (ptr storage/Builder)
+                                                   (mut (.parts state)))
+                                           part))
+                   (break :try (Err (code/Capacity))))
+                 (set! (.total state) (+ (.total state) (cast u32 count)))
+                 (Ok handle)))))))
+
+(defn finish! [(context (mut code/Context)) (handle (ptr i8)) (vector bool)]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [state (try! (open-state context handle))
+             result
+               (if (= (.count (.parts state)) 0)
+                   (try! (code/publish! (mut context)
+                                        (None [sources/Site])
+                                        (if vector
+                                            storage/VECTOR-ARRAY-VIEW
+                                            storage/ARRAY-VIEW)
+                                        (p/cast u64 (.items (.run state)))
+                                        (.count (.run state))))
+                   (do
+                     (try! (close-run! (mut context) state))
+                     (if vector
+                         (let [items
+                                 (try! (code/flatten-parts! (mut context)
+                                                            (.items (.parts state))
+                                                            (.count (.parts state))
+                                                            (.total state)))]
+                           (try! (code/publish! (mut context)
+                                                (None [sources/Site])
+                                                storage/VECTOR-ARRAY-VIEW
+                                                (p/cast u64 items)
+                                                (.total state))))
+                         (match (storage/join! (mut (.generated context))
+                                               (.items (.parts state))
+                                               (.count (.parts state))
+                                               (.total state))
+                           (Some [result] result)
+                           (_ (break :try (Err (code/Capacity))))))))]
+         (set! (mut (.identities context))
+               (p/cast u64 result)
+               (code/identity-record 0 "" code/AUTHORED))
+         (set! (.sealed state) true)
+         (Ok result))))

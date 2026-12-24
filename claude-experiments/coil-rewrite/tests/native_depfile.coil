@@ -1,0 +1,33 @@
+(module rewrite.tests.native_depfile)
+(import "rewrite.native_depfile" :as depfile)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn verify [(text (slice u8)) (expected (slice (slice u8)))] (-> void)
+  (let [a (malloc-allocator)]
+    (match (depfile/prerequisites a text)
+      (Some [value]
+            (let [(mut paths) value]
+              (assert-eq (len (slice paths)) (len expected))
+              (for i (range 0 (len expected))
+                (assert-eq (get (slice paths) i) (get expected i)))
+              (depfile/free-paths! a (mut paths))))
+      (_ (assert false)))))
+
+(deftest clang-make-escaping-and-phony-rules
+  (verify "target.o: a\\ b.c a\\#b.c a$$b.c a:b.c\nheader.h:\n"
+          ["a b.c" "a#b.c" "a$b.c" "a:b.c"])
+  (verify "target.o: \\\n  sdk.json \\\n  source.c\n" ["sdk.json" "source.c"])
+  (verify "target.o: a.h \\\r\n b.h\r\n" ["a.h" "b.h"])
+  (verify "target.o: a.c # comment\nnot-a-prerequisite.h:\n" ["a.c"])
+  (verify "target.o: literal\\q.h escaped\\:colon.h\\ space\n"
+          ["literal\\q.h" "escaped:colon.h space"]))
+
+(deftest empty-rule-and-missing-rule
+  (verify "target.o:\n" (: [] (slice (slice u8))))
+  (let [a (malloc-allocator)]
+    (match (depfile/prerequisites a "missing separator\n")
+      (None [] 0)
+      (_ (assert false)))
+    (match (depfile/prerequisites a "target.o: trailing\\")
+      (None [] 0)
+      (_ (assert false)))))

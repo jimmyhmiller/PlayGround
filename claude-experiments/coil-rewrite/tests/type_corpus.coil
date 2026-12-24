@@ -1,0 +1,431 @@
+(module rewrite.tests.type_corpus)
+(import "rewrite.loader" :as loader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "rewrite.names" :as names)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.nominal_headers" :as nominal)
+(import "rewrite.parameter_kinds" :as parameters)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.specializations" :as instances)
+(import "coil.primitive" :as p)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr])
+
+(defstruct Stats [(annotations i64) (checked i64) (pending i64) (failed i64)])
+
+(defn annotation! [(stats (mut Stats))
+                   (headers nominal/Table)
+                   (model types/Table)
+                   (type u32)
+                   (tree syntax/Tree)
+                   (path (slice u8))
+                   (site u32)] (-> void)
+  (set! (.annotations stats) (+ (.annotations stats) 1))
+  (match (nominal/check-arity headers model type)
+    (Ok [complete]
+        (if complete
+            (set! (.checked stats) (+ (.checked stats) 1))
+            (set! (.pending stats) (+ (.pending stats) 1))))
+    (Err [error]
+         (set! (.failed stats) (+ (.failed stats) 1))
+         (when (<= (.failed stats) 20)
+           (println "nominal arity failure {}:{}" path (.lo (s/at tree site)))
+           (match error
+             (nominal/Arity [_ _ expected actual]
+                            (println "  expected {} arguments, got {}"
+                                     expected
+                                     actual))
+             (_ (println "  missing nominal header or invalid type identity")))))))
+
+; Checks the production signature collector, not bodies, trait bounds, constant
+; evaluation, conventions, dynamic legality or generated methods.
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (or (< argc 4)
+          (> argc 6)
+          (and (>= argc 5) (!= (from-cstr (load (index argv 4))) "--bodies"))
+          (and (= argc 6)
+               (!= (from-cstr (load (index argv 5))) "--unsupported-sites")))
+      (do
+        (println "usage: type-corpus ENTRY SOURCE_ROOT CORE_SOURCE [--bodies [--unsupported-sites]]")
+        2)
+      (let [a (malloc-allocator)
+            (mut session) (loader/new a)
+            (mut model) (types/new a)
+            (mut headers) (nominal/new a)
+            (mut kinds) (parameters/new a)
+            (mut functions) (signatures/new a)
+            (mut nominals) (fields/new a)
+            (mut field-types) (fields/new-instances a)
+            (mut stats) (zeroed Stats)
+            (mut failed) false
+            (mut kinds-checked) 0
+            (mut kinds-pending) 0
+            (mut kinds-failed) 0
+            (mut foreign-count) 0
+            (mut bodies-checked) 0
+            (mut bodies-unsupported) 0
+            (mut bodies-conversion) 0
+            (mut bodies-source-errors) 0
+            (mut bodies-macros) 0]
+        (match (loader/discover! (mut session)
+                                 (from-cstr (load (index argv 2)))
+                                 ["prelude.coil"
+                                  "metashim.coil"
+                                  "metashim_wasm.coil"
+                                  "sample.coil"])
+          (Err [_] (println "source discovery failed") (set! failed true))
+          (Ok [_] 0))
+        (when (not failed)
+          (match (loader/discover! (mut session)
+                                   (from-cstr (load (index argv 3)))
+                                   [])
+            (Err [_] (println "core discovery failed") (set! failed true))
+            (Ok [_] 0)))
+        (when (not failed)
+          (match (loader/run! (mut session)
+                              (from-cstr (load (index argv 1)))
+                              "coil.core")
+            (Err [error]
+                 (println "source loading failed")
+                 (set! failed true)
+                 (match error
+                   (loader/Diagnostic [diag]
+                                      (println "  source {}:{}: {}"
+                                               (.source diag)
+                                               (.lo diag)
+                                               (.msg diag))
+                                      (when (and (>= (.source diag) 0)
+                                                 (< (.source diag)
+                                                    (len (.files (.store session)))))
+                                        (println "  file: {}"
+                                                 (slice (.path (get (.files (.store session))
+                                                                    (.source diag)))))))
+                   (loader/Missing [namespace _]
+                                   (println "  missing namespace: {}"
+                                            (names/spelling (.symbols session)
+                                                            namespace)))
+                   (loader/Mismatch [namespace file]
+                                    (println "  namespace mismatch: {} in file {}"
+                                             (names/spelling (.symbols session)
+                                                             namespace)
+                                             file))
+                   (loader/Io [path _]
+                              (println "  failed reading {}"
+                                       (names/spelling (.symbols session) path)))
+                   (_ (println "  discovery, state or storage failure"))))
+            (Ok [_] 0)))
+        (when (not failed)
+          (match (nominal/build a (.index session) (.store session))
+            (Err [diag]
+                 (println "nominal headers: {}" (.msg diag))
+                 (set! failed true))
+            (Ok [built]
+                (nominal/free-table! (mut headers))
+                (set! headers built))))
+        (when (not failed)
+          (let [(mut env)
+                  (resolver/Environment
+                    :bindings
+                      (match (.table session)
+                        (Some [table] table)
+                        (None [] (do (assert false) (zeroed bindings/Table))))
+                    :graph (.graph session)
+                    :store (.store session)
+                    :symbols (.symbols session)
+                    :index (.index session))]
+            (match (parameters/build! (mut model)
+                                      (mut (.symbols session))
+                                      env
+                                      64)
+              (Err [_]
+                   (println "generic parameter kind collection failed")
+                   (set! failed true))
+              (Ok [built]
+                  (parameters/free-table! (mut kinds))
+                  (set! kinds built)))
+            (when (not failed)
+              (set! (.symbols env) (.symbols session))
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols session))
+                                        env
+                                        64)
+                (Ok [built]
+                    (signatures/free-table! (mut functions))
+                    (set! functions built))
+                (Err [error]
+                     (set! failed true)
+                     (match error
+                       (signatures/Source [diag]
+                                          (println "signature source {}:{}: {}"
+                                                   (.source diag)
+                                                   (.lo diag)
+                                                   (.msg diag)))
+                       (signatures/Resolution [owner site _]
+                                              (println "signature name resolution failed at declaration {}, node {}"
+                                                       owner
+                                                       site))
+                       (_ (println "signature scope or storage failure"))))))))
+        (when (not failed)
+          (for owner (.functions functions)
+            (match (get (.functions functions) owner)
+              (None [] (assert false))
+              (Some [sig]
+                    (when (signatures/foreign? sig)
+                      (set! foreign-count (+ foreign-count 1)))
+                    (let [decl
+                            (get (.declarations (.index session))
+                                 (cast i64 owner))
+                          file
+                            (get (.files (.store session))
+                                 (cast i64 (.file decl)))]
+                      (match (.tree file)
+                        (None [] (set! failed true))
+                        (Some [tree]
+                              (let [path (slice (.path file))
+                                    src (slice (.bytes file))
+                                    (mut generic)
+                                      (if (= (.generics sig) 0)
+                                          0
+                                          (.first (s/at tree (.generics sig))))
+                                    (mut position) (: 0 u32)]
+                                (loop (when (= generic 0) (break))
+                                  (let [site
+                                          (parameters/value-site tree
+                                                                 src
+                                                                 generic)]
+                                    (when (!= site 0)
+                                      (match (get (.entries kinds)
+                                                  (declarations/key owner
+                                                                    position))
+                                        (Some [type]
+                                              (annotation! (mut stats)
+                                                           headers
+                                                           model
+                                                           type
+                                                           tree
+                                                           path
+                                                           site))
+                                        (None [] (set! failed true)))))
+                                  (set! position (+ position 1))
+                                  (set! generic (s/next tree generic)))
+                                (for i (range 0 (cast i64 (.count sig)))
+                                  (let [param
+                                          (get (.parameters functions)
+                                               (+ (cast i64 (.start sig)) i))]
+                                    (annotation! (mut stats)
+                                                 headers
+                                                 model
+                                                 (.type param)
+                                                 tree
+                                                 path
+                                                 (.site param))))
+                                (annotation! (mut stats)
+                                             headers
+                                             model
+                                             (.result sig)
+                                             tree
+                                             path
+                                             (.return-site sig))))))))))
+        ; Every canonical application is checked once, including shared subgraphs.
+        (when (and (not failed) (= (.failed stats) 0))
+          (for id (range 1 (len (.nodes model)))
+            (when (= (.kind (get (.nodes model) id)) k/APPLICATION)
+              (match (parameters/check-application kinds model (cast u32 id))
+                (Ok [complete]
+                    (if complete
+                        (set! kinds-checked (+ kinds-checked 1))
+                        (set! kinds-pending (+ kinds-pending 1))))
+                (Err [_]
+                     (set! kinds-failed (+ kinds-failed 1))
+                     (when (<= kinds-failed 20)
+                       (println "generic kind failure at canonical type {}" id)))))))
+        (when (and (>= argc 5)
+                   (not failed)
+                   (= (.failed stats) 0)
+                   (= kinds-failed 0))
+          (let [(mut env)
+                  (resolver/Environment
+                    :bindings
+                      (match (.table session)
+                        (Some [table] table)
+                        (None [] (do (assert false) (zeroed bindings/Table))))
+                    :graph (.graph session)
+                    :store (.store session)
+                    :symbols (.symbols session)
+                    :index (.index session))]
+            (match (fields/build! (mut model) (mut (.symbols session)) env 64)
+              (Err [_]
+                   (println "nominal field collection failed")
+                   (set! failed true))
+              (Ok [built]
+                  (fields/free-table! (mut nominals))
+                  (set! nominals built)))
+            (set! (.symbols env) (.symbols session))
+            (for owner (.functions functions)
+              (when failed (break))
+              (when (match (get (.functions functions) owner)
+                      (Some [sig] (signatures/foreign? sig))
+                      (None [] false))
+                (continue))
+              (match (bodies/check-context! (mut model)
+                                            (mut (.symbols session))
+                                            env
+                                            functions
+                                            owner
+                                            64
+                                            (p/cast (ptr instances/Table) 0)
+                                            kinds
+                                            nominals
+                                            (p/cast (ptr fields/Instances)
+                                                    (mut field-types)))
+                (Ok [body]
+                    (let [(mut owned) body] (bodies/free-body! (mut owned)))
+                    (set! bodies-checked (+ bodies-checked 1)))
+                (Err [error]
+                     (match error
+                       (bodies/MacroCall [owner site callee]
+                                         (set! bodies-macros
+                                               (+ bodies-macros 1))
+                                         (when (= argc 6)
+                                           (let [decl
+                                                   (get (.declarations (.index session))
+                                                        (cast i64 owner))
+                                                 file
+                                                   (get (.files (.store session))
+                                                        (cast i64 (.file decl)))]
+                                             (println "macro expansion required {}: node {} owner {} callee {}"
+                                                      (slice (.path file))
+                                                      site
+                                                      owner
+                                                      callee))))
+                       (bodies/Unsupported [owner site]
+                                           (set! bodies-unsupported
+                                                 (+ bodies-unsupported 1))
+                                           (when (= argc 6)
+                                             (let [decl
+                                                     (get (.declarations (.index session))
+                                                          (cast i64 owner))
+                                                   file
+                                                     (get (.files (.store session))
+                                                          (cast i64
+                                                                (.file decl)))]
+                                               (match (.tree file)
+                                                 (None [] 0)
+                                                 (Some [tree]
+                                                       (let [node
+                                                               (s/at tree site)
+                                                             token
+                                                               (if (= (.tag node)
+                                                                      5)
+                                                                   (s/at tree
+                                                                         (.first node))
+                                                                   node)]
+                                                         (println "unsupported {}:{} {} tag={} token={}"
+                                                                  (slice (.path file))
+                                                                  (.lo node)
+                                                                  (names/spelling (.symbols session)
+                                                                                  (.name decl))
+                                                                  (.tag node)
+                                                                  (syntax/text tree
+                                                                               (slice (.bytes file))
+                                                                               token))))))))
+                       (bodies/Conversion [owner site expected actual]
+                                          (set! bodies-conversion
+                                                (+ bodies-conversion 1))
+                                          (when (<= bodies-conversion 10)
+                                            (let [decl
+                                                    (get (.declarations (.index session))
+                                                         (cast i64 owner))
+                                                  file
+                                                    (get (.files (.store session))
+                                                         (cast i64 (.file decl)))]
+                                              (match (.tree file)
+                                                (None [] 0)
+                                                (Some [tree]
+                                                      (println "body conversion {}:{} {}: expected type {} (kind {}), got {} (kind {})"
+                                                               (slice (.path file))
+                                                               (.lo (s/at tree
+                                                                          site))
+                                                               (names/spelling (.symbols session)
+                                                                               (.name decl))
+                                                               expected
+                                                               (.kind (get (.nodes model)
+                                                                           (cast i64
+                                                                                 expected)))
+                                                               actual
+                                                               (.kind (get (.nodes model)
+                                                                           (cast i64
+                                                                                 actual))))))
+                                              (when (= argc 6)
+                                                (for type [expected actual]
+                                                  (for part (types/arguments model
+                                                                             type)
+                                                    (let [shape
+                                                            (get (.nodes model)
+                                                                 (cast i64 part))]
+                                                      (println "  type {} part {} kind {} identity {}"
+                                                               type
+                                                               part
+                                                               (.kind shape)
+                                                               (.identity shape)))))))))
+                       (bodies/Source [diag]
+                                      (set! bodies-source-errors
+                                            (+ bodies-source-errors 1))
+                                      (when (<= bodies-source-errors 10)
+                                        (println "body source {}:{}: {}"
+                                                 (.source diag)
+                                                 (.lo diag)
+                                                 (.msg diag))))
+                       (_ (println "body check failed at declaration {} with a non-subset error"
+                                   owner)
+                          (set! failed true))))))))
+        (println "signatures: {} defined functions, {} foreign declarations, {} annotations, {} parameters, {} canonical keys, failed={}"
+                 (- (len (.functions functions)) foreign-count)
+                 foreign-count
+                 (.annotations stats)
+                 (len (.parameters functions))
+                 (- (len (.nodes model)) 1)
+                 failed)
+        (println "nominal arity: {} checked, {} pending, {} failed"
+                 (.checked stats)
+                 (.pending stats)
+                 (.failed stats))
+        (println "generic kinds: {} applications checked, {} pending, {} failed; {} parameter slots"
+                 kinds-checked
+                 kinds-pending
+                 kinds-failed
+                 (len (.entries kinds)))
+        (when (>= argc 5)
+          (println "body subset: {} checked, {} unsupported, {} conversions pending, {} source errors"
+                   bodies-checked
+                   bodies-unsupported
+                   bodies-conversion
+                   bodies-source-errors)
+          (println "body macros: {} require expansion; this probe does not expand metaprograms"
+                   bodies-macros))
+        (fields/free-instances! (mut field-types))
+        (fields/free-table! (mut nominals))
+        (signatures/free-table! (mut functions))
+        (parameters/free-table! (mut kinds))
+        (nominal/free-table! (mut headers))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut session))
+        (cond (or failed
+                  (> (.failed stats) 0)
+                  (> kinds-failed 0)
+                  (> bodies-source-errors 0))
+                1
+              (or (> (.pending stats) 0)
+                  (> kinds-pending 0)
+                  (> bodies-unsupported 0)
+                  (> bodies-conversion 0)
+                  (> bodies-macros 0))
+                2
+              :else 0))))

@@ -1,0 +1,30 @@
+(module rewrite.native_view)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.llvm_shim" :as shim)
+(import "rewrite.prebuilt_units" :as units)
+(import "coil.hashmap" :use [HashMap])
+
+; The semantic tables one native function emission reads, shared by the arm64
+; and x86-64 backends. They are borrowed for one call.
+(defstruct View
+  [(model types/Table)
+   (sigs signatures/Table)
+   (layouts (ptr layout/Table))
+   (source fields/Table)
+   (index declarations/Index)
+   (parameters kinds/Table)
+   (properties own/Table)
+   ; constant function references -> requested instances
+   (object-functions (HashMap u32 u32))
+   ; :shim functions by instance: reached through their convention's registers
+   (shims (HashMap u32 shim/Shim))
+   ; `(declare NAME TYPE)` storage by owner, read from its defining unit
+   (storage (HashMap u32 units/DeclaredStorage))
+   ; generic instances by instance: their mono names, which name their static cells
+   (instance-names (HashMap u32 (slice u8)))])

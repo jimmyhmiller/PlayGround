@@ -1,0 +1,9 @@
+(module anonymousScopeOrigin)
+
+(export visible)
+
+(defn visible [] (-> i64)
+  42)
+
+(defn hidden [] (-> i64)
+  1)

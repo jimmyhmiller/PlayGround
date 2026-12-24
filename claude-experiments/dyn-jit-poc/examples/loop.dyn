@@ -1,0 +1,6 @@
+; A hot loop at the top level: entered compiled mid-loop.
+(let ((i 0) (total 0))
+  (while (< i 30000000)
+    (set total (+ total (% i 7)))
+    (set i (+ i 1)))
+  (print "total" total))

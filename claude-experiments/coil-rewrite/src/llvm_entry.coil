@@ -1,0 +1,197 @@
+(module rewrite.llvm_entry)
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_bodies" :as emit)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMBuildIntCast2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) i32 (ptr i8)]
+        (-> (ptr i8)))
+
+(defn word? [(model types/Table) (id u32)] (-> bool)
+  (and (> id 0)
+       (< (cast i64 id) (len (.nodes model)))
+       (let [type (get (.nodes model) (cast i64 id))]
+         (and (or (= (.kind type) k/SIGNED) (= (.kind type) k/UNSIGNED))
+              (= (.count type) 0)
+              (or (= (.identity type) 32) (= (.identity type) 64))))))
+
+(defn argv? [(model types/Table) (id u32)] (-> bool)
+  (let [(mut type) id
+        (mut valid) true]
+    (for _ (range 0 2)
+      (if (or (= type 0) (>= (cast i64 type) (len (.nodes model))))
+          (set! valid false)
+          (let [node (get (.nodes model) (cast i64 type))]
+            (if (or (!= (.kind node) k/POINTER) (!= (.count node) 1))
+                (set! valid false)
+                (set! type (get (types/arguments model type) 0)))))
+      (when (not valid) (break)))
+    (and valid
+         (> type 0)
+         (< (cast i64 type) (len (.nodes model)))
+         (let [byte (get (.nodes model) (cast i64 type))]
+           (and (or (= (.kind byte) k/SIGNED) (= (.kind byte) k/UNSIGNED))
+                (= (.count byte) 0)
+                (= (.identity byte) 8))))))
+
+; The ordinary callable and the process entry have different contracts. The
+; implemented native boundary accepts word-sized exit statuses or never, plus
+; optional argc, argv and envp. Other source entry shapes still need ABI adapters.
+(defn supported? [(model types/Table)
+                  (sigs signatures/Table)
+                  (sig signatures/Signature)] (-> bool)
+  (and (= (.flags sig) 0)
+       (match (signatures/native-cc model sig) (Some [_] true) (None [] false))
+       (<= (.count sig) 3)
+       (<= (+ (cast i64 (.start sig)) (cast i64 (.count sig)))
+           (len (.parameters sigs)))
+       (> (.result sig) 0)
+       (< (cast i64 (.result sig)) (len (.nodes model)))
+       (or (word? model (.result sig))
+           (= (.kind (get (.nodes model) (cast i64 (.result sig)))) k/NEVER))
+       (or (= (.count sig) 0)
+           (let [param (get (.parameters sigs) (cast i64 (.start sig)))]
+             (and (<= (.flags param) 1) (word? model (.type param)))))
+       (or (< (.count sig) 2)
+           (let [param (get (.parameters sigs) (+ (cast i64 (.start sig)) 1))]
+             (and (<= (.flags param) 1) (argv? model (.type param)))))
+       (or (< (.count sig) 3)
+           (let [param (get (.parameters sigs) (+ (cast i64 (.start sig)) 2))]
+             (and (<= (.flags param) 1) (argv? model (.type param)))))))
+
+; Validate before adding the public symbol. Prototypes have already populated
+; the lowerer's cache. The caller's registry retains the internal callable, so
+; source recursion never passes through this process-only adapter.
+(defn emit! [(state (mut llvm/Lowerer))
+             (functions emit/Functions)
+             (sigs signatures/Table)
+             (owner u32)] (-> (Result (ptr i8) emit/Error))
+  (try
+    (when (= owner 0) (break :try (Err (emit/Signature))))
+    (when (or (= (p/cast u64 (.context state)) 0)
+              (= (p/cast u64 (.model state)) 0))
+      (break :try (Err (emit/Type (llvm/Closed)))))
+    (let [model (load (.model state))
+          sig
+            (match (get (.functions sigs) owner)
+              (Some [sig] sig)
+              (None [] (break :try (Err (emit/Signature)))))
+          _supported
+            (when (not (supported? model sigs sig))
+              (break :try (Err (emit/Signature))))
+          source
+            (match (get (.handles functions) owner)
+              (Some [function] function)
+              (None [] (break :try (Err (emit/MissingCallee owner)))))
+          _source
+            (when (= (p/cast u64 source) 0) (break :try (Err (emit/Signature))))
+          expected
+            (match (emit/prototype! (mut state) sigs sig)
+              (Ok [type] type)
+              (Err [error] (break :try (Err error))))
+          _module
+            (when (or (= (p/cast u64 (.module functions)) 0)
+                      (!= (emit/LLVMGetGlobalParent source) (.module functions))
+                      (!= (emit/LLVMGetModuleContext (.module functions))
+                          (.context state))
+                      (!= (emit/LLVMGlobalGetValueType source) expected)
+                      (!= (emit/LLVMGetFunctionCallConv source)
+                          (emit/convention state sig))
+                      (and (not (.meta functions))
+                           (= (.kind (get (.nodes model)
+                                          (cast i64 (.result sig))))
+                              k/NEVER)
+                           (= (p/cast u64
+                                      (emit/LLVMGetEnumAttributeAtIndex source
+                                                                        (: 4294967295
+                                                                           u32)
+                                                                        (emit/LLVMGetEnumAttributeKindForName c"noreturn"
+                                                                                                              8)))
+                              0)))
+              (break :try (Err (emit/Signature))))
+          ; An extern of `main` owns the symbol, as the reference declares
+          ; externs before any definition: the entry takes LLVM's next free
+          ; spelling of the name, and the program has no `main` to link.
+          held (emit/LLVMGetNamedFunction (.module functions) c"main")
+          _duplicate
+            (when (and (!= (p/cast u64 held) 0)
+                       (= (emit/canonical-declaration functions sigs held) 0))
+              (break :try (Err (emit/Duplicate))))
+          integer (llvm/LLVMIntTypeInContext (.context state) 32)
+          pointer (llvm/LLVMPointerTypeInContext (.context state) 0)
+          parameters (p/alloc-stack (array (ptr i8) 3))
+          arguments (p/alloc-stack (array (ptr i8) 3))]
+      (store! parameters [integer pointer pointer])
+      (store! arguments [(emit/null) (emit/null) (emit/null)])
+      (let [type
+              (llvm/LLVMFunctionType integer
+                                     (p/cast (ptr (ptr i8)) parameters)
+                                     (if (= (.count sig) 3) 3 2)
+                                     0)
+            function
+              (if (= (p/cast u64 held) 0)
+                  (try! (emit/new-function! (.context state)
+                                            (.module functions)
+                                            c"main"
+                                            type))
+                  (emit/LLVMAddFunction (.module functions) c"main" type))
+            builder (emit/LLVMCreateBuilderInContext (.context state))
+            block
+              (emit/LLVMAppendBasicBlockInContext (.context state)
+                                                  function
+                                                  c"entry")]
+        (emit/LLVMPositionBuilderAtEnd builder block)
+        (when (> (.count sig) 0)
+          (let [input (emit/LLVMGetParam function 0)
+                want (emit/LLVMTypeOf (emit/LLVMGetParam source 0))]
+            ; argc is a nonnegative C int. Extending it to a language word must
+            ; not sign-extend a count; i32/u32 need no conversion at all.
+            (store! (p/index arguments 0)
+                    (if (= want integer)
+                        input
+                        (LLVMBuildIntCast2 builder input want 0 c"argc")))))
+        (when (>= (.count sig) 2)
+          (store! (p/index arguments 1) (emit/LLVMGetParam function 1)))
+        (when (= (.count sig) 3)
+          (store! (p/index arguments 2) (emit/LLVMGetParam function 2)))
+        (let [call
+                (emit/LLVMBuildCall2 builder
+                                     expected
+                                     source
+                                     (p/cast (ptr (ptr i8)) arguments)
+                                     (.count sig)
+                                     c"")
+              result (get (.nodes model) (cast i64 (.result sig)))]
+          (emit/LLVMSetInstructionCallConv call (emit/convention state sig))
+          (when (.meta functions)
+            (let [(mut error) (emit/null)]
+              (meta/guard! (.context state)
+                           (.module functions)
+                           builder
+                           function
+                           (mut error))))
+          (if (= (.kind result) k/NEVER)
+              (do
+                (when (not (.meta functions))
+                  (emit/no-return! (.context state) function))
+                (emit/LLVMBuildUnreachable builder))
+              (emit/LLVMBuildRet builder
+                                 (if (= (emit/LLVMTypeOf call) integer)
+                                     call
+                                     (LLVMBuildIntCast2 builder
+                                                        call
+                                                        integer
+                                                        (if (= (.kind result)
+                                                               k/SIGNED)
+                                                            1
+                                                            0)
+                                                        c"status")))))
+        (emit/LLVMDisposeBuilder builder)
+        (Ok function)))))

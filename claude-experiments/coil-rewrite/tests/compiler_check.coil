@@ -1,0 +1,390 @@
+(module rewrite.tests.compiler_check)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.macro_expand" :as expand)
+(import "coil.str" :use [from-cstr])
+(import "coil.primitive" :as p)
+
+(extern getenv [(ptr i8)] (-> (ptr i8)))
+
+(extern unsetenv [(ptr i8)] (-> i32))
+
+(deftest semantic-validation-does-not-require-native-entry-shape
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source [""
+                 "(defn library [] (-> i64) 42)"
+                 "(defn main [(x i64)] (-> f64) 1.0)"
+                 "(defn main [] (-> void) (do))"]
+      (let [(mut session) (from-source source)]
+        (match (compiler/check! (mut session) 0 machine)
+          (Ok [_] 0)
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (match (compiler/object! (mut session) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut session))))
+    (target/close! (mut machine))))
+
+(deftest semantic-validation-checks-unused-bodies-and-generic-templates
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defn unused [] (-> i64) \"wrong\")"
+                 "(defn generic [T] [(x T)] (-> i64) \"wrong\")"
+                 "(defn take [(x i64)] (-> i64) x) (defn unused [] (-> i64) (take \"wrong\"))"]
+      (let [(mut session) (from-source source)]
+        (match (compiler/check! (mut session) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (_ (assert false)))
+        (loader/free-session! (mut session))))
+    (target/close! (mut machine))))
+
+(deftest semantic-validation-defers-opaque-backend-contracts-to-build
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive raw :llvm-ir) (defn unused [] (-> i64) (raw i64 [] \"ret i64 %missing\")) (defn main [] (-> i64) 42)"
+                 "(defprimitive raw :llvm-ir) (defn main [] (-> i64) (raw i64 [] \"ret i64 %missing\"))"]
+      (let [(mut session) (from-source source)]
+        (match (compiler/check! (mut session) 0 machine)
+          (Ok [_] 0)
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (match (compiler/object! (mut session) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut session))))
+    (target/close! (mut machine))))
+
+(deftest checking-repeatedly-does-not-change-subsequent-native-output
+  (let [a (malloc-allocator)]
+    (for level [(: 0 u32) 2]
+      (let [(mut machine) (zeroed target/Machine)
+            source
+              "(defn id [T] [(x T)] (-> T) x) (defn main [] (-> i64) (id [i64] 42))"
+            (mut before) (from-source source)
+            (mut after) (from-source source)]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (compiler/object! (mut before) 0 machine)
+          (Err [error] (compiler/free-error! a error) (assert false))
+          (Ok [expected]
+              (for [i 0 3]
+                (match (compiler/check! (mut after) 0 machine)
+                  (Ok [_] 0)
+                  (Err [error] (compiler/free-error! a error) (assert false))))
+              (match (compiler/object! (mut after) 0 machine)
+                (Err [error] (compiler/free-error! a error) (assert false))
+                (Ok [actual]
+                    (assert-eq (target/bytes actual) (target/bytes expected))
+                    (target/LLVMDisposeMemoryBuffer actual)))
+              (target/LLVMDisposeMemoryBuffer expected)))
+        (loader/free-session! (mut before))
+        (loader/free-session! (mut after))
+        (target/close! (mut machine))))))
+
+(deftest semantic-validation-retains-ownership-checks-without-main
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for count [1 2]
+      (let [(mut source) (StrBuf::new a)]
+        (push-str! (mut source)
+                   "(module coil.core) (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+           (module app) (import \"coil.core\" :use [Drop]) (defstruct Owner [(value i64)])
+           (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+           (defn consume [(x Owner)] (-> i64) 0)
+           (defn library [] (-> i64) (let [x (Owner :value 7)] (consume x)")
+        (when (= count 2) (push-str! (mut source) "(consume x)"))
+        (push-str! (mut source) "))")
+        (let [(mut session) (from-source (str source))]
+          (match (compiler/check! (mut session) 0 machine)
+            (Ok [_] (assert-eq count 1))
+            (Err [error]
+                 (assert-eq count 2)
+                 (let [error (compiler/sole-error! a error)]
+                   (match error
+                     (compiler/Body [error]
+                                    (match error
+                                      (bodies/Source [diag]
+                                                     (assert-eq (.msg diag)
+                                                                "in 'app.library': use of moved value 'x'"))
+                                      (_ (assert false))))
+                     (_ (assert false)))
+                   (compiler/free-error! a error))))
+          (loader/free-session! (mut session)))
+        (free! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest semantic-validation-rejects-closed-state-and-invalid-source-ids
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut session) (from-source "(defn library [] (-> i64) 42)")]
+    (match (compiler/check! (mut session) 0 machine)
+      (Err [error] (compiler/free-error! a error))
+      (_ (assert false)))
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/check! (mut session) 4294967295 machine)
+      (Err [error] (compiler/free-error! a error))
+      (_ (assert false)))
+    (loader/free-session! (mut session))
+    (target/close! (mut machine))))
+
+(deftest staging-defers-annotation-effects-until-final-semantic-preparation
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut source)
+          (from-source "(extern getenv [(ptr i8)] (-> (ptr i8)))
+          (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+          (defprimitive cast :cast) (defannotation :flag bool)
+          (defn announce [] (-> bool)
+            (if (cast u64 (getenv c\"COIL_REWRITE_CHECK_ANNOTATION_ONCE\"))
+              (setenv c\"COIL_REWRITE_CHECK_ANNOTATION_ONCE\" c\"2\" 1)
+              (setenv c\"COIL_REWRITE_CHECK_ANNOTATION_ONCE\" c\"1\" 1)) true)
+          (defn decorated :flag (announce) [] (-> i64) 42)
+          (defn generate [] (-> Code)
+            (setenv c\"COIL_REWRITE_CHECK_MACRO_FIRST\" c\"yes\" 1)
+            '(defn generated [] (-> i64) 42))
+          (generate)")]
+    (unsetenv c"COIL_REWRITE_CHECK_ANNOTATION_ONCE")
+    (unsetenv c"COIL_REWRITE_CHECK_MACRO_FIRST")
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (expand/session! (mut source) machine 1000)
+      (Ok [_] 0)
+      (Err [error] (expand/free-error! a error) (assert false)))
+    (assert-eq (p/cast u64 (getenv c"COIL_REWRITE_CHECK_ANNOTATION_ONCE"))
+               (: 0 u64))
+    (assert-eq (from-cstr (getenv c"COIL_REWRITE_CHECK_MACRO_FIRST")) "yes")
+    (let [(mut prepared) (compiler/new-prepared source)]
+      (match (compiler/check-retained! (mut prepared) (mut source) 0 machine)
+        (Ok [_] 0)
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (assert-eq (from-cstr (getenv c"COIL_REWRITE_CHECK_ANNOTATION_ONCE")) "1")
+      (let [facts (.semantic prepared)]
+        (match (compiler/check-retained! (mut prepared) (mut source) 0 machine)
+          (Ok [_] (assert-eq (.semantic prepared) facts))
+          (Err [error] (compiler/free-error! a error) (assert false))))
+      (assert-eq (from-cstr (getenv c"COIL_REWRITE_CHECK_ANNOTATION_ONCE")) "1")
+      (compiler/close-prepared! (mut prepared)))
+    (unsetenv c"COIL_REWRITE_CHECK_ANNOTATION_ONCE")
+    (unsetenv c"COIL_REWRITE_CHECK_MACRO_FIRST")
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))
+
+(deftest selected-metaprogram-annotation-errors-precede-execution
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    ; Both the selected macro and a scalar helper it reaches own contracts.
+    ; A generic helper exercises the same check through specialization.
+    (for program ["(extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+       (defannotation :flag bool)
+       (defn generate :flag 42 [] (-> Code)
+         (setenv c\"COIL_REWRITE_INVALID_ANNOTATION_RAN\" c\"yes\" 1)
+         '(defn generated [] (-> i64) 42)) (generate)"
+                  "(extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+       (defannotation :flag bool)
+       (defn helper :flag 42 [] (-> i64) 42)
+       (defn generate [] (-> Code) (helper)
+         (setenv c\"COIL_REWRITE_INVALID_ANNOTATION_RAN\" c\"yes\" 1)
+         '(defn generated [] (-> i64) 42)) (generate)"
+                  "(extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+       (defannotation :flag bool)
+       (defn helper :flag 42 [T] [(x T)] (-> T) x)
+       (defn generate [] (-> Code) (helper [i64] 42)
+         (setenv c\"COIL_REWRITE_INVALID_ANNOTATION_RAN\" c\"yes\" 1)
+         '(defn generated [] (-> i64) 42)) (generate)"]
+      (let [(mut source) (from-source program)]
+        (unsetenv c"COIL_REWRITE_INVALID_ANNOTATION_RAN")
+        (match (expand/session! (mut source) machine 1000)
+          (Err [error] (expand/free-error! a error))
+          (_ (assert false)))
+        (assert-eq (p/cast u64 (getenv c"COIL_REWRITE_INVALID_ANNOTATION_RAN"))
+                   (: 0 u64))
+        (loader/free-session! (mut source))))
+    (unsetenv c"COIL_REWRITE_INVALID_ANNOTATION_RAN")
+    (target/close! (mut machine))))
+
+(deftest retained-validation-keeps-published-constants-and-stable-borrows
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut session)
+          (from-source "(const answer 42) (defn library [(x i64)] (-> i64) answer)")
+        (mut prepared) (compiler/new-prepared session)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (assert (> (len (.nodes (.model prepared))) 1))
+    (assert (> (len (.parameters (.sigs prepared))) 0))
+    (assert (.has-constants prepared))
+    (assert-eq (.model-owner (.values prepared))
+               (p/cast (ptr types/Table) (mut (.model prepared))))
+    (assert-eq (.sigs (.values prepared))
+               (p/cast (ptr signatures/Table) (mut (.sigs prepared))))
+    (assert (!= (p/cast u64 (.constants (.model prepared))) 0))
+    (let [facts (.semantic prepared)]
+      (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+        (Ok [_] (assert-eq (.semantic prepared) facts))
+        (Err [error] (compiler/free-error! a error) (assert false))))
+    (let [level (.level machine)
+          checks (.checks machine)]
+      (set! (.checks machine) (not checks))
+      (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+        (Err [error] (compiler/free-error! a error))
+        (_ (assert false)))
+      (set! (.checks machine) checks)
+      (set! (.level machine) (+ level 1))
+      (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+        (Err [error] (compiler/free-error! a error))
+        (_ (assert false)))
+      (set! (.level machine) level)
+      (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+        (Ok [_] 0)
+        (Err [error] (compiler/free-error! a error) (assert false))))
+    (let [(mut other) (zeroed target/Machine)
+          (mut foreign)
+            (from-source "(const answer 42) (defn library [(x i64)] (-> i64) answer)")]
+      (match (target/open-native! (mut other) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (compiler/check-retained! (mut prepared) (mut session) 0 other)
+        (Err [error] (compiler/free-error! a error))
+        (_ (assert false)))
+      (match (compiler/check-retained! (mut prepared) (mut foreign) 0 machine)
+        (Err [error] (compiler/free-error! a error))
+        (_ (assert false)))
+      (target/close! (mut other))
+      (loader/free-session! (mut foreign)))
+    (compiler/close-prepared! (mut prepared))
+    (compiler/close-prepared! (mut prepared))
+    (assert-eq (p/cast u64 (.constants (.model prepared))) (: 0 u64))
+    (loader/free-session! (mut session))
+    (target/close! (mut machine))))
+
+(deftest retained-validation-releases-fresh-and-failed-preparations
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defn unused [] (-> i64) \"wrong\")"
+                 "(const answer 42) (defn unused [] (-> i64) \"wrong\")"]
+      (let [(mut session) (from-source source)
+            (mut prepared) (compiler/new-prepared session)]
+        (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (_ (assert false)))
+        (compiler/close-prepared! (mut prepared))
+        (match (compiler/check-retained! (mut prepared) (mut session) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (_ (assert false)))
+        (loader/free-session! (mut session))))
+    (let [(mut session) (from-source "")
+          (mut prepared) (compiler/new-prepared session)]
+      (compiler/close-prepared! (mut prepared))
+      (loader/free-session! (mut session)))
+    (target/close! (mut machine))))
+
+(deftest provisional-models-defer-annotation-values-until-authoritative-check
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut source)
+          (from-source "(extern getenv [(ptr i8)] (-> (ptr i8)))
+          (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+          (defprimitive cast :cast) (defannotation :flag bool)
+          (defn announce [] (-> bool)
+            (if (cast u64 (getenv c\"COIL_REWRITE_PROVISIONAL_ANNOTATION\"))
+              (setenv c\"COIL_REWRITE_PROVISIONAL_ANNOTATION\" c\"2\" 1)
+              (setenv c\"COIL_REWRITE_PROVISIONAL_ANNOTATION\" c\"1\" 1)) true)
+          (defn decorated :flag (announce) [] (-> i64) 42)
+          (defn main [] (-> i64) 42)")
+        (mut prepared) (compiler/new-prepared source)]
+    (unsetenv c"COIL_REWRITE_PROVISIONAL_ANNOTATION")
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/provisional-retained! (mut prepared)
+                                           (mut source)
+                                           0
+                                           machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (assert-eq (p/cast u64 (getenv c"COIL_REWRITE_PROVISIONAL_ANNOTATION"))
+               (: 0 u64))
+    (assert (.available (.semantic prepared)))
+    (assert (not (.complete (.semantic prepared))))
+    (match (compiler/check-retained! (mut prepared) (mut source) 0 machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (assert-eq (from-cstr (getenv c"COIL_REWRITE_PROVISIONAL_ANNOTATION")) "1")
+    (match (compiler/check-retained! (mut prepared) (mut source) 0 machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (assert-eq (from-cstr (getenv c"COIL_REWRITE_PROVISIONAL_ANNOTATION")) "1")
+    (compiler/close-prepared! (mut prepared))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))
+    (unsetenv c"COIL_REWRITE_PROVISIONAL_ANNOTATION")))
+
+(deftest authoritative-promotion-checks-deferred-annotation-types
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut source)
+          (from-source "(defannotation :flag bool)
+          (defn decorated :flag 42 [] (-> i64) 42) (defn main [] (-> i64) 42)")
+        (mut prepared) (compiler/new-prepared source)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/provisional-retained! (mut prepared)
+                                           (mut source)
+                                           0
+                                           machine)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (match (compiler/check-retained! (mut prepared) (mut source) 0 machine)
+      (Err [error] (compiler/free-error! a error))
+      (_ (assert false)))
+    (compiler/close-prepared! (mut prepared))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))
+
+(deftest unregistered-nominal-metadata-remains-an-error
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut source)
+          (from-source "(defstruct Record :unknown true [(value i64)])")]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (compiler/check! (mut source) 0 machine)
+      (Err [error] (compiler/free-error! a error))
+      (_ (assert false)))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))

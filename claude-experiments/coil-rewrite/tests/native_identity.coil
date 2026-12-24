@@ -1,0 +1,124 @@
+(module rewrite.tests.native_identity)
+(import "rewrite.digest" :as digest)
+(import "rewrite.native_identity" :as identity)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.slice" :use [subslice])
+(import "coil.math" :use [min])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+
+(defn verify [(text (slice u8)) (expected (slice u8))] (-> void)
+  (let [a (malloc-allocator)]
+    (for chunk [1 7 63 64 65 4096]
+      (let [(mut state) (zeroed digest/Sha256)
+            (mut at) 0]
+        (digest/sha256-init! (mut state))
+        (while (< at (len text))
+          (let [end (min (+ at chunk) (len text))]
+            (assert (digest/sha256-update! (mut state) (subslice text at end)))
+            (set! at end)))
+        (let [actual (digest/sha256-hex a (mut state))]
+          (assert-eq actual expected)
+          (alloc/free [u8] a actual))))))
+
+(deftest standard-sha256-vectors-and-chunk-boundaries
+  (for pair [[""
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
+             ["abc"
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]
+             ["abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"]]
+    (verify (get pair 0) (get pair 1))))
+
+(defstruct Padding [(count i64) (digest (slice u8))])
+
+(deftest sha256-padding-boundaries
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (for pair [(Padding
+                 :count 55
+                 :digest
+                   "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+               (Padding
+                 :count 56
+                 :digest
+                   "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+               (Padding
+                 :count 63
+                 :digest
+                   "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+               (Padding
+                 :count 64
+                 :digest
+                   "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+               (Padding
+                 :count 65
+                 :digest
+                   "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+               (Padding
+                 :count 127
+                 :digest
+                   "c57e9278af78fa3cab38667bef4ce29d783787a2f731d4e12200270f0c32320a")
+               (Padding
+                 :count 128
+                 :digest
+                   "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e")
+               (Padding
+                 :count 129
+                 :digest
+                   "c12cb024a2e5551cca0e08fce8f1c5e314555cc3fef6329ee994a3db752166ae")
+               (Padding
+                 :count 4095
+                 :digest
+                   "e2e8bab8dad4a3879ffed30a624fee2310f39141d454c57f89e908e527dfd8cd")
+               (Padding
+                 :count 4096
+                 :digest
+                   "c93eee2d0db02f10acc7460d9576e122dcf8cd53c4bf8dfcae1b3e74ebcfff5a")
+               (Padding
+                 :count 4097
+                 :digest
+                   "4e369b5618643c3abddd027b650bfa54810be3b418028a7c9d82299a59d008e8")]
+      (clear! (mut (.bytes text)))
+      (for i (range 0 (.count pair)) (push! (mut text) (: 97 u8)))
+      (verify (str text) (.digest pair)))
+    (free! (mut text))))
+
+(deftest ordered-length-delimited-native-fields-have-reference-digests
+  (let [a (malloc-allocator)]
+    (for reverse [false true]
+      (let [(mut state) (zeroed digest/Sha256)
+            flags
+              (if reverse ["-DVALUE=42" "-DVALUE=1"] ["-DVALUE=1" "-DVALUE=42"])]
+        (digest/sha256-init! (mut state))
+        (assert (identity/field! (mut state) "native-c-v1"))
+        (assert (identity/list! (mut state) "flags" flags))
+        (let [actual (digest/sha256-hex a (mut state))]
+          (assert-eq actual
+                     (if reverse
+                         "223d00883f8349938809d8bf61ffe8d58be4b0bd110b6f61b6df23b3f5f35474"
+                         "a7668b148f8b7ee2be54c73f277fbc78ebc872f3bea6f378d6bdf978657ab46f"))
+          (alloc/free [u8] a actual))))))
+
+(deftest file-digest-streams-across-buffer-boundaries
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)
+        path
+          (match (temp/path "native-digest")
+            (Ok [path] path)
+            (_ (do (assert false) "")))]
+    (for i (range 0 8193) (push! (mut text) (: 122 u8)))
+    (match (fs/write-file a path (str text)) (Ok [_] 0) (_ (assert false)))
+    (free! (mut text))
+    (match (identity/file! a path)
+      (Ok [actual]
+          (assert-eq actual
+                     "1740af352212ee326525f7bd044275adda2b46eb53128aca7c3e64b268121760")
+          (alloc/free [u8] a actual))
+      (_ (assert false)))
+    (temp/remove! path)
+    (match (identity/file! a path)
+      (Err [(identity/Io [_])] 0)
+      (_ (assert false)))
+    (temp/free path)))

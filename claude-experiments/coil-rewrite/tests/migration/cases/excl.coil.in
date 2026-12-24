@@ -1,0 +1,7 @@
+(module extra.excl)
+(import "coil.hashmap" :use * :exclude [hm-len hm-get] :rename [[hm-for each] [hm-free! release]])
+
+(defn walk [(m (HashMap i64 i64))] (-> i64)
+  (each [k v m] (println "{} {}" k v))
+  (release (mut m))
+  0)

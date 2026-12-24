@@ -1,0 +1,121 @@
+(module rewrite.cli_edit)
+(import "rewrite.project_manifest" :as project :use *)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_io" :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.io" :use *)
+(import "coil.scratch" :use [ScratchArena])
+(import "rewrite.formedit" :as fed :use *)
+
+(defn edit-cmd [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut ins) (ArrayList::new [(slice u8)] a)
+        (mut addr) ""
+        (mut path) ""
+        (mut op) OP-REPLACE
+        (mut write) false
+        (mut nfiles) 0
+        (mut i) 2]
+    (loop (if (>= (load i) (primitive/cast i64 argc))
+              (break)
+              (let [arg (from-cstr (load (index argv (load i))))
+                    nextv
+                      (if (< (primitive/iadd (load i) 1)
+                             (primitive/cast i64 argc))
+                          (from-cstr (load (index argv
+                                                  (primitive/iadd (load i)
+                                                                  1))))
+                          "")]
+                (cond (= arg "--form")
+                        (do
+                          (set! addr nextv)
+                          (set! i (primitive/iadd (load i) 1))
+                          0)
+                      (= arg "--in")
+                        (do
+                          (push! (mut ins) nextv)
+                          (set! i (primitive/iadd (load i) 1))
+                          0)
+                      (= arg "--replace") (set! op OP-REPLACE)
+                      (= arg "--insert-before") (set! op OP-BEFORE)
+                      (= arg "--insert-after") (set! op OP-AFTER)
+                      (= arg "--delete") (set! op OP-DELETE)
+                      (= arg "--show") (set! op OP-SHOW)
+                      (= arg "--list") (set! op OP-LIST)
+                      (= arg "--write") (set! write true)
+                      (is-flag? arg)
+                        (let [w (stderr)]
+                          (ps w "error: unknown flag '")
+                          (ps w arg)
+                          (ps w "'")
+                          (wb w 10)
+                          (exit 2)
+                          0)
+                      :else
+                        (do
+                          (set! path arg)
+                          (set! nfiles (primitive/iadd (load nfiles) 1))
+                          0))
+                (set! i (primitive/iadd (load i) 1))
+                0)))
+    (if (or (!= (load nfiles) 1)
+            (and (= (load addr) "") (!= (load op) OP-LIST)))
+        (do
+          (ps (stderr)
+              "usage: coil edit <file.coil> [--in ADDR]... --form ADDR [--replace|--insert-before|--insert-after|--delete|--show] [--write]\n")
+          2)
+        (let [src (options/read-src-rc a (to-cstr a (load path)) 2)
+              needs-text
+                (and (!= (load op) OP-DELETE)
+                     (and (!= (load op) OP-SHOW) (!= (load op) OP-LIST)))
+              content (if needs-text (read-stdin-all a) "")]
+          (match (fed/edit-src a src (load ins) (load addr) (load op) content)
+            (fed/EText [text]
+                       (if (or (= (load op) OP-SHOW)
+                               (= (load op) OP-LIST)
+                               (not (load write)))
+                           (write-stdout-all text)
+                           (d-rewrite-file a
+                                           "edit input changed while it was edited"
+                                           (load path)
+                                           src
+                                           text)))
+            (fed/ENotFound [listing]
+                           (let [w (stderr)]
+                             (ps w
+                                 "error: no form matches that address. This file contains:")
+                             (wb w 10)
+                             (ps w listing)
+                             1))
+            (fed/EAmbiguous [listing n]
+                            (let [w (stderr)]
+                              (ps w "error: that address matches ")
+                              (options/dump-dec w n)
+                              (ps w " forms; add items to narrow it:")
+                              (wb w 10)
+                              (ps w listing)
+                              1))
+            (fed/EBadInput [why]
+                           (let [w (stderr)]
+                             (ps w "error: ")
+                             (ps w why)
+                             (wb w 10)
+                             2)))))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        configuration (options/prepare-command! a argc argv arena)
+        result
+          (if (wants-help? argc argv)
+              (do
+                (ps (stdout)
+                    "usage: coil edit <file.coil> [--in ADDR]... --form ADDR OP [--write]\n\n  --form ADDR       the form to act on: 'defn parse-args', 'impl Show Point'\n  --in ADDR         descend into this form first (repeatable, outermost first)\n  --replace         replace it with the forms on stdin (default)\n  --insert-before   insert stdin's forms before it (top-level only)\n  --insert-after    insert stdin's forms after it (top-level only)\n  --delete          remove it\n  --show            print it, change nothing\n  --list            list the addressable forms (needs no --form)\n  --write           rewrite the file (default: print the result)\n\nEdits a whole FORM rather than a range of text. A text patch can straddle a\ndelimiter and leave a file that will not read; this cannot, because the\nreplacement is rejected unless it is complete and balanced and the splice\nlands on the form's own boundaries.\n\nAn address is a form's leading items, read as Coil, matched item by item, so\nlayout inside an item does not matter. Matching is a PREFIX: `defn` names\nevery defn and reports them, which is how you find the address you want.\nNesting uses --in rather than a path separator because `/` is an ordinary\ncharacter in a Coil symbol.\n\nReplacement text is read from stdin. Its first line is spliced at the form's\nown indentation, so write it unindented and indent the rest to suit.\n\nExit: 0 done, 1 address not found or ambiguous, 2 bad input.\n")
+                0)
+              (edit-cmd a argc argv))]
+    (ScratchArena::close! arena)
+    result))

@@ -1,0 +1,121 @@
+(module rewrite.tests.declaration_aliases)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest declaration-alias-membership-and-two-stage-resolution-match-the-original
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for accepted [true false]
+        (for text (if accepted
+                      ["(defn target [] (-> i64) 42) (defalias alias target) (defn main [] (-> i64) (alias))"
+                       "(defalias alias target) (defn target [] (-> i64) 42) (defn main [] (-> i64) (alias))"
+                       "(const target 42) (defalias alias target) (defn main [] (-> i64) alias)"
+                       "(deftrait Target [Self]) (defalias Alias Target) (defn main [] (-> i64) 42)"
+                       "(defstruct Target [(x i64)]) (defalias Alias Target) (defn main [] (-> i64) (.x (Alias :x 42)))"
+                       "(defn target [] (-> i64) 42) (defalias first target) (defalias second first) (defn main [] (-> i64) (second))"
+                       "(defn target [] (-> i64) 42) (defalias first target) (defalias second first) (defalias third second) (defn main [] (-> i64) 42)"
+                       "(defprimitive target :iadd) (def alias target) (defn main [] (-> i64) (alias 20 22))"
+                       "(const target 42) (defalias first target) (defalias second first) (defn main [] (-> i64) second)"
+                       "(defstruct Target [(x i64)]) (defalias First Target) (defalias Second First) (defn main [] (-> i64) (.x (Second :x 42)))"
+                       "(module origin) (export second) (defn target [] (-> i64) 42) (defalias first target) (defalias second first) (module app) (import \"origin\" :use [second]) (defn main [] (-> i64) (second))"
+                       "(deftrait Read [Self] (read [(x Self)] (-> i64))) (impl Read bool (read [(x bool)] (-> i64) 42)) (defalias Alias Read) (defn apply [(T Alias)] [(x T)] (-> i64) (read x)) (defn main [] (-> i64) (apply true))"]
+                      ["(defprimitive target :iadd) (defalias alias target) (defn main [] (-> i64) (alias 20 22))"
+                       "(defprimitive target :iadd) (defalias alias target) (defn main [] (-> i64) 42)"
+                       "(defalias alias absent) (defn main [] (-> i64) 42)"
+                       "(defalias second first) (defalias first target) (defn target [] (-> i64) 42) (defn main [] (-> i64) 42)"
+                       "(defalias first second) (defalias second first) (defn main [] (-> i64) 42)"
+                       "(defn target [] (-> i64) 42) (defalias first target) (defalias second first) (defalias third second) (defn main [] (-> i64) (third))"
+                       "(module other) (defn target [] (-> i64) 42) (module app) (import \"other\" :use [target]) (defalias alias target) (defn main [] (-> i64) 42)"
+                       "(defalias Alias i64) (defn main [] (-> i64) 42)"
+                       "(defprimitive target :iadd) (defalias first target) (defalias second first) (defn main [] (-> i64) 42)"
+                       "(defalias second first) (defalias first target) (defn target [] (-> i64) 42) (defn main [] (-> i64) (second))"
+                       "(module other) (defn target [] (-> i64) 42) (module app) (import \"other\" :as o) (defalias alias o/target) (defn main [] (-> i64) 42)"
+                       "(module other) (defn alias [] (-> i64) 42) (module app) (import \"other\" :use [alias]) (defalias alias absent) (defn main [] (-> i64) 42)"])
+          (let [(mut session) (from-source text)]
+            (match (compiler/object! (mut session) 0 machine)
+              (Ok [buffer]
+                  (target/LLVMDisposeMemoryBuffer buffer)
+                  (assert accepted))
+              (Err [error]
+                   (compiler/free-error! a error)
+                   (assert (not accepted))))
+            (loader/free-session! (mut session)))))
+      (target/close! (mut machine)))))
+
+(import "rewrite.macro_expand" :as expand)
+(import "coil.primitive" :as p)
+
+(extern alias-env-get :as "getenv" [(ptr i8)] (-> (ptr i8)))
+
+(extern alias-env-unset :as "unsetenv" [(ptr i8)] (-> i32))
+
+(deftest primitive-alias-failure-preserves-metaprogram-effect-order
+  (for level [(: 0 u32) 2]
+    (for used [true false]
+      (alias-env-unset c"COIL_REWRITE_ALIAS_EFFECT")
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut session)
+              (from-source (if used
+                               "(defprimitive target :iadd) (defalias alias target)
+               (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+               (defn stage [] (-> Code) (setenv c\"COIL_REWRITE_ALIAS_EFFECT\" c\"1\" 1)
+                 (let [n (alias 20 22)] `(do ~n))) (defn main [] (-> i64) (stage))"
+                               "(defprimitive target :iadd) (defalias alias target)
+               (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+               (defn stage [] (-> Code) (setenv c\"COIL_REWRITE_ALIAS_EFFECT\" c\"1\" 1) '42)
+               (defn main [] (-> i64) (stage))"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (expand/session! (mut session) machine 20)
+          (Ok [_] (assert false))
+          (Err [error] (expand/free-error! a error)))
+        (assert-eq (= (p/cast u64 (alias-env-get c"COIL_REWRITE_ALIAS_EFFECT"))
+                      0)
+                   used)
+        (match (compiler/object! (mut session) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (target/close! (mut machine))
+        (loader/free-session! (mut session)))
+      (alias-env-unset c"COIL_REWRITE_ALIAS_EFFECT"))))
+
+(deftest alias-source-order-is-enforced-before-metaprogram-effects
+  (for level [(: 0 u32) 2]
+    (for forward [true false]
+      (alias-env-unset c"COIL_REWRITE_ALIAS_EFFECT")
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut session)
+              (from-source (if forward
+                               "(defn target [] (-> i64) 42) (defalias first target) (defalias second first)
+               (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+               (defn stage [] (-> Code) (setenv c\"COIL_REWRITE_ALIAS_EFFECT\" c\"1\" 1)
+                 (let [n (second)] `(do ~n))) (defn main [] (-> i64) (stage))"
+                               "(defalias second first) (defalias first target) (defn target [] (-> i64) 42)
+               (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+               (defn stage [] (-> Code) (setenv c\"COIL_REWRITE_ALIAS_EFFECT\" c\"1\" 1)
+                 (let [n (second)] `(do ~n))) (defn main [] (-> i64) (stage))"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (expand/session! (mut session) machine 20)
+          (Ok [_] (assert forward))
+          (Err [error] (expand/free-error! a error) (assert (not forward))))
+        (assert-eq (!= (p/cast u64 (alias-env-get c"COIL_REWRITE_ALIAS_EFFECT"))
+                       0)
+                   forward)
+        (match (compiler/object! (mut session) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert forward))
+          (Err [error] (compiler/free-error! a error) (assert (not forward))))
+        (target/close! (mut machine))
+        (loader/free-session! (mut session)))
+      (alias-env-unset c"COIL_REWRITE_ALIAS_EFFECT"))))

@@ -1,0 +1,326 @@
+rules poc.program over bundle.js
+use bundle.js as js
+use bundle.scopes as scopes
+use poc.lower as legacy
+
+main run
+
+# The program frontend first binds source names and builds a structured control-flow IR.
+# The emitter consumes the closed IR and never needs source identifier spelling.
+enum Operation { Constant, Read, Binary, Negate, Length, Index, Array, Push, Call, Log, Argc }
+boxed record Expr {
+  op: Operation, key: Text, binding: Int, operands: [Expr]
+}
+enum Control { Effect, Init, Set, AddTo, Block, Conditional, Loop, Return }
+boxed record Statement {
+  op: Control, binding: Int, values: [Expr], body: [Statement], otherwise: [Statement], locals: [Local]
+}
+record Signature { id: Int, arity: Int }
+record Local { binding: Int, mutable: Bool, annotation: Text }
+record Context { bindings: {Int:Int}, locals: {Int:Local}, signatures: {Int:Int}, function: Bool, source: Text }
+record Function { binding: Int, parameters: [Local], annotation: Text, body: Statement, packed: legacy.Loop? }
+
+fn reject(n: Node, message: Text) -> Never =
+  fail-build("byte " ++ int-text(n.lo) ++ ": " ++ message)
+
+fn bind-id(n: Node, ctx: Context) -> Int =
+  ctx.bindings[n.lo] ?? reject(n, "unresolved binding " ++ n.text)
+
+fn local(n: Node, ctx: Context) -> Local =
+  ctx.locals[bind-id(n, ctx)] ?? reject(n, "expected a local value; captures and function values are outside this subset")
+
+fn annotation(n: Node, ctx: Context) -> Text = match n {
+  None() => ""
+  _ => ctx.source[n.lo..n.hi]
+}
+
+fn binding(n: Node, ann: Node, mutable: Bool, ctx: Context) -> Local =
+  Local(binding: bind-id(n, ctx), mutable: mutable, annotation: annotation(ann, ctx))
+
+fn declaration(n: Node, mutable: Bool, ctx: Context) -> Local = match n {
+  Declarator(BindName(_) as name, ann, _) => binding(name, ann, mutable, ctx)
+  _ => reject(n, "expected a named lexical declaration")
+}
+
+fn declared(n: Node, ctx: Context) -> [Local] = match n {
+  LetDecl(List(ds...)) | LetInit(List(ds...)) => [declaration(d, true, ctx) for d in ds]
+  ConstDecl(List(ds...)) | ConstInit(List(ds...)) => [declaration(d, false, ctx) for d in ds]
+  _ => []
+}
+
+fn extend(ctx: Context, locals: [Local], at: Node) -> Context {
+  if len(locals) != len([x.binding for x in locals distinct x.binding]) or
+      (any x in locals: x.binding in ctx.locals or x.binding in ctx.signatures) {
+    reject(at, "duplicate lexical declaration")
+  }
+  ctx with { locals: ctx.locals ++ {x.binding: x for x in locals} }
+}
+
+fn expr(op: Operation, operands: [Expr]) -> Expr =
+  Expr(op: op, key: "", binding: -1, operands: operands)
+
+fn keyed(op: Operation, key: Text, operands: [Expr]) -> Expr =
+  expr(op, operands) with { key: key }
+
+fn constant(code: Text) -> Expr = keyed(Constant, code, [])
+fn undef() -> Expr = constant("(js/Undefined)")
+
+fn slot(n: Node, ctx: Context) -> Expr = match n {
+  Elem(e) | ElemLast(e) => expression(e, ctx)
+  Hole() => constant("(js/Hole)")
+  _ => reject(n, "unsupported array slot")
+}
+
+fn binary(n: Node, left: Node, right: Node, ctx: Context) -> Expr {
+  let name = match n {
+    Add(...) => "add"
+    Sub(...) => "sub"
+    Mul(...) => "mul"
+    Div(...) => "div"
+    Lt(...) => "less"
+    BitAnd(...) => "bit-and"
+    _ => reject(n, "unsupported binary operator")
+  }
+  keyed(Binary, name, [expression(left, ctx), expression(right, ctx)])
+}
+
+fn free?(n: Node, ctx: Context) -> Bool = not (n.lo in ctx.bindings)
+
+fn expression(n: Node, ctx: Context) -> Expr = match n {
+  Num(t) => constant("(js/Number " ++ legacy.literal(t) ++ ")")
+  Null() => constant("(js/Null)")
+  True() => constant("(js/Boolean true)")
+  False() => constant("(js/Boolean false)")
+  None() => undef()
+  Ident("undefined") if free?(n, ctx) => undef()
+  Ident(_) => expr(Read, []) with { binding: local(n, ctx).binding }
+  Paren(e) => expression(e, ctx)
+  Neg(e) => expr(Negate, [expression(e, ctx)])
+  Add(l, r) | Sub(l, r) | Mul(l, r) | Div(l, r) | Lt(l, r) | BitAnd(l, r) => binary(n, l, r, ctx)
+  ArrayLit(List(slots...)) => expr(Array, [slot(s, ctx) for s in slots])
+  Member(Member(Ident("process") as process, PropName("argv")), PropName("length"))
+    if free?(process, ctx) => expr(Argc, [])
+  Member(base, PropName("length")) => expr(Length, [expression(base, ctx)])
+  Index(base, index) => expr(Index, [expression(base, ctx), expression(index, ctx)])
+  CallExpr(Member(Ident("console") as console, PropName("log")), Args(List(value)))
+    if free?(console, ctx) => expr(Log, [expression(value, ctx)])
+  CallExpr(Member(base, PropName("push")), Args(List(value))) => expr(Push, [expression(base, ctx), expression(value, ctx)])
+  CallExpr(Ident(_) as callee, Args(List(args...))) => {
+    let id = bind-id(callee, ctx)
+    let arity = ctx.signatures[id] ?? reject(n, "only direct calls to top-level functions are supported")
+    if len(args) != arity { reject(n, "expected exactly " ++ int-text(arity) ++ " arguments") }
+    expr(Call, [expression(arg, ctx) for arg in args]) with { binding: id }
+  }
+  _ => reject(n, "unsupported expression " ++ js.kind-name(n.kind))
+}
+
+fn stmt(op: Control, values: [Expr]) -> Statement =
+  Statement(op: op, binding: -1, values: values, body: [], otherwise: [], locals: [])
+
+fn lower-block(stmts: [Node], ctx: Context, at: Node) -> Statement {
+  let locals = [l for s in stmts for l in declared(s, ctx)]
+  let nested = extend(ctx, locals, at)
+  stmt(Block, []) with { body: [statement(s, nested) for s in stmts], locals: locals }
+}
+
+fn init(n: Node, mutable: Bool, ctx: Context) -> Statement = match n {
+  Declarator(name, _, value) => {
+    let v = local(name, ctx)
+    if not mutable and value is None() { reject(n, "const requires an initializer") }
+    stmt(Init, [expression(value, ctx)]) with { binding: v.binding }
+  }
+  _ => reject(n, "unsupported initializer")
+}
+
+fn declarations(ds: [Node], mutable: Bool, ctx: Context) -> Statement =
+  stmt(Block, []) with { body: [init(d, mutable, ctx) for d in ds] }
+
+fn update(n: Node, target: Node, op: Control, rhs: Expr, ctx: Context) -> Statement {
+  let v = local(target, ctx)
+  if not v.mutable { reject(n, "cannot assign to const") }
+  stmt(op, [rhs]) with { binding: v.binding }
+}
+
+fn effect(n: Node, ctx: Context) -> Statement = match n {
+  Assignment(Ident(_) as target, AssignOp("="), value) => update(n, target, Set, expression(value, ctx), ctx)
+  Assignment(Ident(_) as target, AssignOp("+="), value) => update(n, target, AddTo, expression(value, ctx), ctx)
+  PostInc(Ident(_) as target) | PreInc(Ident(_) as target) => update(n, target, AddTo, constant("(js/Number 1.0)"), ctx)
+  None() => stmt(Block, [])
+  _ => stmt(Effect, [expression(n, ctx)])
+}
+
+fn condition(n: Node, ctx: Context) -> Expr = match n {
+  None() => constant("(js/Boolean true)")
+  _ => expression(n, ctx)
+}
+
+fn directive?(t: Text) -> Bool =
+  t == "\"use strict\"" or t == "'use strict'" or t == "use strict"
+
+fn statement(n: Node, ctx: Context) -> Statement = match n {
+  Empty() | None() | TsErased() => stmt(Block, [])
+  ExprStmt(Str(t)) if directive?(t) => stmt(Block, [])
+  ExprStmt(e) => effect(e, ctx)
+  LetDecl(List(ds...)) | LetInit(List(ds...)) => declarations(ds, true, ctx)
+  ConstDecl(List(ds...)) | ConstInit(List(ds...)) => declarations(ds, false, ctx)
+  Block(List(stmts...)) => lower-block(stmts, ctx, n)
+  If(test, yes, no) =>
+    stmt(Conditional, [expression(test, ctx)]) with { body: [statement(yes, ctx)], otherwise: [statement(no, ctx)] }
+  While(test, body) => stmt(Loop, [expression(test, ctx)]) with { body: [statement(body, ctx)] }
+  For(start, test, step, body) => {
+    let locals = declared(start, ctx)
+    let nested = extend(ctx, locals, n)
+    let beginning = match start {
+      LetInit(...) | ConstInit(...) => statement(start, nested)
+      _ => effect(start, nested)
+    }
+    let loop = stmt(Loop, [condition(test, nested)]) with { body: [statement(body, nested), effect(step, nested)] }
+    stmt(Block, []) with { body: [beginning, loop], locals: locals }
+  }
+  Return(value) if ctx.function => stmt(Return, [expression(value, ctx)])
+  _ => reject(n, "unsupported statement " ++ js.kind-name(n.kind))
+}
+
+fn signature(n: Node, ctx: Context) -> Signature = match n {
+  FuncDecl(BindName(_) as name, Params(List(params...)), _, _) => Signature(id: bind-id(name, ctx), arity: len(params))
+  _ => reject(n, "unsupported function declaration")
+}
+
+fn parameter(n: Node, ctx: Context) -> Local = match n {
+  Param(BindName(_) as name, ann, None()) => binding(name, ann, true, ctx)
+  _ => reject(n, "expected a named parameter without a default")
+}
+
+fn function(n: Node, ctx: Context, specialize: Bool) -> Function = match n {
+  FuncDecl(BindName(_) as name, Params(List(params...)), ann, FuncBody(List(stmts...))) => {
+    let id = bind-id(name, ctx)
+    let parameters = [parameter(p, ctx) for p in params]
+    let nested = extend(ctx with { function: true }, parameters, n)
+    let body = lower-block(stmts, nested, n)
+    let packed = if specialize then legacy.packed-candidate(ctx.source, n) else none
+    Function(binding: id, parameters: parameters, annotation: annotation(ann, ctx), body: body, packed: packed)
+  }
+  _ => reject(n, "unsupported function declaration")
+}
+
+fn local-name(id: Int) -> Text = "v" ++ int-text(id)
+fn call-name(id: Int) -> Text = "js-fn-" ++ int-text(id)
+fn generic-name(id: Int) -> Text = "js-generic-" ++ int-text(id)
+fn packed-name(id: Int) -> Text = "js-packed-" ++ int-text(id)
+
+fn coil-call(name: Text, arguments: [Text]) -> Text =
+  "(" ++ name ++ (if len(arguments) == 0 then "" else " " ++ join(arguments, " ")) ++ ")"
+
+fn read(id: Int) -> Text = coil-call("js/checked-read", [coil-call("load", [local-name(id)])])
+
+fn emit-expr(e: Expr) -> Text {
+  let operands = [emit-expr(x) for x in e.operands]
+  match e.op {
+    Constant => e.key
+    Read => read(e.binding)
+    Binary => coil-call("js/" ++ e.key, operands)
+    Negate => coil-call("js/negate", operands)
+    Length => coil-call("js/length-value", operands)
+    Index => coil-call("js/array-get", operands)
+    Push => coil-call("js/array-push", operands)
+    Call => coil-call(call-name(e.binding), ["heap"] ++ operands)
+    Log => coil-call("js/log-value", operands)
+    Argc => coil-call("js/argc-value", [])
+    Array => "(let [array-value (js/new-array heap)] "
+      ++ join([coil-call("js/array-push", ["array-value", value]) for value in operands], " ")
+      ++ " array-value)"
+  }
+}
+
+fn indent(text: Text) -> Text = "  " ++ join(split(text, "\n"), "\n  ")
+
+fn emit-stmt(s: Statement) -> Text {
+  let values = [emit-expr(v) for v in s.values]
+  let name = local-name(s.binding)
+  let body = [emit-stmt(x) for x in s.body]
+  match s.op {
+    Effect => values[0]
+    Init => coil-call("set!", [name, values[0]])
+    Set => "(let [assigned " ++ values[0] ++ "] " ++ read(s.binding) ++ " (set! " ++ name ++ " assigned))"
+    AddTo => coil-call("set!", [name, coil-call("js/add", [read(s.binding), values[0]])])
+    Return => coil-call("return-from :js-return", values)
+    Block if len(s.locals) == 0 => "(do\n" ++ indent(join(body ++ ["0"], "\n")) ++ ")"
+    Block => "(let [" ++ join(["(mut " ++ local-name(l.binding) ++ ") (js/Uninitialized)" for l in s.locals], " ") ++ "]\n"
+      ++ indent(join([";; " ++ local-name(l.binding) ++ " annotation " ++ legacy.one-line(l.annotation) for l in s.locals if l.annotation != ""]
+                     ++ body ++ ["0"], "\n")) ++ ")"
+    Conditional => "(if " ++ coil-call("js/truthy?", values) ++ "\n"
+      ++ indent("(do " ++ join(body ++ ["0"], " ") ++ ")") ++ "\n"
+      ++ indent("(do " ++ join([emit-stmt(x) for x in s.otherwise] ++ ["0"], " ") ++ ")") ++ ")"
+    Loop => "(while " ++ coil-call("js/truthy?", values) ++ "\n" ++ indent(join(body ++ ["0"], "\n")) ++ ")"
+  }
+}
+
+fn emit-function(f: Function) -> Void {
+  let name = call-name(f.binding)
+  let generic = if f.packed is some(_) then generic-name(f.binding) else name
+  let params = "[(heap (dyn Allocator))" ++ join([" (" ++ local-name(p.binding) ++ "-arg js/Value)" for p in f.parameters], "") ++ "]"
+  if f.annotation != "" { print ";; Return annotation {}", legacy.one-line(f.annotation) }
+  for p in f.parameters {
+    if p.annotation != "" { print ";; {} annotation {}", local-name(p.binding), legacy.one-line(p.annotation) }
+  }
+  print "(defn {} {} (-> js/Value)", generic, params
+  print "  (block :js-return"
+  print "    (let [{}]", join(["(mut " ++ local-name(p.binding) ++ ") " ++ local-name(p.binding) ++ "-arg" for p in f.parameters], " ")
+  print "{}", indent(indent(indent(emit-stmt(f.body))))
+  print "      (js/Undefined))))"
+  match f.packed {
+    some(loop) => {
+      let value = local-name(f.parameters[0].binding) ++ "-arg"
+      print "{}", legacy.kernel(loop, packed-name(f.binding), true)
+      print "(defn {} {} (-> js/Value)", name, params
+      print "  (if (js/packed-array? {})", value
+      print "      (let [values (js/packed-values {})]", value
+      print "        (js/Number ({} (data values) (len values))))", packed-name(f.binding)
+      print "      ({} heap {})))", generic, value
+    }
+    none => {}
+  }
+}
+
+fn compile(src: Text, tree: Node, specialize: Bool) -> Void {
+  let analysis = scopes.analysis(tree, [])
+  let seed = Context(bindings: analysis.bindings, locals: {}, signatures: {}, function: false, source: src)
+  let functions = [n for n in tree.body.kids if n is FuncDecl(...)]
+  let signatures = [signature(n, seed) for n in functions]
+  if len(signatures) != len([sig.id for sig in signatures distinct sig.id]) {
+    fail-build("duplicate top-level function declaration")
+  }
+  let ctx = seed with { signatures: {sig.id: sig.arity for sig in signatures} }
+  let program = lower-block([n for n in tree.body.kids if not (n is FuncDecl(...))], ctx, tree)
+  let lowered = [function(n, ctx, specialize) for n in functions]
+  print "(module poc.full-program)"
+  print "{}", "(import \"poc.js\" :as js)"
+  print "{}", "(import \"coil.alloc\" :use [Allocator allocator])"
+  print "{}", "(import \"coil.args\" :as args)"
+  print "{}", "(import \"coil.primitive\" :as primitive)"
+  for f in lowered { emit-function(f) }
+  print "(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)"
+  print "  (args/init! argc argv)"
+  print "  (let [region (js/open-heap) heap (allocator region)]"
+  print "{}", indent(indent(emit-stmt(program)))
+  print "    (js/close-heap region)"
+  print "    0))"
+}
+
+fn run() -> Int {
+  let count = arg-count()
+  if count == 3 and arg-at(1) == "--kernel" {
+    legacy.run()
+  } else {
+    let generic = count == 3 and arg-at(1) == "--no-specialize"
+    if count != 2 and not generic {
+      fail-build("usage: ts-native-poc [--no-specialize|--kernel] FILE.js|FILE.ts")
+    }
+    let path = arg-at(if generic then 2 else 1)
+    let src = read-file(path)
+    let flags = if ends-with(path, ".ts") then js.flag-bit("ts") else 0
+    let tree = js.parse-opt(src, path, flags) ?? fail-last-parse()
+    compile(src, tree, not generic)
+    0
+  }
+}

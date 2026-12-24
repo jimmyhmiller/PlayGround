@@ -1,0 +1,284 @@
+(module rewrite.cli_test)
+(import "rewrite.cli_unit" :as cli-unit)
+(import "rewrite.project_test" :as project-tests)
+(import "rewrite.test_arguments" :as arguments)
+(import "rewrite.test_help" :as help)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.project_profiles" :as profiles)
+(import "rewrite.native_providers" :as providers)
+(import "rewrite.native_sources" :as native-sources)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.project_link" :as project-link)
+(import "rewrite.native_command" :as native)
+(import "rewrite.toolchain_layout" :as layout)
+(import "coil.process" :as process)
+(import "coil.temp" :as temp)
+(import "coil.fs" :as fs)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.scratch" :as scratch)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr from-cstr starts-with])
+(import "coil.io" :use [stderr])
+(import "coil.primitive" :as p)
+
+; Both compiler and runner are fresh processes. This preserves per-file
+; metaprogram/environment isolation and uses this rewrite's own public build.
+; No shell interprets source paths or any compiler/runner argument.
+(defn spawn! [(a (dyn Allocator))
+              (command (slice u8))
+              (args (slice (slice u8)))
+              (label (slice u8))] (-> i64)
+  (let [(mut child) (zeroed process/Child)]
+    (match (process/Child::spawn a
+                                 (mut child)
+                                 command
+                                 args
+                                 (process/Inherit)
+                                 (process/Inherit)
+                                 (process/Inherit))
+      (Err [_] (fmt (stderr) "error: cannot start {}\n" label) 1)
+      (Ok [_]
+          (temp/keep-for! (cast i64 (.pid child)))
+          (let [result
+                  (match (process/Child::wait (mut child))
+                    (Ok [(process/Exited [code])] code)
+                    (Ok [(process/Signaled [signal])]
+                        (let [name (native/signal-name signal)]
+                          (fmt (stderr)
+                               "{} terminated by signal {}{}{}{}\n"
+                               label
+                               signal
+                               (if (= (len name) 0) "" " (")
+                               name
+                               (if (= (len name) 0) "" ")")))
+                        (+ 128 signal))
+                    (Err [_]
+                         (process/Child::kill-and-wait (mut child))
+                         (fmt (stderr) "error: cannot wait for {}\n" label)
+                         1)
+                    (_ 1))]
+            (process/Child::close (mut child))
+            result)))))
+
+(defn test-file-scoped! [(a (dyn Allocator))
+                         (args (ArrayList (ptr i8)))
+                         (plan arguments/Plan)
+                         (scope (mut environment/Scope))] (-> i64)
+  (let [argc (cast i32 (- (len args) 1))
+        argv (.data args)
+        text (project/read-file a c"Coil.toml")
+        manifest (project/parse-manifest a text)
+        (mut objects) (ArrayList::new [(slice u8)] a)
+        (mut registry) (native-links/new a)
+        (mut dependency-args) (ArrayList::new [(slice u8)] a)
+        (mut flags) (ArrayList::new [(slice u8)] a)
+        _profile
+          (when (> (len text) 0)
+            (profiles/m-select-profile! a argc argv manifest))]
+    (block :file
+      (when (> (len text) 0)
+        (let [inherited (environment/inherited?)]
+          (match (environment/configure! (mut scope) manifest)
+            (Err [error] (fmt (stderr) "error: {}\n" error) (break :file 1))
+            (_ 0))
+          ; The project's prebuilt dependencies, for the test compilers.
+          (unless inherited
+            (cli-unit/prebuilt-children! a manifest argc argv (mut scope))))
+        (dependencies/prepare! a manifest)
+        (match (providers/validate! a (slice (load (.native-deps manifest))))
+          (Err [error] (fmt (stderr) "error: {}\n" error) (break :file 1))
+          (_ 0)))
+      ; C compilation happens while constructing the parent command, before
+      ; runner option errors; provider flag queries run only for a valid command.
+      (when (> (len text) 0)
+        (match (native-sources/prepare! a
+                                        (slice (load (.sources manifest)))
+                                        (slice (load (.include-dirs manifest)))
+                                        (slice (load (.ccflags manifest)))
+                                        (slice (load (.native-deps manifest)))
+                                        (mut objects))
+          (Err [error]
+               (fmt (stderr) "error: {}\n" (.message error))
+               (break :file (.status error)))
+          (_ 0))
+        (match (native-sources/prepare-dependencies! a manifest)
+          (Err [error]
+               (fmt (stderr) "error: {}\n" (.message error))
+               (break :file (.status error)))
+          (_ 0)))
+      (match (.error plan)
+        (Some [error] (fmt (stderr) "error: {}\n" error) (break :file 2))
+        (_ 0))
+      (when (> (len text) 0)
+        (project-link/append! a manifest (mut flags))
+        (match (providers/flags! a
+                                 (.name manifest)
+                                 (slice (load (.native-deps manifest)))
+                                 (mut flags))
+          (Err [error] (fmt (stderr) "error: {}\n" error) (break :file 1))
+          (_ 0))
+        (for object objects (push! (mut flags) object))
+        (match (native-links/manifest! a
+                                       (p/cast (ptr native-links/Registry)
+                                               (mut registry))
+                                       manifest)
+          (Err [error] (fmt (stderr) "error: {}\n" error) (break :file 1))
+          (_ 0))
+        (native-links/forward! a
+                               (p/cast (ptr native-links/Registry)
+                                       (mut registry))
+                               (mut dependency-args))
+        (match (environment/child! (mut scope) manifest)
+          (Err [error] (fmt (stderr) "error: {}\n" error) (break :file 1))
+          (_ 0)))
+      (let [directory
+              (match (temp/path "test")
+                (Ok [path] path)
+                (Err [error] (fmt (stderr) "error: {}\n" error) (break :file 1)))
+            result
+              (match (fs/create-dir a directory 493)
+                (Err [error] (fmt (stderr) "error: {}\n" error) 1)
+                (Ok [_]
+                    (let [output (project/path-join a directory "test-runner")
+                          (mut build) (ArrayList::new [(slice u8)] a)]
+                      (for i (range 1 (cast i64 argc))
+                        (push! (mut build) (from-cstr (get args i)))
+                        (when (= (+ i 1) (.compiler-prefix plan))
+                          (for use (load (.metaprograms manifest))
+                            (push! (mut build) "--use")
+                            (push! (mut build) use))
+                          (for flag flags
+                            (push! (mut build) "--runtime-link-flag")
+                            (push! (mut build) flag))
+                          (for arg dependency-args (push! (mut build) arg))
+                          (when (.has-target manifest)
+                            (push! (mut build) "--target")
+                            (push! (mut build) (.target manifest)))))
+                      (push! (mut build) "-o")
+                      (push! (mut build) output)
+                      (let [status
+                              (spawn! a
+                                      (from-cstr (get args 0))
+                                      (slice build)
+                                      "compiler")]
+                        (if (or (!= status 0) (.no-run plan))
+                            status
+                            (let [(mut run) (ArrayList::new [(slice u8)] a)]
+                              (push! (mut run) "--coil-toolchain")
+                              (push! (mut run) (from-cstr (get args 0)))
+                              (for value (.runner plan) (push! (mut run) value))
+                              (spawn! a output (slice run) "test runner")))))))]
+        (temp/remove! directory)
+        (temp/free directory)
+        result))))
+
+(defn test-file! [(a (dyn Allocator))
+                  (args (ArrayList (ptr i8)))
+                  (plan arguments/Plan)] (-> i64)
+  (let [(mut scope) (environment/new a)
+        status (test-file-scoped! a args plan (mut scope))]
+    (if (environment/close! (mut scope))
+        status
+        (do (fmt (stderr) "error: cannot restore project environment\n") 1))))
+
+(defn collect-files! [(a (dyn Allocator))
+                      (directory (slice u8))
+                      (files (mut (ArrayList (slice u8))))] (-> void)
+  (match (fs/Directory::list a directory)
+    (Err [_] 0)
+    (Ok [names]
+        (let [(mut names) names]
+          (for i (range 1 (len names))
+            (let [(mut j) i]
+              (while (and (> j 0)
+                          (project/slice-lt? (get names j) (get names (- j 1))))
+                (let [value (get names j)]
+                  (set! (mut names) j (get names (- j 1)))
+                  (set! (mut names) (- j 1) value))
+                (set! j (- j 1)))))
+          (for name names
+            (when (not (starts-with name "."))
+              (let [path (project/path-join a directory name)]
+                (if (project/dir? (to-cstr a path))
+                    (collect-files! a path (mut files))
+                    (when (project/d-ends-with? name "_test.coil")
+                      (push! (mut files) path))))))
+          (free! (mut names))))))
+
+(defn test-directory! [(a (dyn Allocator))
+                       (command (slice u8))
+                       (argc i32)
+                       (argv (ptr (ptr i8)))
+                       (at i64)] (-> i64)
+  (let [directory (arguments/arg argv at)
+        (mut files) (ArrayList::new [(slice u8)] a)
+        (mut failures) 0]
+    (collect-files! a directory (mut files))
+    (if (= (len files) 0)
+        (do (fmt (stderr) "error: no *_test.coil files under {}\n" directory) 1)
+        (do
+          (for file files
+            (let [(mut args) (ArrayList::new [(slice u8)] a)]
+              (push! (mut args) "test")
+              (push! (mut args) file)
+              (for i (range 2 (cast i64 argc))
+                (when (!= i at) (push! (mut args) (arguments/arg argv i))))
+              (when (!= (spawn! a command (slice args) "test compiler") 0)
+                (set! failures (+ failures 1)))))
+          (println "\n{} test files: {} passed, {} failed"
+                   (len files)
+                   (- (len files) failures)
+                   failures)
+          (if (= failures 0) 0 1)))))
+
+(defn file-command! [(a (dyn Allocator))
+                     (command (slice u8))
+                     (argc i32)
+                     (argv (ptr (ptr i8)))
+                     (arena (ptr scratch/ScratchArena))] (-> i64)
+  (let [plan (arguments/parse a argc argv command)]
+    (match (inputs/enter! a
+                          (cast i32 (- (len (.compiler plan)) 1))
+                          (.data (.compiler plan)))
+      (Err [error] (fmt (stderr) "error: {}\n" error) 1)
+      (Ok [args]
+          (let [count (cast i32 (- (len args) 1))
+                data (.data args)
+                _configuration (options/prepare-command! a count data arena)
+                file (inputs/positional count data)]
+            (cond (io/wants-help? argc argv) (do (print "{}" (help/text)) 0)
+                  (= file 0) (project-tests/command! a command argc argv)
+                  :else (test-file! a args plan)))))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (options/require-option-values! argc argv)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        command (layout/resolve-command a (arguments/arg argv 0))
+        file (arguments/file-index argc argv)
+        text (project/read-file a c"Coil.toml")
+        result
+          (cond (io/wants-help? argc argv)
+                  (file-command! a command argc argv arena)
+                (and (> file 0)
+                     (= (len text) 0)
+                     (project/dir? (load (index argv file))))
+                  (do
+                    (options/prepare-command! a argc argv arena)
+                    (test-directory! a command argc argv file))
+                (and (> (len text) 0)
+                     (or (= file 0)
+                         (not (project/d-ends-with? (arguments/arg argv file)
+                                                    ".coil"))))
+                  (do
+                    (options/prepare-command! a argc argv arena)
+                    (project-tests/command! a command argc argv))
+                :else (file-command! a command argc argv arena))]
+    (scratch/ScratchArena::close! arena)
+    result))

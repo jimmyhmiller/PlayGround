@@ -1,0 +1,177 @@
+(module rewrite.tests.module_mappings)
+(import "rewrite.loader" :as loader)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.session_snapshot" :as snapshot)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.program_projection" :as projection)
+(import "rewrite.code" :as code)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.primitive" :as p)
+
+(defn temporary [] (-> (slice u8))
+  (match (temp/path "mapped.coil") (Ok [path] path) (_ (do (assert false) ""))))
+
+(defn create-session [(entry (slice u8))
+                      (dependency (slice u8))
+                      (explicit bool)
+                      (prefix bool)] (-> loader/Session)
+  (let [a (malloc-allocator)
+        (mut session) (loader/new a)]
+    (match (fs/write-file a
+                          entry
+                          (if explicit
+                              "(module app) (import \"mapped\" :as imported) (defn main [] (-> i64) (imported/answer))"
+                              "(module app) (import \"mapped\") (defn main [] (-> i64) (actual/answer))"))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (fs/write-file a
+                          dependency
+                          (if prefix
+                              "(defn unused [] (-> i64) 3) (module actual) (export answer) (defn answer [] (-> i64) 42)"
+                              "(module actual) (export answer) (defn answer [] (-> i64) 42)"))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/map-source! (mut session) "mapped" dependency)
+      (Ok [count] (assert-eq count 1))
+      (_ (assert false)))
+    (match (loader/discover! (mut session) dependency [])
+      (Ok [count] (assert-eq count 0))
+      (_ (assert false)))
+    (assert-eq (catalog/lookup (.catalog session)
+                               (names/find (.symbols session) "actual"))
+               0)
+    (match (loader/run! (mut session) entry "") (Ok [_] 0) (_ (assert false)))
+    session))
+
+(defn verify [(session loader/Session) (explicit bool)] (-> void)
+  (let [a (malloc-allocator)
+        symbols (.symbols session)
+        graph (.graph session)
+        mapped (names/find symbols "mapped")
+        actual (names/find symbols "actual")
+        module (modules/lookup graph actual)
+        app (modules/lookup graph (names/find symbols "app"))
+        name (names/find symbols "answer")
+        expected (declarations/lookup (.index session) module name)]
+    (assert (!= expected 0))
+    (assert (!= module 0))
+    (assert-eq (modules/import-target graph mapped) module)
+    (assert-eq (modules/lookup graph mapped) 0)
+    (assert-eq (modules/lookup-context graph mapped) (None [u32]))
+    (assert-eq (get (.modules graph) (cast i64 module)) actual)
+    (match (.table session)
+      (Some [table]
+            (assert-eq (bindings/qualified a
+                                           table
+                                           graph
+                                           (.store session)
+                                           symbols
+                                           (.index session)
+                                           app
+                                           actual
+                                           name
+                                           0)
+                       expected)
+            (assert-eq (bindings/qualified a
+                                           table
+                                           graph
+                                           (.store session)
+                                           symbols
+                                           (.index session)
+                                           app
+                                           mapped
+                                           name
+                                           0)
+                       0)
+            (when explicit
+              (assert-eq (bindings/qualified a
+                                             table
+                                             graph
+                                             (.store session)
+                                             symbols
+                                             (.index session)
+                                             app
+                                             (names/find symbols "imported")
+                                             name
+                                             0)
+                         expected)))
+      (_ (assert false)))))
+
+(deftest mapped-source-keeps-declared-identity-and-import-policy
+  (for pair [[false false] [false true] [true false] [true true]]
+    (let [explicit (get pair 0)
+          prefix (get pair 1)
+          entry (temporary)
+          dependency (temporary)
+          (mut session) (create-session entry dependency explicit prefix)]
+      (verify session explicit)
+      (loader/free-session! (mut session))
+      (for path [entry dependency] (temp/remove! path) (temp/free path)))))
+
+(deftest mapping-and-declared-identity-survive-snapshot-close-orders
+  (for close-source-first [false true]
+    (let [a (malloc-allocator)
+          entry (temporary)
+          dependency (temporary)
+          (mut source) (create-session entry dependency true close-source-first)
+          (mut fork)
+            (match (snapshot/fork! (mut source))
+              (Ok [fork] fork)
+              (_ (do (assert false) (loader/new a))))]
+      (if close-source-first
+          (do
+            (loader/free-session! (mut source))
+            (verify fork true)
+            (loader/free-session! (mut fork)))
+          (do
+            (loader/free-session! (mut fork))
+            (verify source true)
+            (loader/free-session! (mut source))))
+      (for path [entry dependency] (temp/remove! path) (temp/free path)))))
+
+(deftest mapping-imports-survive-whole-program-projection
+  (let [a (malloc-allocator)
+        entry (temporary)
+        dependency (temporary)
+        (mut source) (create-session entry dependency false true)
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        root
+          (match (program/encode! (mut context) (mut source))
+            (Ok [root] root)
+            (_ (do (assert false) (p/cast (ptr i8) 0))))]
+    (match (projection/prepare! (mut source) (mut context) root)
+      (Ok [candidate]
+          (code/close! (mut context))
+          (projection/commit! (mut source) candidate))
+      (_ (code/close! (mut context)) (assert false)))
+    (verify source false)
+    (loader/free-session! (mut source))
+    (for path [entry dependency] (temp/remove! path) (temp/free path))))
+
+(deftest explicit-mapping-does-not-supply-a-missing-coil-module-declaration
+  (let [a (malloc-allocator)
+        entry (temporary)
+        dependency (temporary)
+        (mut session) (loader/new a)]
+    (match (fs/write-file a entry "(module app) (import \"mapped\")")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (fs/write-file a dependency "(defn answer [] (-> i64) 42)")
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/map-source! (mut session) "mapped" dependency)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run! (mut session) entry "")
+      (Err [(loader/NoModule [_ _])] 0)
+      (_ (assert false)))
+    (loader/free-session! (mut session))
+    (for path [entry dependency] (temp/remove! path) (temp/free path))))

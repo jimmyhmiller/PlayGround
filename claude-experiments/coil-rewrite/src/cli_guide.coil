@@ -1,0 +1,642 @@
+(module rewrite.cli_guide)
+
+; `coil guide` and `coil cheatsheet`, ported from pinned c228dd539b4d
+; (driver.coil guide-cmd and friends). The original's generator
+; (scripts/docs/gen-guide.py) slices each topic out of the reference Markdown at
+; build time; here the same slicing runs over the embedded documents, so every
+; topic, fragment and table is byte-identical to the generated guide.coil.
+(import "rewrite.guide_docs" :as docs)
+(import "rewrite.source_docs" :use [contains-ci? lower])
+(import "rewrite.project_manifest" :use [ps wb exit])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf from-cstr format!])
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stdout stderr])
+
+; One topic: its canonical name, description, aliases and search keywords (each
+; space separated, as the generator joins them), and its one fragment: a heading
+; of the language guide, or a whole task document when DOCUMENT is set.
+(defstruct Topic
+  [(name (slice u8))
+   (description (slice u8))
+   (aliases (slice u8))
+   (keywords (slice u8))
+   (heading (slice u8))
+   (document (slice u8))])
+
+(defn topic [(name (slice u8))
+             (description (slice u8))
+             (aliases (slice u8))
+             (keywords (slice u8))
+             (heading (slice u8))
+             (document (slice u8))] (-> Topic)
+  (Topic
+    :name name
+    :description description
+    :aliases aliases
+    :keywords keywords
+    :heading heading
+    :document document))
+
+(defn topic-count [] (-> i64)
+  24)
+
+; gen-guide.py's TOPICS, in order.
+(defn topic-at [(i i64)] (-> Topic)
+  (cond (= i 0)
+          (topic "tour"
+                 "one program touching every major feature"
+                 "overview start getting-started"
+                 "hello example program main first"
+                 "Tour"
+                 "")
+        (= i 1)
+          (topic "types"
+                 "integer, float, bool, character, string and keyword values; casts"
+                 "type integers numbers bool literals floats float f64 cast"
+                 "numeric cast conversion integer literal signed unsigned width NaN f32"
+                 "Values and types"
+                 "")
+        (= i 2)
+          (topic "control-flow"
+                 "let, if, cond, case, when, loops, blocks, scope/defer, destructuring"
+                 "control if loop let destructuring defer"
+                 "branch while for break continue return case block pattern"
+                 "Bindings and control flow"
+                 "")
+        (= i 3)
+          (topic "functions"
+                 "defn, named arguments, generics, value parameters, fn, fnptr, annotations"
+                 "function defn fn fnptr callback generics annotations"
+                 "parameter arguments generic const keyword inline anonymous lambda"
+                 "Functions"
+                 "")
+        (= i 4)
+          (topic "structs"
+                 "defstruct, construction, .field access, set!, references, computed fields"
+                 "struct defstruct field fields"
+                 "array construction named place layout reference mut zeroed sizeof"
+                 "Structs"
+                 "")
+        (= i 5)
+          (topic "match"
+                 "sum types, exhaustive match, Option, Result and try"
+                 "matching sum sums defsum option result try"
+                 "enum variant variants pattern arm tagged union error"
+                 "Sum types and match"
+                 "")
+        (= i 6)
+          (topic "traits"
+                 "traits, impls, operators, methods, specialization, derive, dyn, Callable"
+                 "trait impl derive dyn operators operator callable methods"
+                 "method bound generic protocol implementation display debug eq ord add"
+                 "Traits"
+                 "")
+        (= i 7)
+          (topic "memory"
+                 "allocators, references and pointers, ownership, Drop, Rc/Arc"
+                 "pointer pointers allocation alloc ownership drop allocator"
+                 "mutable mut parameter box arena free lifetime clone rc arc lease"
+                 "Memory and ownership"
+                 "")
+        (= i 8)
+          (topic "globals"
+                 "const, def, and mutable global cells"
+                 "global state const def"
+                 "static var-static mutable constant"
+                 "Globals"
+                 "")
+        (= i 9)
+          (topic "collections"
+                 "slices, arrays, ArrayList, HashMap, iterators and adapters"
+                 "collection array slice hashmap arraylist iter iterator"
+                 "index vector list map iteration filter fold range collect"
+                 "Collections and iteration"
+                 "")
+        (= i 10)
+          (topic "strings"
+                 "printing, formatting, strings and text"
+                 "string text println format print"
+                 "utf8 cstring display debug fmt str rune"
+                 "Text and output"
+                 "")
+        (= i 11)
+          (topic "modules"
+                 "module declarations, imports, exports and namespaces"
+                 "module import imports namespace stdlib library"
+                 "export qualified core namespaces standard"
+                 "Modules"
+                 "")
+        (= i 12)
+          (topic "comptime"
+                 "const/comptime evaluation, macros, reflection, custom derives"
+                 "compile-time macro macros reflection defderive"
+                 "code generation expansion quasiquote hygiene meta"
+                 "Compile time"
+                 "")
+        (= i 13)
+          (topic "metaprograms"
+                 "whole-program checkers (lints with fixes) and transforms"
+                 "metaprogram checker checkers transform transforms lint lints"
+                 "dialect whole program rewrite suggest fix"
+                 "Metaprograms: lints and transforms"
+                 "")
+        (= i 14)
+          (topic "ffi"
+                 "extern, cimport, export-c, callbacks and the C ABI"
+                 "extern native cimport c-abi export-c"
+                 "foreign C ABI header printf"
+                 "FFI"
+                 "")
+        (= i 15)
+          (topic "docs"
+                 ";;; documentation comments"
+                 "doc comments documentation"
+                 "code-doc markdown reference"
+                 "Documentation comments"
+                 "")
+        (= i 16)
+          (topic "tests"
+                 "deftest, assertions and a first property test"
+                 "test deftest assert assertions"
+                 "assert-eq defprop"
+                 "Tests"
+                 "")
+        (= i 17)
+          (topic "metal"
+                 "coil.primitive: raw operations, uninitialized storage, SIMD"
+                 "primitive primitives bits unsafe"
+                 "iadd udiv popcount alloc-stack alloc-static load store index tbaa llvm-ir"
+                 "The metal tier"
+                 "")
+        (= i 18)
+          (topic "gotchas"
+                 "common traps, collected"
+                 "gotcha reserved reserved-names mistakes"
+                 "call block type error"
+                 "Gotchas"
+                 "")
+        (= i 19)
+          (topic "project"
+                 "Coil.toml, dependencies, workspaces, linking, artifacts, toolchain updates"
+                 "projects build run manifest dependencies workspace workspaces coil.toml update"
+                 "package entry link libs native artifacts readers providers hermetic prebuilt unit install"
+                 ""
+                 "projects")
+        (= i 20)
+          (topic "testing"
+                 "coil test, suites, property tests and fuzz campaigns"
+                 "test-suites suites suite property properties prop fuzz fuzzing"
+                 "runner filter list jobs generator arbitrary shrink seed coverage corpus roots suffixes"
+                 ""
+                 "testing")
+        (= i 21)
+          (topic "debugging"
+                 "debug checks, sanitizers, crash reports, debugging allocators"
+                 "debug sanitize sanitizer sanitizers debug-checks asan"
+                 "address thread memory undefined crash debug-allocator guardalloc tracealloc"
+                 ""
+                 "debugging")
+        (= i 22)
+          (topic "jit"
+                 "the REPL and the in-process coil.jit compiler"
+                 "repl hot-reload stateful-jit"
+                 "session var reload sdk evaluate compile"
+                 ""
+                 "jit")
+        :else
+          (topic "wasm"
+                 "the wasm32 target, exports, host imports and externref"
+                 "wasm32 webassembly browser"
+                 "javascript export import externref"
+                 ""
+                 "wasm")))
+
+(defn document [(name (slice u8))] (-> (slice u8))
+  (cond (= name "projects") (docs/projects)
+        (= name "testing") (docs/testing)
+        (= name "debugging") (docs/debugging)
+        (= name "jit") (docs/jit)
+        (= name "wasm") (docs/wasm)
+        :else (docs/language-guide)))
+
+; Python's str.rstrip(): drop trailing whitespace.
+(defn rstrip [(text (slice u8))] (-> (slice u8))
+  (let [(mut end) (len text)]
+    (while (and (> end 0)
+                (let [c (get text (- end 1))]
+                  (or (= c 32) (and (>= c 9) (<= c 13)))))
+      (set! end (- end 1)))
+    (subslice text 0 end)))
+
+; A Markdown heading the generator recognises: a line `## T` or `### T` (the
+; pattern `^(#{2,3}) (.+)$`). Its level, or 0 when the line is not one.
+(defn heading-level [(line (slice u8))] (-> i64)
+  (let [n (len line)
+        hashes
+          (cond (and (>= n 4)
+                     (= (get line 0) 35)
+                     (= (get line 1) 35)
+                     (= (get line 2) 35)
+                     (= (get line 3) 32))
+                  3
+                (and (>= n 3)
+                     (= (get line 0) 35)
+                     (= (get line 1) 35)
+                     (= (get line 2) 32))
+                  2
+                :else 0)]
+    (if (and (> hashes 0) (> n (+ hashes 1))) hashes 0)))
+
+; The end of the line starting at START (the index of its newline, or the length).
+(defn line-end [(text (slice u8)) (start i64)] (-> i64)
+  (let [(mut i) start]
+    (while (and (< i (len text)) (!= (get text i) 10)) (set! i (+ i 1)))
+    i))
+
+; The language guide's section under heading TITLE: from its heading line to the
+; next heading of the same or a higher level, trailing whitespace dropped.
+(defn section [(guide (slice u8)) (title (slice u8))] (-> (slice u8))
+  (let [(mut at) 0
+        (mut start) -1
+        (mut level) 0
+        (mut end) (len guide)]
+    (while (< at (len guide))
+      (let [stop (line-end guide at)
+            line (subslice guide at stop)
+            here (heading-level line)]
+        (when (> here 0)
+          (if (< start 0)
+              (when (= (subslice line (+ here 1) (len line)) title)
+                (set! start at)
+                (set! level here))
+              (when (<= here level) (set! end at) (break))))
+        (set! at (+ stop 1))))
+    (if (< start 0)
+        (do
+          (ps (stderr) "error: the embedded language guide has no heading '")
+          (ps (stderr) title)
+          (ps (stderr) "'\n")
+          (exit 1)
+          "")
+        (rstrip (subslice guide start end)))))
+
+(defn fragment-key [(a (dyn Allocator)) (t Topic)] (-> (slice u8))
+  (if (> (len (.document t)) 0)
+      (let [(mut out) (StrBuf::new a)]
+        (format! (mut out) "@{}" (.document t))
+        (str out))
+      (.heading t)))
+
+; A fragment's text, and (each topic having one fragment) its topic's text.
+(defn fragment-text [(a (dyn Allocator)) (t Topic)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        body
+          (if (> (len (.document t)) 0)
+              (rstrip (document (.document t)))
+              (section (docs/language-guide) (.heading t)))]
+    (push-str! (mut out) body)
+    (push! (mut out) (: 10 u8))
+    (str out)))
+
+(defn find-topic [(name (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (topic-count))
+      (let [t (topic-at i)]
+        (when (= (.name t) name) (break :found i))))
+    -1))
+
+; The canonical topic NAME names, directly or as an alias, or "".
+(defn canonical-topic [(name (slice u8))] (-> (slice u8))
+  (block :found
+    (for i (range 0 (topic-count))
+      (let [t (topic-at i)
+            aliases (.aliases t)]
+        (when (= (.name t) name) (break :found (.name t)))
+        (let [(mut start) 0]
+          (for j (range 0 (+ (len aliases) 1))
+            (when (or (= j (len aliases)) (= (get aliases j) 32))
+              (when (= (subslice aliases start j) name)
+                (break :found (.name t)))
+              (set! start (+ j 1)))))))
+    ""))
+
+(defn search-text [(a (dyn Allocator)) (t Topic)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (format! (mut out)
+             "{} {} {} {}"
+             (.name t)
+             (.aliases t)
+             (.keywords t)
+             (.description t))
+    (str out)))
+
+(defn toc-text [(a (dyn Allocator))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "Coil language guide\n\n")
+    (for i (range 0 (topic-count))
+      (let [t (topic-at i)]
+        (push-str! (mut out) "  ")
+        (push-str! (mut out) (.name t))
+        (for k (range (len (.name t)) 14) (push! (mut out) (: 32 u8)))
+        (push! (mut out) (: 32 u8))
+        (push-str! (mut out) (.description t))
+        (push! (mut out) (: 10 u8))))
+    (push-str! (mut out)
+               "\nUse `coil guide <topic> [topic...]`, `coil guide --search <text>`, or `coil guide --all`.\n")
+    (str out)))
+
+; Each space-separated word of QUERY, with a long word's last four bytes
+; dropped so ordinary English endings still match (`conversion` finds `converts`).
+(defn probe [(word (slice u8))] (-> (slice u8))
+  (if (>= (len word) 8) (subslice word 0 (- (len word) 4)) word))
+
+(defn words [(a (dyn Allocator)) (query (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        (mut start) 0]
+    (for i (range 0 (+ (len query) 1))
+      (when (or (= i (len query)) (= (get query i) 32))
+        (when (> i start) (push! (mut out) (subslice query start i)))
+        (set! start (+ i 1))))
+    out))
+
+; Multiword guide searches require every term. Not used for namespace
+; identifiers, where exact substrings are predictable.
+(defn query-match? [(a (dyn Allocator)) (hay (slice u8)) (query (slice u8))]
+  (-> bool)
+  (block :done
+    (for word (words a query)
+      (unless (contains-ci? hay (probe word)) (break :done false)))
+    true))
+
+(defn stop-word? [(word (slice u8))] (-> bool)
+  (or (= word "a")
+      (= word "an")
+      (= word "and")
+      (= word "or")
+      (= word "the")
+      (= word "to")
+      (= word "for")))
+
+(defn broad-topic? [(name (slice u8))] (-> bool)
+  (or (= name "tour") (= name "project") (= name "gotchas")))
+
+; Whether some space-separated word of META starts with PROBE (ASCII-folded).
+(defn meta-has? [(meta (slice u8)) (probe (slice u8))] (-> bool)
+  (let [(mut start) 0]
+    (block :found
+      (for i (range 0 (+ (len meta) 1))
+        (when (or (= i (len meta)) (= (get meta i) 32))
+          (when (and (>= (- i start) (len probe))
+                     (contains-ci? (subslice meta start (+ start (len probe)))
+                                   probe))
+            (break :found true))
+          (set! start (+ i 1))))
+      false)))
+
+; Rank a topic primarily by curated metadata coverage. Body hits only break ties;
+; they cannot make a broad survey section outrank the focused topic that owns a
+; concept.
+(defn query-rank [(a (dyn Allocator)) (t Topic) (query (slice u8))] (-> i64)
+  (let [meta (search-text a t)
+        body (fragment-text a t)
+        (mut metadata-hits) 0
+        (mut body-hits) 0]
+    (for word (words a query)
+      (unless (stop-word? word)
+        (when (meta-has? meta (probe word))
+          (set! metadata-hits (+ metadata-hits 1)))
+        (when (contains-ci? body (probe word)) (set! body-hits (+ body-hits 1)))))
+    (if (or (= metadata-hits 0)
+            (and (<= metadata-hits 2) (broad-topic? (.name t))))
+        0
+        (+ (* metadata-hits 100) body-hits))))
+
+; A deliberately small typo score for topic suggestions: unmatched suffix plus
+; length difference.
+(defn topic-score [(want (slice u8)) (candidate (slice u8))] (-> i64)
+  (let [wn (len want)
+        cn (len candidate)
+        limit (if (< wn cn) wn cn)
+        (mut common) 0]
+    (while (and (< common limit)
+                (= (lower (get want common)) (lower (get candidate common))))
+      (set! common (+ common 1)))
+    (+ (- limit common) (if (> wn cn) (- wn cn) (- cn wn)))))
+
+(defn suggest [(name (slice u8))] (-> void)
+  (let [(mut best1) ""
+        (mut best2) ""
+        (mut best3) ""
+        (mut score1) 1000000
+        (mut score2) 1000000
+        (mut score3) 1000000]
+    (for i (range 0 (topic-count))
+      (let [candidate (.name (topic-at i))
+            score (topic-score name candidate)]
+        (cond (< score score1)
+                (do
+                  (set! score3 score2)
+                  (set! best3 best2)
+                  (set! score2 score1)
+                  (set! best2 best1)
+                  (set! score1 score)
+                  (set! best1 candidate))
+              (< score score2)
+                (do
+                  (set! score3 score2)
+                  (set! best3 best2)
+                  (set! score2 score)
+                  (set! best2 candidate))
+              (< score score3) (do (set! score3 score) (set! best3 candidate))
+              :else 0)))
+    (ps (stderr) "\nClosest topics:\n")
+    (for best [best1 best2 best3]
+      (when (> (len best) 0)
+        (ps (stderr) "  ")
+        (ps (stderr) best)
+        (wb (stderr) 10)))))
+
+(defn heading-title [(paragraph (slice u8))] (-> (slice u8))
+  (let [n (len paragraph)
+        (mut lo) 0]
+    (while (and (< lo n)
+                (or (= (get paragraph lo) 35) (= (get paragraph lo) 32)))
+      (set! lo (+ lo 1)))
+    (subslice paragraph lo (line-end paragraph lo))))
+
+; At most two paragraphs of TOPIC's text that match QUERY, each under the
+; heading it belongs to.
+(defn topic-excerpts [(a (dyn Allocator)) (t Topic) (query (slice u8))] (-> i64)
+  (let [text (fragment-text a t)
+        n (len text)
+        w (stdout)
+        (mut start) 0
+        (mut i) 0
+        (mut heading) (.name t)
+        (mut last-heading) ""
+        (mut shown) 0]
+    (while (and (< i n) (< shown 2))
+      (if (and (= (get text i) 10) (< (+ i 1) n) (= (get text (+ i 1)) 10))
+          (let [paragraph (subslice text start i)]
+            (if (and (> (len paragraph) 0) (= (get paragraph 0) 35))
+                (set! heading (heading-title paragraph))
+                (when (and (> (len paragraph) 0)
+                           (query-match? a paragraph query))
+                  (when (!= heading last-heading)
+                    (ps w "### ")
+                    (ps w heading)
+                    (wb w 10)
+                    (wb w 10)
+                    (set! last-heading heading))
+                  (ps w paragraph)
+                  (wb w 10)
+                  (wb w 10)
+                  (set! shown (+ shown 1))))
+            (set! i (+ i 2))
+            (set! start i))
+          (set! i (+ i 1))))
+    (when (and (< shown 2) (< start n))
+      (let [paragraph (subslice text start n)]
+        (when (query-match? a paragraph query)
+          (when (!= heading last-heading)
+            (ps w "### ")
+            (ps w heading)
+            (wb w 10)
+            (wb w 10)
+            (set! last-heading heading))
+          (ps w paragraph)
+          (wb w 10)
+          (wb w 10)
+          (set! shown (+ shown 1)))))
+    shown))
+
+(defn word-count [(query (slice u8))] (-> i64)
+  (let [(mut in-word) false
+        (mut count) 0]
+    (for c query
+      (if (= c 32)
+          (set! in-word false)
+          (unless in-word (set! count (+ count 1)) (set! in-word true))))
+    count))
+
+; Search is a topic router first: ranking is by coverage across each topic's
+; curated vocabulary. One- and two-term searches also get at most two excerpts
+; from the best topic.
+(defn search-ranked [(a (dyn Allocator)) (query (slice u8))] (-> i64)
+  (let [(mut best1) 0
+        (mut best2) 0
+        (mut best3) 0
+        (mut score1) 0
+        (mut score2) 0
+        (mut score3) 0]
+    (for i (range 0 (topic-count))
+      (let [score (query-rank a (topic-at i) query)]
+        (cond (> score score1)
+                (do
+                  (set! score3 score2)
+                  (set! best3 best2)
+                  (set! score2 score1)
+                  (set! best2 best1)
+                  (set! score1 score)
+                  (set! best1 i))
+              (> score score2)
+                (do
+                  (set! score3 score2)
+                  (set! best3 best2)
+                  (set! score2 score)
+                  (set! best2 i))
+              (> score score3) (do (set! score3 score) (set! best3 i))
+              :else 0)))
+    (if (= score1 0)
+        (do
+          (ps (stderr) "No guide topics matched: ")
+          (ps (stderr) query)
+          (wb (stderr) 10)
+          (ps (stderr) "Run `coil guide` to list topics.\n")
+          1)
+        (let [w (stdout)
+              first (topic-at best1)
+              second (topic-at best2)
+              third (topic-at best3)]
+          (ps w (if (= score2 0) "Best topic:\n" "Best topics:\n"))
+          (ps w "  ")
+          (ps w (.name first))
+          (ps w " — ")
+          (ps w (.description first))
+          (wb w 10)
+          (when (> score2 0)
+            (ps w "  ")
+            (ps w (.name second))
+            (ps w " — ")
+            (ps w (.description second))
+            (wb w 10))
+          (when (> score3 0)
+            (ps w "  ")
+            (ps w (.name third))
+            (ps w " — ")
+            (ps w (.description third))
+            (wb w 10))
+          (ps w "\nRun:\n  coil guide ")
+          (ps w (.name first))
+          (when (> score2 0) (ps w " ") (ps w (.name second)))
+          (when (> score3 0) (ps w " ") (ps w (.name third)))
+          (wb w 10)
+          (when (<= (word-count query) 2)
+            (ps w "\nRelevant excerpts:\n\n")
+            (topic-excerpts a first query))
+          0))))
+
+; Every named topic's fragments, each fragment printed once. Every topic is
+; validated before anything prints, so one typo never yields partial output.
+(defn topics! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (block :done
+    (for i (range 2 (cast i64 argc))
+      (let [raw (from-cstr (load (index argv i)))]
+        (when (= (len (canonical-topic raw)) 0)
+          (ps (stderr) "error: unknown guide topic: ")
+          (ps (stderr) raw)
+          (wb (stderr) 10)
+          (suggest raw)
+          (ps (stderr) "\nRun `coil guide` to list topics.\n")
+          (break :done 1))))
+    (let [(mut seen) (ArrayList::new [(slice u8)] a)]
+      (for i (range 2 (cast i64 argc))
+        (let [t
+                (topic-at (find-topic (canonical-topic (from-cstr (load (index argv
+                                                                               i))))))
+              key (fragment-key a t)
+              (mut repeated) false]
+          (for s seen (when (= s key) (set! repeated true)))
+          (unless repeated
+            (push! (mut seen) key)
+            (ps (stdout) (fragment-text a t)))))
+      (free! (mut seen))
+      0)))
+
+(defn guide! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [n (cast i64 argc)
+        first (if (>= n 3) (from-cstr (load (index argv 2))) "")]
+    (cond (= n 2) (do (ps (stdout) (toc-text a)) 0)
+          (and (= n 3) (= first "--all"))
+            (do (ps (stdout) (docs/language-guide)) 0)
+          (and (= n 4) (= first "--search"))
+            (let [query (from-cstr (load (index argv 3)))]
+              (if (= (len query) 0)
+                  (do
+                    (ps (stderr) "error: guide search text must not be empty\n")
+                    1)
+                  (search-ranked a query)))
+          (and (= n 3) (= first "--search"))
+            (do (ps (stderr) "usage: coil guide --search <text>\n") 1)
+          (>= n 3) (topics! a argc argv)
+          :else
+            (do
+              (ps (stderr)
+                  "usage: coil guide [<topic> [topic...]]|--search <text>|--all\n")
+              1))))
+
+(defn cheatsheet! [] (-> i64)
+  (ps (stdout) (docs/cheatsheet))
+  0)

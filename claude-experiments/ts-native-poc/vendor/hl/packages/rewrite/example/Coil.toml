@@ -1,0 +1,16 @@
+# The rewrite language alone: rules over a grammar's nodes read as a rewriter, used from Coil.
+[package]
+name = "rewrite-example"
+entry = "main.coil"
+source-roots = ["."]
+
+[dependencies]
+hl-rewrite = { path = ".." }
+
+[readers]
+".syntax" = "hl.syntax"
+".rewrite" = "hl.rewrite"
+
+[modules]
+"let.grammar" = "../../syntax/example/let.syntax"
+"let.fold" = "fold.rewrite"

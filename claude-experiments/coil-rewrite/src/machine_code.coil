@@ -1,0 +1,74 @@
+(module rewrite.machine_code)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; Metadata is architecture, byte count, then four little-endian bytes per word.
+; Architectures: 1 x86_64, 2 aarch64, 3 riscv32. Other Arch values have no code.
+(defn byte [(pool (ArrayList u32)) (start u32) (index u32)] (-> u8)
+  (cast u8
+        (p/iand (p/ishr (get pool
+                             (+ (cast i64 start)
+                                (+ 2 (cast i64 (p/udiv index 4)))))
+                        (* (p/urem index 4) 8))
+                255)))
+
+(defn instruction-size [(pool (ArrayList u32))
+                        (start u32)
+                        (arch u32)
+                        (at u32)
+                        (size u32)] (-> u32)
+  (let [low (cast u32 (byte pool start at))
+        n
+          (if (= arch 2)
+              (: 4 u32)
+              (cond (!= (p/iand low 3) 3) 2 (!= (p/iand low 31) 31) 4 :else 0))]
+    (if (> (cast u64 n) (- (cast u64 size) (cast u64 at))) 0 n)))
+
+(defn valid? [(pool (ArrayList u32)) (start u32)] (-> bool)
+  (block :valid
+    (when (> (+ (cast u64 start) 2) (cast u64 (len pool))) (break :valid false))
+    (let [arch (get pool (cast i64 start))
+          size (get pool (+ (cast i64 start) 1))
+          (mut at) (: 0 u32)]
+      (when (or (< arch 1)
+                (> arch 3)
+                (= size 0)
+                (> (+ (cast u64 start) (+ 2 (p/udiv (+ (cast u64 size) 3) 4)))
+                   (cast u64 (len pool))))
+        (break :valid false))
+      (when (= arch 1) (break :valid true))
+      (loop (when (= at size) (break))
+        (let [n (instruction-size pool start arch at size)]
+          (when (= n 0) (break :valid false))
+          (set! at (+ at n))))
+      true)))
+
+;; An Arch variant as the checker spells it: 1 x86_64, 2 aarch64, 3 riscv32,
+;; 4 wasm32, 5 wasm64; "" for any other value.
+(defn arch-name [(arch u32)] (-> (slice u8))
+  (cond (= arch 1) "x86_64"
+        (= arch 2) "aarch64"
+        (= arch 3) "riscv32"
+        (= arch 4) "wasm32"
+        (= arch 5) "wasm64"
+        :else ""))
+
+;; The number of bytes a machine-code record holds.
+(defn size [(pool (ArrayList u32)) (start u32)] (-> u32)
+  (get pool (+ (cast i64 start) 1)))
+
+;; Whether the record's bytes end on an instruction boundary of its
+;; architecture (1..3). x86-64 instructions have no length checked without
+;; decoding them.
+(defn whole? [(pool (ArrayList u32)) (start u32)] (-> bool)
+  (block
+    :whole
+      (let [arch (get pool (cast i64 start))
+            size (size pool start)
+            (mut at) (: 0 u32)]
+        (when (= arch 1) (break :whole true))
+        (loop (when (= at size) (break))
+          (let [n (instruction-size pool start arch at size)]
+            (when (= n 0) (break :whole false))
+            (set! at (+ at n))))
+        true)))

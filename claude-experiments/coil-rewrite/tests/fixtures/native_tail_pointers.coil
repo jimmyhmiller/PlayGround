@@ -1,0 +1,49 @@
+(module nativeTailPointerFixture)
+(import "coil.cc" :as cc)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive add :iadd)
+
+(defprimitive sub :isub)
+
+(defprimitive cast :cast)
+
+(defprimitive field :field)
+
+(defprimitive write :store!)
+
+(defprimitive fetch :load)
+
+(defprimitive size :sizeof)
+
+(extern malloc :cc (cc/C) [usize] (-> (ptr i8)))
+
+(extern exit :cc (cc/C) [i32] (-> never))
+
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+
+(defstruct Node [(next (ptr Node))])
+
+(defn walk :cc (cc/Tail) [(p (ptr Node)) (count i64)] (-> i64)
+  (if (same (cast i64 p) 0) count (walk (.next p) (add count 1))))
+
+(defn main [] (-> i64)
+  (let [(mut head) (cast (ptr Node) 0)
+        (mut left) 1000000]
+    (loop (if (same left 0)
+              (break)
+              (let [p (cast (ptr Node) (malloc (cast usize (size Node))))]
+                (if (same (cast i64 p) 0) (exit 1) (do))
+                (write (field p next) (fetch head))
+                (set! head p)
+                (set! left (sub left 1))
+                (continue))))
+    (let [answer (walk (fetch head) 0)]
+      (loop (if (same (cast i64 (fetch head)) 0)
+                (break)
+                (let [next (.next (fetch head))]
+                  (free (cast (ptr i8) (fetch head)))
+                  (set! head next)
+                  (continue))))
+      (if (same answer 1000000) 42 1))))

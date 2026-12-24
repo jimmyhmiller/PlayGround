@@ -1,0 +1,569 @@
+(module rewrite.artifact_names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.imports" :as syntax)
+(import "rewrite.syntax" :as tree)
+(import "rewrite.implementations" :as impl)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Observable mono artifact keys differ from type syntax and code-symbol names.
+; Emit directly from canonical types with depth-bounded frames. In particular,
+; a pointer is ptr_i64, whereas a quoted (ptr i64) code-symbol is ptr__i64.
+(defstruct Frame [(type u32) (next u32)])
+
+(defsum Error (Type [(id u32)]) (Declaration [(id u32)]))
+
+(defn qualified! [(out (mut StrBuf)) (env resolver/Environment) (owner u32)]
+  (-> (Result bool Error))
+  (try
+    (when (or (= owner 0)
+              (>= (cast i64 owner) (len (.declarations (.index env)))))
+      (break :try (Err (Declaration owner))))
+    (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+      (when (= (.name decl) 0) (break :try (Err (Declaration owner))))
+      (format! (mut out)
+               "{}.{}"
+               (modules/definition-name (.graph env)
+                                        (.symbols env)
+                                        (.store env)
+                                        (.module decl)
+                                        (.file decl))
+               (names/spelling (.symbols env) (.name decl)))
+      (Ok true))))
+
+;; A declaration as a diagnostic names it: qualified, except the executable
+;; entry's own `main`, which keeps the bare name it links under.
+(defn entry-main? [(env resolver/Environment) (owner u32)] (-> bool)
+  (and (> owner 0)
+       (< (cast i64 owner) (len (.declarations (.index env))))
+       (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+         (and (= (.kind decl) 1)
+              (!= (.name decl) 0)
+              (= (names/spelling (.symbols env) (.name decl)) "main")
+              (block :root
+                (for file (.contexts (.graph env))
+                  (match (get (.contexts (.graph env)) file)
+                    (Some [context]
+                          (when (and (.root context)
+                                     (= (.module context) (.module decl)))
+                            (break :root true)))
+                    (_ 0)))
+                false)))))
+
+(defn diagnostic! [(out (mut StrBuf)) (env resolver/Environment) (owner u32)]
+  (-> (Result bool Error))
+  (if (entry-main? env owner)
+      (do (push-str! (mut out) "main") (Ok true))
+      (qualified! (mut out) env owner)))
+
+(defn parameter! [(out (mut StrBuf)) (env resolver/Environment) (identity u64)]
+  (-> (Result bool Error))
+  (parameter-mode! (mut out) env identity false))
+
+;; A parameter as a diagnostic names it: a value parameter, (const N i64), by
+;; its name N.
+(defn binder-name! [(out (mut StrBuf))
+                    (env resolver/Environment)
+                    (identity u64)] (-> (Result bool Error))
+  (parameter-mode! (mut out) env identity true))
+
+(defn parameter-mode! [(out (mut StrBuf))
+                       (env resolver/Environment)
+                       (identity u64)
+                       (value-name bool)] (-> (Result bool Error))
+  (try (let [owner (cast u32 (p/udiv identity 4294967296))
+             position (cast u32 identity)]
+         (when (or (= owner 0)
+                   (>= (cast i64 owner) (len (.declarations (.index env)))))
+           (break :try (Err (Declaration owner))))
+         (let [decl (get (.declarations (.index env)) (cast i64 owner))
+               file (get (.files (.store env)) (cast i64 (.file decl)))
+               source
+                 (match (.tree file)
+                   (Some [tree] tree)
+                   (_ (break :try (Err (Declaration owner)))))
+               header
+                 (match (headers/scoped (.store env)
+                                        source
+                                        (slice (.bytes file))
+                                        (.index env)
+                                        owner)
+                   (Ok [header] header)
+                   (_ (break :try (Err (Declaration owner)))))
+               binder-file
+                 (match (headers/binder-file (.index env) owner)
+                   (Some [id] id)
+                   (_ (break :try (Err (Declaration owner)))))
+               binder (get (.files (.store env)) (cast i64 binder-file))
+               source
+                 (match (.tree binder)
+                   (Some [tree] tree)
+                   (_ (break :try (Err (Declaration owner)))))
+               (mut at)
+                 (if (= (.parameters header) 0)
+                     0
+                     (.first (syntax/at source (.parameters header))))]
+           (for i (range 0 (cast i64 position))
+             (when (= at 0) (break :try (Err (Declaration owner))))
+             (set! at (syntax/next source at)))
+           (when (= at 0) (break :try (Err (Declaration owner))))
+           (let [node (syntax/at source at)
+                 first (if (= (.tag node) 5) (.first node) at)
+                 name
+                   (if (and value-name
+                            (= (.tag node) 5)
+                            (tree/symbol? (syntax/at source first))
+                            (= (syntax/symbol-name source
+                                                   (slice (.bytes binder))
+                                                   first)
+                               "const")
+                            (!= (syntax/next source first) 0))
+                       (syntax/next source first)
+                       first)]
+             (when (not (tree/symbol? (syntax/at source name)))
+               (break :try (Err (Declaration owner))))
+             (push-str! (mut out)
+                        (syntax/symbol-name source (slice (.bytes binder)) name))
+             (Ok true))))))
+
+;; The trait an associated-type parameter's bound names: ORDINAL counts the
+;; traits written after the parameter at POSITION in OWNER's binder.
+(defn bound-trait [(env resolver/Environment)
+                   (owner u32)
+                   (position u32)
+                   (ordinal u32)] (-> (Result u32 Error))
+  (try
+    (when (or (= owner 0)
+              (>= (cast i64 owner) (len (.declarations (.index env)))))
+      (break :try (Err (Declaration owner))))
+    (let [decl (get (.declarations (.index env)) (cast i64 owner))
+          file (get (.files (.store env)) (cast i64 (.file decl)))
+          source
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (break :try (Err (Declaration owner)))))
+          header
+            (match (headers/scoped (.store env)
+                                   source
+                                   (slice (.bytes file))
+                                   (.index env)
+                                   owner)
+              (Ok [header] header)
+              (_ (break :try (Err (Declaration owner)))))
+          binder-file
+            (match (headers/binder-file (.index env) owner)
+              (Some [id] id)
+              (_ (break :try (Err (Declaration owner)))))
+          binder (get (.files (.store env)) (cast i64 binder-file))
+          source
+            (match (.tree binder)
+              (Some [tree] tree)
+              (_ (break :try (Err (Declaration owner)))))
+          (mut at)
+            (if (= (.parameters header) 0)
+                0
+                (.first (syntax/at source (.parameters header))))]
+      (for i (range 0 (cast i64 position))
+        (when (= at 0) (break :try (Err (Declaration owner))))
+        (set! at (syntax/next source at)))
+      (when (or (= at 0) (!= (.tag (syntax/at source at)) 5))
+        (break :try (Err (Declaration owner))))
+      (let [(mut trait) (syntax/next source (.first (syntax/at source at)))]
+        (for i (range 0 (cast i64 ordinal))
+          (when (= trait 0) (break :try (Err (Declaration owner))))
+          (set! trait (syntax/next source trait)))
+        (when (= trait 0) (break :try (Err (Declaration owner))))
+        (let [site
+                (if (= (.tag (syntax/at source trait)) 5)
+                    (.first (syntax/at source trait))
+                    trait)
+              found
+                (resolver/lookup-site env
+                                      (.module decl)
+                                      source
+                                      (slice (.bytes binder))
+                                      site
+                                      (: 64 u32))]
+          (when (or (= (.first found) 0) (!= (.second found) 0))
+            (break :try (Err (Declaration owner))))
+          (Ok (.first found)))))))
+
+(defn convention! [(out (mut StrBuf))
+                   (model types/Table)
+                   (env resolver/Environment)
+                   (id u32)] (-> (Result bool Error))
+  (try
+    (when (or (= id 0) (>= (cast i64 id) (len (.nodes model))))
+      (break :try (Err (Type id))))
+    (let [node (get (.nodes model) (cast i64 id))
+          kind (.kind node)
+          identity (.identity node)]
+      (if (= kind k/WRITTEN-CONVENTION-NAME)
+          (let [found
+                  (resolver/lookup-direct-text env
+                                               (cast u32
+                                                     (p/udiv identity
+                                                             4294967296))
+                                               (names/spelling (.symbols env)
+                                                               (cast u32
+                                                                     identity))
+                                               (: 18432 u32))]
+            (when (or (= (.first found) 0) (!= (.second found) 0))
+              (break :try (Err (Type id))))
+            (qualified! (mut out) env (.first found)))
+          (let [native
+                  (if (= kind k/RESOLVED-CONVENTION)
+                      (Some identity)
+                      (if (= kind k/WRITTEN-CONVENTION-VALUE)
+                          (resolver/native-convention env identity)
+                          (None [u64])))
+                value
+                  (match native
+                    (Some [value] value)
+                    (_ (break :try (Err (Type id)))))
+                text
+                  (cond (= value 0) "coil.cc.C"
+                        (= value 8) "coil.cc.Fast"
+                        (= value 9) "coil.cc.Cold"
+                        (= value 18) "coil.cc.Tail"
+                        (= value 20) "coil.cc.SwiftTail"
+                        :else "")]
+            (when (= text "") (break :try (Err (Type id))))
+            (push-str! (mut out) text)
+            (Ok true))))))
+
+; Scalar and extent constants have distinct spellings in the mono contract.
+(defn constant! [(out (mut StrBuf))
+                 (model types/Table)
+                 (env resolver/Environment)
+                 (id u32)
+                 (prefix bool)]
+  (-> (Result bool Error))
+  (try
+    (when (or (= id 0) (>= (cast i64 id) (len (.nodes model))))
+      (break :try (Err (Type id))))
+    (let [node (get (.nodes model) (cast i64 id))
+          kind (.kind node)
+          value (.identity node)]
+      (when prefix (push-str! (mut out) "const"))
+      (cond (= kind k/INTEGER-CONSTANT)
+              (format! (mut out) "{}" (p/cast i64 value))
+            (= kind k/BOOLEAN-CONSTANT)
+              (push-str! (mut out) (if (= value 0) "false" "true"))
+            (= kind k/KEYWORD-CONSTANT)
+              (do
+                (when prefix (push-str! (mut out) "kw_"))
+                (push-str! (mut out)
+                           (names/spelling (.symbols env) (cast u32 value))))
+            :else (break :try (Err (Type id))))
+      (Ok true))))
+
+(defn key-walk! [(out (mut StrBuf))
+                 (model types/Table)
+                 (env resolver/Environment)
+                 (root u32)
+                 (frames (mut (ArrayList Frame)))
+                 (pattern bool)] (-> (Result bool Error))
+  (try (let [(mut current) root]
+         (loop (when (or (= current 0)
+                         (>= (cast i64 current) (len (.nodes model))))
+                 (break :try (Err (Type current))))
+           (let [node (get (.nodes model) (cast i64 current))
+                 kind (.kind node)
+                 identity (.identity node)
+                 args (types/arguments model current)]
+             (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT))
+                     (format! (mut out)
+                              "{}{}"
+                              (cond (= kind k/SIGNED) "i"
+                                    (= kind k/UNSIGNED) "u"
+                                    :else "f")
+                              identity)
+                   (or (= kind k/BOOL)
+                       (= kind k/VOID)
+                       (= kind k/NEVER)
+                       (= kind k/CODE)
+                       (= kind k/CODE-BUILDER))
+                     (push-str! (mut out)
+                                (cond (and pattern
+                                           (or (= kind k/NEVER)
+                                               (= kind k/CODE)
+                                               (= kind k/CODE-BUILDER)))
+                                        "?"
+                                      (= kind k/BOOL) "bool"
+                                      (= kind k/VOID) "void"
+                                      (= kind k/NEVER) "never"
+                                      (= kind k/CODE) "code"
+                                      :else "codebuilder"))
+                   (or (= kind k/INTEGER-CONSTANT)
+                       (= kind k/BOOLEAN-CONSTANT)
+                       (= kind k/KEYWORD-CONSTANT))
+                     (do
+                       (when pattern (push-str! (mut out) "const:"))
+                       (when (and pattern (= kind k/KEYWORD-CONSTANT))
+                         (push-str! (mut out) ":"))
+                       (try! (constant! (mut out)
+                                        model
+                                        env
+                                        current
+                                        (not pattern))))
+                   (= kind k/PARAMETER)
+                     (if pattern
+                         (try! (parameter! (mut out) env identity))
+                         (break :try (Err (Type current))))
+                   (or (= kind k/NOMINAL)
+                       (= kind k/APPLICATION)
+                       (= kind k/DYNAMIC-TRAIT)
+                       (= kind k/PARAMETER-APPLICATION))
+                     (do
+                       (if (= kind k/PARAMETER-APPLICATION)
+                           (if pattern
+                               (try! (parameter! (mut out) env identity))
+                               (break :try (Err (Type current))))
+                           (try! (qualified! (mut out) env (cast u32 identity))))
+                       (when (= kind k/DYNAMIC-TRAIT)
+                         (push-str! (mut out) "-dyn"))
+                       (when (> (len args) 0)
+                         (push-str! (mut out) (if pattern "<" "__"))
+                         (push! (mut frames) (Frame :type current :next 1))
+                         (set! current (get args 0))
+                         (continue))
+                       (when (and pattern
+                                  (or (= kind k/APPLICATION)
+                                      (= kind k/PARAMETER-APPLICATION)))
+                         (push-str! (mut out) "<>")))
+                   (or (= kind k/POINTER)
+                       (= kind k/REFERENCE)
+                       (= kind k/MUTABLE-REFERENCE)
+                       (= kind k/SLICE))
+                     (do
+                       (when (!= (len args) 1)
+                         (break :try (Err (Type current))))
+                       (push-str! (mut out)
+                                  (if pattern
+                                      (cond (= kind k/POINTER) "ptr<"
+                                            (= kind k/SLICE) "slice<"
+                                            (= kind k/MUTABLE-REFERENCE) "mut<"
+                                            :else "ref<")
+                                      (cond (= kind k/POINTER) "ptr_"
+                                            (= kind k/SLICE) "slice_"
+                                            :else "ref_")))
+                       (when pattern
+                         (push! (mut frames) (Frame :type current :next 1)))
+                       (set! current (get args 0))
+                       (continue))
+                   (or (= kind k/ARRAY) (= kind k/VECTOR))
+                     (do
+                       (when (!= (len args) 2)
+                         (break :try (Err (Type current))))
+                       (if pattern
+                           (do
+                             (push-str! (mut out)
+                                        (if (= kind k/ARRAY) "array<" "vec<"))
+                             (push! (mut frames) (Frame :type current :next 1)))
+                           (do
+                             (push-str! (mut out)
+                                        (if (= kind k/ARRAY) "arr" "vec"))
+                             (try! (constant! (mut out)
+                                              model
+                                              env
+                                              (get args 1)
+                                              false))
+                             (push-str! (mut out) "_")))
+                       (set! current (get args 0))
+                       (continue))
+                   (= kind k/FUNCTION)
+                     (do
+                       (when (< (len args) 2) (break :try (Err (Type current))))
+                       (push-str! (mut out) (if pattern "fn<" "fn_"))
+                       (try! (convention! (mut out) model env (get args 0)))
+                       (push-str! (mut out)
+                                  (if pattern
+                                      (if (= (len args) 2) ",," ",")
+                                      "_"))
+                       (push! (mut frames)
+                              (Frame :type current :next (if pattern 2 1)))
+                       (set! current (get args (if pattern 1 (- (len args) 1))))
+                       (continue))
+                   :else (break :try (Err (Type current)))))
+           (loop (when (= (len frames) 0) (break :try (Ok true)))
+             (let [at (- (len frames) 1)
+                   frame (get frames at)
+                   node (get (.nodes model) (cast i64 (.type frame)))
+                   args (types/arguments model (.type frame))
+                   end
+                     (if (and pattern
+                              (or (= (.kind node) k/ARRAY)
+                                  (= (.kind node) k/VECTOR)))
+                         1
+                         (- (len args)
+                            (if (and (not pattern) (= (.kind node) k/FUNCTION))
+                                1
+                                0)))]
+               (if (< (cast i64 (.next frame)) end)
+                   (do
+                     (push-str! (mut out) (if pattern "," "__"))
+                     (set! current (get args (cast i64 (.next frame))))
+                     (set! (.next (elem (mut frames) at)) (+ (.next frame) 1))
+                     (break))
+                   (do
+                     (when (and pattern
+                                (or (= (.kind node) k/ARRAY)
+                                    (= (.kind node) k/VECTOR)))
+                       (push-str! (mut out) ",")
+                       (let [extent (get args 1)
+                             shape (get (.nodes model) (cast i64 extent))]
+                         (if (= (.kind shape) k/PARAMETER)
+                             (try! (parameter! (mut out) env (.identity shape)))
+                             (try! (constant! (mut out) model env extent false)))))
+                     (when pattern (push-str! (mut out) ">"))
+                     (pop! (mut frames))))))))))
+
+; Roll back partial output on invalid metadata. Callers can compose several
+; argument keys without leaving a plausible but truncated artifact name.
+(defn write! [(out (mut StrBuf))
+              (model types/Table)
+              (env resolver/Environment)
+              (root u32)
+              (pattern bool)] (-> (Result bool Error))
+  (let [mark (len (.bytes out))
+        (mut frames) (ArrayList::new [Frame] (.alc (.bytes out)))
+        result (key-walk! (mut out) model env root (mut frames) pattern)]
+    (when (match result (Err [_] true) (_ false))
+      (set! (.len (.bytes out)) mark))
+    (free! (mut frames))
+    result))
+
+(defn key! [(out (mut StrBuf))
+            (model types/Table)
+            (env resolver/Environment)
+            (root u32)] (-> (Result bool Error))
+  (write! (mut out) model env root false))
+
+(defn pattern! [(out (mut StrBuf))
+                (model types/Table)
+                (env resolver/Environment)
+                (root u32)] (-> (Result bool Error))
+  (write! (mut out) model env root true))
+
+(defn own-parameter? [(model types/Table) (id u32) (definition impl/Definition)]
+  (-> bool)
+  (and (> id 0)
+       (< (cast i64 id) (len (.nodes model)))
+       (let [node (get (.nodes model) (cast i64 id))]
+         (and (= (.kind node) k/PARAMETER)
+              (= (cast u32 (p/udiv (.identity node) 4294967296))
+                 (.owner definition))
+              (< (cast u32 (.identity node)) (.arity definition))))))
+
+(defn general? [(model types/Table) (definition impl/Definition)] (-> bool)
+  (block
+    :general
+      (let [id (.target definition)]
+        (when (or (= id 0) (>= (cast i64 id) (len (.nodes model))))
+          (break :general false))
+        (let [node (get (.nodes model) (cast i64 id))
+              kind (.kind node)
+              args (types/arguments model id)]
+          (when (or (= kind k/SIGNED)
+                    (= kind k/UNSIGNED)
+                    (= kind k/FLOAT)
+                    (= kind k/BOOL)
+                    (= kind k/NOMINAL))
+            (break :general true))
+          (when (or (= kind k/POINTER) (= kind k/SLICE))
+            (break
+              :general
+                (and (= (len args) 1)
+                     (own-parameter? model (get args 0) definition))))
+          (when (!= kind k/APPLICATION) (break :general false))
+          (let [(mut seen)
+                  (HashMap::new-scalar [u32 bool] (.alc (.nodes model)))
+                valid
+                  (block :arguments
+                    (for arg args
+                      (when (or (not (own-parameter? model arg definition))
+                                (contains? seen arg))
+                        (break :arguments false))
+                      (set! (mut seen) arg true))
+                    true)]
+            (free! (mut seen))
+            valid)))))
+
+(defn implementation! [(out (mut StrBuf))
+                       (model types/Table)
+                       (env resolver/Environment)
+                       (definition impl/Definition)]
+  (-> (Result bool Error))
+  (try (let [id (.target definition)]
+         (when (or (= id 0) (>= (cast i64 id) (len (.nodes model))))
+           (break :try (Err (Type id))))
+         (if (own-parameter? model id definition)
+             (do (push-str! (mut out) "*") (Ok true))
+             (if (general? model definition)
+                 (let [node (get (.nodes model) (cast i64 id))
+                       kind (.kind node)]
+                   (cond (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+                           (qualified! (mut out)
+                                       env
+                                       (cast u32 (.identity node)))
+                         (or (= kind k/POINTER) (= kind k/SLICE))
+                           (do
+                             (push-str! (mut out)
+                                        (if (= kind k/POINTER) "ptr" "slice"))
+                             (Ok true))
+                         :else (key! (mut out) model env id)))
+                 (pattern! (mut out) model env id))))))
+
+; Definition order is source declaration order, so lookup needs no second map.
+(defn definition [(source impl/Table) (owner u32)] (-> (Option impl/Definition))
+  (let [(mut lo) 1
+        (mut hi) (len (.definitions source))]
+    (loop (when (>= lo hi) (break))
+      (let [mid (+ lo (/ (- hi lo) 2))
+            entry (get (.definitions source) mid)]
+        (if (< (.owner entry) owner) (set! lo (+ mid 1)) (set! hi mid))))
+    (if (and (< lo (len (.definitions source)))
+             (= (.owner (get (.definitions source) lo)) owner))
+        (Some (get (.definitions source) lo))
+        (None))))
+
+(defn source! [(out (mut StrBuf))
+               (model types/Table)
+               (env resolver/Environment)
+               (source impl/Table)
+               (owner u32)]
+  (-> (Result bool Error))
+  (try
+    (when (or (= owner 0)
+              (>= (cast i64 owner) (len (.declarations (.index env)))))
+      (break :try (Err (Declaration owner))))
+    (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+      (if (!= (.kind decl) 17)
+          (qualified! (mut out) env owner)
+          (let [member
+                  (match (get (.members (.index env)) owner)
+                    (Some [key] key)
+                    (_ (break :try (Err (Declaration owner)))))
+                parent (cast u32 (p/udiv member 4294967296))
+                implementation
+                  (match (definition source parent)
+                    (Some [definition] definition)
+                    (_ (break :try (Err (Declaration parent)))))]
+            (if (= (.trait implementation) 0)
+                (push-str! (mut out) "inherent")
+                (try! (qualified! (mut out) env (.trait implementation))))
+            (push-str! (mut out) "$")
+            (try! (implementation! (mut out) model env implementation))
+            (push-str! (mut out) "$")
+            (push-str! (mut out) (names/spelling (.symbols env) (.name decl)))
+            (Ok true))))))

@@ -1,0 +1,77 @@
+(module rewrite.tests.c_exports)
+(import "rewrite.c_exports" :as exports)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.loader" :as loader)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.names" :as names)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn check-exports [(text (slice u8)) (valid bool) (count i64)] (-> void)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (compiler/environment source)
+                                    64)
+            (Ok [table] table)
+            (_ (assert false) (signatures/new a)))]
+    (match (exports/collect! (compiler/environment source) model sigs a)
+      (Ok [entries]
+          (let [(mut entries) entries]
+            (assert valid)
+            (assert-eq (len entries) count)
+            (for entry entries
+              (assert (> (.owner entry) 0))
+              (let [decl
+                      (get (.declarations (.index source))
+                           (cast i64 (.owner entry)))]
+                (assert-eq (.kind decl) (: 1 u32))
+                (assert-eq (names/spelling (.symbols source) (.name decl))
+                           "answer"))
+              (assert (> (len (.symbol entry)) 0)))
+            (free! (mut entries))))
+      (Err [_] (assert (not valid))))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest c-exports-resolve-the-current-module-and-retain-every-public-alias
+  (check-exports "(module lib) (defn answer [] (-> i64) 42)
+     (module app) (import \"lib\" :as lib)
+     (export-c lib/answer [lib/answer :as \"public_answer\"])"
+                 true
+                 2)
+  (check-exports "(defn answer [] (-> i64) 42)
+     (export-c [answer :as \"answer\"])"
+                 true
+                 1))
+
+(deftest invalid-c-export-syntax-and-nonfunctions-fail-before-emission
+  (for source ["(export-c [])"
+               "(export-c 42)"
+               "(export-c (name :as \"x\"))"
+               "(export-c [name :wrong \"x\"])"
+               "(export-c [name :as name])"
+               "(defn answer [] (-> i64) 42) (export-c [answer :as \"bad-name\"])"
+               "(defn answer [(x (slice u8))] (-> i64) 42) (export-c answer)"
+               "(defn answer [(x Code)] (-> i64) 42) (export-c answer)"
+               "(export-c missing)"
+               "(const answer 42) (export-c answer)"
+               "(defn answer [T] [(x T)] (-> T) x) (export-c answer)"
+               "(defn answer [] (-> i64) 42) (export-c [answer :as \"\"])"]
+    (check-exports source false 0)))
+
+(deftest one-c-symbol-cannot-publish-two-source-functions
+  (check-exports "(defn answer [] (-> i64) 42) (defn other [] (-> i64) 23)
+     (export-c [answer :as \"shared\"] [other :as \"shared\"])"
+                 false
+                 0)
+  ; As in the reference, one function exported twice under one symbol is a clash too.
+  (check-exports "(defn answer [] (-> i64) 42)
+     (export-c answer answer [answer :as \"answer\"])"
+                 false
+                 0))

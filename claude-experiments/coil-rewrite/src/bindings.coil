@@ -1,0 +1,918 @@
+(module rewrite.bindings)
+(import "rewrite.modules" :as modules)
+(import "rewrite.imports" :as imports)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.syntax" :as s)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "coil.scratch" :as scratch)
+(import "rewrite.trace" :as trace)
+
+; Edges use one-based indices (zero terminates adjacency lists). Targets are
+; resolved once after discovery. Explicit export lists are distinct from absent
+; export lists, including the important empty-list case.
+(defstruct Table
+  [(restricted (ArrayList bool))
+   (exports (HashMap u64 bool))
+   (first (ArrayList u32))
+   (next (ArrayList u32))
+   (targets (ArrayList u32))
+   (aliases (HashMap u64 u32))
+   (declaration-aliases (HashMap u64 u32))
+   (core-edge (ArrayList u32))
+   (core-owners (HashMap u32 u32))])
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.restricted table)))
+  (free! (mut (.exports table)))
+  (free! (mut (.first table)))
+  (free! (mut (.next table)))
+  (free! (mut (.targets table)))
+  (free! (mut (.aliases table)))
+  (free! (mut (.declaration-aliases table)))
+  (free! (mut (.core-edge table)))
+  (free! (mut (.core-owners table))))
+
+(defn allowed? [(table Table) (module u32) (name u32)] (-> bool)
+  (or (not (get (.restricted table) (cast i64 module)))
+      (contains? (.exports table) (declarations/key module name))))
+
+; Explicit membership differs from accessibility in modules with no export list.
+; In particular, an undeclared but listed name remains explicitly exported while
+; metaprogram generation is still supplying its declaration.
+(defn explicitly-exported? [(exports (HashMap u64 bool))
+                            (symbols names/Names)
+                            (module u32)
+                            (name u32)] (-> bool)
+  (block :exported
+    (when (= name 0) (break :exported false))
+    (when (contains? exports (declarations/key module name))
+      (break :exported true))
+    ; This query is textual, as in the reference's export-name set. Preserve
+    ; scoped identities in access control, but include their spelling here.
+    (when (!= (p/cast u64 (.scoped symbols)) 0)
+      (for key exports
+        (when (= (p/ishr key 32) (cast u64 module))
+          (match (names/identity symbols (cast u32 key))
+            (Some [identity]
+                  (when (= (.base identity) name) (break :exported true)))
+            (_ 0)))))
+    false))
+
+; Targets stay as names until all source/generated declarations are available.
+; The raw alias table retains written targets and their source-order identity.
+(defn collect-alias! [(table (mut Table))
+                      (symbols (mut names/Names))
+                      (tree s/Tree)
+                      (src (slice u8))
+                      (module u32)
+                      (file u32)
+                      (form u32)
+                      (head u32)]
+  (-> (Option r/Diag))
+  (let [name-node (imports/next tree head)
+        target-node (imports/next tree name-node)
+        (mut message) ""]
+    ; A malformed or self-naming alias is the program's parse error, and one
+    ; bound twice its registration error: the alias binds nothing, or its
+    ; first binding stands, until that error is reported.
+    (when (and (!= name-node 0)
+               (!= target-node 0)
+               (= (imports/next tree target-node) 0)
+               (s/symbol? (imports/at tree name-node))
+               (s/symbol? (imports/at tree target-node)))
+      (match (declarations/intern-site! (mut symbols) tree src name-node)
+        (None [] (set! message "alias names exceed 32-bit storage limit"))
+        (Some [name]
+              (match (declarations/intern-site! (mut symbols)
+                                                tree
+                                                src
+                                                target-node)
+                (None []
+                      (set! message "alias names exceed 32-bit storage limit"))
+                (Some [target]
+                      (when (and (!= name target)
+                                 (not (contains? (.declaration-aliases table)
+                                                 (declarations/key module name))))
+                        (set! (mut (.declaration-aliases table))
+                              (declarations/key module name)
+                              target)))))))
+    (if (= message "")
+        (None [r/Diag])
+        (Some (imports/diagnostic tree file form message)))))
+
+; One resolve of the whole program while macros expand it: the original's
+; `frontend.expand.round.resolve` trace span, once per expansion generation.
+(defn build-round [(a (dyn Allocator))
+                   (symbols (mut names/Names))
+                   (graph modules/Graph)
+                   (store sources/Store)]
+  (-> (Result Table r/Diag))
+  (let [span
+          (trace/span-begin "frontend.expand.round.resolve"
+                            (p/cast (ptr scratch/ScratchArena) 0))
+        result (build a (mut symbols) graph store)]
+    (trace/span-end span)
+    result))
+
+(defn build [(a (dyn Allocator))
+             (symbols (mut names/Names))
+             (graph modules/Graph)
+             (store sources/Store)] (-> (Result Table r/Diag))
+  (let [(mut table)
+          (Table
+            :restricted (ArrayList::new [bool] a)
+            :exports (HashMap::new-scalar [u64 bool] a)
+            :first (ArrayList::new [u32] a)
+            :next (ArrayList::new [u32] a)
+            :targets (ArrayList::new [u32] a)
+            :aliases (HashMap::new-scalar [u64 u32] a)
+            :declaration-aliases (HashMap::new-scalar [u64 u32] a)
+            :core-edge (ArrayList::new [u32] a)
+            :core-owners (HashMap::new-scalar [u32 u32] a))
+        (mut tails) (ArrayList::new [u32] a)
+        (mut failure) (None [r/Diag])]
+    (for module (.modules graph)
+      (push! (mut (.restricted table)) false)
+      (push! (mut (.core-edge table)) (: 0 u32))
+      (push! (mut (.first table)) (: 0 u32))
+      (push! (mut tails) (: 0 u32)))
+    (for form (.forms graph)
+      (let [file (get (.files store) (cast i64 (.file form)))]
+        (match (.tree file)
+          (None [] 0)
+          (Some [tree]
+                (let [src (slice (.bytes file))
+                      node (imports/at tree (.node form))
+                      head (if (= (.tag node) 5) (.first node) 0)]
+                  (when (and (!= head 0)
+                             (s/symbol? (imports/at tree head))
+                             (= (imports/symbol-name tree src head) "defalias"))
+                    (set! failure
+                          (collect-alias! (mut table)
+                                          (mut symbols)
+                                          tree
+                                          src
+                                          (.module form)
+                                          (.file form)
+                                          (.node form)
+                                          head)))
+                  (when (and (!= head 0)
+                             (s/symbol? (imports/at tree head))
+                             (= (imports/symbol-name tree src head) "export"))
+                    (if (= (get (.modules graph) (cast i64 (.module form))) 0)
+                        (set! failure
+                              (Some (imports/diagnostic tree
+                                                        (.file form)
+                                                        (.node form)
+                                                        "export: only valid inside a (module …)")))
+                        (let [(mut child) (imports/next tree head)]
+                          (set! (mut (.restricted table))
+                                (cast i64 (.module form))
+                                true)
+                          (loop (when (= child 0) (break))
+                            (if (not (s/symbol? (imports/at tree child)))
+                                (set! failure
+                                      (Some (imports/diagnostic tree
+                                                                (.file form)
+                                                                (.node form)
+                                                                "export: names must be symbols")))
+                                (match (declarations/intern-site! (mut symbols)
+                                                                  tree
+                                                                  src
+                                                                  child)
+                                  (None []
+                                        (set! failure
+                                              (Some (imports/diagnostic tree
+                                                                        (.file form)
+                                                                        (.node form)
+                                                                        "export names exceed 32-bit storage limit"))))
+                                  (Some [id]
+                                        (set! (mut (.exports table))
+                                              (declarations/key (.module form)
+                                                                id)
+                                              true))))
+                            (match failure (Some [_] (break)) (None [] 0))
+                            (set! child (imports/next tree child))))))))))
+      (match failure (Some [_] (break)) (None [] 0)))
+    (when (match failure (Some [_] false) (None [] true))
+      (let [(mut offered) (HashMap::new-scalar [u64 bool] a)
+            (mut declared) (HashMap::new-scalar [u32 bool] a)]
+        (for form (.forms graph)
+          (let [file (get (.files store) (cast i64 (.file form)))
+                tree (match (.tree file) (Some [tree] tree) (_ (continue)))
+                src (slice (.bytes file))
+                head (.first (imports/at tree (.node form)))]
+            (when (= (imports/symbol-name tree src head) "provide-core")
+              (let [vector (imports/next tree head)]
+                (when (or (= (get (.modules graph) (cast i64 (.module form))) 0)
+                          (= vector 0)
+                          (!= (.tag (imports/at tree vector)) 6)
+                          (!= (imports/next tree vector) 0))
+                  (set! failure
+                        (Some (imports/diagnostic tree
+                                                  (.file form)
+                                                  (.node form)
+                                                  "provide-core: expected (provide-core [names]) inside a named module")))
+                  (break))
+                (set! (mut declared) (.module form) true)
+                (let [(mut child) (.first (imports/at tree vector))]
+                  (loop (when (= child 0) (break))
+                    (when (not (s/symbol? (imports/at tree child)))
+                      (set! failure
+                            (Some (imports/diagnostic tree
+                                                      (.file form)
+                                                      child
+                                                      "provide-core: every name must be a symbol")))
+                      (break))
+                    (match (declarations/intern-site! (mut symbols)
+                                                      tree
+                                                      src
+                                                      child)
+                      (Some [name]
+                            (set! (mut offered)
+                                  (declarations/key (.module form) name)
+                                  true))
+                      (_ (set! failure
+                               (Some (imports/diagnostic tree
+                                                         (.file form)
+                                                         child
+                                                         "provide-core: name storage exhausted")))))
+                    (set! child (imports/next tree child))))))))
+        (when (match failure (None [] true) (_ false))
+          (for provider (.core-providers graph)
+            (when (not (contains? declared provider))
+              (let [file (get (.files store) 0)
+                    tree
+                      (match (.tree file)
+                        (Some [tree] tree)
+                        (_ (zeroed s/Tree)))]
+                (set! failure
+                      (Some (imports/diagnostic tree
+                                                0
+                                                0
+                                                "core provider does not declare provide-core"))))
+              (break))
+            (for key offered
+              (when (= (cast u32 (p/udiv key 4294967296)) provider)
+                (set! (mut (.core-owners table)) (cast u32 key) provider)))))
+        (free! (mut offered))
+        (free! (mut declared))))
+    (when (match failure (Some [_] false) (None [] true))
+      (for i (range 0 (modules/import-count graph))
+        (let [edge (modules/import-edge graph i)
+              import (.import edge)
+              target (modules/import-target graph (.target import))
+              source (get (.files store) (cast i64 (.file import)))]
+          ; Preserve edge indices while omitting a lexical alias whose target
+          ; has no declarations in this program. Metadata alone is no import.
+          (when (and (= target 0) (>= i (len (.edges graph))))
+            (push! (mut (.next table)) (: 0 u32))
+            (push! (mut (.targets table)) (: 0 u32))
+            (continue))
+          (match (.tree source)
+            (None [] 0)
+            (Some [tree]
+                  (let [src (slice (.bytes source))]
+                    (when (= target 0)
+                      (set! failure
+                            (Some (imports/diagnostic tree
+                                                      (.file import)
+                                                      (.node import)
+                                                      "import target has not been discovered"))))
+                    ; Intern intermediate rename spellings once. Queries only read
+                    ; the interner, even when traversing several renamed facades.
+                    (let [(mut pair)
+                            (if (= (.rename import) 0)
+                                0
+                                (.first (imports/at tree (.rename import))))]
+                      (loop (when (= pair 0) (break))
+                        (let [(mut child) (.first (imports/at tree pair))]
+                          (loop (when (= child 0) (break))
+                            (when (s/symbol? (imports/at tree child))
+                              (match (names/intern! (mut symbols)
+                                                    (imports/symbol-name tree
+                                                                         src
+                                                                         child))
+                                (Some [_] 0)
+                                (None []
+                                      (set! failure
+                                            (Some (imports/diagnostic tree
+                                                                      (.file import)
+                                                                      (.node import)
+                                                                      "import names exceed 32-bit storage limit"))))))
+                            (set! child (imports/next tree child))))
+                        (set! pair (imports/next tree pair)))))))
+          (when (>= i 4294967295)
+            (set! failure
+                  (Some (r/mk-diag-src (cast i64 (.file import))
+                                       0
+                                       0
+                                       "import edges exceed 32-bit limit"))))
+          (match failure (Some [_] (break)) (None [] 0))
+          (let [id (cast u32 (+ i 1))
+                tail (get tails (cast i64 (.module edge)))]
+            (push! (mut (.next table)) (: 0 u32))
+            (push! (mut (.targets table)) target)
+            (if (= tail 0)
+                (set! (mut (.first table)) (cast i64 (.module edge)) id)
+                (set! (mut (.next table)) (- (cast i64 tail) 1) id))
+            (set! (mut tails) (cast i64 (.module edge)) id)
+            (when (= target
+                     (modules/prelude-module graph symbols))
+              (set! (mut (.core-edge table)) (cast i64 (.module edge)) id))
+            (set! (mut (.aliases table))
+                  (declarations/key (.module edge)
+                                    (if (.explicit-alias import)
+                                        (.alias import)
+                                        (get (.modules graph) (cast i64 target))))
+                  target)))))
+    (free! (mut tails))
+    (match failure
+      (Some [d] (free-table! (mut table)) (Err d))
+      (None [] (Ok table)))))
+
+; A kind mask uses the declaration kind's bit (zero means any kind). The parser
+; and checker will supply their namespace-specific masks; this stage does not
+; pretend that a struct, callable and trait inhabit one semantic namespace.
+(defn direct [(index declarations/Index) (module u32) (name u32) (mask u32)]
+  (-> u32)
+  (let [(mut id) (declarations/lookup index module name)]
+    (loop (when (= id 0) (break))
+      (let [entry (get (.declarations index) (cast i64 id))]
+        (when (and (!= (.kind entry) 7)
+                   (or (!= (.kind entry) 9)
+                       (= mask 0)
+                       (if (!= (p/iand mask (: 8192 u32)) 0)
+                           (not (declarations/runtime-value? index entry))
+                           (declarations/runtime-value? index entry)))
+                   (or (= mask 0)
+                       (!= (p/iand mask (p/ishl (: 1 u32) (.kind entry))) 0)))
+          (break))
+        (set! id (.next entry))))
+    id))
+
+; Functions/forwards/externs, nominals, traits, constants, conventions and
+; methods occupy program declaration namespaces; primitives are loader bindings.
+(const PROGRAM-DECLARATIONS (: 183166 u32))
+
+(defn alias-mask [(mask u32)] (-> u32)
+  (if (= mask 0) PROGRAM-DECLARATIONS (p/iand mask PROGRAM-DECLARATIONS)))
+
+(defn alias-target [(table Table) (module u32) (name u32)] (-> u32)
+  (match (get (.declaration-aliases table) (declarations/key module name))
+    (Some [target] target)
+    (_ name)))
+
+(defn alias-declaration [(index declarations/Index) (module u32) (name u32)]
+  (-> u32)
+  (let [(mut id) (declarations/lookup index module name)]
+    (loop (when (= id 0) (break))
+      (let [entry (get (.declarations index) (cast i64 id))]
+        (when (= (.kind entry) 7) (break))
+        (set! id (.next entry))))
+    id))
+
+; An alias inherits membership only from declarations and earlier aliases.
+; This applies during staging too, before any native effects can run.
+(defn qualified-target [(table Table)
+                        (index declarations/Index)
+                        (module u32)
+                        (name u32)
+                        (target u32)] (-> u32)
+  (match (get (.declaration-aliases table) (declarations/key module target))
+    (None [] target)
+    (Some [terminal]
+          (let [prior (alias-declaration index module target)
+                current (alias-declaration index module name)]
+            (if (and (!= prior 0) (< prior current)) terminal 0)))))
+
+; Qualification and declaration lookup each cross one written alias in the
+; reference. Preserve that boundary: two steps resolve, a third does not.
+(defn local [(table Table)
+             (index declarations/Index)
+             (module u32)
+             (name u32)
+             (mask u32)] (-> u32)
+  (match (get (.declaration-aliases table) (declarations/key module name))
+    (None [] (direct index module name mask))
+    (Some [target]
+          (let [mask (alias-mask mask)]
+            (if (= mask 0)
+                0
+                (direct index
+                        module
+                        (qualified-target table index module name target)
+                        mask))))))
+
+; Scoped targets can name an introduced binder or a definition-site free
+; declaration. Strict alias eligibility uses this direct probe, without imports
+; or another alias expansion.
+(defn direct-context [(index declarations/Index)
+                      (graph modules/Graph)
+                      (symbols names/Names)
+                      (module u32)
+                      (target u32)
+                      (mask u32)] (-> u32)
+  (let [bound (direct index module target mask)]
+    (if (!= bound 0)
+        bound
+        (match (names/identity symbols target)
+          (Some [id]
+                (if (= (.module id) 0)
+                    0
+                    (match (modules/lookup-definition-context graph
+                                                              (.module id))
+                      (Some [definition]
+                            (let [bound (direct index definition target mask)]
+                              (if (!= bound 0)
+                                  bound
+                                  (direct index definition (.base id) mask))))
+                      (_ 0))))
+          (_ 0)))))
+
+(defn local-context [(table Table)
+                     (index declarations/Index)
+                     (graph modules/Graph)
+                     (symbols names/Names)
+                     (module u32)
+                     (name u32)
+                     (mask u32)] (-> u32)
+  (match (get (.declaration-aliases table) (declarations/key module name))
+    (None [] (direct-context index graph symbols module name mask))
+    (Some [target]
+          (let [mask (alias-mask mask)]
+            (if (= mask 0)
+                0
+                (direct-context index
+                                graph
+                                symbols
+                                module
+                                (qualified-target table
+                                                  index
+                                                  module
+                                                  name
+                                                  target)
+                                mask))))))
+
+(defn referred [(symbols names/Names)
+                (store sources/Store)
+                (import imports/Import)
+                (name u32)
+                (exported bool)] (-> u32)
+  (let [file (get (.files store) (cast i64 (.file import)))]
+    (match (.tree file)
+      (None [] 0)
+      (Some [tree]
+            (match (imports/refers import
+                                   tree
+                                   (slice (.bytes file))
+                                   (names/spelling symbols name)
+                                   exported)
+              (None [] 0)
+              (Some [text] (names/find symbols text)))))))
+
+(defstruct Frame [(module u32) (name u32) (edge u32) (entered bool)])
+
+;;; Ordered depth-first export lookup with an explicit stack and visited states.
+;;; Cycles terminate without a host-stack limit or a guessed depth cutoff.
+; The `defalias` declaration a lookup of NAME in MODULE's own declarations
+; crosses, or 0: what `code-alias-of` reports and a dependency edge records.
+(defn alias-step [(table Table)
+                  (index declarations/Index)
+                  (module u32)
+                  (name u32)] (-> u32)
+  (match (get (.declaration-aliases table) (declarations/key module name))
+    (Some [_] (alias-declaration index module name))
+    (_ 0)))
+
+(defn exported-mode [(a (dyn Allocator))
+                     (table Table)
+                     (graph modules/Graph)
+                     (store sources/Store)
+                     (symbols names/Names)
+                     (index declarations/Index)
+                     (module u32)
+                     (name u32)
+                     (mask u32)
+                     (provider bool)] (-> u32)
+  (exported-traced a
+                   table
+                   graph
+                   store
+                   symbols
+                   index
+                   module
+                   name
+                   mask
+                   provider
+                   (p/cast (ptr u32) 0)))
+
+;; TRACE, when not null, receives the alias the answer was found through.
+(defn exported-traced [(a (dyn Allocator))
+                       (table Table)
+                       (graph modules/Graph)
+                       (store sources/Store)
+                       (symbols names/Names)
+                       (index declarations/Index)
+                       (module u32)
+                       (name u32)
+                       (mask u32)
+                       (provider bool)
+                       (trace (ptr u32))] (-> u32)
+  (let [(mut stack) (ArrayList::new [Frame] a)
+        (mut visited) (HashMap::new-scalar [u64 bool] a)
+        (mut answer) (: 0 u32)]
+    (push! (mut stack)
+           (Frame
+             :module module
+             :name name
+             :edge 0
+             :entered false))
+    (loop (when (= (len stack) 0) (break))
+      (let [position (- (len stack) 1)
+            frame (get stack position)
+            key (declarations/key (.module frame) (.name frame))]
+        (if (not (.entered frame))
+            (if (or (contains? visited key)
+                    (not (or (and provider
+                                  (= (.module frame) module)
+                                  (= (.name frame) name))
+                             (allowed? table (.module frame) (.name frame)))))
+                (pop! (mut stack))
+                (do
+                  (set! (mut visited) key true)
+                  (set! answer
+                        (local-context table
+                                       index
+                                       graph
+                                       symbols
+                                       (.module frame)
+                                       (.name frame)
+                                       mask))
+                  (when (!= answer 0)
+                    (when (!= (p/cast u64 trace) 0)
+                      (store! trace
+                              (alias-step table
+                                          index
+                                          (.module frame)
+                                          (.name frame))))
+                    (break))
+                  (set! (.entered (elem (mut stack) position)) true)
+                  (set! (.edge (elem (mut stack) position))
+                        (get (.first table) (cast i64 (.module frame))))))
+            (if (= (.edge frame) 0)
+                (pop! (mut stack))
+                (let [edge-index (- (cast i64 (.edge frame)) 1)
+                      edge (modules/import-edge graph edge-index)
+                      target (get (.targets table) edge-index)
+                      target-name
+                        (referred symbols
+                                  store
+                                  (.import edge)
+                                  (.name frame)
+                                  true)]
+                  (set! (.edge (elem (mut stack) position))
+                        (get (.next table) edge-index))
+                  (when (!= target-name 0)
+                    (push! (mut stack)
+                           (Frame
+                             :module target
+                             :name target-name
+                             :edge 0
+                             :entered false))))))))
+    (free! (mut visited))
+    (free! (mut stack))
+    answer))
+
+; first=0 is missing; second!=0 identifies two competing declarations. Repeated
+; paths to the identical declaration are one candidate, not an ambiguity.
+(defstruct Resolution [(first u32) (second u32)])
+
+(defn exported [(a (dyn Allocator))
+                (table Table)
+                (graph modules/Graph)
+                (store sources/Store)
+                (symbols names/Names)
+                (index declarations/Index)
+                (module u32)
+                (name u32)
+                (mask u32)] (-> u32)
+  (exported-mode a table graph store symbols index module name mask false))
+
+(defn ambient [(a (dyn Allocator))
+               (table Table)
+               (graph modules/Graph)
+               (store sources/Store)
+               (symbols names/Names)
+               (index declarations/Index)
+               (core u32)
+               (name u32)
+               (mask u32)] (-> u32)
+  (match (get (.core-owners table) name)
+    (Some [owner]
+          (exported-mode a table graph store symbols index owner name mask true))
+    (_ (exported a table graph store symbols index core name mask))))
+
+(defn unqualified [(a (dyn Allocator))
+                   (table Table)
+                   (graph modules/Graph)
+                   (store sources/Store)
+                   (symbols names/Names)
+                   (index declarations/Index)
+                   (module u32)
+                   (name u32)
+                   (mask u32)] (-> Resolution)
+  (unqualified-traced a
+                      table
+                      graph
+                      store
+                      symbols
+                      index
+                      module
+                      name
+                      mask
+                      (p/cast (ptr u32) 0)))
+
+(defn ambient-traced [(a (dyn Allocator))
+                      (table Table)
+                      (graph modules/Graph)
+                      (store sources/Store)
+                      (symbols names/Names)
+                      (index declarations/Index)
+                      (core u32)
+                      (name u32)
+                      (mask u32)
+                      (trace (ptr u32))] (-> u32)
+  (match (get (.core-owners table) name)
+    (Some [owner]
+          (exported-traced a
+                           table
+                           graph
+                           store
+                           symbols
+                           index
+                           owner
+                           name
+                           mask
+                           true
+                           trace))
+    (_ (exported-traced a
+                        table
+                        graph
+                        store
+                        symbols
+                        index
+                        core
+                        name
+                        mask
+                        false
+                        trace))))
+
+(defn unqualified-traced [(a (dyn Allocator))
+                          (table Table)
+                          (graph modules/Graph)
+                          (store sources/Store)
+                          (symbols names/Names)
+                          (index declarations/Index)
+                          (module u32)
+                          (name u32)
+                          (mask u32)
+                          (trace (ptr u32))] (-> Resolution)
+  (let [(mut result)
+          (Resolution
+            :first (local-context table index graph symbols module name mask)
+            :second 0)
+        _own
+          (when (and (!= (.first result) 0) (!= (p/cast u64 trace) 0))
+            (store! trace (alias-step table index module name)))
+        core (modules/prelude-module graph symbols)
+        explicit-core (!= (get (.core-edge table) (cast i64 module)) 0)]
+    (when (= (.first result) 0)
+      (for tier (range 0 2)
+        (let [(mut edge) (get (.first table) (cast i64 module))]
+          (loop (when (= edge 0) (break))
+            (let [i (- (cast i64 edge) 1)
+                  import (.import (modules/import-edge graph i))
+                  target (get (.targets table) i)]
+              (when (if (= tier 0)
+                        (or (= core 0) (!= target core))
+                        (= edge (get (.core-edge table) (cast i64 module))))
+                (let [target-name (referred symbols store import name false)
+                      (mut through) (: 0 u32)
+                      candidate
+                        (if (= target-name 0)
+                            0
+                            (if (and (!= core 0) (= target core))
+                                (ambient-traced a
+                                                table
+                                                graph
+                                                store
+                                                symbols
+                                                index
+                                                core
+                                                target-name
+                                                mask
+                                                (p/cast (ptr u32) (mut through)))
+                                (exported-traced a
+                                                 table
+                                                 graph
+                                                 store
+                                                 symbols
+                                                 index
+                                                 target
+                                                 target-name
+                                                 mask
+                                                 false
+                                                 (p/cast (ptr u32)
+                                                         (mut through)))))]
+                  (when (!= candidate 0)
+                    (if (= (.first result) 0)
+                        (do
+                          (set! (.first result) candidate)
+                          (when (!= (p/cast u64 trace) 0)
+                            (store! trace through)))
+                        (when (!= (.first result) candidate)
+                          (set! (.second result) candidate))))))
+              (set! edge (get (.next table) i)))
+            (when (!= (.second result) 0) (break))))
+        (when (and (= tier 1) (not explicit-core) (!= core 0))
+          (set! (.first result)
+                (ambient-traced a
+                                table
+                                graph
+                                store
+                                symbols
+                                index
+                                core
+                                name
+                                mask
+                                trace)))
+        (when (!= (.first result) 0) (break))))
+    result))
+
+(defn push-candidate! [(out (mut (ArrayList u32))) (candidate u32)] (-> void)
+  (when (and (!= candidate 0)
+             (not (block :seen
+                    (for c out (when (= c candidate) (break :seen true)))
+                    false)))
+    (push! (mut out) candidate)))
+
+;;; Every declaration an unqualified NAME reaches through MODULE's imports, in
+;;; import order and then ambient coil.core: the candidates of an ambiguous
+;;; reference, for a namespace (macros) whose first supplier wins.
+(defn unqualified-candidates! [(a (dyn Allocator))
+                               (table Table)
+                               (graph modules/Graph)
+                               (store sources/Store)
+                               (symbols names/Names)
+                               (index declarations/Index)
+                               (module u32)
+                               (name u32)
+                               (mask u32)
+                               (out (mut (ArrayList u32)))] (-> void)
+  (let [core (modules/prelude-module graph symbols)
+        explicit-core (!= (get (.core-edge table) (cast i64 module)) 0)]
+    (for tier (range 0 2)
+      (let [(mut edge) (get (.first table) (cast i64 module))]
+        (loop (when (= edge 0) (break))
+          (let [i (- (cast i64 edge) 1)
+                import (.import (modules/import-edge graph i))
+                target (get (.targets table) i)]
+            (when (if (= tier 0)
+                      (or (= core 0) (!= target core))
+                      (= edge (get (.core-edge table) (cast i64 module))))
+              (let [target-name (referred symbols store import name false)]
+                (when (!= target-name 0)
+                  (push-candidate! (mut out)
+                                   (if (and (!= core 0) (= target core))
+                                       (ambient-traced a
+                                                       table
+                                                       graph
+                                                       store
+                                                       symbols
+                                                       index
+                                                       core
+                                                       target-name
+                                                       mask
+                                                       (p/cast (ptr u32) 0))
+                                       (exported-traced a
+                                                        table
+                                                        graph
+                                                        store
+                                                        symbols
+                                                        index
+                                                        target
+                                                        target-name
+                                                        mask
+                                                        false
+                                                        (p/cast (ptr u32) 0)))))))
+            (set! edge (get (.next table) i)))))
+      (when (and (= tier 1) (not explicit-core) (!= core 0))
+        (push-candidate! (mut out)
+                         (ambient-traced a
+                                         table
+                                         graph
+                                         store
+                                         symbols
+                                         index
+                                         core
+                                         name
+                                         mask
+                                         (p/cast (ptr u32) 0)))))))
+
+(defn qualified [(a (dyn Allocator))
+                 (table Table)
+                 (graph modules/Graph)
+                 (store sources/Store)
+                 (symbols names/Names)
+                 (index declarations/Index)
+                 (module u32)
+                 (qualifier u32)
+                 (name u32)
+                 (mask u32)] (-> u32)
+  (qualified-traced a
+                    table
+                    graph
+                    store
+                    symbols
+                    index
+                    module
+                    qualifier
+                    name
+                    mask
+                    (p/cast (ptr u32) 0)))
+
+(defn qualified-traced [(a (dyn Allocator))
+                        (table Table)
+                        (graph modules/Graph)
+                        (store sources/Store)
+                        (symbols names/Names)
+                        (index declarations/Index)
+                        (module u32)
+                        (qualifier u32)
+                        (name u32)
+                        (mask u32)
+                        (trace (ptr u32))] (-> u32)
+  (let [(mut target)
+          (match (get (.aliases table) (declarations/key module qualifier))
+            (Some [id] id)
+            (None [] 0))]
+    ; The original loader also permits a module's full name through an explicit
+    ; import under any alias. An unimported namespace is not visible this way.
+    (when (= target 0)
+      (let [(mut edge) (get (.first table) (cast i64 module))]
+        (loop (when (= edge 0) (break))
+          (let [i (- (cast i64 edge) 1)
+                import (.import (modules/import-edge graph i))]
+            (when (= (get (.modules graph) (cast i64 (get (.targets table) i)))
+                     qualifier)
+              (set! target (get (.targets table) i))
+              (break))
+            (set! edge (get (.next table) i))))))
+    ; So does the prelude's: every module reads `coil.primitive/…` by the full
+    ; name of a module the prelude imports, as the reference's loader shares the
+    ; prelude's module-name aliases (not its `:as` ones).
+    (when (= target 0)
+      (let [core (modules/prelude-module graph symbols)]
+        (when (and (!= core 0)
+                   (!= core module)
+                   (< (cast i64 core) (len (.first table))))
+          (let [(mut edge) (get (.first table) (cast i64 core))]
+            (loop (when (= edge 0) (break))
+              (let [i (- (cast i64 edge) 1)]
+                (when (= (get (.modules graph)
+                              (cast i64 (get (.targets table) i)))
+                         qualifier)
+                  (set! target (get (.targets table) i))
+                  (break))
+                (set! edge (get (.next table) i))))))))
+    ; Own full qualification has local visibility and takes precedence over an
+    ; import alias with the same spelling, provided the requested kind exists.
+    (let [own
+            (if (= qualifier (get (.modules graph) (cast i64 module)))
+                (local-context table index graph symbols module name mask)
+                0)]
+      (if (!= own 0)
+          (do
+            (when (!= (p/cast u64 trace) 0)
+              (store! trace (alias-step table index module name)))
+            own)
+          (if (= target 0)
+              0
+              (exported-traced a
+                               table
+                               graph
+                               store
+                               symbols
+                               index
+                               target
+                               name
+                               mask
+                               false
+                               trace))))))

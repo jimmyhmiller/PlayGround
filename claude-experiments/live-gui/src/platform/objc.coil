@@ -1,0 +1,62 @@
+(module gui.platform.objc)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+
+; Talking to the Objective-C runtime (AppKit, QuartzCore, Metal) with no
+; wrapper library. Every message goes through objc_msgSend, which must be
+; called with the exact C signature of the selector, so `msg` retypes the
+; function pointer at each call site. Pattern from coil-experiments/invaders.
+;
+;   (msg (ptr i8) (class c"NSApplication") (sel c"sharedApplication") [])
+;   (msg void win (sel c"setTitle:") [(ptr i8)] (nsstring c"app"))
+(extern objc_getClass :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern sel_registerName :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern objc_msgSend :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern objc_autoreleasePoolPush :cc (cc/C) [] (-> (ptr i8)))
+
+(extern objc_autoreleasePoolPop :cc (cc/C) [(ptr i8)] (-> void))
+
+(defn class [(name (ptr i8))] (-> (ptr i8))
+  (objc_getClass name))
+
+(defn sel [(name (ptr i8))] (-> (ptr i8))
+  (sel_registerName name))
+
+;;; `(msg RET RECEIVER SELECTOR [ARG-TYPES...] ARGS...)`
+(defn msg [(ret Code)
+           (receiver Code)
+           (selector Code)
+           (argtypes Code)
+           &
+           (args Code)] (-> Code)
+  `(primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                              [(ptr i8) (ptr i8) ~@argtypes]
+                                              ~ret)
+                                       (primitive/fnptr-of objc_msgSend))
+                       ~receiver
+                       ~selector
+                       ~@args))
+
+(defn nil [] (-> (ptr i8))
+  (primitive/cast (ptr i8) 0))
+
+(defn nil? [(p (ptr i8))] (-> bool)
+  (= (primitive/cast i64 p) 0))
+
+;;; An autoreleased NSString from a C string.
+(defn nsstring [(s (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSString") (sel c"stringWithUTF8String:") [(ptr i8)] s))
+
+;;; The C string inside an NSString (valid while the NSString is).
+(defn cstring [(s (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) s (sel c"UTF8String") []))
+
+(defn autorelease-push [] (-> (ptr i8))
+  (objc_autoreleasePoolPush))
+
+(defn autorelease-pop [(pool (ptr i8))] (-> i64)
+  (objc_autoreleasePoolPop pool)
+  0)

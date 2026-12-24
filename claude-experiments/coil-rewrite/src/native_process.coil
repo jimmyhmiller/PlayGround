@@ -1,0 +1,31 @@
+(module rewrite.native_process)
+(import "coil.alloc" :use [Allocator])
+(import "coil.process" :as process)
+
+; Native build tools inherit diagnostics and input. Keep spawn/wait failures
+; distinct from tool exits, including signals. Every successfully spawned child
+; is reaped before its handles are closed, even when waiting fails.
+(defn run! [(a (dyn Allocator)) (command (slice u8)) (args (slice (slice u8)))]
+  (-> (Result process/ExitStatus process/SubprocessError))
+  (let [(mut child) (zeroed process/Child)]
+    (match (process/Child::spawn a
+                                 (mut child)
+                                 command
+                                 args
+                                 (process/Inherit)
+                                 (process/Inherit)
+                                 (process/Inherit))
+      (Err [error] (Err error))
+      (Ok [_]
+          (let [result (process/Child::wait (mut child))]
+            (match result
+              (Err [_] (process/Child::kill-and-wait (mut child)))
+              (_ 0))
+            (process/Child::close (mut child))
+            result)))))
+
+; Only project-authored recipes use shell syntax. Tool paths and ordinary
+; arguments use run! directly, with each argument kept as a separate value.
+(defn shell! [(a (dyn Allocator)) (script (slice u8))]
+  (-> (Result process/ExitStatus process/SubprocessError))
+  (run! a "/bin/sh" ["-c" script]))

@@ -1,0 +1,397 @@
+(module rewrite.workspace_fanout)
+
+; `<cmd>` at a workspace root with no file named: run it once per member, in the
+; member's own directory, where its Coil.toml applies exactly as it would if you
+; had cd'd there yourself. Ported from pinned c228dd539b4d (driver.coil
+; workspace-fanout, invocation-argv and the ws-* helpers). Members run in listed
+; order and every one runs even after a failure; the exit status is the number of
+; members that failed.
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_format" :as format)
+(import "rewrite.test_arguments" :as test-arguments)
+(import "rewrite.project_manifest"
+        :as
+        project
+        :use
+        [ps wb sconcat sconcat3 exit read-file parse-manifest path-join
+         cwd-slice i64->str m-index m-workspace? m-workspace-packages
+         m-workspace-excludes-env m-find-suite d-ends-with?])
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.toolchain_layout" :as layout)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.process" :as process)
+(import "coil.str" :use [from-cstr to-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.os" :as os)
+(import "coil.io" :use [stderr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(defn lint-flag-takes-value? [(arg (slice u8))] (-> bool)
+  (or (= arg "--max-analyses")
+      (= arg "--use")
+      (= arg "--target")
+      (= arg "--lint-param")
+      (= arg "--trace-macro")
+      (= arg "--macro-expansion-limit")))
+
+(defn fuzz-value-flag? [(arg (slice u8))] (-> bool)
+  (or (= arg "-n")
+      (= arg "--iterations")
+      (= arg "--time")
+      (= arg "--jobs")
+      (= arg "--input-timeout")
+      (= arg "--status-every")
+      (= arg "--cases")
+      (= arg "--seed")
+      (= arg "--size")
+      (= arg "--filter")
+      (= arg "--corpus")
+      (= arg "--fuzz-dir")
+      (= arg "--arena")))
+
+; Whether `sub`'s option ARG takes the next argument as its value.
+(defn command-flag-takes-value? [(sub (slice u8)) (arg (slice u8))] (-> bool)
+  (cond (= sub "test")
+          (or (= arg "--suite")
+              (= arg "--test-roots-file")
+              (test-arguments/value-flag? arg)
+              (options/flag-takes-value? arg))
+        (= sub "fmt") (= arg "--width")
+        (= sub "lint") (lint-flag-takes-value? arg)
+        (= sub "fuzz")
+          (or (fuzz-value-flag? arg) (options/flag-takes-value? arg))
+        (= sub "install") (or (= arg "--root") (options/flag-takes-value? arg))
+        (= sub "repl") (= arg "--app")
+        :else (options/flag-takes-value? arg)))
+
+; Whether the value of `sub`'s option ARG is a path.
+(defn command-flag-value-is-path? [(sub (slice u8)) (arg (slice u8))] (-> bool)
+  (cond (or (= arg "-o")
+            (= arg "--unit")
+            (= arg "--emit-header")
+            (= arg "--reader-artifact")
+            (= arg "--test-roots-file")
+            (= arg "--run-in"))
+          true
+        (= sub "install") (= arg "--root")
+        (= sub "fuzz") (or (= arg "--corpus") (= arg "--fuzz-dir"))
+        :else false))
+
+; Whether `sub`'s positional argument ARG is a path. `test` takes a test file or
+; a selector; `build-provider` and `repl` take module names.
+(defn command-positional-is-path? [(sub (slice u8)) (arg (slice u8))] (-> bool)
+  (cond (= sub "test") (d-ends-with? arg ".coil")
+        (or (= sub "build-provider") (= sub "repl")) false
+        :else true))
+
+(defn invocation-path [(a (dyn Allocator))
+                       (invocation (slice u8))
+                       (path (slice u8))] (-> (slice u8))
+  (if (= (len path) 0) path (path-join a invocation path)))
+
+; argv as `sub` reads it once it runs in another directory: each path typed in
+; INVOCATION made absolute, argument SKIP (a DIR, or 0) left out, and for `run`,
+; `--run-in INVOCATION` so the program starts where the command was typed unless
+; the command line already says where. Arguments after `--` pass unchanged.
+(defn invocation-argv [(a (dyn Allocator))
+                       (sub (slice u8))
+                       (argc i32)
+                       (argv (ptr (ptr i8)))
+                       (skip i64)
+                       (invocation (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        n (cast i64 argc)
+        run-in
+          (and (= sub "run")
+               (not (options/argv-has-flag? argc argv "--run-in")))
+        (mut program) false
+        (mut i) 0]
+    (while (< i n)
+      (let [arg (from-cstr (load (index argv i)))]
+        (cond (or (< i 2) program) (do (push! (mut out) arg) (set! i (+ i 1)))
+              (= i skip) (set! i (+ i 1))
+              (= arg "--")
+                (do
+                  (when run-in
+                    (push! (mut out) "--run-in")
+                    (push! (mut out) invocation))
+                  (push! (mut out) arg)
+                  (set! program true)
+                  (set! i (+ i 1)))
+              (io/is-flag? arg)
+                (do
+                  (push! (mut out) arg)
+                  (when (and (command-flag-takes-value? sub arg) (< (+ i 1) n))
+                    (let [value (from-cstr (load (index argv (+ i 1))))]
+                      (push! (mut out)
+                             (if (command-flag-value-is-path? sub arg)
+                                 (invocation-path a invocation value)
+                                 value))
+                      (set! i (+ i 1))))
+                  (set! i (+ i 1)))
+              :else
+                (do
+                  (push! (mut out)
+                         (if (command-positional-is-path? sub arg)
+                             (invocation-path a invocation arg)
+                             arg))
+                  (set! i (+ i 1))))))
+    (when (and run-in (not program))
+      (push! (mut out) "--run-in")
+      (push! (mut out) invocation))
+    out))
+
+; The member directories of workspace M, in its order (`name=dir` lines).
+(defn member-dirs [(a (dyn Allocator)) (m (ptr project/Manifest))]
+  (-> (ArrayList (slice u8)))
+  (let [text (m-workspace-packages a m)
+        (mut out) (ArrayList::new [(slice u8)] a)
+        (mut lo) 0]
+    (for i (range 0 (+ (len text) 1))
+      (when (or (= i (len text)) (= (get text i) 10))
+        (when (> i lo)
+          (let [line (subslice text lo i)
+                eq (m-index line (: 61 u8))]
+            (when (>= eq 0)
+              (push! (mut out) (subslice line (+ eq 1) (len line))))))
+        (set! lo (+ i 1))))
+    out))
+
+; The `--suite` names on a `coil test` command line, before any `--`.
+(defn wanted-suites [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))]
+  (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        n (cast i64 argc)
+        (mut i) 2]
+    (while (< i n)
+      (let [arg (from-cstr (load (index argv i)))]
+        (cond (= arg "--") (set! i n)
+              (and (= arg "--suite") (< (+ i 1) n))
+                (do
+                  (push! (mut out) (from-cstr (load (index argv (+ i 1)))))
+                  (set! i (+ i 2)))
+              :else (set! i (+ i 1)))))
+    out))
+
+; Does member manifest MM declare the suite NAME? `all` is every member's.
+(defn has-suite? [(mm (ptr project/Manifest)) (name (slice u8))] (-> bool)
+  (or (= name "all") (!= (p/cast u64 (m-find-suite (.suites mm) name)) 0)))
+
+(defn has-any-suite? [(mm (ptr project/Manifest)) (wanted (slice (slice u8)))]
+  (-> bool)
+  (block :found
+    (for name wanted (when (has-suite? mm name) (break :found true)))
+    false))
+
+(defn member-manifest [(a (dyn Allocator)) (dir (slice u8))]
+  (-> (ptr project/Manifest))
+  (parse-manifest a (read-file a (to-cstr a (sconcat a dir "/Coil.toml")))))
+
+; A `--suite NAME` no member declares is the one error, reported before anything
+; runs, as the member command itself rejects an unknown suite.
+(defn unknown-suite? [(a (dyn Allocator))
+                      (m (ptr project/Manifest))
+                      (wanted (slice (slice u8)))] (-> bool)
+  (let [dirs (member-dirs a m)
+        (mut unknown) false]
+    (for name wanted
+      (let [(mut declared) false]
+        (for dir dirs
+          (when (has-suite? (member-manifest a dir) name) (set! declared true)))
+        (unless declared
+          (ps (stderr)
+              (sconcat3 a
+                        "error: unknown test suite '"
+                        name
+                        "': no member of this workspace declares it\n"))
+          (set! unknown true))))
+    unknown))
+
+; A workspace has no tests of its own: a suite or [test] its manifest declares
+; would never run, so `coil test` there says where it belongs. Only `test` asks.
+(defn test-config-error? [(a (dyn Allocator)) (m (ptr project/Manifest))]
+  (-> bool)
+  (let [(mut bad) false]
+    (for suite (load (.suites m))
+      (when (> (.line suite) 0)
+        (ps (stderr)
+            (sconcat3 a
+                      "error: Coil.toml:"
+                      (i64->str a (.line suite))
+                      (sconcat3 a
+                                ": [test.suites."
+                                (.name suite)
+                                "] is in a workspace manifest, and a workspace runs only its members' tests; declare the suite in the Coil.toml of the member whose files it names, with roots relative to that member\n")))
+        (set! bad true)))
+    (when (> (.test-roots-line m) 0)
+      (ps (stderr)
+          (sconcat3 a
+                    "error: Coil.toml:"
+                    (i64->str a (.test-roots-line m))
+                    ": [test] is in a workspace manifest, and a workspace runs only its members' tests; declare it in each member's Coil.toml\n"))
+      (set! bad true))
+    bad))
+
+(defn spawn-in! [(a (dyn Allocator)) (dir (slice u8)) (args (slice (slice u8)))]
+  (-> i64)
+  (let [(mut child) (zeroed process/Child)
+        (mut options) (process/SpawnOptions::new)]
+    (set! (.cwd options) (to-cstr a dir))
+    (match (process/Child::spawn-with-options a
+                                              (mut child)
+                                              (get args 0)
+                                              (subslice args 1 (len args))
+                                              (process/Inherit)
+                                              (process/Inherit)
+                                              (process/Inherit)
+                                              options)
+      (Err [_]
+           (ps (stderr) (sconcat3 a "error: cannot start " (get args 0) "\n"))
+           127)
+      (Ok [_]
+          (let [code
+                  (match (process/Child::wait (mut child))
+                    (Ok [(process/Exited [code])] code)
+                    (Ok [(process/Signaled [signal])] (+ 128 signal))
+                    (_ (process/Child::kill-and-wait (mut child)) 1))]
+            (process/Child::close (mut child))
+            code)))))
+
+(defn fanout! [(a (dyn Allocator))
+               (sub (slice u8))
+               (self (slice u8))
+               (m (ptr project/Manifest))
+               (argc i32)
+               (argv (ptr (ptr i8)))
+               (skip i64)
+               (here (slice u8))] (-> i64)
+  (let [wanted
+          (if (= sub "test")
+              (wanted-suites a argc argv)
+              (ArrayList::new [(slice u8)] a))
+        _test-config
+          (when (and (= sub "test") (test-config-error? a m)) (exit 1) 0)
+        _unknown (when (unknown-suite? a m (slice wanted)) (exit 2) 0)
+        member-argv (invocation-argv a sub argc argv skip here)
+        (mut scope) (environment/new a)
+        (mut failed) 0
+        (mut total) 0]
+    ; The member's own Coil.toml declares no workspace, so without these the
+    ; child would resolve against its own directory alone and every cross-member
+    ; import would fail: they make a member compile inside the workspace.
+    (for pair [["COIL_NAMESPACE_ROOTS" (environment/m-namespace-roots a m)]
+               ["COIL_NAMESPACE_EXCLUDES" (m-workspace-excludes-env a m)]
+               ["COIL_WORKSPACE_PACKAGES" (m-workspace-packages a m)]
+               ["COIL_STDLIB" (if (.language-stdlib m) "1" "0")]
+               ["COIL_STDLIB_PROFILE" (.language-stdlib-profile m)]
+               ["COIL_PRELUDE" (.language-prelude m)]
+               ["COIL_CORE_PROVIDERS"
+                (environment/m-name-list-env a (.language-core-providers m))]]
+      (match (environment/put! (mut scope) (get pair 0) (get pair 1))
+        (Err [error] (ps (stderr) (sconcat3 a "error: " error "\n")) (exit 1) 0)
+        (_ 0)))
+    (for dir (member-dirs a m)
+      (let [mm (member-manifest a dir)]
+        ; A member with no `entry` is a library: there is no program to build or
+        ; run on its own; it is still checked, linted, formatted and tested.
+        (cond (and (= (len (.entry mm)) 0) (or (= sub "build") (= sub "run")))
+                (ps (stderr)
+                    (sconcat3 a
+                              "-- "
+                              dir
+                              " (library: no [package] entry, compiled through its importers)\n"))
+              ; `--suite` reaches only the members that declare one of the suites
+              (and (> (len wanted) 0) (not (has-any-suite? mm (slice wanted))))
+                (ps (stderr)
+                    (sconcat3 a
+                              "-- "
+                              dir
+                              " (declares none of the selected test suites)\n"))
+              :else
+                (let [(mut args) (ArrayList::new [(slice u8)] a)
+                      (mut program) false
+                      (mut dropping) false]
+                  (set! total (+ total 1))
+                  (ps (stderr) (sconcat3 a "== " sub (sconcat3 a " " dir "\n")))
+                  (push! (mut args) self)
+                  (push! (mut args) sub)
+                  ; A workspace command has the same flags as the member command,
+                  ; less a `--suite NAME` this member does not declare.
+                  (for k (range 2 (len member-argv))
+                    (let [arg (get member-argv k)
+                          drop
+                            (or dropping
+                                (and (not program)
+                                     (= arg "--suite")
+                                     (< (+ k 1) (len member-argv))
+                                     (not (has-suite? mm
+                                                      (get member-argv (+ k 1))))))]
+                      (set! dropping (and drop (= arg "--suite")))
+                      (unless drop (push! (mut args) arg))
+                      (when (= arg "--") (set! program true))))
+                  (when (!= (spawn-in! a dir (slice args)) 0)
+                    (set! failed (+ failed 1)))
+                  (free! (mut args))))))
+    (unless (environment/close! (mut scope))
+      (ps (stderr) "error: cannot restore project environment\n"))
+    (ps (stderr)
+        (sconcat3 a
+                  "workspace "
+                  sub
+                  (sconcat3 a
+                            ": "
+                            (i64->str a (- total failed))
+                            (sconcat3 a "/" (i64->str a total) " members ok\n"))))
+    failed))
+
+; The workspace a project command with no file runs in, when there is one: the
+; directory a positional DIR (argv index FILE) or a `[project]` pointer names,
+; else the current one. The fanout's status, or None when this is not a
+; workspace command (the working directory is then unchanged).
+(defn command! [(a (dyn Allocator))
+                (sub (slice u8))
+                (argc i32)
+                (argv (ptr (ptr i8)))
+                (file i64)] (-> (Option i64))
+  (let [positional (if (= file 0) "" (from-cstr (load (index argv file))))
+        directory
+          (and (> file 0)
+               (project/dir? (to-cstr a positional))
+               (= (access (to-cstr a (path-join a positional "Coil.toml")) 0) 0))
+        (mut root) (if directory positional ".")]
+    (block :command
+      (when (and (> file 0) (not directory)) (break :command (None [i64])))
+      (match (format/project-pointer a root)
+        (Some [path]
+              (format/require-project-target! a root path)
+              (set! root path))
+        (_ 0))
+      (let [text (read-file a (to-cstr a (path-join a root "Coil.toml")))
+            here (cwd-slice a)]
+        (when (= (len text) 0) (break :command (None [i64])))
+        (match (os/change-dir a root)
+          (Err [_]
+               (ps (stderr) "error: cannot enter the workspace directory\n")
+               (break :command (Some 1)))
+          (_ 0))
+        ; Parsed where it lives: its dependency paths are relative to it.
+        (let [m (parse-manifest a text)]
+          (unless (m-workspace? m)
+            (match (os/change-dir a here) (_ 0))
+            (break :command (None [i64])))
+          (when (= sub "check") (dependencies/prepare! a m))
+          (Some (fanout! a
+                         sub
+                         (layout/resolve-command a
+                                                 (from-cstr (load (index argv 0))))
+                         m
+                         argc
+                         argv
+                         (if directory file 0)
+                         here)))))))

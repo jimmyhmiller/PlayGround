@@ -1,0 +1,959 @@
+(module rewrite.vector_ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.vector_ops" :as v)
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+;; Concrete, checked vector operations as always-inlined LLVM helper bodies, the
+;; templates the reference lowers them to: `$N` is operand N, `$tN` its type,
+;; `$ret` the result type. No generic type or target opcode escapes into the
+;; library's API.
+
+(defn ir-type! [(o (mut StrBuf)) (model types/Table) (t u32)]
+  (-> (Result bool (slice u8)))
+  (cond (v/integer? model t)
+          (do (format! (mut o) "i{}" (v/bits model t)) (Ok true))
+        (v/float? model t)
+          (do
+            (push-str! (mut o) (if (= (v/bits model t) 32) "float" "double"))
+            (Ok true))
+        (v/bool? model t) (do (push-str! (mut o) "i1") (Ok true))
+        (or (= (v/kind model t) k/POINTER)
+            (= (v/kind model t) k/REFERENCE)
+            (= (v/kind model t) k/MUTABLE-REFERENCE))
+          (do (push-str! (mut o) "ptr") (Ok true))
+        (and (= (v/kind model t) k/VECTOR) (v/fixed? model t))
+          (try
+            (format! (mut o) "<{} x " (v/lanes model t))
+            (try! (ir-type! (mut o) model (v/lane model t)))
+            (push-str! (mut o) ">")
+            (Ok true))
+        :else
+          (Err "internal compiler error: a SIMD operand type is not concrete")))
+
+(defn suffix! [(o (mut StrBuf)) (model types/Table) (t u32)]
+  (-> (Result bool (slice u8)))
+  (cond (= (v/kind model t) k/VECTOR)
+          (try
+            (format! (mut o) "v{}" (v/lanes model t))
+            (suffix! (mut o) model (v/lane model t)))
+        (v/integer? model t)
+          (do (format! (mut o) "i{}" (v/bits model t)) (Ok true))
+        (v/float? model t)
+          (do (format! (mut o) "f{}" (v/bits model t)) (Ok true))
+        (v/bool? model t) (do (push-str! (mut o) "i1") (Ok true))
+        :else
+          (Err "internal compiler error: a SIMD intrinsic type is not concrete")))
+
+(defn text [(a (dyn Allocator)) (model types/Table) (t u32) (spelled bool)]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [(mut o) (StrBuf::new a)]
+         (try! (if spelled (ir-type! (mut o) model t) (suffix! (mut o) model t)))
+         (Ok (str o)))))
+
+;; <N x lane> with every lane CONSTANT.
+(defn splat-constant! [(o (mut StrBuf))
+                       (model types/Table)
+                       (t u32)
+                       (constant (slice u8))] (-> (Result bool (slice u8)))
+  (try
+    (push-str! (mut o) "<")
+    (for i (range 0 (v/lanes model t))
+      (when (> i 0) (push-str! (mut o) ", "))
+      (try! (ir-type! (mut o) model (v/lane model t)))
+      (format! (mut o) " {}" constant))
+    (push-str! (mut o) ">")
+    (Ok true)))
+
+(defn iota! [(o (mut StrBuf)) (lanes i64) (element (slice u8))] (-> void)
+  (push-str! (mut o) "<")
+  (for i (range 0 lanes)
+    (when (> i 0) (push-str! (mut o) ", "))
+    (format! (mut o) "{} {}" element i))
+  (push-str! (mut o) ">"))
+
+;; A call of intrinsic NAME over the operands, defined-zero adding its i1 false.
+(defn intrinsic! [(o (mut StrBuf))
+                  (model types/Table)
+                  (name (slice u8))
+                  (result u32)
+                  (types (slice u32))
+                  (defined-zero bool)]
+  (-> (Result bool (slice u8)))
+  (try
+    (push-str! (mut o) "declare ")
+    (try! (ir-type! (mut o) model result))
+    (format! (mut o) " @{}(" name)
+    (for i (range 0 (len types))
+      (when (> i 0) (push-str! (mut o) ", "))
+      (try! (ir-type! (mut o) model (get types i))))
+    (when defined-zero (push-str! (mut o) ", i1"))
+    (format! (mut o) ")\n%r = call $ret @{}(" name)
+    (for i (range 0 (len types))
+      (when (> i 0) (push-str! (mut o) ", "))
+      (try! (ir-type! (mut o) model (get types i)))
+      (format! (mut o) " ${}" i))
+    (when defined-zero (push-str! (mut o) ", i1 false"))
+    (push-str! (mut o) ")\nret $ret %r")
+    (Ok true)))
+
+(defn binary-instruction [(op u32) (floating bool)] (-> (slice u8))
+  (cond (= op v/ADD) (if floating "fadd" "add")
+        (= op v/SUB) (if floating "fsub" "sub")
+        (= op v/MUL) (if floating "fmul" "mul")
+        (= op v/DIV) "fdiv"
+        (= op v/AND) "and"
+        (= op v/OR) "or"
+        (= op v/XOR) "xor"
+        :else ""))
+
+(defn predicate [(op u32) (floating bool) (signed bool)] (-> (slice u8))
+  (cond (= op v/EQ) (if floating "oeq" "eq")
+        (= op v/NE) (if floating "une" "ne")
+        (= op v/LT) (if floating "olt" (if signed "slt" "ult"))
+        (= op v/LE) (if floating "ole" (if signed "sle" "ule"))
+        (= op v/GT) (if floating "ogt" (if signed "sgt" "ugt"))
+        (= op v/GE) (if floating "oge" (if signed "sge" "uge"))
+        :else ""))
+
+(defn intrinsic-base [(op u32) (floating bool) (signed bool)] (-> (slice u8))
+  (cond (= op v/POPCOUNT) "llvm.ctpop."
+        (= op v/CLZ) "llvm.ctlz."
+        (= op v/CTZ) "llvm.cttz."
+        (= op v/BSWAP) "llvm.bswap."
+        (= op v/BIT-REVERSE) "llvm.bitreverse."
+        (= op v/ADD-SAT) (if signed "llvm.sadd.sat." "llvm.uadd.sat.")
+        (= op v/SUB-SAT) (if signed "llvm.ssub.sat." "llvm.usub.sat.")
+        (= op v/MIN)
+          (if floating "llvm.minimum." (if signed "llvm.smin." "llvm.umin."))
+        (= op v/MAX)
+          (if floating "llvm.maximum." (if signed "llvm.smax." "llvm.umax."))
+        (= op v/ABS) (if floating "llvm.fabs." "llvm.abs.")
+        (= op v/FMA) "llvm.fma."
+        (= op v/SQRT) "llvm.sqrt."
+        (= op v/FLOOR) "llvm.floor."
+        (= op v/CEIL) "llvm.ceil."
+        (= op v/TRUNC) "llvm.trunc."
+        (= op v/ROUND) "llvm.roundeven."
+        (= op v/REDUCE-ADD) "llvm.vector.reduce.add."
+        (= op v/REDUCE-OR) "llvm.vector.reduce.or."
+        (= op v/REDUCE-AND) "llvm.vector.reduce.and."
+        (= op v/REDUCE-XOR) "llvm.vector.reduce.xor."
+        (= op v/REDUCE-MIN)
+          (if floating
+              "llvm.vector.reduce.fminimum."
+              (if signed "llvm.vector.reduce.smin." "llvm.vector.reduce.umin."))
+        (= op v/REDUCE-MAX)
+          (if floating
+              "llvm.vector.reduce.fmaximum."
+              (if signed "llvm.vector.reduce.smax." "llvm.vector.reduce.umax."))
+        :else ""))
+
+(defn arithmetic! [(o (mut StrBuf))
+                   (a (dyn Allocator))
+                   (model types/Table)
+                   (op u32)
+                   (result u32)
+                   (types (slice u32))] (-> (Result bool (slice u8)))
+  (try (let [vector (get types 0)
+             element (v/lane model vector)
+             floating (v/float? model element)
+             signed (v/signed? model element)
+             instruction (binary-instruction op floating)
+             intrinsic (intrinsic-base op floating signed)
+             suffix (try! (text a model vector false))]
+         (cond (= op v/IS-NAN)
+                 (push-str! (mut o) "%r = fcmp uno $t0 $0, $0\nret $ret %r")
+               (= op v/IS-FINITE)
+                 (let [ty (try! (text a model vector true))]
+                   (format! (mut o)
+                            "declare {} @llvm.fabs.{}({})\n%abs = call $t0 @llvm.fabs.{}($t0 $0)\n%r = fcmp olt $t0 %abs, "
+                            ty
+                            suffix
+                            ty
+                            suffix)
+                   (try! (splat-constant! (mut o)
+                                          model
+                                          vector
+                                          "0x7FF0000000000000"))
+                   (push-str! (mut o) "\nret $ret %r"))
+               (v/comparison? op)
+                 (format! (mut o)
+                          "{}{} $t0 $0, $1\nret $ret %r"
+                          (if floating "%r = fcmp " "%r = icmp ")
+                          (predicate op floating signed))
+               (> (len instruction) 0)
+                 (format! (mut o)
+                          "%r = {} $ret $0, $1\nret $ret %r"
+                          instruction)
+               (= op v/NOT)
+                 (do
+                   (push-str! (mut o) "%r = xor $ret $0, ")
+                   (try! (splat-constant! (mut o) model vector "-1"))
+                   (push-str! (mut o) "\nret $ret %r"))
+               (= op v/NEG)
+                 (push-str! (mut o)
+                            (if floating
+                                "%r = fneg $ret $0\nret $ret %r"
+                                "%r = sub $ret zeroinitializer, $0\nret $ret %r"))
+               (and (= op v/ABS) (not floating) (not signed))
+                 (push-str! (mut o) "ret $ret $0")
+               (or (= op v/SHL) (= op v/SHR) (= op v/ASHR))
+                 (let [(mut count) (StrBuf::new a)]
+                   (format! (mut count) "{}" (- (v/bits model element) 1))
+                   (push-str! (mut o) "%counts = and $t1 $1, ")
+                   (try! (splat-constant! (mut o) model vector (str count)))
+                   (format! (mut o)
+                            "\n%r = {} $ret $0, %counts\nret $ret %r"
+                            (cond (= op v/SHL) "shl"
+                                  (= op v/SHR) "lshr"
+                                  :else "ashr")))
+               (or (= op v/ROTL) (= op v/ROTR))
+                 (let [ty (try! (text a model vector true))
+                       name (if (= op v/ROTL) "llvm.fshl." "llvm.fshr.")]
+                   (format! (mut o)
+                            "declare {} @{}{}({}, {}, {})\n%r = call $ret @{}{}($t0 $0, $t0 $0, $t1 $1)\nret $ret %r"
+                            ty
+                            name
+                            suffix
+                            ty
+                            ty
+                            ty
+                            name
+                            suffix))
+               (and (= op v/BSWAP) (= (v/bits model element) 8))
+                 (push-str! (mut o) "ret $ret $0")
+               (and (= op v/REDUCE-ADD) floating)
+                 (let [scalar (try! (text a model result true))
+                       vector-type (try! (text a model vector true))]
+                   (format! (mut o)
+                            "declare {} @llvm.vector.reduce.fadd.{}({}, {})\n%r = call $ret @llvm.vector.reduce.fadd.{}($ret -0.0, $t0 $0)\nret $ret %r"
+                            scalar
+                            suffix
+                            scalar
+                            vector-type
+                            suffix))
+               (> (len intrinsic) 0)
+                 (let [(mut name) (StrBuf::new a)]
+                   (push-str! (mut name) intrinsic)
+                   (push-str! (mut name) suffix)
+                   (try! (intrinsic! (mut o)
+                                     model
+                                     (str name)
+                                     result
+                                     types
+                                     (or (= op v/CLZ)
+                                         (= op v/CTZ)
+                                         (and (= op v/ABS) (not floating))))))
+               :else
+                 (break
+                   :try
+                     (Err "vector lowering is not implemented for this operation")))
+         (Ok true))))
+
+(defn resize! [(o (mut StrBuf))
+               (a (dyn Allocator))
+               (model types/Table)
+               (op u32)
+               (result u32)
+               (types (slice u32))] (-> (Result bool (slice u8)))
+  (try (let [source (get types 0)
+             src (v/lane model source)
+             dst (v/lane model result)
+             widen (v/widening? op)
+             floating (v/float? model src)
+             signed (v/signed? model src)
+             dsigned (v/signed? model dst)
+             count (v/lanes model result)
+             db (v/bits model dst)
+             (mut wide) (StrBuf::new a)]
+         (format! (mut wide) "<{} x " count)
+         (try! (ir-type! (mut wide) model src))
+         (push-str! (mut wide) ">")
+         (push-str! (mut o) "%parts = shufflevector $t0 $0, $t0 ")
+         (push-str! (mut o) (if widen "zeroinitializer" "$1"))
+         (format! (mut o) ", <{} x i32> <" count)
+         (for i (range 0 count)
+           (when (> i 0) (push-str! (mut o) ", "))
+           (format! (mut o) "i32 {}" (+ i (if (= op v/WIDEN-HIGH) count 0))))
+         (push-str! (mut o) ">\n")
+         (when (= op v/NARROW-SAT)
+           (let [upper (- (p/ishl 1 (if dsigned (- db 1) db)) 1)
+                 lower (if (and signed dsigned) (- 0 (p/ishl 1 (- db 1))) 0)
+                 wt (str wide)
+                 (mut lo) (StrBuf::new a)
+                 (mut hi) (StrBuf::new a)]
+             (push-str! (mut lo) "<")
+             (push-str! (mut hi) "<")
+             (for i (range 0 count)
+               (when (> i 0)
+                 (push-str! (mut lo) ", ")
+                 (push-str! (mut hi) ", "))
+               (try! (ir-type! (mut lo) model src))
+               (format! (mut lo) " {}" lower)
+               (try! (ir-type! (mut hi) model src))
+               (format! (mut hi) " {}" upper))
+             (push-str! (mut lo) ">")
+             (push-str! (mut hi) ">")
+             (format! (mut o)
+                      "%low = icmp {}{} %parts, {}\n%lo = select <{} x i1> %low, {} {}, {} %parts\n"
+                      (if signed "slt " "ult ")
+                      wt
+                      (str lo)
+                      count
+                      wt
+                      (str lo)
+                      wt)
+             (format! (mut o)
+                      "%high = icmp {}{} %lo, {}\n%clamped = select <{} x i1> %high, {} {}, {} %lo\n"
+                      (if signed "sgt " "ugt ")
+                      wt
+                      (str hi)
+                      count
+                      wt
+                      (str hi)
+                      wt)))
+         (format! (mut o)
+                  "%r = {} {}{} to $ret\nret $ret %r"
+                  (if widen
+                      (if floating "fpext" (if signed "sext" "zext"))
+                      (if floating "fptrunc" "trunc"))
+                  (str wide)
+                  (if (= op v/NARROW-SAT) " %clamped" " %parts"))
+         (Ok true))))
+
+(defn lane-access! [(o (mut StrBuf))
+                    (model types/Table)
+                    (op u32)
+                    (types (slice u32))] (-> void)
+  (let [index (get types 1)
+        bits (v/bits model index)]
+    (push-str! (mut o)
+               (if (= bits 64)
+                   "%index = or i64 $1, 0\n"
+                   (if (v/signed? model index)
+                       "%index = sext $t1 $1 to i64\n"
+                       "%index = zext $t1 $1 to i64\n")))
+    (format! (mut o)
+             "%valid = icmp ult i64 %index, {}\n%safe = select i1 %valid, i64 %index, i64 0\n"
+             (v/lanes model (get types 0)))
+    (push-str! (mut o)
+               (if (= op v/EXTRACT)
+                   "%x = extractelement $t0 $0, i64 %safe\n%r = select i1 %valid, $ret %x, $ret zeroinitializer\nret $ret %r"
+                   "%x = insertelement $t0 $0, $t2 $2, i64 %safe\n%r = select i1 %valid, $ret %x, $ret $0\nret $ret %r"))))
+
+(defn conversion! [(o (mut StrBuf))
+                   (a (dyn Allocator))
+                   (model types/Table)
+                   (op u32)
+                   (result u32)
+                   (source u32)] (-> (Result bool (slice u8)))
+  (try (let [src (v/lane model source)
+             dst (v/lane model result)
+             sf (v/float? model src)
+             df (v/float? model dst)
+             ss (v/signed? model src)
+             ds (v/signed? model dst)
+             sb (v/bits model src)
+             db (v/bits model dst)]
+         (cond (= op v/BITCAST)
+                 (push-str! (mut o) "%r = bitcast $t0 $0 to $ret\nret $ret %r")
+               (and sf (not df))
+                 (let [(mut name) (StrBuf::new a)]
+                   (push-str! (mut name)
+                              (if ds "llvm.fptosi.sat." "llvm.fptoui.sat."))
+                   (try! (suffix! (mut name) model result))
+                   (push-str! (mut name) ".")
+                   (try! (suffix! (mut name) model source))
+                   (try! (intrinsic! (mut o)
+                                     model
+                                     (str name)
+                                     result
+                                     [source]
+                                     false)))
+               (and (not sf) df)
+                 (format! (mut o)
+                          "%r = {} $t0 $0 to $ret\nret $ret %r"
+                          (if ss "sitofp" "uitofp"))
+               (= sb db) (push-str! (mut o) "ret $ret $0")
+               :else
+                 (format! (mut o)
+                          "%r = {} $t0 $0 to $ret\nret $ret %r"
+                          (if sf
+                              (if (< sb db) "fpext" "fptrunc")
+                              (if (< sb db) (if ss "sext" "zext") "trunc"))))
+         (Ok true))))
+
+(defn permute! [(o (mut StrBuf))
+                (a (dyn Allocator))
+                (model types/Table)
+                (op u32)
+                (result u32)
+                (types (slice u32))] (-> (Result bool (slice u8)))
+  (try (let [table (= op v/TABLE)
+             vector (get types 0)
+             width (v/lanes model vector)
+             operand (if table "1" "2")
+             indices (get types (if table 1 2))
+             it (try! (text a model (v/lane model indices) true))
+             et (try! (text a model (v/lane model vector) true))
+             ib (v/bits model (v/lane model indices))
+             extend
+               (if (v/signed? model (v/lane model indices)) "sext " "zext ")]
+         (for i (range 0 (v/lanes model result))
+           (format! (mut o)
+                    "%raw{} = extractelement $t{} ${}, i32 {}\n%index{} = "
+                    i
+                    operand
+                    operand
+                    i
+                    i)
+           (if (= ib 64)
+               (format! (mut o) "or i64 %raw{}, 0\n" i)
+               (format! (mut o) "{}{} %raw{} to i64\n" extend it i))
+           (format! (mut o)
+                    "%valid{} = icmp ult i64 %index{}, {}\n%low{} = icmp ult i64 %index{}, {}\n"
+                    i
+                    i
+                    (if table width (* width 2))
+                    i
+                    i
+                    width)
+           (format! (mut o)
+                    "%safe{} = select i1 %low{}, i64 %index{}, i64 0\n%left{} = extractelement $t0 $0, i64 %safe{}\n"
+                    i
+                    i
+                    i
+                    i
+                    i)
+           (when (not table)
+             (format! (mut o)
+                      "%upper{} = sub i64 %index{}, {}\n%uppervalid{} = icmp ult i64 %upper{}, {}\n"
+                      i
+                      i
+                      width
+                      i
+                      i
+                      width)
+             (format! (mut o)
+                      "%uppersafe{} = select i1 %uppervalid{}, i64 %upper{}, i64 0\n%right{} = extractelement $t1 $1, i64 %uppersafe{}\n"
+                      i
+                      i
+                      i
+                      i
+                      i))
+           (format! (mut o)
+                    "%chosen{} = select i1 %low{}, {} %left{}, {}"
+                    i
+                    i
+                    et
+                    i
+                    et)
+           (if table
+               (push-str! (mut o) " zeroinitializer\n")
+               (format! (mut o) " %right{}\n" i))
+           (format! (mut o)
+                    "%value{} = select i1 %valid{}, {} %chosen{}, {} zeroinitializer\n"
+                    i
+                    i
+                    et
+                    i
+                    et)
+           (format! (mut o) "%v{} = insertelement $ret " (+ i 1))
+           (if (= i 0)
+               (push-str! (mut o) "zeroinitializer")
+               (format! (mut o) "%v{}" i))
+           (format! (mut o) ", {} %value{}, i32 {}\n" et i i))
+         (format! (mut o) "ret $ret %v{}" (v/lanes model result))
+         (Ok true))))
+
+(defn packed-memory! [(o (mut StrBuf))
+                      (a (dyn Allocator))
+                      (model (mut types/Table))
+                      (op u32)
+                      (types (slice u32))] (-> (Result bool (slice u8)))
+  (try (let [vector (get types 2)
+             writing (= op v/COMPRESS-STORE)
+             m (load model)]
+         (if (v/bool? m (v/lane m vector))
+             ; A bool lane is one bit of a packed <N x i1> in memory: LLVM's own lowering.
+             (let [mask
+                     (match (v/mask-type! (mut model) vector)
+                       (Ok [t] t)
+                       (Err [_] (break :try (Err "type storage exhausted"))))
+                   m (load model)
+                   vt (try! (text a m vector true))
+                   mt (try! (text a m mask true))
+                   suffix (try! (text a m vector false))]
+               (if writing
+                   (format! (mut o)
+                            "declare void @llvm.masked.compressstore.{}({}, ptr, {})\ncall void @llvm.masked.compressstore.{}($t2 $2, ptr $0, $t1 $1)\nret i64 0"
+                            suffix
+                            vt
+                            mt
+                            suffix)
+                   (format! (mut o)
+                            "declare {} @llvm.masked.expandload.{}(ptr, {}, {})\n%r = call $ret @llvm.masked.expandload.{}(ptr $0, $t1 $1, $t2 $2)\nret $ret %r"
+                            vt
+                            suffix
+                            mt
+                            vt
+                            suffix)))
+             ; A loop over the mask's set bits: work proportional to the active lanes.
+             (let [lanes (v/lanes m vector)
+                   et (try! (text a m (v/lane m vector) true))
+                   (mut bt) (StrBuf::new a)]
+               (format! (mut bt) "i{}" lanes)
+               (let [bt (str bt)]
+                 (format! (mut o) "declare {} @llvm.cttz.{}({}, i1)\n" bt bt bt)
+                 (push-str! (mut o)
+                            "%lanes = alloca $t2\nstore $t2 $2, ptr %lanes\n")
+                 (format! (mut o)
+                          "%bits0 = bitcast $t1 $1 to {}\n%bitsp = alloca {}\nstore {} %bits0, ptr %bitsp\n"
+                          bt
+                          bt
+                          bt)
+                 (push-str! (mut o)
+                            "%cursorp = alloca ptr\nstore ptr $0, ptr %cursorp\nbr label %head\n")
+                 (format! (mut o)
+                          "head:\n%bits = load {}, ptr %bitsp\n%done = icmp eq {} %bits, 0\nbr i1 %done, label %exit, label %body\n"
+                          bt
+                          bt)
+                 (format! (mut o)
+                          "body:\n%tz = call {} @llvm.cttz.{}({} %bits, i1 true)\n"
+                          bt
+                          bt
+                          bt)
+                 (cond (< lanes 64)
+                         (format! (mut o) "%lane = zext {} %tz to i64\n" bt)
+                       (> lanes 64)
+                         (format! (mut o) "%lane = trunc {} %tz to i64\n" bt)
+                       :else (push-str! (mut o) "%lane = add i64 %tz, 0\n"))
+                 (format! (mut o)
+                          "%slot = getelementptr {}, ptr %lanes, i64 %lane\n%cursor = load ptr, ptr %cursorp\n"
+                          et)
+                 (if writing
+                     (format! (mut o)
+                              "%elt = load {}, ptr %slot\nstore {} %elt, ptr %cursor, align 1\n"
+                              et
+                              et)
+                     (format! (mut o)
+                              "%elt = load {}, ptr %cursor, align 1\nstore {} %elt, ptr %slot\n"
+                              et
+                              et))
+                 (format! (mut o)
+                          "%next = getelementptr {}, ptr %cursor, i64 1\nstore ptr %next, ptr %cursorp\n"
+                          et)
+                 (format! (mut o)
+                          "%less = sub {} %bits, 1\n%cleared = and {} %bits, %less\n"
+                          bt
+                          bt)
+                 (format! (mut o)
+                          "store {} %cleared, ptr %bitsp\nbr label %head\nexit:\n"
+                          bt)
+                 (push-str! (mut o)
+                            (if writing
+                                "ret i64 0"
+                                "%r = load $ret, ptr %lanes\nret $ret %r")))))
+         (Ok true))))
+
+(defn memory! [(o (mut StrBuf))
+               (a (dyn Allocator))
+               (model (mut types/Table))
+               (op u32)
+               (result u32)
+               (types (slice u32))] (-> (Result bool (slice u8)))
+  (try (let [writing (v/memory-store? op)
+             indexed (v/memory-indexed? op)
+             masked (v/memory-masked? op)
+             vector
+               (if (or writing masked) (get types (- (len types) 1)) result)]
+         (cond (not masked)
+                 (let [m (load model)
+                       aligned (or (= op v/LOAD-ALIGNED) (= op v/STORE-ALIGNED))
+                       element (v/lane m vector)
+                       bytes
+                         (* (v/lanes m vector)
+                            (/ (if (or (v/integer? m element)
+                                       (v/float? m element))
+                                   (v/bits m element)
+                                   8)
+                               8))
+                       (mut alignment) (: 1 i64)]
+                   (when aligned
+                     (loop (when (>= alignment bytes) (break))
+                       (set! alignment (* alignment 2))))
+                   (if writing
+                       (format! (mut o)
+                                "store $t1 $1, ptr $0, align {}\nret i64 0"
+                                alignment)
+                       (format! (mut o)
+                                "%r = load $ret, ptr $0, align {}\nret $ret %r"
+                                alignment)))
+               (or (= op v/COMPRESS-STORE) (= op v/EXPAND-LOAD))
+                 (try! (packed-memory! (mut o) a (mut model) op types))
+               :else
+                 (let [mask
+                         (match (v/mask-type! (mut model) vector)
+                           (Ok [t] t)
+                           (Err [_] (break :try (Err "type storage exhausted"))))
+                       m (load model)
+                       vt (try! (text a m vector true))
+                       mt (try! (text a m mask true))
+                       suffix (try! (text a m vector false))
+                       lanes (v/lanes m vector)
+                       et (try! (text a m (v/lane m vector) true))]
+                   (if indexed
+                       (let [indices (get types 1)
+                             lane (v/lane m indices)
+                             bits (if (v/integer? m lane) (v/bits m lane) 64)]
+                         (if (= bits 64)
+                             (push-str! (mut o)
+                                        "%indices = or $t1 $1, zeroinitializer\n")
+                             (format! (mut o)
+                                      "%indices = {} $t1 $1 to <{} x i64>\n"
+                                      (if (v/signed? m lane) "sext" "zext")
+                                      lanes))
+                         ; Inactive offsets may be arbitrary, so this is deliberately not inbounds.
+                         (format! (mut o)
+                                  "%addresses = getelementptr {}, ptr $0, <{} x i64> %indices\n"
+                                  et
+                                  lanes)
+                         (if writing
+                             (do  ; Duplicate indices have lane-order semantics, unlike LLVM scatter.
+                               (for i (range 0 lanes)
+                                 (format! (mut o)
+                                          "%active{} = extractelement $t2 $2, i32 {}\nbr i1 %active{}, label %write{}, label %next{}\n"
+                                          i
+                                          i
+                                          i
+                                          i
+                                          (+ i 1))
+                                 (format! (mut o)
+                                          "write{}:\n%address{} = extractelement <{} x ptr> %addresses, i32 {}\n"
+                                          i
+                                          i
+                                          lanes
+                                          i)
+                                 (format! (mut o)
+                                          "%value{} = extractelement $t3 $3, i32 {}\nstore {} %value{}, ptr %address{}, align 1\n"
+                                          i
+                                          i
+                                          et
+                                          i
+                                          i)
+                                 (format! (mut o)
+                                          "br label %next{}\nnext{}:\n"
+                                          (+ i 1)
+                                          (+ i 1)))
+                               (push-str! (mut o) "ret i64 0"))
+                             (do
+                               (format! (mut o)
+                                        "declare {} @llvm.masked.gather.{}.v{}p0(<{} x ptr>, i32, {}, {})\n"
+                                        vt
+                                        suffix
+                                        lanes
+                                        lanes
+                                        mt
+                                        vt)
+                               (format! (mut o)
+                                        "%r = call $ret @llvm.masked.gather.{}.v{}p0(<{} x ptr> %addresses, i32 1, $t2 $2, $t3 $3)\nret $ret %r"
+                                        suffix
+                                        lanes
+                                        lanes))))
+                       (if writing
+                           (format! (mut o)
+                                    "declare void @llvm.masked.store.{}.p0({}, ptr, i32, {})\ncall void @llvm.masked.store.{}.p0($t2 $2, ptr $0, i32 1, $t1 $1)\nret i64 0"
+                                    suffix
+                                    vt
+                                    mt
+                                    suffix)
+                           (format! (mut o)
+                                    "declare {} @llvm.masked.load.{}.p0(ptr, i32, {}, {})\n%r = call $ret @llvm.masked.load.{}.p0(ptr $0, i32 1, $t1 $1, $t2 $2)\nret $ret %r"
+                                    vt
+                                    suffix
+                                    mt
+                                    vt
+                                    suffix)))))
+         (Ok true))))
+
+; Lane zero is bit zero on every endianness: explicit per-byte weights.
+(defn ballot-reduce! [(o (mut StrBuf)) (lanes i64)] (-> void)
+  (let [groups (/ (+ lanes 7) 8)]
+    (format! (mut o)
+             "declare i8 @llvm.vector.reduce.add.v8i8(<8 x i8>)\n%weighted = select $t0 $0, <{} x i8> <"
+             lanes)
+    (for i (range 0 lanes)
+      (when (> i 0) (push-str! (mut o) ", "))
+      (format! (mut o) "i8 {}" (p/ishl 1 (% i 8))))
+    (format! (mut o)
+             ">, <{} x i8> zeroinitializer\n%bits0 = or i64 0, 0\n"
+             lanes)
+    (for group (range 0 groups)
+      (format! (mut o)
+               "%group{} = shufflevector <{} x i8> %weighted, <{} x i8> zeroinitializer, <8 x i32> <"
+               group
+               lanes
+               lanes)
+      (for j (range 0 8)
+        (when (> j 0) (push-str! (mut o) ", "))
+        (let [i (+ (* group 8) j)]
+          (format! (mut o) "i32 {}" (if (< i lanes) i lanes))))
+      (format! (mut o)
+               ">\n%byte{} = call i8 @llvm.vector.reduce.add.v8i8(<8 x i8> %group{})\n%wide{} = zext i8 %byte{} to i64\n"
+               group
+               group
+               group
+               group)
+      (format! (mut o)
+               "%shift{} = shl i64 %wide{}, {}\n%bits{} = or i64 %bits{}, %shift{}\n"
+               group
+               group
+               (* group 8)
+               (+ group 1)
+               group
+               group))
+    (format! (mut o) "ret i64 %bits{}" groups)))
+
+(defn from-bits! [(o (mut StrBuf)) (lanes i64)] (-> void)
+  (for i (range 0 lanes)
+    (format! (mut o)
+             "%shift{} = lshr i64 $0, {}\n%bit{} = trunc i64 %shift{} to i1\n%mask{} = insertelement $ret "
+             i
+             i
+             i
+             i
+             (+ i 1))
+    (if (= i 0)
+        (push-str! (mut o) "zeroinitializer")
+        (format! (mut o) "%mask{}" i))
+    (format! (mut o) ", i1 %bit{}, i32 {}\n" i i))
+  (format! (mut o) "ret $ret %mask{}" lanes))
+
+(defn neon-table! [(o (mut StrBuf))
+                   (a (dyn Allocator))
+                   (model types/Table)
+                   (result u32)
+                   (types (slice u32))] (-> (Result bool (slice u8)))
+  (try (let [table (get types 0)
+             indices (get types 1)
+             n (v/lanes model table)
+             m (v/lanes model result)
+             parts (/ (+ n 15) 16)
+             chunks (/ (+ m 15) 16)
+             bits (v/bits model (v/lane model indices))
+             byte-type (try! (text a model result true))
+             (mut intrinsic) (StrBuf::new a)]
+         (format! (mut intrinsic) "llvm.aarch64.neon.tbl{}.v16i8" parts)
+         (format! (mut o) "declare <16 x i8> @{}(" (str intrinsic))
+         (for _ (range 0 parts) (push-str! (mut o) "<16 x i8>, "))
+         (push-str! (mut o) "<16 x i8>)\n")
+         (for part (range 0 parts)
+           (format! (mut o)
+                    "%table{} = shufflevector $t0 $0, $t0 zeroinitializer, <16 x i32> <"
+                    part)
+           (for j (range 0 16)
+             (when (> j 0) (push-str! (mut o) ", "))
+             (let [index (+ (* part 16) j)]
+               (format! (mut o) "i32 {}" (if (< index n) index n))))
+           (push-str! (mut o) ">\n"))
+         ; Validate in the original index width, before narrowing to byte indices.
+         (let [(mut bound) (StrBuf::new a)]
+           (format! (mut bound) "{}" n)
+           (push-str! (mut o) "%valid = icmp ult $t1 $1, ")
+           (try! (splat-constant! (mut o) model indices (str bound)))
+           (push-str! (mut o) "\n"))
+         (if (= bits 8)
+             (push-str! (mut o) "%bytes = or $t1 $1, zeroinitializer\n")
+             (format! (mut o) "%bytes = trunc $t1 $1 to {}\n" byte-type))
+         (format! (mut o)
+                  "%safe = select <{} x i1> %valid, {} %bytes, {} "
+                  m
+                  byte-type
+                  byte-type)
+         (try! (splat-constant! (mut o) model result "255"))
+         (push-str! (mut o) "\n")
+         (for chunk (range 0 chunks)
+           (format! (mut o)
+                    "%indices{} = shufflevector {} %safe, {} zeroinitializer, <16 x i32> <"
+                    chunk
+                    byte-type
+                    byte-type)
+           (for j (range 0 16)
+             (when (> j 0) (push-str! (mut o) ", "))
+             (let [index (+ (* chunk 16) j)]
+               (format! (mut o) "i32 {}" (if (< index m) index m))))
+           (format! (mut o)
+                    ">\n%chunk{} = call <16 x i8> @{}("
+                    chunk
+                    (str intrinsic))
+           (for part (range 0 parts)
+             (format! (mut o) "<16 x i8> %table{}, " part))
+           (format! (mut o) "<16 x i8> %indices{})\n" chunk))
+         (for i (range 0 m)
+           (format! (mut o)
+                    "%lane{} = extractelement <16 x i8> %chunk{}, i32 {}\n%result{} = insertelement $ret "
+                    i
+                    (/ i 16)
+                    (% i 16)
+                    (+ i 1))
+           (if (= i 0)
+               (push-str! (mut o) "zeroinitializer")
+               (format! (mut o) "%result{}" i))
+           (format! (mut o) ", i8 %lane{}, i32 {}\n" i i))
+         (format! (mut o) "ret $ret %result{}" m)
+         (Ok true))))
+
+; The fixed doubling tree, before target legalization can turn a dynamic shuffle
+; into a large scalar loop that LLVM declines to unroll.
+(defn scan! [(o (mut StrBuf))
+             (a (dyn Allocator))
+             (model types/Table)
+             (op u32)
+             (result u32)] (-> (Result bool (slice u8)))
+  (try (let [n (v/lanes model result)
+             element (v/lane model result)
+             floating (v/float? model element)
+             ty (try! (text a model result true))
+             maximum (= op v/SCAN-MAX)
+             instruction
+               (binary-instruction (cond (= op v/SCAN-ADD) v/ADD
+                                         (= op v/SCAN-XOR) v/XOR
+                                         (= op v/SCAN-OR) v/OR
+                                         :else v/MAX)
+                                   floating)
+             (mut intrinsic) (StrBuf::new a)
+             (mut previous) (StrBuf::new a)
+             (mut distance) (: 1 i64)]
+         (push-str! (mut intrinsic)
+                    (intrinsic-base v/MAX floating (v/signed? model element)))
+         (try! (suffix! (mut intrinsic) model result))
+         (push-str! (mut previous) "$0")
+         (when maximum
+           (format! (mut o) "declare {} @{}({}, {})\n" ty (str intrinsic) ty ty))
+         (loop (when (>= distance n) (break))
+           (format! (mut o)
+                    "%shift{} = shufflevector $ret {}, $ret zeroinitializer, <{} x i32> <"
+                    distance
+                    (str previous)
+                    n)
+           (for i (range 0 n)
+             (when (> i 0) (push-str! (mut o) ", "))
+             (format! (mut o) "i32 {}" (if (< i distance) n (- i distance))))
+           (push-str! (mut o) ">\n")
+           (if maximum
+               (format! (mut o)
+                        "%combine{} = call $ret @{}($ret {}, $ret %shift{})\n"
+                        distance
+                        (str intrinsic)
+                        (str previous)
+                        distance)
+               (format! (mut o)
+                        "%combine{} = {} $ret {}, %shift{}\n"
+                        distance
+                        instruction
+                        (str previous)
+                        distance))
+           ; Zero is an exact identity for integer add/XOR/OR. Other operations
+           ; preserve inactive low lanes, including signed zero and NaN payloads.
+           (if (or maximum floating)
+               (do
+                 (format! (mut o)
+                          "%step{} = shufflevector $ret {}, $ret %combine{}, <{} x i32> <"
+                          distance
+                          (str previous)
+                          distance
+                          n)
+                 (for i (range 0 n)
+                   (when (> i 0) (push-str! (mut o) ", "))
+                   (format! (mut o) "i32 {}" (if (< i distance) i (+ n i))))
+                 (push-str! (mut o) ">\n")
+                 (free! (mut previous))
+                 (set! previous (StrBuf::new a))
+                 (format! (mut previous) "%step{}" distance))
+               (do
+                 (free! (mut previous))
+                 (set! previous (StrBuf::new a))
+                 (format! (mut previous) "%combine{}" distance)))
+           (set! distance (* distance 2)))
+         (format! (mut o) "ret $ret {}" (str previous))
+         (Ok true))))
+
+;; ARCH spelled as a triple begins: "x86_64", "aarch64", or another target.
+(defn template [(a (dyn Allocator))
+                (model (mut types/Table))
+                (arch (slice u8))
+                (op u32)
+                (result u32)
+                (types (slice u32))]
+  (-> (Result (slice u8) (slice u8)))
+  (try (let [(mut o) (StrBuf::new a)
+             m (load model)]
+         (cond (= op v/MASK-BITS)
+                 (let [n (v/lanes m (get types 0))]
+                   (if (or (= arch "x86_64") (= arch "aarch64"))
+                       (if (= n 64)
+                           (format! (mut o)
+                                    "%packed = bitcast $t0 $0 to i{}\nret i64 %packed"
+                                    n)
+                           (format! (mut o)
+                                    "%packed = bitcast $t0 $0 to i{}\n%wide = zext i{} %packed to i64\nret i64 %wide"
+                                    n
+                                    n))
+                       (ballot-reduce! (mut o) n)))
+               (and (= arch "aarch64")
+                    (= op v/TABLE)
+                    (<= (v/lanes m (get types 0)) 64))
+                 (try! (neon-table! (mut o) a m result types))
+               (v/scan? op) (try! (scan! (mut o) a m op result))
+               (v/memory? op)
+                 (try! (memory! (mut o) a (mut model) op result types))
+               (or (= op v/BITCAST) (= op v/CONVERT))
+                 (try! (conversion! (mut o) a m op result (get types 0)))
+               (or (= op v/WIDEN-LOW)
+                   (= op v/WIDEN-HIGH)
+                   (= op v/NARROW)
+                   (= op v/NARROW-SAT))
+                 (try! (resize! (mut o) a m op result types))
+               (= op v/COMPRESS)
+                 (let [(mut name) (StrBuf::new a)]
+                   (push-str! (mut name) "llvm.experimental.vector.compress.")
+                   (try! (suffix! (mut name) m result))
+                   (try! (intrinsic! (mut o) m (str name) result types false)))
+               (or (= op v/SHUFFLE) (= op v/TABLE))
+                 (try! (permute! (mut o) a m op result types))
+               (= op v/IOTA)
+                 (do
+                   (push-str! (mut o) "ret $ret ")
+                   (iota! (mut o)
+                          (v/lanes m result)
+                          (try! (text a m (v/lane m result) true))))
+               (= op v/MASK-LOW)
+                 (let [n (v/lanes m result)]
+                   (format! (mut o)
+                            "%one = insertelement <{} x i64> zeroinitializer, i64 $0, i32 0\n"
+                            n)
+                   (format! (mut o)
+                            "%count = shufflevector <{} x i64> %one, <{} x i64> zeroinitializer, <{} x i32> zeroinitializer\n"
+                            n
+                            n
+                            n)
+                   (format! (mut o) "%r = icmp sgt <{} x i64> %count, " n)
+                   (iota! (mut o) n "i64")
+                   (push-str! (mut o) "\nret $ret %r"))
+               (= op v/BITS-MASK) (from-bits! (mut o) (v/lanes m result))
+               (= op v/ZERO) (push-str! (mut o) "ret $ret zeroinitializer")
+               (= op v/SPLAT)
+                 (format! (mut o)
+                          "%v = insertelement $ret zeroinitializer, $t0 $0, i32 0\n%r = shufflevector $ret %v, $ret zeroinitializer, <{} x i32> zeroinitializer\nret $ret %r"
+                          (v/lanes m result))
+               (= op v/SELECT)
+                 (push-str! (mut o)
+                            "%r = select $t0 $0, $t1 $1, $t2 $2\nret $ret %r")
+               (or (= op v/EXTRACT) (= op v/INSERT))
+                 (lane-access! (mut o) m op types)
+               :else (try! (arithmetic! (mut o) a m op result types)))
+         (Ok (str o)))))

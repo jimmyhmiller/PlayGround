@@ -1,0 +1,2177 @@
+(module rewrite.tests.compiler)
+(import "coil.io" :use [stderr])
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.types" :as types)
+(import "rewrite.imports" :as syntax)
+(import "rewrite.llvm_bodies" :as emit)
+(import "coil.str" :use [StrBuf format! from-cstr starts-with])
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+
+;; A whole-program build reports its checked functions' errors together; a
+;; source with one failure reads as that failure.
+(defn sole-object! [(s (mut loader/Session))
+                    (file u32)
+                    (machine target/Machine)]
+  (-> (Result (ptr i8) compiler/Error))
+  (match (compiler/object! (mut s) file machine)
+    (Err [error]
+         (Err [(ptr i8) compiler/Error]
+              (compiler/sole-error! (malloc-allocator) error)))
+    (Ok [buffer] (Ok [(ptr i8) compiler/Error] buffer))))
+
+(deftest source-to-native-object-owns-all-intermediate-state
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (let [(mut s)
+            (from-source "(defprimitive add :iadd)
+          (defn main [] (-> i32) (helper 41)) (defn helper [(x i32)] (-> i32) (add x 1))")]
+      (match (sole-object! (mut s) 0 machine)
+        (Ok [buffer]
+            (assert (> (len (target/bytes buffer)) 0))
+            (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (loader/free-session! (mut s)))
+    (target/close! (mut machine))))
+
+(deftest build-refuses-unsupported-top-level-forms-and-entry-abi
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for source ["(defn main [] (-> f64) 42.0)"
+                 "(defn main [] (-> void) (do))"
+                 "(defn main [(x i128)] (-> i64) 42)"
+                 "(defn main [(x f32)] (-> i64) 42)"
+                 "(defn main [(x i32) (y (ptr i8))] (-> i64) 42)"
+                 "(defn main [(x i32) (y (ptr (ptr i64)))] (-> i64) 42)"
+                 "(defn main [(x i32) (y (ptr (ptr i8))) (z i32)] (-> i64) 42)"
+                 "(defn helper [] (-> i32) 42)"
+                 "(defn main [] (-> i32) 42) (unsupported-top-level)"
+                 "(defn main [] (-> i32) 42) (const ignored (unknown-constant-initializer))"
+                 "(defn main [] (-> i32) (unknown-call))"
+                 "(defprimitive checks? :debug-checks?) (defn main [] (-> i64) (if (checks?) 42 17))"
+                 "(defprimitive checks? :debug-checks?) (const CHECKS (checks?)) (defn main [] (-> i64) (if CHECKS 42 17))"
+                 "(defn main [] (-> i32) 42) (defn unused [] (-> i32) (unknown-call))"
+                 "(defn main [] (-> i32) 42) (\"module\" ignored)"
+                 "(defn main [] (-> i32) (bad 42)) (defprimitive bad :unknown)"
+                 "(defn main [] (-> i32) 42) (defprimitive bad wrong-opcode)"
+                 "(module app) (defsum Answer (Yes)) (defprimitive bad (-> Answer) :unknown) (defn main [] (-> i32) 42)"
+                 "(module app) (defsum Answer (Yes)) (defprimitive bad (-> Answer) (-> Answer) :code-type-ref) (defn main [] (-> i32) 42)"
+                 "(defn main [] (-> i32) 42) (defn)"
+                 "(module bad) (export missing) (defn main [] (-> i32) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest foreign-linker-aliases-share-only-compatible-external-prototypes
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for source ["(extern one :as \"abs\" [i32] (-> i32)) (extern two :as \"abs\" [i32] (-> i32)) (defn main [] (-> i32) (two (one -42)))"
+                 "(extern narrow [i8] (-> i8)) (defn main [] (-> i32) 42)"
+                 "(extern boolean [bool] (-> bool)) (defn main [] (-> i32) 42)"
+                 "(extern packed [i32 ...] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern one :as \"same\" [i32 ...] (-> i32)) (extern two :as \"same\" [i32 ...] (-> i32)) (defn main [] (-> i32) 42)"
+                 ; Declarations of one C symbol may differ in integer widths, as
+                 ; between C translation units; each call keeps its own prototype.
+                 "(extern one :as \"abs\" [i32] (-> i32))
+                  (extern two :as \"abs\" [i64] (-> i64)) (defn narrow [] (-> i32) (one -3)) (defn main [] (-> i64) (narrow) (two -4))"
+                 ; A foreign declaration owns its symbol; the entry takes another spelling.
+                 "(extern forbidden :as \"main\" [] (-> i32)) (defn main [] (-> i32) 42)"
+                 ; A reference crosses the C boundary as its address.
+                 "(extern references [(ref i32)] (-> i32)) (defn main [] (-> i32) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (for source ["(extern one :as \"abs\" [i32] (-> i32))
+                  (extern two :as \"abs\" [f64] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern one :as \"abs\" [i32] (-> i32)) (extern two :as \"abs\" [i32 i32] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern one :as \"frob\" [(ptr i32)] (-> i32)) (extern two :as \"frob\" [(ref i32)] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern forbidden :as \"rewrite.fn.1\" [] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern aggregate [(slice u8)] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern aggregate-result [] (-> (slice u8))) (defn main [] (-> i32) 42)"
+                 "(extern vector [(vec i32 4)] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern vector-result [] (-> (vec i32 4))) (defn main [] (-> i32) 42)"
+                 "(extern one :as \"same\" [i32 ...] (-> i32)) (extern two :as \"same\" [i32] (-> i32)) (defn main [] (-> i32) 42)"
+                 "(extern custom :cc custom [] (-> i32)) (defn main [] (-> i32) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest native-entry-adapts-word-status-and-process-arguments
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for source ["(defn main [] (-> i64) 4294967338)"
+                 "(defn main [] (-> u64) 42)"
+                 "(defn main [] (-> u32) 42)"
+                 "(defn main [(argc u64)] (-> u64) argc)"
+                 "(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) 42)"
+                 "(defn main [(argc i64) (argv (ptr (ptr u8)))] (-> i64) 42)"
+                 "(extern exit [i32] (-> never)) (defn main [] (-> never) (exit 42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest source-llvm-ir-builds-and-frees-helper-diagnostics
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (let [(mut s)
+            (from-source "(defprimitive raw :llvm-ir)
+            (defn main [] (-> i64) (raw i64 [40 2] \"%r = add $t0 $0, $1\nret $ret %r\"))")]
+      (match (sole-object! (mut s) 0 machine)
+        (Ok [buffer]
+            (assert (> (len (target/bytes buffer)) 0))
+            (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (loader/free-session! (mut s)))
+    (for body ["ret i64 %missing"
+               "br label %next\nnext:\n%x = phi i64 [ 0, %next ]\nret i64 %x"]
+      (let [(mut text) (StrBuf::new a)]
+        (format! (mut text)
+                 "(defprimitive raw :llvm-ir) (defn main [] (-> i64) (raw i64 [] {:?}))"
+                 body)
+        (let [(mut s) (from-source (str text))]
+          (match (sole-object! (mut s) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error]
+                 ; IR LLVM cannot parse is the body's error; IR that parses but does
+                 ; not verify fails the module's verification after lowering.
+                 (match error
+                   (compiler/Lowering [_ error]
+                                      (match error
+                                        (emit/Template [site error]
+                                                       (assert (!= site 0))
+                                                       (assert (> (len (.message error))
+                                                                  0)))
+                                        (_ (assert false))))
+                   (compiler/Target [error]
+                                    (assert-eq (.phase error) "verify")
+                                    (assert (> (len (.message error)) 0)))
+                   (_ (assert false)))
+                 (compiler/free-error! a error)))
+          (loader/free-session! (mut s)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest slice-and-vector-place-programs-produce-native-objects
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for source ["(defn read [(p (ref (slice u8)))] (-> (slice u8)) p)
+                  (defn main [] (-> i64) (let [(mut p) \"a\"] (set! p \"b\") (read p) 42))"
+                 "(defprimitive put :store!) (defprimitive fetch :load)
+                  (defn copy [(p (ptr (vec i32 2))) (v (vec i32 2))] (-> (vec i32 2))
+                    (put p v) (fetch p)) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest arrays-and-foreign-array-declarations-produce-native-objects
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (let [(mut s)
+            (from-source "(defprimitive raw :llvm-ir)
+            (defn identity [(a (array i64 2))] (-> (array i64 2)) a)
+            (defn main [] (-> i64)
+              (let [(mut a) (raw (array i64 2) [] \"ret $ret zeroinitializer\") view a]
+                (set! a (identity view)) 42))")]
+      (match (sole-object! (mut s) 0 machine)
+        (Ok [buffer]
+            (assert (> (len (target/bytes buffer)) 0))
+            (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (loader/free-session! (mut s)))
+    (for source ["(extern foreign [(array i64 2)] (-> i64)) (defn main [] (-> i64) 42)"
+                 "(extern foreign [] (-> (array i64 2))) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest contextual-array-literals-and-slice-borrows-produce-native-objects
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for source ["(defn take [(a (array i32 2))] (-> i64) 42)
+                  (defn main [] (-> i64) (take [40 2]) (take (do [40 2]))
+                    (take (if true [40 2] [1 2])) (take (loop (break [40 2]))))"
+                 "(defn take [(a (ref (slice i32)))] (-> i64) 42)
+                  (defn main [] (-> i64) (take [40 2]) (take (do [40 2]))
+                    (take (if true [40 2] [1 2])) (take (loop (break [40 2]))))"
+                 "(defn main [] (-> i64) (: [] (slice i64)) (: [] (array i32 0)) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest resolved-index-primitives-produce-native-objects
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (let [(mut s)
+            (from-source "(defprimitive at :index)
+            (defn main [] (-> i64) (let [(mut a) [1 2]] (set! (at a 0) 40) (at a 0)))")]
+      (match (sole-object! (mut s) 0 machine)
+        (Ok [buffer]
+            (assert (> (len (target/bytes buffer)) 0))
+            (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (loader/free-session! (mut s)))
+    (target/close! (mut machine))))
+
+(deftest explicit-generic-calls-produce-concrete-native-instances
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defn identity [T] [(x T)] (-> T) x)
+                  (defn main [] (-> i64) (identity [i64] 42))"
+                 "(defprimitive raw :llvm-ir)
+                  (defn identity [T] [(x T)] (-> T) x)
+                  (defn forward [T] [(p (ptr T))] (-> (ptr T)) (identity [(ptr T)] p))
+                  (defn main [] (-> i64) (raw i64 [(forward [i64] (raw (ptr i64) [] \"ret ptr null\"))] \"ret i64 42\"))"
+                 "(defn identity [T] [(x T)] (-> T) x) (defalias id identity)
+                  (defn main [] (-> i64) (id [i64] 42))"
+                 "(defn identity [T] [(x T)] (-> T) x)
+                  (defn unused [U] [] (-> i64) (identity [(array i64 2)] [1 2]) 42)
+                  (defn main [] (-> i64) 42)"
+                 "(defprimitive at :index) (defprimitive get :load)
+                  (defprimitive allocate [T] (-> (ptr T)) :alloc-stack) (defprimitive put :store!)
+                  (defn second [T] [(p (ptr T))] (-> (ptr T)) (at p 1))
+                  (defn main [] (-> i64) (let [p (allocate (array i64 2))]
+                    (put p [1 42]) (get (second [i64] (at p 0)))))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest generic-instance-discovery-rejects-pending-bindings-and-invalid-templates
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defn identity [T] [(x T)] (-> T) x) (defn main [] (-> i64) (identity [i32] 42))"
+                 "(defn identity [T] [(x T)] (-> T) x) (defn main [] (-> i64) (identity [i64 i32] 42))"
+                 "(defn identity [(T Trait)] [(x T)] (-> T) x) (defn main [] (-> i64) (identity [i64] 42))"
+                 "(defn unused [T] [] (-> i64) (missing)) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest growing-generic-recursion-stops-at-the-instantiation-guard
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut s)
+          (from-source "(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+          (defn grow [T] [(p (ptr T))] (-> never) (grow [(ptr T)] (allocate (ptr T))))
+          (defn main [] (-> never) (grow [i64] (allocate i64)))")]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (match (sole-object! (mut s) 0 machine)
+      (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+      (Err [error]
+           (match error
+             (compiler/Expansion [owner _] (assert (!= owner 0)))
+             (_ (assert false)))
+           (compiler/free-error! a error)))
+    (loader/free-session! (mut s))
+    (target/close! (mut machine))))
+
+(deftest bare-generic-array-values-produce-native-objects
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defprimitive at :index) (defprimitive fetch :load)
+          (defn identity [T] [(x T)] (-> T) x)
+          (defn forward [T] [(x T)] (-> T) (identity [T] x))
+          (defn main [] (-> i64) (let [a (forward [(array i64 2)] [42 2])] (fetch (at a 0))))"
+                 "(extern exit [i32] (-> never)) (defn identity [T] [(x T)] (-> T) x)
+                  (defn main [] (-> i64) (identity [(array i64 2)] (exit 42)) 1)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest inferred-generic-arguments-reach-native-code-with-value-and-borrow-contexts
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defn identity [T] [(x T)] (-> T) x) (defn main [] (-> i64) (identity 42))"
+                 "(defprimitive convert :cast) (defn first [T] [(x T) (y T)] (-> T) x)
+                  (defn main [] (-> i64) (let [small (: 0 i32)] (convert i64 (first 42 small))))"
+                 "(defprimitive raw :llvm-ir) (defprimitive fetch :load)
+                  (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+                  (defn show [(x (ref i32))] (-> i32) (fetch x))
+                  (defn main [] (-> i64) (raw i64 [(show (do (zero)))] \"ret i64 42\"))"
+                 "(defprimitive raw :llvm-ir)
+                  (defn count [T] [(x (slice T))] (-> i64) (raw i64 [x] \"%n = extractvalue $t0 $0, 1\\nret i64 %n\"))
+                  (defn main [] (-> i64) (count [1 2]))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest inferred-generic-conflicts-ranges-and-permissions-still-reject
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defn first [T] [(x T) (y T)] (-> T) x)
+                  (defn main [] (-> i64) (let [small (: 0 i32) large (: 0 i64)] (first small large)))"
+                 "(defprimitive convert :cast) (defn first [T] [(x T) (y T)] (-> T) x)
+                  (defn main [] (-> i64) (let [small (: 0 i8)] (convert i64 (first 200 small))))"
+                 "(defprimitive put :store!) (defn write [T] [(p (mut T)) (x T)] (-> i64) (put p x))
+                  (defn main [] (-> i64) (let [x 1] (write x 2)))"
+                 "(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+                  (defn both [T (const N i64)] [(p (ptr (array T N))) (q (ptr (array T N)))] (-> i64) 1)
+                  (defn main [] (-> i64) (both (allocate (array i64 2)) (allocate (array i64 3))))"
+                 "(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+                  (defn narrow [(const N i7)] [(p (ptr (array i64 N)))] (-> i64) 1)
+                  (defn main [] (-> i64) (narrow (allocate (array i64 128))))"
+                 "(defn phantom [T] [(x i64)] (-> i64) x) (defn main [] (-> i64) (phantom 42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest deferred-generic-arguments-recheck-under-peer-types
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for expression ["(second (zero) typed)"
+                     "(second (second (zero) (zero)) typed)"
+                     "(second (loop (break (zero))) typed)"
+                     "(second (block* :inner (zero)) typed)"
+                     "(second (let [(mut typed) (: 99 i64)] (zero)) typed)"]
+      (let [(mut text) (StrBuf::new a)]
+        (format! (mut text)
+                 "(defprimitive raw :llvm-ir) (defprimitive convert :cast)
+          (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+          (defn second [T] [(x T) (y T)] (-> T) y)
+          (defn main [] (-> i64) (let [typed (: 42 i32)] (convert i64 {})))"
+                 expression)
+        (let [(mut s) (from-source (str text))]
+          (match (sole-object! (mut s) 0 machine)
+            (Ok [buffer]
+                (assert (> (len (target/bytes buffer)) 0))
+                (target/LLVMDisposeMemoryBuffer buffer))
+            (Err [error] (compiler/free-error! a error) (assert false)))
+          (loader/free-session! (mut s)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest failed-deferred-arguments-stay-semantic-errors-and-restore-scopes
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for expression ["(second (missing) typed)"
+                     "(second (let [leaked (: 1 i32)] (zero)) leaked)"
+                     "(second (block* :gone (zero)) (break :gone typed))"
+                     "(second (loop (break (zero))) true)"
+                     "(second (do (zero) (: 1 i64)) typed)"]
+      (let [(mut text) (StrBuf::new a)]
+        (format! (mut text)
+                 "(defprimitive raw :llvm-ir) (defprimitive convert :cast)
+          (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+          (defn second [T] [(x T) (y T)] (-> T) y)
+          (defn main [] (-> i64) (let [typed (: 42 i32)] (convert i64 {})))"
+                 expression)
+        (let [(mut s) (from-source (str text))]
+          (match (sole-object! (mut s) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error]
+                 (match error (compiler/Body [_] 0) (_ (assert false)))
+                 (compiler/free-error! a error)))
+          (loader/free-session! (mut s)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest deferred-retry-failure-keeps-the-initial-source-diagnostic
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir) (defprimitive convert :cast)
+          (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+          (defn second [T] [(x T) (y T)] (-> T) y)
+          (defn main [] (-> i64) (let [typed (: 42 i32)]
+            (convert i64 (second (if true (zero) false) typed))))")]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (match (sole-object! (mut s) 0 machine)
+      (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+      (Err [error]
+           (match error
+             (compiler/Body [body-error]
+                            (match body-error
+                              (bodies/Unsupported [owner site]
+                                                  (let [decl
+                                                          (get (.declarations (.index s))
+                                                               (cast i64 owner))
+                                                        file
+                                                          (get (.files (.store s))
+                                                               (cast i64
+                                                                     (.file decl)))]
+                                                    (match (.tree file)
+                                                      (None [] (assert false))
+                                                      (Some [tree]
+                                                            (assert-eq (syntax/symbol-name tree
+                                                                                           (slice (.bytes file))
+                                                                                           (.first (syntax/at tree
+                                                                                                              site)))
+                                                                       "zero")))))
+                              (_ (assert false))))
+             (_ (assert false)))
+           (compiler/free-error! a error)))
+    (loader/free-session! (mut s))
+    (target/close! (mut machine))))
+
+(deftest nested-deferred-calls-use-the-iterative-checker
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut text) (StrBuf::new a)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (push-str! (mut text)
+               "(defprimitive raw :llvm-ir) (defprimitive convert :cast)
+      (defn zero [T] [] (-> T) (raw T [] \"ret $ret zeroinitializer\"))
+      (defn second [T] [(x T) (y T)] (-> T) y)
+      (defn main [] (-> i64) (let [typed (: 42 i32)] (convert i64 (second ")
+    (for _ (range 0 100) (push-str! (mut text) "(second "))
+    (push-str! (mut text) "(zero)")
+    (for _ (range 0 100) (push-str! (mut text) " (zero))"))
+    (push-str! (mut text) " typed))))")
+    (let [(mut s) (from-source (str text))]
+      (match (sole-object! (mut s) 0 machine)
+        (Ok [buffer]
+            (assert (> (len (target/bytes buffer)) 0))
+            (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (loader/free-session! (mut s)))
+    (free! (mut text))
+    (target/close! (mut machine))))
+
+(deftest target-layout-queries-specialize-types-and-field-offsets-before-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defstruct Pair [(a u8) (b i64)]) (defalias PublicPair Pair) (defn main [] (-> i64) (sizeof PublicPair))"
+                 "(defstruct Pair [(a u8) (b i64)]) (defn main [] (-> i64) (alignof Pair))"
+                 "(defstruct Pair [(a u8) (b i64)]) (defn main [] (-> i64) (offsetof Pair b))"
+                 "(defprimitive bytes :sizeof) (defstruct Box [T] [(value T)])
+                  (defn size [T] [] (-> i64) (bytes (Box T))) (defn main [] (-> i64) (size [i32]))"
+                 "(defstruct Box [T] [(value T)]) (defn offset [T] [] (-> i64) (offsetof (Box T) value))
+                  (defn main [] (-> i64) (offset [i64]))"
+                 "(defsum Choice (Empty) (Value [(x i32)])) (defn main [] (-> i64) (sizeof Choice))"
+                 "(defprimitive sizeof :iadd) (defn main [] (-> i64) (sizeof 20 22))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest layout-queries-reject-invalid-or-unresolved-source-without-native-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (for source ["(defn main [] (-> i64) (sizeof))"
+                 "(defn main [] (-> i64) (alignof i32 i64))"
+                 "(defn main [] (-> i64) (offsetof i32 missing))"
+                 "(defn main [] (-> i64) (sizeof void))"
+                 "(defstruct Point [(x i32)]) (defn main [] (-> i64) (offsetof Point missing))"
+                 "(defstruct Point [(x i32)]) (defn main [] (-> i64) (offsetof Point :x))"
+                 "(defsum Choice (Empty)) (defn main [] (-> i64) (offsetof Choice Empty))"
+                 "(defstruct Node [(next Node)]) (defn main [] (-> i64) 42)"
+                 "(defstruct Bad [(value (ref i32))]) (defn main [] (-> i64) 42)"
+                 "(defstruct Bad [T] [(value (ref T))]) (defn main [] (-> i64) 42)"
+                 "(defstruct Custom :layout (unknown-layout) []) (defn main [] (-> i64) 42)"
+                 "(defstruct Box [T] [(value T)]) (defn main [] (-> i64) (sizeof Box))"
+                 "(defn main [] (-> i32) (sizeof i64))"
+                 ; a function may not take the name of a primitive form bound bare
+                 "(defprimitive sizeof :sizeof) (defn sizeof [] (-> i64) 42) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error
+                 (compiler/Lowering [_ _] (assert false))
+                 (compiler/Target [_] (assert false))
+                 (_ 0))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest native-struct-field-addresses-follow-typed-places
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive allocate :alloc-stack) (defprimitive address :field) (defprimitive put :store!)
+                  (defstruct P [(pad u8) (x i64)]) (defn main [] (-> i64)
+                    (let [p (allocate P)] (put (address p x) 42) (.x p)))"
+                 "(defprimitive allocate :alloc-stack) (defprimitive field :field) (defprimitive put :store!)
+                  (defstruct P [(x i64)]) (defn read [(p (ref P))] (-> i64) (.x p))
+                  (defn write [(p (mut P))] (-> i64) (set! (.x p) 42) 0)
+                  (defn main [] (-> i64) (let [p (allocate P)] (write p) (read p)))"
+                 "(defprimitive allocate :alloc-stack) (defprimitive field :field) (defprimitive put :store!)
+                  (defprimitive fetch :load) (defstruct Box [T] [(value T)])
+                  (defn get [T] [(p (ptr (Box T)))] (-> T) (fetch (field p value)))
+                  (defn main [] (-> i64) (let [p (allocate (Box i64))] (put (field p value) 42) (get [i64] p)))"
+                 "(defprimitive allocate :alloc-stack) (defprimitive at :index)
+                  (defstruct Box [T] [(value T)]) (defn main [] (-> i64)
+                    (let [p (allocate (array (Box i64) 2))] (set! (.value (at p 1)) 42) (.value (at p 1))))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest field-projection-preserves-readonly-permissions-and-declaration-kinds
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive field :field) (defstruct P [(x i64)])
+                  (defn bad [(p (ref P))] (-> i64) (set! (.x p) 42)) (defn main [] (-> i64) 42)"
+                 "(defprimitive field :field) (defprimitive put :store!) (defstruct P [(x i64)])
+                  (defn bad [(p (ref P))] (-> i64) (put (field p x) 42)) (defn main [] (-> i64) 42)"
+                 "(defprimitive field :field) (defstruct P [(x i64)])
+                  (defn bad [(p (ref P))] (-> i64) (mut (.x p)) 42) (defn main [] (-> i64) 42)"
+                 "(defprimitive field :field) (defstruct P [(x i64)])
+                  (defn bad [(p (ptr P))] (-> i64) (.missing p)) (defn main [] (-> i64) 42)"
+                 "(defprimitive field :field) (defsum P (Value [(x i64)]))
+                  (defn bad [(p (ptr P))] (-> i64) (.x p)) (defn main [] (-> i64) 42)"
+                 "(defprimitive field :field) (defn main [] (-> i64) (field 42 x))"
+                 "(defprimitive field :field) (defn main [] (-> i64) (field 42 :x))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error (compiler/Body [_] 0) (_ (assert false)))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest plain-nominal-parameters-are-readonly-views
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive allocate :alloc-stack) (defstruct P [(x i64)])
+                  (defn read [(p P)] (-> i64) (.x p))
+                  (defn forward [(p P)] (-> i64) (read p))
+                  (defn main [] (-> i64) (let [p (allocate P)] (set! (.x p) 42) (forward p)))"
+                 "(defprimitive allocate :alloc-stack) (defstruct Box [T] [(value T)])
+                  (defn read [T] [(p (Box T))] (-> T) (.value p))
+                  (defn main [] (-> i64) (let [p (allocate (Box i64))] (set! (.value p) 42) (read [i64] p)))"
+                 "(defsum S (Empty) (Value [(x i64)])) (defn ignore [(s S)] (-> i64) 42)
+                  (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest nominal-views-do-not-enable-mutation-or-pointer-value-confusion
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defstruct P [(x i64)]) (defstruct Q [(x i64)])
+                  (defn bad [(q Q)] (-> P) q) (defn main [] (-> i64) 42)"
+                 "(defstruct P [(x i64)]) (defn bad [(p P)] (-> i64) (set! (.x p) 42))
+                  (defn main [] (-> i64) 42)"
+                 "(defstruct P [(x i64)]) (defn bad [(p P)] (-> i64) (mut (.x p)) 42)
+                  (defn main [] (-> i64) 42)"
+                 "(defprimitive allocate :alloc-stack) (defstruct P [(x i64)])
+                  (defn unused [T] [(p T)] (-> i64) 42)
+                  (defn main [] (-> i64) (let [p (allocate P)] (unused [P] p)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest nominal-values-copy-return-and-specialize-without-changing-view-contracts
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive allocate :alloc-stack) (defstruct P [(x i64)])
+                  (defn copy [(p P)] (-> P) p)
+                  (defn main [] (-> i64) (let [p (allocate P)] (set! (.x p) 42) (.x (copy p))))"
+                 "(defprimitive allocate :alloc-stack) (defprimitive fetch :load) (defstruct P [(x i64)])
+                  (defn identity [T] [(x T)] (-> T) x)
+                  (defn main [] (-> i64) (let [p (allocate P)] (set! (.x p) 42) (.x (identity [P] (fetch p)))))"
+                 "(defprimitive allocate :alloc-stack) (defprimitive field :field) (defprimitive put :store!)
+                  (defstruct P [(x i64)]) (defstruct Box [T] [(value T)])
+                  (defn get [T] [(b (ptr (Box T)))] (-> T) (.value b))
+                  (defn main [] (-> i64) (let [b (allocate (Box P))] (set! (.x (.value b)) 42) (.x (get [P] b))))"
+                 "(defstruct P [(x i64)]) (defn copy [(p P)] (-> P) (let [(mut q) (: p P)] q))
+                  (defn main [] (-> i64) 42)"
+                 "(defprimitive raw :llvm-ir) (defstruct P [(x i64)])
+                  (defn identity [T] [(x T)] (-> T) (raw T [x] \"ret $ret $0\"))
+                  (defn main [] (-> i64) (let [p (identity [P] (raw P [] \"ret $ret zeroinitializer\"))] (.x p)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest struct-constructors-check-fields-generics-and-order-metadata
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defstruct P [(x i64) (y i64)]) (defn main [] (-> i64) (.x (P :y 2 :x 42)))"
+                 "(defprimitive zero :zeroed) (defstruct Empty []) (defn empty [] (-> Empty) (zero Empty)) (defn main [] (-> i64) 42)"
+                 "(defstruct Box [T] [(value T)]) (defn box [T] [(x T)] (-> (Box T)) (Box [T] :value x))
+                  (defn main [] (-> i64) (.value (box [i64] 42)))"
+                 "(defstruct Box [T] [(value T)]) (defn box [] (-> (Box i64)) (Box :value 42))
+                  (defn main [] (-> i64) (.value (box)))"
+                 "(defstruct P [(x i64) (a (array i64 2))])
+                  (defn main [] (-> i64) (.x (P :x 42 :a [1 2])))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest malformed-struct-constructor-arguments-reject-before-native-lowering
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defstruct P [(x i64) (y i64)]) (defn main [] (-> i64) (.x (P :x 1 :x 42)))"
+                 "(defstruct P [(x i64)]) (defn main [] (-> i64) (.x (P :missing 42)))"
+                 "(defstruct P [(x i64)]) (defn main [] (-> i64) (.x (P)))"
+                 "(defstruct P [(x i64)]) (defn main [] (-> i64) (.x (P :x)))"
+                 "(defstruct P [(x i64) (y i64)]) (defn main [] (-> i64) (.x (P :x 42 2)))"
+                 "(defstruct P [(x i64) (y i64)]) (defn main [] (-> i64) (.x (P 42 :y 2)))"
+                 "(defstruct P [(x i64)]) (defn main [] (-> i64) (.x (P true)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error (compiler/Body [_] 0) (_ (assert false)))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest wide-constructors-and-deferred-peers-preserve-the-shared-operand-pool
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut text) (StrBuf::new a)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (push-str! (mut text) "(defstruct Wide [")
+    (for i (range 0 1000) (format! (mut text) "(f{} i64) " i))
+    (push-str! (mut text) "]) (defn main [] (-> i64) (.f0 (Wide ")
+    (for i (range 0 1000) (format! (mut text) ":f{} {} " (- 999 i) i))
+    (push-str! (mut text) ")))")
+    (for source [(str text)
+                 "(defprimitive zero :zeroed) (defstruct P [(x i64)])
+                  (defn make [T] [] (-> T) (zero T))
+                  (defn choose [T] [(x T) (y T)] (-> T) y)
+                  (defn main [] (-> i64) (.x (choose (make) (P :x 42))))"
+                 "(defprimitive zero :zeroed) (defstruct Block [(const N i64)] [(items (array i64 N))])
+                  (defn main [] (-> i64) (let [b (Block [(const 2)] :items [40 2])] (sizeof (Block 2))))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (free! (mut text))
+    (target/close! (mut machine))))
+
+(deftest constructors-infer-scoped-field-types-and-constant-extents
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defstruct Box [T] [(value T)]) (defn main [] (-> i64) (.value (Box :value 42)))"
+                 "(defstruct Duo [T] [(x T) (y T)]) (defn main [] (-> u32) (.x (Duo :x (: 42 u32) :y (: 1 u32))))"
+                 "(defstruct Box [T] [(value T)]) (defn wrap [T] [(x T)] (-> T)
+                    (let [b (Box :value x)] (.value b))) (defn main [] (-> i64) (wrap [i64] 42))"
+                 "(defstruct Vectors [T (const N i64)] [(x (array T N)) (y (array T N))])
+                  (defn main [] (-> i64) (let [b (Vectors :x [1 2] :y [40 2])] 42))"
+                 "(defprimitive zero :zeroed) (defstruct Box [T] [(value T)])
+                  (defn make [T] [] (-> T) (zero T)) (defn choose [T] [(x T) (y T)] (-> T) y)
+                  (defn main [] (-> i64) (.value (choose (make) (Box :value 42))))"
+                 "(defstruct Vectors [T (const N i64)] [(x (array T N)) (y (array T N))])
+                  (defn clone [T (const N i64)] [(x (array T N))] (-> (Vectors T N))
+                    (let [b (Vectors :x x :y x)] b))
+                  (defn main [] (-> i64) (let [b (clone [i64 (const 2)] [40 2])] 42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest constructor-inference-preserves-default-literal-types-and-missing-context-errors
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defstruct Duo [T] [(x T) (y T)])
+                  (defn main [] (-> i64) (let [b (Duo :x 1 :y (: 2 u32))] 42))"
+                 "(defstruct Duo [T] [(x T) (y T)])
+                  (defn main [] (-> i64) (let [b (Duo :x (: 1 u32) :y 2)] 42))"
+                 "(defstruct Duo [T] [(x T) (y T)])
+                  (defn main [] (-> i64) (let [b (Duo :x true :y 42)] 42))"
+                 "(defstruct Vectors [T (const N i64)] [(x (array T N)) (y (array T N))])
+                  (defn main [] (-> i64) (let [b (Vectors :x [1] :y [2 3])] 42))"
+                 "(defprimitive zero :zeroed) (defstruct Duo [T] [(x T) (y T)])
+                  (defn make [T] [] (-> T) (zero T))
+                  (defn main [] (-> i64) (let [b (Duo :x (make) :y 42)] 42))"
+                 "(defstruct Box [T U] [(value T)]) (defn main [] (-> i64) (.value (Box :value 42)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error (compiler/Body [_] 0) (_ (assert false)))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest sum-constructors-support-selected-payloads-generics-and-namespace-resolution
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(extern exit [i32] (-> never)) (defsum Choice (Value [(x i64)]))
+                  (defn make [] (-> Choice) (Value (exit 42))) (defn main [] (-> i64) (let [c (make)] 0))"
+                 "(defsum Choice (Empty) (Value [(x i64)])) (defstruct Empty [])
+                  (defn make [] (-> Choice) (Empty)) (defn main [] (-> i64) (let [c (make)] 42))"
+                 "(defstruct Cell [(x i64)]) (defsum Choice (Cell [(x i64)]))
+                  (defn make [] (-> Choice) (Cell :x 42)) (defn main [] (-> i64) (let [c (make)] 42))"
+                 "(defsum Choice (Cell [(x i64)])) (defstruct Cell [(x i64)])
+                  (defn make [] (-> Choice) (Cell :x 42)) (defn main [] (-> i64) (let [c (make)] 42))"
+                 "(defsum Choice (Value [(x i64)])) (defalias Build Value)
+                  (defn make [] (-> Choice) (Build 42)) (defn main [] (-> i64) (let [c (make)] 42))"
+                 "(defsum Choice (Empty) (Value [(x i64)]))
+                  (defn make [] (-> Choice) (Value 42)) (defn main [] (-> i64) (let [c (make)] 42))"
+                 "(defsum Maybe [T] (Absent) (Present [(value T)]))
+                  (defn none [T] [] (-> (Maybe T)) (Absent))
+                  (defn main [] (-> i64) (let [a (none [i64]) b (Present :value 42)] 42))"
+                 "(defsum Token (Token [(value i64)]))
+                  (defn make [] (-> Token) (Token :value 42)) (defn main [] (-> i64) (let [t (make)] 42))"
+                 "(module model) (export Choice Value) (defsum Choice (Empty) (Value [(x i64)]))
+                  (module app) (import \"model\" :as m :use * :rename [[Value Build]])
+                  (defn make [] (-> m/Choice) (Build 42)) (defn main [] (-> i64) (let [c (make)] 42))"
+                 "(defsum Choice (Empty) (Pair [(x i64) (y i64)]))
+                  (defn main [] (-> i64) (let [c (Pair :y 2 :x 40)] 42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest sum-constructor-errors-do-not-reach-native-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(module model) (export Choice) (defsum Choice (Value [(x i64)]))
+                  (module app) (import \"model\" :as m)
+                  (defn make [] (-> m/Choice) (m/Value 42)) (defn main [] (-> i64) 42)"
+                 "(defsum S (Empty) (Pair [(x i64) (y i64)]))
+                  (defn main [] (-> i64) (let [s (Pair :x 1 :x 2)] 42))"
+                 "(defsum S (Value [(x i64)])) (defn main [] (-> i64) (let [s (Value)] 42))"
+                 "(defsum S (Value [(x i64)])) (defn main [] (-> i64) (let [s (Value true)] 42))"
+                 "(defsum S (Pair [(x i64) (y i64)])) (defn main [] (-> i64) (let [s (Pair 1 :y 2)] 42))"
+                 "(defsum S (Value [(x i64)])) (defn main [] (-> i64) (let [s (Value :missing 42)] 42))"
+                 "(defsum Maybe [T] (Absent) (Present [(value T)]))
+                  (defn main [] (-> i64) (let [s (Absent)] 42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error (compiler/Body [_] 0) (_ (assert false)))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest sum-matches-check-arm-scopes-payloads-and-control-flow
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defsum S (Empty) (Value [(x i64)]))
+                  (defn read [(s S)] (-> i64) (match s (Empty [] 0) (Value [x] x)))
+                  (defn main [] (-> i64) (read (Value 42)))"
+                 "(defsum S (A) (B) (C [(x i64)]))
+                  (defn main [] (-> i64) (match (C 42) (C [x] x) (_ 1)))"
+                 "(defstruct P [(x i64)]) (defsum S (Empty) (Value [(p P)]))
+                  (defn read [(s S)] (-> i64) (match s (Value [p] (.x p)) (Empty [] 0)))
+                  (defn main [] (-> i64) (read (Value (P :x 42))))"
+                 "(defsum Maybe [T] (Absent) (Present [(x T)]))
+                  (defn read [T] [(s (Maybe T))] (-> T) (match s (Present [x] x) (Absent [] (loop (continue)))))
+                  (defn main [] (-> i64) (read [i64] (Present 42)))"
+                 "(extern exit [i32] (-> never)) (defsum S (A) (B))
+                  (defn main [] (-> i64) (match (A) (A [] (exit 42)) (B [] (exit 1))))"
+                 "(defsum S (A) (B)) (defn main [] (-> i64) (match (A) (A []) (B [])) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest sum-match-errors-stop-before-native-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defsum S (A) (B)) (defn main [] (-> i64) (match (A)))"
+                 "(defsum S (A) (B)) (defn main [] (-> i64) (match (A) (A [] 0)))"
+                 "(defsum S (A) (B)) (defn main [] (-> i64) (match (A) (A [] 0) (A [] 1) (B [] 2)))"
+                 "(defsum S (A) (B)) (defn main [] (-> i64) (match (A) (_ 0) (B [] 1)))"
+                 "(defsum S (A) (B)) (defn main [] (-> i64) (match (A) (Unknown [] 0) (B [] 1)))"
+                 "(defsum S (A) (B [(x i64)])) (defn main [] (-> i64) (match (B 1) (A [] 0) (B [] 1)))"
+                 "(defsum S (A) (B [(x i64)])) (defn main [] (-> i64) (match (B 1) (A [] 0) (B [1] 1)))"
+                 "(defsum S (A) (B [(x i64)])) (defn main [] (-> i64) (match (B 1) (A [] 0) (B [x] x)) x)"
+                 "(defsum S (A) (B [(x i64)])) (defn main [] (-> i64) (match (B 1) (A [] 0) (B [x] (set! x 2) x)))"
+                 "(defprimitive widen :cast) (defsum S (A) (B [(x u8)])) (defn main [] (-> i64) (let [v (match (B 0) (A [] 256) (B [x] x))] (widen i64 v)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest function-addresses-and-indirect-calls-preserve-canonical-signatures
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn value [] (-> i64) 42) (defn main [] (-> i64) (invoke (address value)))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn identity [(x i64)] (-> i64) x)
+                  (defn main [] (-> i64) (let [f (address identity)] (invoke f 42)))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn identity [T] [(x T)] (-> T) x)
+                  (defn main [] (-> i64) (invoke (address identity [i64]) 42))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn identity [T] [(x T)] (-> T) x)
+                  (defn generic [T] [(x T)] (-> T) (invoke (address identity [T]) x))
+                  (defn main [] (-> i64) (generic [i64] 42))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defstruct Pair [(x i64)]) (defn read [(p Pair)] (-> i64) (.x p))
+                  (defn main [] (-> i64) (invoke (address read) (Pair :x 42)))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (extern exit [i32] (-> never)) (defn main [] (-> i64) (invoke (address exit) 42))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defprimitive fetch :load) (defn value [] (-> i64) 42)
+                  (defn main [] (-> i64) (let [(mut f) (address value)] (invoke (fetch f))))"
+                 "(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+                  (module app) (import \"coil.cc\" :as cc)
+                  (defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn value [(x i64)] (-> i64) x)
+                  (defn apply [(f (fnptr (cc/C) [i64] i64))] (-> i64) (invoke f 42))
+                  (defn main [] (-> i64) (apply (address value)))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn value [] (-> i64) 42) (defalias alias value)
+                  (defn main [] (-> i64) (invoke (address alias)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest malformed-function-addresses-and-indirect-calls-reject-before-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive address :fnptr-of) (defn main [] (-> i64) (let [f (address)] 42))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f [] (-> i64) 42) (defn main [] (-> i64) (invoke (address f [])))"
+                 "(defn f [] (-> i64) 42) (defn main [] (-> i64) (f []))"
+                 "(defprimitive address :fnptr-of) (defn main [] (-> i64) (let [f (address 42)] 42))"
+                 "(defprimitive address :fnptr-of) (defn main [] (-> i64) (let [f (address missing)] 42))"
+                 "(defprimitive invoke :call-ptr) (defn main [] (-> i64) (invoke))"
+                 "(defprimitive invoke :call-ptr) (defn main [] (-> i64) (invoke 42))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f [(x i64)] (-> i64) x) (defn main [] (-> i64) (invoke (address f)))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f [(x i64)] (-> i64) x) (defn main [] (-> i64) (invoke (address f) true))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f [(x u8)] (-> i64) 42) (defn main [] (-> i64) (invoke (address f) 256))"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f [T] [(x T)] (-> T) x) (defn main [] (-> i64) (invoke (address f) 42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest anonymous-entry-imports-resolve-types-and-value-aliases
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(import \"model\" :as m :use [value] :rename [[value chosen]])
+                  (defn main [] (-> i64) (chosen 42))
+                  (module model) (export value) (defn value [(x i64)] (-> i64) x)"
+                 "(import \"model\" :as m)
+                  (defn main [] (-> i64) (m/read (m/Pair :x 42)))
+                  (module model) (export Pair read) (defstruct Pair [(x i64)])
+                  (defn read [(p Pair)] (-> i64) (.x p))"
+                 "(import \"coil.cc\" :as cc) (defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn value [(x i64)] (-> i64) x)
+                  (defn apply [(f (fnptr (cc/C) [i64] i64))] (-> i64) (invoke f 42))
+                  (defn main [] (-> i64) (apply (address value)))
+                  (module coil.cc) (export NativeCc C) (defsum NativeCc (C))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest native-conventions-flow-through-direct-indirect-generic-and-entry-calls
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(module coil.cc) (export NativeCc C Fast Tail SwiftTail) (defsum NativeCc (C) (Fast) (Tail) (SwiftTail))
+                  (module app) (import \"coil.cc\" :as cc) (defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f :cc (cc/Fast) [(x i64)] (-> i64) x)
+                  (defn apply [(f (fnptr (cc/Fast) [i64] i64))] (-> i64) (invoke f 42))
+                  (defn main [] (-> i64) (f (apply (address f))))"
+                 "(module coil.cc) (export NativeCc C Fast) (defsum NativeCc (C) (Fast))
+                  (module app) (import \"coil.cc\" :as cc) (defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn f :cc (cc/Fast) [T] [(x T)] (-> T) x)
+                  (defn main [] (-> i64) (invoke (address f [i64]) (f [i64] 42)))"
+                 "(module coil.cc) (export NativeCc C Fast) (defsum NativeCc (C) (Fast))
+                  (module app) (import \"coil.cc\" :as cc) (defn main :cc (cc/Fast) [] (-> i64) 42)"
+                 "(module coil.cc) (export NativeCc C Fast) (defsum NativeCc (C) (Fast))
+                  (module app) (import \"coil.cc\" :as cc)
+                  (extern labs :cc (cc/C) [i64] (-> i64)) (defn main [] (-> i64) (labs -42))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest mismatched-pointer-conventions-and-custom-conventions-stop-before-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(module coil.cc) (export NativeCc C Fast) (defsum NativeCc (C) (Fast))
+                  (module app) (import \"coil.cc\" :as cc) (defprimitive address :fnptr-of)
+                  (defn f :cc (cc/Fast) [(x i64)] (-> i64) x)
+                  (defn apply [(f (fnptr (cc/C) [i64] i64))] (-> i64) 42)
+                  (defn main [] (-> i64) (apply (address f)))"
+                 "(defn f :cc unknown [] (-> i64) 42) (defn main [] (-> i64) (f))"
+                 "(defn f :cc unknown :cc other [] (-> i64) 42) (defn main [] (-> i64) (f))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest packed-macro-native-entries-cannot-be-selected-by-empty-type-arguments
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defn take [(head Code) & (tail Code)] (-> Code) head)
+                  (defn invalid [(x Code)] (-> Code) (take [] x x)) (defn main [] (-> i64) 42)"
+                 "(defprimitive address :fnptr-of) (defprimitive invoke :call-ptr)
+                  (defn take [& (tail Code)] (-> Code) tail)
+                  (defn invalid [(x Code)] (-> Code) (invoke (address take []) x)) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error] (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest runtime-roots-cannot-reach-compile-time-bodies-or-phase-only-types
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive count :code-count) (defn helper [] (-> i64) (count '(a b)))
+                  (defn main [] (-> i64) (helper))"
+                 "(defprimitive count :code-count) (defn helper [] (-> i64) (count '(a b)))
+                  (defn wrapper [] (-> i64) (helper)) (defn main [] (-> i64) (wrapper))"
+                 "(defprimitive count :code-count) (defprimitive address :fnptr-of)
+                  (defn helper [] (-> i64) (count '(a b)))
+                  (defn main [] (-> i64) (let [f (address helper)] 42))"
+                 "(defprimitive count :code-count) (defn first [] (-> i64) (second))
+                  (defn second [] (-> i64) (do (count '(a b)) (first)))
+                  (defn main [] (-> i64) (first))"
+                 "(defprimitive count :code-count) (defn helper [T] [(x T)] (-> i64) (count '(a b)))
+                  (defn main [] (-> i64) (helper [i64] 42))"
+                 "(defprimitive count :code-count) (defn main [] (-> i64) (count '(a b)))"
+                 "(defstruct Box [(syntax Code)]) (defprimitive cast :cast)
+                  (defn helper [(p (ptr Box))] (-> i64) 42)
+                  (defn main [] (-> i64) (helper (cast (ptr Box) 0)))"
+                 "(defprimitive size :sizeof) (defn main [] (-> i64) (size Code))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error
+                 (compiler/Phase [owner site seed]
+                                 (assert (!= owner 0))
+                                 (assert (!= seed 0))
+                                 (assert (!= site 0)))
+                 (_ (assert false)))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest phase-filtering-still-checks-invalid-unused-metaprogram-queries
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(defprimitive count :code-count) (defprimitive size :sizeof)
+                  (defn helper [] (-> i64) (do (count '(a b)) (size void)))
+                  (defn main [] (-> i64) 42)"
+                 "(defprimitive count :code-count) (defprimitive offset :offsetof) (defstruct Plain [(x i64)])
+                  (defn helper [] (-> i64) (do (count '(a b)) (offset Plain missing)))
+                  (defn main [] (-> i64) 42)"
+                 "(defprimitive count :code-count) (defprimitive offset :offsetof) (defstruct Plain [(x i64)])
+                  (defn helper [T] [(x T)] (-> i64) (do (count '(a b)) (offset Plain missing)))
+                  (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [error]
+               (match error
+                 (compiler/Body [(bodies/Source [_])] 0)
+                 (_ (assert false)))
+               (compiler/free-error! a error)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest primitive-definition-aliases-retain-native-opcode-identity
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(module app) (defprimitive add :iadd) (def plus add)
+                  (defn main [] (-> i64) (plus 40 2))"
+                 "(module app) (def plus next) (def next add) (defprimitive add :iadd)
+                  (defn main [] (-> i64) (plus 40 2))"
+                 "(module ops) (export add) (defprimitive add :iadd)
+                  (module app) (import \"ops\" :as p) (def plus p/add)
+                  (defn main [] (-> i64) (plus 40 2))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest staging-metadata-failure-can-recover-with-the-original-model
+  (let [a (malloc-allocator)
+        (mut original)
+          (from-source "(defstruct Holder [(value i64)]) (defn m [] (-> Code) '42)")
+        (mut invalid)
+          (from-source "(defstruct Holder [(value i64)]) (defn m [(const N Missing)] [] (-> Code) '42)")
+        (mut first-model) (types/new a)
+        (mut second-model) (types/new a)
+        (mut metadata) (compiler/new-staging-metadata a)]
+    (assert-eq (len (.declarations (.index original)))
+               (len (.declarations (.index invalid))))
+    (match (compiler/staging-metadata! (mut metadata)
+                                       (mut original)
+                                       (.index original)
+                                       (mut first-model)
+                                       64)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (match (compiler/staging-metadata! (mut metadata)
+                                       (mut invalid)
+                                       (.index invalid)
+                                       (mut second-model)
+                                       64)
+      (Ok [_] (assert false))
+      (Err [error] (compiler/free-error! a error)))
+    (assert (not (.ready metadata)))
+    (match (compiler/staging-metadata! (mut metadata)
+                                       (mut original)
+                                       (.index original)
+                                       (mut first-model)
+                                       64)
+      (Ok [_] 0)
+      (Err [error] (compiler/free-error! a error) (assert false)))
+    (compiler/free-staging-metadata! (mut metadata))
+    (types/free-table! (mut second-model))
+    (types/free-table! (mut first-model))
+    (loader/free-session! (mut invalid))
+    (loader/free-session! (mut original))))
+
+(deftest function-pointer-casts-emit-native-objects
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (invoke (cast (fnptr (cc/C) [i64] i64) (cast (ptr i8) (address helper))) 42))"
+                 "(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (invoke (cast (fnptr (cc/C) [i64] i64) (address unsigned)) 42))"
+                 "(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (let [(mut f) (address helper)] (invoke (cast (fnptr (cc/C) [i64] i64) (cast (ptr i8) f)) 42)))"
+                 "(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (let [(mut f) (address helper) slot (cast (ptr (fnptr (cc/C) [i64] i64)) (mut f))] (invoke (fetch slot) 42)))"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest direct-numeric-and-borrow-function-pointer-casts-reject
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    ; Each is the reference's diagnostic for a cast outside int, float, ptr and borrow-to-ptr.
+    (for [source message]
+      [["(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (do (cast (fnptr (cc/C) [i64] i64) 42) 42))"
+        "in 'app.main': cast only converts among int, float, and ptr, or a borrow to a ptr (got i64 to (fnptr (coil.cc.C) [i64] i64))"]
+       ["(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (do (cast i64 (address helper)) 42))"
+        "in 'app.main': cast only converts among int, float, and ptr, or a borrow to a ptr (got (fnptr (coil.cc.C) [i64] i64) to i64)"]
+       ["(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (do (cast f64 (address helper)) 42))"
+        "in 'app.main': cast only converts among int, float, and ptr, or a borrow to a ptr (got (fnptr (coil.cc.C) [i64] i64) to f64)"]
+       ["(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (do (cast (fnptr (cc/C) [i64] i64) 42.0) 42))"
+        "in 'app.main': cast only converts among int, float, and ptr, or a borrow to a ptr (got f64 to (fnptr (coil.cc.C) [i64] i64))"]
+       ["(module coil.cc) (export NativeCc C) (defsum NativeCc (C))
+          (module app) (import \"coil.cc\" :as cc)
+          (defprimitive address :fnptr-of) (defprimitive cast :cast)
+          (defprimitive invoke :call-ptr) (defprimitive fetch :load)
+          (defn helper [(x i64)] (-> i64) x) (defn unsigned [(x u64)] (-> u64) x)
+          (defn main [] (-> i64) (let [(mut f) (address helper)] (do (cast (fnptr (cc/C) [i64] i64) (mut f)) 42)))"
+        "in 'app.main': cast only converts among int, float, and ptr, or a borrow to a ptr (got (mut (fnptr (coil.cc.C) [i64] i64)) to (fnptr (coil.cc.C) [i64] i64))"]]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+          (Err [(compiler/Body [(bodies/Source [diag])])]
+               (assert-eq (.msg diag) message))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest declaration-annotations-cannot-be-silently-dropped
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    ; Each is the reference's diagnostic: an undeclared annotation, or the
+    ; malformed :cc the program's parse reports first.
+    (for [text message]
+      [["(defn main :mystery 42 [] (-> i64) 42)"
+        "unknown annotation ':mystery'"]
+       ["(defn unused :mystery 42 [] (-> i64) 17) (defn main [] (-> i64) 42)"
+        "unknown annotation ':mystery'"]
+       ["(defn main :cc 0 :mystery 42 [] (-> i64) 42)"
+        "defn :cc: a calling convention is a coil.cc.NativeCc value, such as (cc/C), or the name of a defcc"]]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [(compiler/Body [(bodies/Source [diag])])]
+               (assert-eq (.msg diag) message))
+          (Err [error] (compiler/free-error! a error) (assert false))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest inherent-scalar-receiver-calls-produce-object-code
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(impl i64 (read [(x i64)] (-> i64) x)) (defn main [] (-> i64) (read 42))"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error) (assert false))
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest export-validation-uses-published-names-through-renamed-cyclic-reexports
+  (let [(mut source)
+          (from-source "(module origin) (export One) (deftrait One [Self] (value [(x Self)] (-> i64)))
+           (impl One i64 (value [(x i64)] (-> i64) x))
+           (module loop) (import \"facade\" :reexport)
+           (module facade) (export Public) (import \"loop\" :reexport)
+           (import \"origin\" :rename [[One Public]] :reexport)
+           (module app) (import \"facade\" :use [Public]) (defn main [] (-> i64) (value 42))")]
+    (match (compiler/supported source) (None [] 0) (_ (assert false)))
+    (loader/free-session! (mut source))))
+
+(deftest inline-policies-resolve-canonical-constructors-through-imports
+  (let [(mut source)
+          (from-source "(module coil.core) (defsum InlinePolicy (Always) (Hint) (Never))
+           (module app) (import \"coil.core\" :as policy :use [Always] :rename [[Always Force]])
+           (defn first :inline (Force) [] (-> i64) 1)
+           (defn second :inline (policy/Hint) [] (-> i64) 2)
+           (defn third :inline (policy/Never) [] (-> i64) 3)
+           (defn plain [] (-> i64) 4)")
+        env (compiler/environment source)]
+    (for pair [["first" "1"] ["second" "2"] ["third" "3"] ["plain" "0"]]
+      (let [owner
+              (declarations/lookup (.index source)
+                                   (modules/lookup (.graph source)
+                                                   (names/find (.symbols source)
+                                                               "app"))
+                                   (names/find (.symbols source) (get pair 0)))
+            expected
+              (cond (= (get pair 1) "1") (: 1 u32)
+                    (= (get pair 1) "2") 2
+                    (= (get pair 1) "3") 3
+                    :else 0)]
+        (match (compiler/annotation-policy env
+                                           (get (.declarations (.index source))
+                                                (cast i64 owner)))
+          (Ok [policy] (assert-eq policy expected))
+          (_ (assert false)))))
+    (loader/free-session! (mut source))))
+
+(defstruct InlineCase [(text (slice u8)) (message (slice u8))])
+
+(deftest inline-policy-rejects-untyped-values-and-constructor-spelling-impostors
+  (for expectation [(InlineCase
+                      :text
+                        "(defsum InlinePolicy (Always) (Hint) (Never)) (defn main :inline (Always) [] (-> i64) 42)"
+                      :message "")
+                    (InlineCase
+                      :text
+                        "(module coil.core) (defsum Other (Always)) (defn main :inline (Always) [] (-> i64) 42)"
+                      :message "")
+                    (InlineCase
+                      :text
+                        "(module coil.core) (defsum InlinePolicy [T] (Always)) (defn main :inline (Always) [] (-> i64) 42)"
+                      :message "")
+                    (InlineCase
+                      :text
+                        "(module coil.core) (defsum InlinePolicy (Always [(x i64)])) (defn main :inline (Always) [] (-> i64) 42)"
+                      :message
+                        "in 'coil.core.main': variant 'coil.core.Always' takes 1 field(s), got 0")
+                    (InlineCase
+                      :text
+                        "(module coil.core) (defsum InlinePolicy (Always) (Never)) (defn main :inline (Always 1) [] (-> i64) 42)"
+                      :message
+                        "in 'coil.core.main': variant 'coil.core.Always' takes 0 field(s), got 1")
+                    (InlineCase
+                      :text
+                        "(module coil.core) (defsum InlinePolicy (Always) (Never)) (defn main :inline (Always) :inline (Never) [] (-> i64) 42)"
+                      :message "duplicate annotation ':inline'")
+                    (InlineCase
+                      :text
+                        "(module coil.core) (defsum InlinePolicy (Always) (Never)) (defn main :inline Always [] (-> i64) 42)"
+                      :message "unbound variable")]
+    ; A value that names no coil.core.InlinePolicy constructor is checked
+    ; as an InlinePolicy; a program whose InlinePolicy is not the policy
+    ; type has none to fold.
+    (let [(mut source) (from-source (.text expectation))
+          a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (sole-object! (mut source) 0 machine)
+        (Err [(compiler/Unsupported [_ _])]
+             (assert-eq (.message expectation) ""))
+        (Err [(compiler/Body [(bodies/Source [diag])])]
+             (assert-eq (.msg diag) (.message expectation)))
+        ; A bare name is a value, unbound as one.
+        (Err [(compiler/Body [(bodies/Unresolved [_ _ _ _])])]
+             (assert-eq (.message expectation) "unbound variable"))
+        (Err [error] (compiler/free-error! a error) (assert false))
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+      (target/close! (mut machine))
+      (loader/free-session! (mut source)))))
+
+(deftest canonical-manually-drop-moves-are-checked-before-native-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (for level [(: 0 u32) (: 2 u32)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (Err [error] (target/free-error! a error) (assert false)))
+      (for tail ["(consume x) (consume x)"
+                 "(consume x) (inspect x)"
+                 "(identity x) (consume x)"
+                 "(if flag (consume x) 0) (inspect x)"
+                 "(loop (consume x))"
+                 "(loop (consume x) (break 0))"]
+        (let [(mut text) (StrBuf::new a)]
+          (push-str! (mut text)
+                     "(module coil.core) (defstruct ManuallyDrop [T] [(value T)])
+            (module app) (defn identity [T] [(x T)] (-> T) x) (defn consume [(x (ManuallyDrop i64))] (-> i64) 0)
+            (defn inspect [(x (ref (ManuallyDrop i64)))] (-> i64) 0)
+            (defn test [(flag bool)] (-> i64) (let [x (ManuallyDrop :value 7)] ")
+          (push-str! (mut text) tail)
+          (push-str! (mut text) " 42)) (defn main [] (-> i64) (test true))")
+          (let [(mut s) (from-source (str text))]
+            (match (sole-object! (mut s) 0 machine)
+              (Err [(compiler/Body [(bodies/Source [_])])] 0)
+              (Err [error] (compiler/free-error! a error) (assert false))
+              (Ok [buffer]
+                  (target/LLVMDisposeMemoryBuffer buffer)
+                  (assert false)))
+            (loader/free-session! (mut s)))
+          (free! (mut text))))
+      (for tail ["(inspect x) (inspect x) (consume x)"
+                 "(inspect (ManuallyDrop :value 9)) (consume x)"
+                 "(consume (identity x))"
+                 "(if flag (consume x) (consume x))"
+                 "(loop (inspect x) (break 0))"]
+        (let [(mut text) (StrBuf::new a)]
+          (push-str! (mut text)
+                     "(module coil.core) (defstruct ManuallyDrop [T] [(value T)])
+            (module app) (defn identity [T] [(x T)] (-> T) x) (defn consume [(x (ManuallyDrop i64))] (-> i64) 0)
+            (defn inspect [(x (ref (ManuallyDrop i64)))] (-> i64) 0)
+            (defn test [(flag bool)] (-> i64) (let [x (ManuallyDrop :value 7)] ")
+          (push-str! (mut text) tail)
+          (push-str! (mut text) " 42)) (defn main [] (-> i64) (test true))")
+          (let [(mut s) (from-source (str text))]
+            (match (sole-object! (mut s) 0 machine)
+              (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+              (Err [error] (compiler/free-error! a error) (assert false)))
+            (loader/free-session! (mut s)))
+          (free! (mut text))))
+      (target/close! (mut machine)))))
+
+(deftest core-ownership-traits-use-the-public-native-pipeline
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (for level [(: 0 u32) 2]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for text ["(module coil.core) (deftrait Copy [Self]) (module app) (defn main [] (-> i64) 42)"
+                 "(module coil.core) (deftrait Drop [Self] (drop [(self (mut Self))] (-> void)))
+                  (module app) (defstruct Leaf [(value i64)])
+                  (impl Drop Leaf (drop [(self (mut Leaf))] (-> void) (do)))
+                  (defn main [] (-> i64) (let [x (Leaf :value 7)] 42))"
+                 "(module coil.core) (deftrait Copy [Self]) (module app)
+                  (defstruct Value [(value i64)]) (impl Copy Value)
+                  (defn read [(x Value)] (-> i64) (.value x))
+                  (defn main [] (-> i64) (let [x (Value :value 21)] (do (read x) (read x) 42)))"]
+        (let [(mut source) (from-source text)]
+          (match (sole-object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+            (Err [error] (compiler/free-error! a error) (assert false)))
+          (loader/free-session! (mut source))))
+      (target/close! (mut machine)))))
+
+(deftest core-ownership-rejects-illegal-copy-and-use-after-move
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(module coil.core) (deftrait Copy [Self])
+                (deftrait Drop [Self] (drop [(self (mut Self))] (-> void)))
+                (module app) (defstruct Leaf [(value i64)]) (impl Copy Leaf)
+                (impl Drop Leaf (drop [(self (mut Leaf))] (-> void) (do)))
+                (defn main [] (-> i64) 42)"
+               "(module coil.core) (deftrait Copy [Self]) (module app)
+                (defstruct Box [T] [(value T)]) (impl [T] Copy (Box T))
+                (defn main [] (-> i64) 42)"
+               "(module coil.core) (deftrait Drop [Self] (drop [(self (mut Self))] (-> void)))
+                (module app) (defstruct Leaf [(value i64)])
+                (impl Drop Leaf (drop [(self (mut Leaf))] (-> void) (do)))
+                (defn take [(x Leaf)] (-> i64) (.value x))
+                (defn main [] (-> i64) (let [x (Leaf :value 7)] (take x) (take x)))"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error]
+               (assert (match error
+                         (compiler/Legality [_] true)
+                         (compiler/Body [(bodies/Source [_])] true)
+                         (_ false)))
+               (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest implementation-inline-policy-inherits-the-trait-definition-context
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        cases
+          ["(module origin) (export Read) (deftrait Read [Self] (read :inline (Always) [(x Self)] (-> i64)))
+                (module app) (import \"origin\" :use [Read] :rename [[Read View]])
+                (impl View i64 (read [(x i64)] (-> i64) x))"
+           "(module origin) (export Read) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (module app) (import \"origin\" :as ops)
+                (impl ops/Read i64 (read :inline (Never) [(x i64)] (-> i64) x))"
+           "(module app) (deftrait Read [Self] (read [(x Self)] (-> i64)))
+                (impl Read i64 (read [(x i64)] (-> i64) x))"
+           "(module origin) (export Read) (deftrait Read [Self] (read :inline (Hint) [(x Self)] (-> i64)))
+                (module app) (import \"origin\" :use [Read])
+                (impl Read i64 (read [(x i64)] (-> i64) x))"]
+        policies [(: 1 u32) 3 0 2]]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for i (range 0 (len cases))
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text)
+                   "(module coil.core) (defsum InlinePolicy (Always) (Hint) (Never)) ")
+        (push-str! (mut text) (get cases i))
+        (push-str! (mut text) " (defn main [] (-> i64) 42)")
+        (let [(mut source) (from-source (str text))
+              (mut found) false]
+          (match (sole-object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+            (Err [error]
+                 (fmt (stderr)
+                      "inline inheritance case {} failed to compile\n"
+                      i)
+                 (compiler/free-error! a error)
+                 (assert false)))
+          (for id (range 1 (len (.declarations (.index source))))
+            (when (= (.kind (get (.declarations (.index source)) id)) 17)
+              (set! found true)
+              (match (compiler/effective-policy (compiler/environment source)
+                                                (cast u32 id))
+                (Ok [policy] (assert-eq policy (get policies i)))
+                (_ (assert false)))))
+          (assert found)
+          (loader/free-session! (mut source)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest inherited-inline-policy-cannot-be-redeclared-by-an-implementation
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for policy ["Always" "Never"]
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text)
+                   "(module coil.core) (defsum InlinePolicy (Always) (Hint) (Never))
+          (module app) (deftrait Read [Self] (read :inline (Always) [(x Self)] (-> i64)))
+          (impl Read i64 (read :inline (")
+        (push-str! (mut text) policy)
+        (push-str! (mut text)
+                   ") [(x i64)] (-> i64) x)) (defn main [] (-> i64) (read 42))")
+        (let [(mut source) (from-source (str text))]
+          (match (sole-object! (mut source) 0 machine)
+            (Err [(compiler/Unsupported [_ _])] 0)
+            (Err [error] (compiler/free-error! a error) (assert false))
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+          (loader/free-session! (mut source)))
+        (free! (mut text))))
+    (let [(mut source)
+            (from-source "(module coil.core) (defsum InlinePolicy (Always) (Hint) (Never))
+             (module app) (deftrait Read [Self] (read :inline (Always) [(x Self)] (-> i64)))
+             (impl [T] Read (ptr T) (read :inline (Never) [(x (ptr T))] (-> i64) 0))
+             (defn main [] (-> i64) 42)")]
+      (match (sole-object! (mut source) 0 machine)
+        (Err [(compiler/Unsupported [_ _])] 0)
+        (Err [error] (compiler/free-error! a error) (assert false))
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+      (loader/free-session! (mut source)))
+    (target/close! (mut machine))))
+
+(deftest public-object-builds-evaluate-and-release-scalar-constants
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(const VALUE 42) (defn main [] (-> i64) VALUE)"
+                 "(const UNUSED (: 1 u8)) (defn main [] (-> i64) 42)"
+                 "(const NEXT 42) (const VALUE NEXT) (defn main [] (-> i64) VALUE)"
+                 "(defprimitive convert :cast) (const UNUSED (value)) (defn value [] (-> (ptr i64)) (convert (ptr i64) 0)) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut s))))
+    (for source ["(const UNUSED (unknown)) (defn main [] (-> i64) 42)"
+                 "(const UNUSED UNUSED) (defn main [] (-> i64) 42)"
+                 "(const UNUSED u8 256) (defn main [] (-> i64) 42)"]
+      (let [(mut s) (from-source source)]
+        (match (sole-object! (mut s) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut s))))
+    (target/close! (mut machine))))
+
+(deftest associated-inherent-calls-preserve-arity-bounds-and-owner-errors
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut source)
+            (from-source "(module origin) (export Box) (defstruct Box []) (impl Box (new [] (-> i64) 42))
+                (module app) (import \"origin\" :rename [[Box Public]] :use [Public]) (defn main [] (-> i64) (Public::new))")]
+      (match (sole-object! (mut source) 0 machine)
+        (Err [(compiler/Resolution [(bodies/Source [diag])])]
+             (assert-eq (.msg diag)
+                        "in module 'app': :use names 'Public', which module 'origin' does not export"))
+        (Err [error] (compiler/free-error! a error) (assert false))
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+      (loader/free-session! (mut source)))
+    (for text ["(impl [T] (slice T) (answer [] (-> i64) 42)) (defn main [] (-> i64) (slice::answer))"
+               "(impl [T] (slice T) (answer [] (-> i64) 42)) (defn main [] (-> i64) (slice::answer [i64 bool]))"
+               "(impl (slice i64) (answer [] (-> i64) 42)) (impl (slice bool) (answer [] (-> i64) 42)) (defn main [] (-> i64) (slice::answer))"
+               "(defstruct Box []) (impl Box (new [] (-> i64) 42)) (defn main [] (-> i64) (Missing::new))"
+               "(defstruct Box []) (impl Box (new [(x i64)] (-> i64) x)) (defn main [] (-> i64) (Box::new))"
+               "(defstruct Box [T] []) (impl [T] (Box T) (new [] (-> i64) 42)) (defn main [] (-> i64) (Box::new [i64 bool]))"
+               "(defstruct Box [T] []) (impl [T] (Box T) (new [] (-> i64) 42)) (defn main [] (-> i64) (Box::new))"
+               "(deftrait Tag [Self]) (impl Tag i64) (defstruct Box [T] [])
+                (impl [(T Tag)] (Box T) (new [] (-> i64) 42)) (defn main [] (-> i64) (Box::new [bool]))"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest unused-primitive-bindings-do-not-require-backend-implementations
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(module app) (defprimitive unused :unknown) (defn main [] (-> i64) 42)"
+               "(module app) (defprimitive unused :code-session-monomorphs) (defn main [] (-> i64) 42)"
+               "(module app) (defprimitive unused (-> (ptr T)) :unknown) (defn main [] (-> i64) 42)"
+               "(module app) (defsum Ref (Yes)) (defprimitive unused [(node Code)] (-> Ref) :code-type-ref) (defn main [] (-> i64) 42)"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Ok [buffer]
+              (assert (> (len (target/bytes buffer)) 0))
+              (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest unused-annotation-schemas-validate-syntax-without-requiring-nominal-resolution
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(defannotation :flag bool) (defn flag [] (-> i64) 1) (defn main [] (-> i64) 42)"
+               "(defannotation :custom Missing) (defn main [] (-> i64) 42)"
+               "(defannotation :custom (ptr u8)) (defn main [] (-> i64) 42)"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest public-builds-reject-invalid-custom-annotation-values-and-uses
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(defannotation :flag bool) (defn main :flag 7 [] (-> i64) 42)"
+               "(defannotation :flag bool) (defn main :other true [] (-> i64) 42)"
+               "(defannotation :flag bool) (defn main :flag true :flag false [] (-> i64) 42)"
+               "(defannotation :flag bool) (defn unused :flag 7 [] (-> i64) 0) (defn main [] (-> i64) 42)"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest applied-trait-bounds-reject-mismatched-associated-types-and-unresolved-arguments
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(module defs) (export Read Payload f) (defstruct Payload [(value i64)]) (deftrait Read [Self Out] (read [(x Self)] (-> Out))) (defn f [(T (Read Payload))] [(x T)] (-> i64) 42) (module app) (import \"defs\" :as d) (defstruct Payload [(value bool)]) (impl d/Read i64 (read [(x i64)] (-> Payload) (Payload :value true))) (defn main [] (-> i64) (d/f [i64] 7))"
+               "(deftrait Read [Self Out] (read [(x Self)] (-> Out)))
+                 (impl Read i64 (read [(x i64)] (-> bool) true))
+                 (defn f [(T (Read i64))] [(x T)] (-> i64) 42) (defn main [] (-> i64) (f [i64] 7))"
+               "(deftrait Read [Self Out] (read [(x Self)] (-> Out)))
+                 (impl Read i64 (read [(x i64)] (-> bool) true))
+                 (defn f [(T (Read U)) U] [(x T)] (-> U) (read x)) (defn main [] (-> i64) (f 7))"
+               "(deftrait Read [Self Out] (read [(x Self)] (-> Out)))
+                 (impl Read i64 (read [(x i64)] (-> bool) true))
+                 (defn f [(T (Read U)) U] [(x T)] (-> i64) 42)
+                 (defn relay [(P (Read bool))] [(x P)] (-> i64) (f [P i64] x))
+                 (defn main [] (-> i64) (relay [i64] 7))"
+               "(deftrait Read [Self Out] (read [(x Self)] (-> Out)))
+                 (impl Read i64 (read [(x i64)] (-> bool) true)) (defn unused [(T (Read Missing))] [(x T)] (-> i64) 0) (defn main [] (-> i64) (unused [i64] 7))"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest inherent-receiver-calls-preserve-bounds-arity-and-qualified-owner
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(deftrait Tag [Self]) (defstruct Box [T] [(x T)]) (impl [(T Tag)] (Box T) (read [(self (Box T))] (-> i64) 42)) (defn f [T] [(x (Box T))] (-> i64) (read x)) (defn main [] (-> i64) (f (Box :x true)))"
+               "(defstruct Box [(x i64)]) (impl Box (read [(self (ptr Box))] (-> i64) 42)) (defprimitive stack :alloc-stack) (defprimitive put :store!) (defn main [] (-> i64) (let [p (stack Box) pp (stack (ptr Box))] (put pp p) (read pp)))"
+               "(defstruct Box [(x i64)]) (impl Box (read [(self Box) (n i64)] (-> i64) n)) (defn main [] (-> i64) (read (Box :x 42)))"
+               "(deftrait Tag [Self]) (defstruct Box [T] [(x T)]) (impl [(T Tag)] (Box T) (read [(self (Box T))] (-> i64) 42)) (defn main [] (-> i64) (read (Box :x true)))"
+               "(defstruct Box [(x i64)]) (defstruct Other [(x i64)]) (impl Box (read [(self Box)] (-> i64) 42)) (defn main [] (-> i64) (Other::read (Box :x 42)))"
+               "(defstruct Pair [A B] [(a A) (b B)]) (impl [T] (Pair T i64) (read [(self (Pair T i64))] (-> i64) 42)) (impl [T] (Pair i64 T) (read [(self (Pair i64 T))] (-> i64) 42)) (defn main [] (-> i64) (read (Pair :a 1 :b 2)))"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest variadic-externs-reject-missing-fixed-arguments-void-and-reference-tails
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(extern sink [i64 ...] (-> i64)) (defn main [] (-> i64) (sink))"
+               "(extern sink [i64 ...] (-> i64)) (defn nothing [] (-> void) (do)) (defn main [] (-> i64) (sink 0 (nothing)))"
+               "(extern sink [i64 ...] (-> i64)) (defn main [] (-> i64) (let [(mut x) 1] (sink 0 (mut x))))"
+               "(defprimitive convert :cast) (defn main [] (-> i64) (convert i64 true))"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest initialized-statics-reject-runtime-inputs-and-invalid-storage-values
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for text ["(defprimitive cell :alloc-static) (defn helper [(x i64)] (-> (ptr i64)) (cell i64 x)) (defn main [] (-> i64) 42)"
+               "(defprimitive cell :alloc-static) (defn value [] (-> i64) 42) (defn main [] (-> i64) (cell i64 (value)) 42)"
+               "(defprimitive cell :alloc-static) (defprimitive fetch :load) (defn main [] (-> i64) (cell i64 (fetch (cell i64))) 42)"
+               "(defprimitive cell :alloc-static) (defn main [] (-> i64) (cell i64 true) 42)"
+               "(defprimitive cell :alloc-static) (defn main [] (-> i64) (cell i64 1 2) 42)"
+               "(defprimitive cell :alloc-stack) (defn main [] (-> i64) (cell i64 42) 42)"
+               "(defprimitive cell :alloc-static) (defprimitive zero :zeroed)
+                 (defstruct P [(x i64)]) (defn main [] (-> i64) (let [p (zero P)] (cell P p)) 42)"]
+      (let [(mut source) (from-source text)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest runtime-packs-validate-unused-templates-spread-contexts-and-inferred-arity
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for program ["(defn unused [Ts...] [(xs Ts...) ...] (-> i64) (missing xs...)) (defn main [] (-> i64) 42)"
+                  "(defn unused [Ts...] [(xs Ts...) ...] (-> i64) (do xs... 42)) (defn main [] (-> i64) 42)"
+                  "(defn unused [Ts...] [(xs Ts...) ...] (-> i64) xs) (defn main [] (-> i64) 42)"
+                  "(defn main [(x i32)] (-> i64) x...)"
+                  "(module coil.cc) (export NativeCc C) (defsum NativeCc (C)) (module app) (import \"coil.cc\" :as cc)
+                   (defprimitive invoke :call-ptr)
+                   (defn wrong [Ts... R] [(f (fnptr (cc/C) [i64] R)) (xs Ts...) ...] (-> R) (invoke f xs...))
+                   (defn main [] (-> i64) 42)"
+                  "(module coil.cc) (export NativeCc C) (defsum NativeCc (C)) (module app) (import \"coil.cc\" :as cc)
+                   (defprimitive invoke :call-ptr) (defprimitive address :fnptr-of)
+                   (defn apply-pack [Ts... R] [(f (fnptr (cc/C) [Ts...] R)) (xs Ts...) ...] (-> R) (invoke f xs...))
+                   (defn answer [(x i64) (y bool)] (-> i64) x)
+                   (defn main [] (-> i64) (apply-pack (address answer) 42))"
+                  "(module coil.cc) (export NativeCc C) (defsum NativeCc (C)) (module app) (import \"coil.cc\" :as cc)
+                   (defprimitive invoke :call-ptr) (defprimitive address :fnptr-of) (defprimitive convert :cast)
+                   (defn apply-pack [Ts... R] [(f (fnptr (cc/C) [Ts...] R)) (xs Ts...) ...] (-> R) (invoke f xs...))
+                   (defn answer [(x i8)] (-> i64) (convert i64 x))
+                   (defn main [] (-> i64) (apply-pack (address answer) 200))"]
+      (let [(mut source) (from-source program)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest trait-pack-bounds-preserve-order-returns-and-selected-implementation-constraints
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for program ["(module coil.cc) (export NativeCc C) (defsum NativeCc (C)) (module app) (import \"coil.cc\" :as cc)
+      (defprimitive invoke :call-ptr) (defprimitive address :fnptr-of)
+      (deftrait Invoke [Self Args... R] (run [(self Self) (args Args...) ...] (-> R)))
+      (impl [Args... R] Invoke (fnptr (cc/C) [Args...] R)
+        (run [(self (fnptr (cc/C) [Args...] R)) (args Args...) ...] (-> R) (invoke self args...)))
+      (defn wrong [(F (Invoke bool i64 i64))] [(f F)] (-> i64) 42)
+      (defn answer [(x i64) (flag bool)] (-> i64) x)
+      (defn main [] (-> i64) (wrong (address answer)))"
+                  "(module coil.cc) (export NativeCc C) (defsum NativeCc (C)) (module app) (import \"coil.cc\" :as cc)
+      (defprimitive invoke :call-ptr) (defprimitive address :fnptr-of)
+      (deftrait Invoke [Self Args... R] (run [(self Self) (args Args...) ...] (-> R)))
+      (impl [Args... R] Invoke (fnptr (cc/C) [Args...] R)
+        (run [(self (fnptr (cc/C) [Args...] R)) (args Args...) ...] (-> R) (invoke self args...)))
+      (impl Invoke (fnptr (cc/C) [i64 bool] i64)
+        (run [(self (fnptr (cc/C) [i64 bool] i64)) (x i64) (flag bool)] (-> bool) true))
+      (defn wrong [(F (Invoke i64 bool i64))] [(f F)] (-> i64) 42)
+      (defn answer [(x i64) (flag bool)] (-> i64) x)
+      (defn main [] (-> i64) (wrong (address answer)))"
+                  "(deftrait Invoke [Self Args... Tag R] (run [(self Self) (args Args...) ... (tag Tag)] (-> R)))
+      (defn wrong [(F (Invoke i64))] [(f F)] (-> i64) 42) (defn main [] (-> i64) 42)"
+                  "(module coil.cc) (export NativeCc C) (defsum NativeCc (C)) (module app) (import \"coil.cc\" :as cc)
+      (defprimitive invoke :call-ptr)
+      (deftrait Invoke [Self Args... R] (run [(self Self) (args Args...) ...] (-> R)))
+      (impl [Args... R] Invoke (fnptr (cc/C) [Args...] R)
+        (run [(self (fnptr (cc/C) [Args...] R)) (args Args...) ...] (-> R) (invoke self args...)))
+      (defn wrong [(F (Invoke i64 i64))] [(f F)] (-> i64) (Invoke::run f true))
+      (defn main [] (-> i64) 42)"
+                  "(deftrait Tagged [Self Args... R] (run [(self Self) (args Args...) ... (tag bool)] (-> R)))
+      (impl [Args...] Tagged i64 (run [(self i64) (args Args...) ... (tag i64)] (-> i64) 42))
+      (defn main [] (-> i64) 42)"]
+      (let [(mut source) (from-source program)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer]
+              (fmt (stderr)
+                   "unexpected accepted trait pack program: {}\n"
+                   program)
+              (target/LLVMDisposeMemoryBuffer buffer)
+              (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest deferred-block-exits-still-reject-invalid-and-unconstrained-values
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for body ["(let [r (block* :out (do (if true (break :out (No 256)) 0) (Yes [i64 u8] 1)))] 42)"
+               "(let [r (block* :out (do (if true (break :out (No -129)) 0) (Yes [i64 i8] 1)))] 42)"
+               "(let [r (block* :out (No 5))] 42)"
+               "(let [r (block* :out (do (if false (break :out (No true)) 0) (Yes [i64 i64] 42)))] 42)"
+               "(let [r (block* :out (do (if false (break :out (No missing)) 0) (Yes [i64 i64] 42)))] 42)"
+               "(let [r (block* :out (do (if false (break :out (No 1 2)) 0) (Yes [i64 i64] 42)))] 42)"
+               "(let [r (block* :out (do (let [inside 1] (if false (break :out (No inside)) 0)) (Yes [i64 i64] inside)))] 42)"
+               "(let [r (block* :out (do (if false (break :out (No 5)) 0) (Yes [bool i64] true)))] (match r (Yes [v] v) (No [e] e)))"]
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text)
+                   "(defsum Answer [T E] (Yes [(value T)]) (No [(error E)])) (defn main [] (-> i64) ")
+        (push-str! (mut text) body)
+        (push-str! (mut text) ")")
+        (let [(mut source) (from-source (str text))]
+          (match (sole-object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error] (compiler/free-error! a error)))
+          (loader/free-session! (mut source)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest borrowed-scalar-joins-still-check-literal-ranges-and-runtime-types
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (for expression ["(if true 256 v)"
+                     "(if false v -1)"
+                     "(let [n (: 42 i64)] (if true n v))"
+                     "(if false true v)"]
+      (let [(mut text) (StrBuf::new a)]
+        (push-str! (mut text)
+                   "(defsum Opt [T] (Some [(value T)]) (None)) (defn main [] (-> i64) (match (Some (: 7 u8)) (Some [v] (let [result ")
+        (push-str! (mut text) expression)
+        (push-str! (mut text) "] 42)) (_ 1)))")
+        (let [(mut source) (from-source (str text))]
+          (match (sole-object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error] (compiler/free-error! a error)))
+          (loader/free-session! (mut source)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest rejected-free-call-keeps-its-error-when-a-partial-receiver-cannot-select-a-method
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)
+        (mut source)
+          (from-source "(defsum Answer [T E] (Yes [(value T)]) (No [(error E)])) (defn choose [(x (Answer bool i64)) (y bool)] (-> i64) 7) (impl (Answer i64 i64) (choose [(x (Answer i64 i64)) (y i64)] (-> i64) (match x (Yes [v] v) (No [e] e)))) (defn main [] (-> i64) (choose (No 42) 2))")]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (Err [error] (target/free-error! a error) (assert false)))
+    (match (sole-object! (mut source) 0 machine)
+      (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+      (Err [error] (compiler/free-error! a error)))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))
+
+(deftest wide-integer-literals-reject-overflow-negative-unsigned-and-missing-context
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for program ["(defn value [T] [] (-> T) 340282366920938463463374607431768211455) (defn main [] (-> i64) (if (equal (value [u128]) (sub (: 0 u128) (: 1 u128))) 42 1))"
+                  "(defn value [T] [] (-> T) 0xffffffffffffffffffffffffffffffff) (defn main [] (-> i64) (if (equal (value [i128]) (sub (: 0 i128) (: 1 i128))) 42 1))"
+                  "(defn value [T] [] (-> T) -340282366920938463463374607431768211455) (defn main [] (-> i128) (value [i128]))"
+                  "(defn value [T] [] (-> T) 340282366920938463463374607431768211455) (defn main [] (-> i128) (value [i128]))"
+                  "(defn value [T] [] (-> T) 340282366920938463463374607431768211455) (defn main [] (-> i64) (value [i64]))"
+                  "(defn value [T] [] (-> T) 340282366920938463463374607431768211455) (defn main [] (-> bool) (value [bool]))"
+                  "(defn main [] (-> i64) 18446744073709551615)"
+                  "(defn main [] (-> u64) 18446744073709551616)"
+                  "(defn main [] (-> i128) 170141183460469231731687303715884105728)"
+                  "(defn main [] (-> i128) -170141183460469231731687303715884105729)"
+                  "(defn main [] (-> u128) 340282366920938463463374607431768211456)"
+                  "(defn main [] (-> u128) -18446744073709551615)"
+                  "(defn main [] (-> i64) 0x1_0000000000000000)"
+                  "(defn main [] (-> i64) (do 18446744073709551615 42))"]
+      (let [(mut source) (from-source program)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest pattern-primitive-placement-arity-and-identity-errors-reject-before-emission
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for program ["(defprimitive d :pattern-default) (defn main [] (-> i64) (d 42))"
+                  "(defprimitive d :pattern-default) (defsum Choice (A)) (defn main [] (-> i64) (match (A) (A [] 42) (_ (d))))"
+                  "(defprimitive d :pattern-default) (defsum Choice (A)) (defn main [] (-> i64) (match (A) (A [] 42) (_ (d 1 2))))"
+                  "(defprimitive d :pattern-default) (defsum Choice (A) (B)) (defn main [] (-> i64) (match (A) (A [] 42) (_ (d (unknown-call)))))"
+                  "(defsum Choice (A) (B)) (defn main [] (-> i64) (match (A) (A [] 42) (B [] 0) (_ (unknown-call))))"
+                  "(defn d [(x i64)] (-> i64) x) (defsum Choice (A) (B)) (defn main [] (-> i64) (match (A) (A [] 42) (B [] 0) (_ (d (unknown-call)))))"
+                  "(defprimitive d :pattern-default) (defsum Choice (A)) (defn main [] (-> i64) (match (A) (A [] 42) (_ (d 42) 1)))"
+                  "(defprimitive fail :pattern-fail) (defn main [] (-> never) (fail 1))"]
+      (let [(mut source) (from-source program)]
+        (match (sole-object! (mut source) 0 machine)
+          (Err [error] (compiler/free-error! a error))
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false)))
+        (loader/free-session! (mut source))))
+    (target/close! (mut machine))))
+
+(deftest equivalent-extern-redeclarations-share-one-resolved-contract
+  (let [a (malloc-allocator)
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (for source ["(extern labs [i64] (-> i64)) (extern labs [i64] (-> i64)) (defn main [] (-> i64) (labs -42))"
+                 "(extern labs [i64] (-> i64)) (extern labs :as \"labs\" [i64] (-> i64)) (extern labs [i64] (-> i64)) (defn main [] (-> i64) (labs -42))"]
+      (let [(mut session) (from-source source)]
+        (match (sole-object! (mut session) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (loader/free-session! (mut session))))
+    (for source ["(extern labs [i64] (-> i64)) (extern labs [i32] (-> i64))"
+                 "(extern labs [i64] (-> i64)) (extern labs [i64] (-> i32))"
+                 "(extern labs [i64] (-> i64)) (extern labs [i64 i64] (-> i64))"
+                 "(extern labs [i64] (-> i64)) (extern labs [i64 ...] (-> i64))"
+                 "(extern labs [i64] (-> i64)) (extern labs :as \"abs\" [i64] (-> i64))"]
+      (let [(mut text) (StrBuf::new a)]
+        (format! (mut text) "{} (defn main [] (-> i64) 42)" source)
+        (let [(mut session) (from-source (str text))]
+          (match (sole-object! (mut session) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error] (compiler/free-error! a error)))
+          (loader/free-session! (mut session)))
+        (free! (mut text))))
+    (target/close! (mut machine))))
+
+(deftest trait-receiver-adaptation-retains-generic-nominal-result-arguments
+  (for level [(: 0 u32) 2]
+    (for receiver ["(ptr (Map u32 Item))"
+                   "(ptr (ptr (Map u32 Item)))"
+                   "(ref (ptr (Map u32 Item)))"
+                   "(ref (Map u32 Item))"]
+      (let [a (malloc-allocator)
+            (mut text) (StrBuf::new a)
+            _source
+              (format! (mut text)
+                       "(defsum Maybe [T] (None) (Some [(value T)]))
+              (defstruct Item [(owner u32) (snapshot u32)])
+              (defstruct Map [K V] [(key K) (value V)])
+              (deftrait Read [Self K E] (read [(value Self) (key K)] (-> E)))
+              (impl [K V] Read (Map K V)
+                (read [(m (Map K V)) (k K)] (-> (Maybe V)) (Some (.value m))))
+              (defn lookup [(m {}) (site u32)] (-> u32)
+                (if true (match (read m site) (Some [value] (.snapshot value)) (None [] 0)) 0))
+              (defn main [] (-> i64) 42)"
+                       receiver)
+            (mut source) (from-source (str text))
+            (mut machine) (zeroed target/Machine)]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (sole-object! (mut source) 0 machine)
+          (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+          (Err [error] (compiler/free-error! a error) (assert false)))
+        (target/close! (mut machine))
+        (loader/free-session! (mut source))
+        (free! (mut text))))))
+
+(deftest trait-peer-dispatch-preserves-an-already-coerced-literal-receiver
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut source)
+            (from-source "(defprimitive add :iadd) (defprimitive convert :cast)
+            (deftrait Sum [Self] (sum [(a Self) (b Self)] (-> Self)))
+            (impl Sum i32 (sum [(a i32) (b i32)] (-> i32) (add a b)))
+            (defn main [] (-> i64) (let [x (: 41 i32)] (convert i64 (sum 1 x))))")
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (sole-object! (mut source) 0 machine)
+        (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer))
+        (Err [error] (compiler/free-error! a error) (assert false)))
+      (target/close! (mut machine))
+      (loader/free-session! (mut source)))))
+
+(deftest unused-functions-retain-native-template-validation
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for body ["ret i64 %missing"
+                 "br label %next\nnext:\n%x = phi i64 [ 0, %next ]\nret i64 %x"]
+        (let [(mut text) (StrBuf::new a)]
+          (format! (mut text)
+                   "(defprimitive raw :llvm-ir) (defn unused [] (-> i64) (raw i64 [] {:?})) (defn main [] (-> i64) 42)"
+                   body)
+          (let [(mut source) (from-source (str text))]
+            (match (sole-object! (mut source) 0 machine)
+              (Ok [buffer]
+                  (target/LLVMDisposeMemoryBuffer buffer)
+                  (assert false))
+              (Err [error]
+                   (match error
+                     (compiler/Lowering [_ (emit/Template [site problem])]
+                                        (assert (!= site 0))
+                                        (assert (> (len (.message problem)) 0)))
+                     ; Verification of the lowered module, as in the reference.
+                     (compiler/Target [problem]
+                                      (assert-eq (.phase problem) "verify"))
+                     (_ (assert false)))
+                   (compiler/free-error! a error)))
+            (loader/free-session! (mut source)))
+          (free! (mut text))))
+      (target/close! (mut machine)))))
+
+(deftest unused-functions-retain-machine-target-validation
+  (let [a (malloc-allocator)
+        triple (target/LLVMGetDefaultTargetTriple)
+        arm
+          (or (starts-with (from-cstr triple) "arm64-")
+              (starts-with (from-cstr triple) "aarch64-"))]
+    (target/LLVMDisposeMessage triple)
+    (for level [(: 0 u32) 2]
+      (let [(mut text) (StrBuf::new a)
+            (mut machine) (zeroed target/Machine)]
+        (format! (mut text)
+                 "(module coil.core) (export Arch Aarch64 X86_64) (defsum Arch (X86_64) (Aarch64)) (module app) (import \"coil.core\" :use [Arch Aarch64 X86_64]) (defprimitive raw :machine-code) (defn unused [] (-> i64) (raw ({}) {})) (defn main [] (-> i64) 42)"
+                 (if arm "X86_64" "Aarch64")
+                 (if arm "184 42 0 0 0" "64 5 128 210"))
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (let [(mut source) (from-source (str text))]
+          (match (sole-object! (mut source) 0 machine)
+            (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) (assert false))
+            (Err [error]
+                 ; refused where its body is checked, as the reference refuses it
+                 (match error
+                   (compiler/Body [(bodies/Source [_])] 0)
+                   (_ (assert false)))
+                 (compiler/free-error! a error)))
+          (loader/free-session! (mut source)))
+        (target/close! (mut machine))
+        (free! (mut text))))))

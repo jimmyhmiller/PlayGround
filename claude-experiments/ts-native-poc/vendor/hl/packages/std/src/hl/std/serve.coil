@@ -1,0 +1,254 @@
+;;; A static-file and event-stream server, for a program's development mode.
+(module hl.std.serve)
+(import "coil.alloc"
+        :use
+        [malloc-allocator overflow-arena-allocator box! Allocator AllocRequest alloc
+         reallocate free create unwrap-ptr oom-at])
+(import "coil.mem" :as mem)
+(import "coil.math" :use [max min])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.hashmap" :use [HashMap MapIter KeyOps Entry i64-keyops bytewise-hash])
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.fmt" :as fmt)
+(import "coil.os" :as os)
+(import "coil.path" :as cpath)
+(import "coil.primitive" :as primitive)
+(import "coil.unicode" :as u)
+(import "coil.time"
+        :use
+        [monotonic-now-ms monotonic-now Instant sleep Duration])
+(import "coil.thread"
+        :use
+        [Thread ThreadConfig available-parallelism current-id])
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.socket" :use [TcpListener TcpConnection])
+(import "coil.args" :as args)
+(import "hl.rt" :as rt)
+
+;; ---------------------------------------------------------------- serving
+
+;;; A development server: the files of one directory over HTTP, and at a caller-chosen path a stream of events
+;;; (server-sent events, which a browser's EventSource reads) that `broadcast!` writes to every
+;;; client listening. One thread accepts and answers; a stream stays open until a write to it fails.
+(defstruct Server
+  [(lock i64)
+   (ready i64)
+   (dir (slice u8))
+   (page (slice u8))
+   (events-path (slice u8))
+   (port i64)
+   (listener TcpListener)
+   (clients (ArrayList TcpConnection))
+   (thread Thread)
+   ;; Whether pages and files asked for wait (1) until what is served is written: a development
+   ;; server holds them until its first build is, so a browser that comes early is not given a
+   ;; page whose script is not there yet.
+   (held i64)])
+
+;;; What is served is not written yet: pages and files asked for wait for `served-written!`.
+(defn serve-hold! [] (-> void)
+  (atomic/store (field (server) held) 1)
+  0)
+
+;;; What is served is written: pages and files asked for are answered.
+(defn served-written! [] (-> void)
+  (atomic/store (field (server) held) 0)
+  0)
+(defn server [] (-> (ptr Server))
+  (primitive/alloc-static Server))
+
+;;; Serve `dir` on `port` of 127.0.0.1 (0: any free port), `page` answering `/` when the directory
+;;; has no index.html, and server-sent events at `events-path`. Answers the port.
+(defn serve! [(port i64) (dir (slice u8)) (page (slice u8)) (events-path (slice u8))] (-> i64)
+  (let [s (server)]
+    (when (rt/once-ready? (field s ready)) (panic "already serving on port {}" (.port s)))
+    (set! (.dir s) dir)
+    (set! (.page s) page)
+    (set! (.events-path s) (rt/own-text events-path))
+    (set! (.clients s) (ArrayList::new [TcpConnection] (malloc-allocator)))
+    (match (TcpListener::listen (malloc-allocator)
+                                (field s listener)
+                                "127.0.0.1"
+                                port
+                                true
+                                64)
+      (Err [_] (panic "cannot listen on port {}" port))
+      (Ok [_] 0))
+    (set! (.port s)
+          (match (TcpListener::port (field s listener))
+            (Ok [p] p)
+            (Err [_] (panic "cannot learn the port being served"))))
+    (rt/once-made! (field s ready))
+    (when (!= (Thread::spawn-configured (field s thread)
+                                        (fnptr-of server-loop)
+                                        (cast (ptr i8) 0)
+                                        (ThreadConfig
+                                          :stack-size 8388608
+                                          :guard-size 0))
+              (: 0 i32))
+      (panic "could not start the server thread"))
+    (.port s)))
+(defn server-loop [(arg (ptr i8))] (-> (ptr i8))
+  (let [s (server)]
+    (while true
+      (let [(mut c) (TcpConnection :fd (: -1 i32) :closed true)]
+        (match (TcpListener::accept (field s listener)
+                                    (cast (ptr TcpConnection) (mut c)))
+          (Ok [_] (answer-request! c))
+          (Err [_] 0))))
+    (cast (ptr i8) 0)))
+
+;;; Everything, or false when the client has gone.
+(defn send-all! [(c TcpConnection) (bytes (slice u8))] (-> bool)
+  (let [(mut conn) c
+        (mut off) 0
+        (mut ok) true]
+    (while (and ok (< off (len bytes)))
+      (match (TcpConnection::write (cast (ptr TcpConnection) (mut conn))
+                                   (cast (ptr i8)
+                                         (primitive/index (data bytes) off))
+                                   (- (len bytes) off))
+        (Ok [n] (if (> n 0) (set! off (+ off n)) (set! ok false)))
+        (Err [_] (set! ok false))))
+    ok))
+(defn close-connection! [(c TcpConnection)] (-> void)
+  (let [(mut conn) c]
+    (TcpConnection::close! (cast (ptr TcpConnection) (mut conn)))
+    0))
+
+;;; The request's head, up to the blank line, or as much as came.
+(defn request-head [(c TcpConnection)] (-> (slice u8))
+  (let [(mut conn) c
+        (mut buf) (ArrayList::new [u8] (malloc-allocator))
+        chunk
+          (match (alloc [u8] (malloc-allocator) 4096)
+            (Some [b] b)
+            (None [] (panic "no memory")))
+        (mut go) true]
+    (while go
+      (match (TcpConnection::read (cast (ptr TcpConnection) (mut conn))
+                                  (cast (ptr i8) (data chunk))
+                                  4096)
+        (Ok [n]
+            (if (<= n 0)
+                (set! go false)
+                (do
+                  (for i (range 0 n) (push! (mut buf) (get chunk i)))
+                  (when (or (rt/contains-text? (data-slice buf) "\r\n\r\n")
+                            (> (len buf) 65536))
+                    (set! go false)))))
+        (Err [_] (set! go false))))
+    (data-slice buf)))
+(defn data-slice [(b (ArrayList u8))] (-> (slice u8))
+  (slice b))
+(defn content-type [(path (slice u8))] (-> (slice u8))
+  (cond (rt/ends-with path ".js") "text/javascript; charset=utf-8"
+        (rt/ends-with path ".css") "text/css; charset=utf-8"
+        (rt/ends-with path ".html") "text/html; charset=utf-8"
+        (rt/ends-with path ".json") "application/json"
+        (rt/ends-with path ".map") "application/json"
+        (rt/ends-with path ".svg") "image/svg+xml"
+        (rt/ends-with path ".png") "image/png"
+        (rt/ends-with path ".ico") "image/x-icon"
+        (or (rt/ends-with path ".jpg") (rt/ends-with path ".jpeg")) "image/jpeg"
+        (rt/ends-with path ".gif") "image/gif"
+        (rt/ends-with path ".webp") "image/webp"
+        (rt/ends-with path ".woff2") "font/woff2"
+        (rt/ends-with path ".woff") "font/woff"
+        (rt/ends-with path ".txt") "text/plain; charset=utf-8"
+        :else "application/octet-stream"))
+(defn respond! [(c TcpConnection)
+                (status (slice u8))
+                (kind (slice u8))
+                (body (slice u8))] (-> void)
+  (let [(mut b) (str/StrBuf::new (malloc-allocator))]
+    (push-str! (mut b) "HTTP/1.1 ")
+    (push-str! (mut b) status)
+    (push-str! (mut b) "\r\nContent-Type: ")
+    (push-str! (mut b) kind)
+    (push-str! (mut b) "\r\nContent-Length: ")
+    (push-str! (mut b) (rt/num-text (len body)))
+    (push-str! (mut b)
+               "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    (push-str! (mut b) body)
+    (send-all! c (finish! (mut b)))
+    (close-connection! c)))
+(defn answer-request! [(c TcpConnection)] (-> void)
+  (let [s (server)
+        head (request-head c)
+        line (rt/text-before head "\r\n")
+        target (rt/text-before (rt/text-after line " ") " ")
+        path (rt/text-before target "?")]
+    (cond (not (rt/starts-with line "GET "))
+            (respond! c "405 Method Not Allowed" "text/plain" "GET only\n")
+          (= path (.events-path s))
+            (when (send-all! c
+                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: hello\n\n")
+              (rt/spin-lock! (cast (ptr i64) s))
+              (push! (mut (.clients s)) c)
+              (rt/spin-unlock! (cast (ptr i64) s))
+              0)
+          (rt/contains-text? path "..")
+            (respond! c "404 Not Found" "text/plain" "not found\n")
+          :else
+            ;; A path naming no file, whose last part has no extension, is a page of the app the
+            ;; page is (a single-page app's route): it is answered with the page, as Vite's server
+            ;; answers it.
+            (let [file (do (while (= (atomic/read (field s held)) 1)
+                             (sleep (Duration :sec 0 :nsec 10000000)))
+                           (rt/join (.dir s) (if (= path "/") "/index.html" path)))
+                  last-part (subslice path (+ (match (rt/last-index-of path "/") (Some [i] i) (None [] -1)) 1) (len path))]
+              (cond (rt/file-exists-raw? file)
+                      (respond! c
+                                "200 OK"
+                                (content-type file)
+                                (rt/read-all-raw file))
+                    (or (= path "/") (not (rt/contains-text? last-part ".")))
+                      (let [index (rt/join (.dir s) "/index.html")]
+                        (if (rt/file-exists-raw? index)
+                            (respond! c "200 OK" "text/html; charset=utf-8" (rt/read-all-raw index))
+                            (respond! c "200 OK" "text/html; charset=utf-8" (.page s))))
+                    :else
+                      (respond! c "404 Not Found" "text/plain" "not found\n"))))
+    0))
+
+;;; An event to every client listening at the configured event path; one that has gone is dropped.
+(defn broadcast! [(event (slice u8)) (text (slice u8))] (-> void)
+  (let [s (server)]
+    ;; Nothing is served (a watcher with no --serve): there is no one to send it to.
+    (when (rt/once-ready? (field s ready))
+      (let [(mut b) (str/StrBuf::new (malloc-allocator))]
+        (push-str! (mut b) "event: ")
+        (push-str! (mut b) event)
+        (push-str! (mut b) "\n")
+        (for l (rt/split text "\n")
+          (push-str! (mut b) "data: ")
+          (push-str! (mut b) l)
+          (push-str! (mut b) "\n"))
+        (push-str! (mut b) "\n")
+        (let [message (finish! (mut b))
+              (mut kept) (ArrayList::new [TcpConnection] (malloc-allocator))]
+          (rt/spin-lock! (cast (ptr i64) s))
+          (for c (.clients s)
+            (if (send-all! c message)
+                (push! (mut kept) c)
+                (close-connection! c)))
+          (free! (mut (.clients s)))
+          (set! (.clients s) kept)
+          (rt/spin-unlock! (cast (ptr i64) s))
+          (free [u8] (malloc-allocator) message))))
+    0))
+
+;;; How many clients listen at the configured event path.
+(defn listeners [] (-> i64)
+  (let [s (server)]
+    (if (rt/once-ready? (field s ready))
+        (do
+          (rt/spin-lock! (cast (ptr i64) s))
+          (let [n (len (.clients s))] (rt/spin-unlock! (cast (ptr i64) s)) n))
+        0)))

@@ -1,0 +1,281 @@
+(module rewrite.code_copy)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.code_storage" :as storage)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :as alloc)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defstruct Frame
+  [(source (ptr i8))
+   (children (ptr (ptr i8)))
+   (cursor code/Cursor)
+   (written u32)
+   (count u32)])
+
+; Count without creating a retained source-child index. Copying is explicitly
+; linear; the second cursor pass writes directly into the final child array.
+(defn count [(context (ref code/Context)) (cursor code/Cursor)]
+  (-> (Result u32 code/Error))
+  (try (let [(mut scan) cursor
+             (mut n) (: 0 u64)]
+         (loop (match (code/next! context (mut scan)) (None [] (break)) (_ 0))
+           (set! n (+ n 1))
+           (when (> n 4294967295) (break :try (Err (code/Capacity)))))
+         (Ok (cast u32 n)))))
+
+; Preserve provenance through leases, remapping each source file at most once.
+; A copied graph never borrows a source Store or its file-number namespace.
+(defn origin! [(from (ref code/Context))
+               (context (mut code/Context))
+               (files (mut (HashMap u32 u32)))
+               (node (ptr i8))]
+  (-> (Result (Option sources/Site) code/Error))
+  (try (match (try! (code/origin-of from node))
+         (None [] (Ok (None)))
+         (Some [site]
+               (if (= (.store from) (.store context))
+                   (Ok (Some site))
+                   (let [file
+                           (match (get (load files) (.file site))
+                             (Some [file] file)
+                             (_ (let [source (.store from)
+                                      destination (.store context)
+                                      file
+                                        (match (sources/share! (mut destination)
+                                                               (mut source)
+                                                               (.file site))
+                                          (Ok [file] file)
+                                          (_ (break :try (Err (code/Capacity)))))]
+                                  (set! (mut files) (.file site) file)
+                                  file)))]
+                     (Ok (Some (sources/Site :file file :node (.node site))))))))))
+
+(defn inherit! [(from (ref code/Context))
+                (context (mut code/Context))
+                (source (ptr i8))
+                (target (ptr i8))] (-> (Result (ptr i8) code/Error))
+  (try
+    (when (or (match (code/metadata from source) (Some [_] true) (_ false))
+              (match (code/source-site from source) (Ok [_] true) (_ false)))
+      (let [identity (code/effective-identity from source)
+            (mut owned) identity]
+        (when (> (.length identity) 0)
+          (let [text
+                  (match (storage/text! (mut (.generated context))
+                                        (code/definition-module identity))
+                    (Some [text] text)
+                    (_ (break :try (Err (code/Capacity)))))]
+            (set! (.module owned) text)))
+        (when (> (.scope owned) (.introduction context))
+          (set! (.introduction context) (.scope owned)))
+        (set! (mut (.identities context)) (p/cast u64 target) owned)))
+    (Ok target)))
+
+(defn leaf! [(from (ref code/Context))
+             (context (mut code/Context))
+             (files (mut (HashMap u32 u32)))
+             (source (ptr i8))
+             (tag u32)] (-> (Result (ptr i8) code/Error))
+  (try (let [origin (try! (origin! from (mut context) (mut files) source))
+             target
+               (cond (code/text-tag? tag)
+                       (match (storage/atom! (mut (.generated context))
+                                             origin
+                                             tag
+                                             (try! (code/text from source)))
+                         (Some [target] target)
+                         (_ (break :try (Err (code/Capacity)))))
+                     (= tag 8)
+                       (try! (code/publish! (mut context)
+                                            origin
+                                            8
+                                            (p/cast u64
+                                                    (try! (code/integer from
+                                                                        source)))
+                                            0))
+                     (= tag 9)
+                       (try! (code/publish! (mut context)
+                                            origin
+                                            9
+                                            (p/cast u64
+                                                    (try! (code/float-bits from
+                                                                           source)))
+                                            0))
+                     :else (break :try (Err (code/Expected origin))))]
+         (inherit! from (mut context) source target))))
+
+(defn frame! [(from (ref code/Context))
+              (context (mut code/Context))
+              (source (ptr i8))
+              (cursor code/Cursor)]
+  (-> (Result Frame code/Error))
+  (try (let [n (try! (count from cursor))
+             arena
+               (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+             children
+               (match (alloc/alloc [(ptr i8)] (allocator arena) (cast i64 n))
+                 (Some [children] (data children))
+                 (_ (break :try (Err (code/Capacity)))))]
+         (Ok (Frame
+               :source source
+               :children children
+               :cursor cursor
+               :written 0
+               :count n)))))
+
+; Publish only after every child slot is initialized. Failed/cyclic copies never
+; leave a descriptor pointing at an incomplete child array in the context.
+(defn finish! [(from (ref code/Context))
+               (context (mut code/Context))
+               (files (mut (HashMap u32 u32)))
+               (frame Frame)] (-> (Result (ptr i8) code/Error))
+  (try
+    (when (!= (.written frame) (.count frame))
+      (break :try (Err (code/Capacity))))
+    (let [source (.source frame)
+          tag (try! (code/tag from source))
+          target
+            (try! (code/publish! (mut context)
+                                 (try! (origin! from
+                                                (mut context)
+                                                (mut files)
+                                                source))
+                                 (if (= tag 6) 6 5)
+                                 (p/cast u64 (.children frame))
+                                 (.count frame)))]
+      (inherit! from (mut context) source target))))
+
+; Null memo values mark active containers; completed values preserve DAG
+; sharing. No input descriptor, child array, text or module buffer is reused.
+(defn walk! [(from (mut code/Context))
+             (context (mut code/Context))
+             (files (mut (HashMap u32 u32)))
+             (root (ptr i8))
+             (memo (mut (HashMap u64 (ptr i8))))
+             (frames (mut (ArrayList Frame)))] (-> (Result (ptr i8) code/Error))
+  (try (let [(mut current) root]
+         (loop (let [source current
+                     key (p/cast u64 current)]
+                 (match (get memo key)
+                   (Some [target]
+                         (when (= (p/cast u64 target) 0)
+                           (break
+                             :try
+                               (Err (code/Cyclic (try! (code/origin-of from
+                                                                       current))))))
+                         (set! current target))
+                   (None []
+                         (let [tag (try! (code/tag from source))]
+                           (if (code/list? tag)
+                               (let [cursor
+                                       (try! (code/cursor (mut from) source))
+                                     frame
+                                       (try! (frame! from
+                                                     (mut context)
+                                                     source
+                                                     cursor))]
+                                 (set! (mut memo) key (p/cast (ptr i8) 0))
+                                 (push! (mut frames) frame)
+                                 (match (code/next! from
+                                                    (mut (.cursor (elem (mut frames)
+                                                                        (- (len frames)
+                                                                           1)))))
+                                   (Some [child]
+                                         (set! current child)
+                                         (continue))
+                                   (_ 0))
+                                 (set! current
+                                       (try! (finish! from
+                                                      (mut context)
+                                                      (mut files)
+                                                      frame)))
+                                 (set! (mut memo) key current)
+                                 (pop! (mut frames)))
+                               (do
+                                 (set! current
+                                       (try! (leaf! from
+                                                    (mut context)
+                                                    (mut files)
+                                                    source
+                                                    tag)))
+                                 (set! (mut memo) key current))))))
+                 (loop (when (= (len frames) 0) (break :try (Ok current)))
+                   (let [position (- (len frames) 1)
+                         frame (elem (mut frames) position)]
+                     (when (>= (.written frame) (.count frame))
+                       (break :try (Err (code/Capacity))))
+                     (store! (p/index (.children frame)
+                                      (cast i64 (.written frame)))
+                             current)
+                     (set! (.written frame) (+ (.written frame) 1))
+                     (match (code/next! from (mut (.cursor frame)))
+                       (Some [child] (set! current child) (break))
+                       (_ 0))
+                     (set! current
+                           (try! (finish! from
+                                          (mut context)
+                                          (mut files)
+                                          (load frame))))
+                     (set! (mut memo) (p/cast u64 (.source frame)) current)
+                     (pop! (mut frames)))))))))
+
+(defn into! [(from (mut code/Context))
+             (context (mut code/Context))
+             (root (ptr i8))] (-> (Result (ptr i8) code/Error))
+  (try
+    (when (or (= (p/cast u64 (.store from)) 0)
+              (= (p/cast u64 (.store context)) 0))
+      (break :try (Err (code/Closed))))
+    (let [a (.alc (.regions context))
+          (mut memo) (HashMap::new-scalar [u64 (ptr i8)] a)
+          (mut files) (HashMap::new-scalar [u32 u32] a)
+          (mut frames) (ArrayList::new [Frame] a)
+          result
+            (walk! (mut from)
+                   (mut context)
+                   (mut files)
+                   root
+                   (mut memo)
+                   (mut frames))]
+      (free! (mut files))
+      (free! (mut memo))
+      (free! (mut frames))
+      result)))
+
+(defn copy! [(context (mut code/Context)) (root (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (into! (mut context) (mut context) root))
+
+(defn concat! [(context (mut code/Context)) (left (ptr i8)) (right (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [x (try! (code/cursor (mut context) left))
+             y (try! (code/cursor (mut context) right))
+             total
+               (+ (cast u64 (try! (count context x)))
+                  (cast u64 (try! (count context y))))]
+         (when (> total 4294967295) (break :try (Err (code/Capacity))))
+         (let [arena
+                 (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+               children
+                 (match (alloc/alloc [(ptr i8)]
+                                     (allocator arena)
+                                     (cast i64 total))
+                   (Some [children] (data children))
+                   (_ (break :try (Err (code/Capacity)))))
+               (mut written) 0]
+           (for cursor [x y]
+             (let [(mut scan) cursor]
+               (loop (match (code/next! context (mut scan))
+                       (Some [item]
+                             (store! (p/index children written) item)
+                             (set! written (+ written 1)))
+                       (_ (break))))))
+           (code/publish! (mut context)
+                          (None [sources/Site])
+                          5
+                          (p/cast u64 children)
+                          (cast u32 total))))))

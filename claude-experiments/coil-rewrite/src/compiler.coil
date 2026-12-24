@@ -1,0 +1,935 @@
+(module rewrite.compiler)
+(import "rewrite.staging_eval" :as staging)
+(import "rewrite.interp" :as interp)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.semantic_model" :as semantic)
+(import "coil.alloc" :as alloc)
+
+; Native lowering stays independent of compile-time evaluation. Public builds
+; own both and release every value/type/query table at the cold-build boundary.
+(import "rewrite.compiler_lowering" :use * :reexport)
+(import "rewrite.constant_eval" :as constants)
+(import "rewrite.constant_values" :as constant-values)
+(import "rewrite.annotation_values" :as annotation-values)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.source_parse" :as source-parse)
+(import "rewrite.declaration_setup" :as declaration-setup)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.types" :as types)
+(import "rewrite.code" :as code)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "coil.primitive" :as p)
+
+(defsum CompilationProduct (NativeOutput [(buffer (ptr i8))]) (SemanticSuccess))
+
+; Prepared owns every interior address borrowed by the constant engine. Once
+; preparation begins, keep this value, session and target alive and unmoved until
+; close-prepared!. A failed preparation is closed normally, never replayed.
+(const PREPARED-FRESH (: 0 u32))
+
+(const PREPARED-ACTIVE (: 1 u32))
+
+(const PREPARED-READY (: 2 u32))
+
+(const PREPARED-FAILED (: 3 u32))
+
+(const PREPARED-CLOSED (: 4 u32))
+
+(const PREPARED-REFRESH (: 5 u32))
+
+(defstruct Prepared
+  [(model types/Table)
+   (sigs signatures/Table)
+   (annotation-uses annotation-values/Table)
+   (values constants/Engine)
+   (invocation runtime/Invocation)
+   (has-constants bool)
+   (phase u32)
+   (semantic (ptr semantic/Table))
+   (target (ptr i8))
+   (declarations u64)
+   (declaration-count i64)
+   (level u32)
+   (checks bool)
+   (retain-checked bool)])
+
+(defn new-prepared [(session loader/Session)] (-> Prepared)
+  (let [a (.alc (.files (.store session)))]
+    (Prepared
+      :model (types/new a)
+      :sigs (signatures/new a)
+      :annotation-uses (annotation-values/new a)
+      :values (zeroed constants/Engine)
+      :invocation (runtime/new (p/cast (ptr code/Context) 0))
+      :has-constants false
+      :phase PREPARED-FRESH
+      :semantic (p/cast (ptr semantic/Table) 0)
+      :target (target/null)
+      :declarations 0
+      :declaration-count 0
+      :level 0
+      :checks false
+      :retain-checked false)))
+
+(defn close-prepared! [(prepared (mut Prepared))] (-> void)
+  (when (!= (.phase prepared) PREPARED-CLOSED)
+    (when (!= (p/cast u64 (.semantic prepared)) 0)
+      (let [facts (.semantic prepared)
+            a (.alc (.nodes (.model prepared)))]
+        (semantic/free-table! (mut facts))
+        (alloc/destroy [semantic/Table] a facts))
+      (set! (.semantic prepared) (p/cast (ptr semantic/Table) 0)))
+    (runtime/close! (mut (.invocation prepared)))
+    (when (.has-constants prepared) (constants/close! (mut (.values prepared))))
+    (set! (.constants (.model prepared)) (p/cast (ptr constant-values/Table) 0))
+    (set! (.annotations (.model prepared))
+          (p/cast (ptr annotation-values/Table) 0))
+    (set! (.annotation-uses (.model prepared))
+          (p/cast (ptr annotation-values/Table) 0))
+    (annotation-values/free-table! (mut (.annotation-uses prepared)))
+    (signatures/free-table! (mut (.sigs prepared)))
+    (types/free-table! (mut (.model prepared)))
+    (set! (.phase prepared) PREPARED-CLOSED)))
+
+; A provisional target model borrows structural annotation uses but has not
+; folded their scalar expressions. Only authoritative preparation promotes it.
+; Both phases keep the same real model and immutable constant publications.
+(defn finish-annotations! [(prepared (mut Prepared))
+                           (session (mut loader/Session))
+                           (machine target/Machine)]
+  (-> (Result bool Error))
+  (try
+    (when (and (.has-constants prepared)
+               (not (.annotations-attempted (.values prepared))))
+      (match (constants/evaluate-annotations! (mut (.values prepared))
+                                              machine
+                                              (mut (.invocation prepared)))
+        (Err [error] (break :try (Err (constants/build-error session 0 error))))
+        (_ 0)))
+    ; An :inline value that is no InlinePolicy constructor is checked as one.
+    (when (.has-constants prepared)
+      (for owner (range 1 (len (.declarations (.index session))))
+        (let [site
+                (inline-misuse (environment session)
+                               (get (.declarations (.index session)) owner))]
+          (when (!= site 0)
+            (let [expected
+                    (try! (inline-policy-type! (mut (.model prepared))
+                                               (environment session)))]
+              ; A program with no coil.core.InlinePolicy has no policy to fold.
+              (when (= expected 0)
+                (break
+                  :try
+                    (Err (Unsupported (.file (get (.declarations (.index session))
+                                                  owner))
+                                      site))))
+              (when (!= expected 0)
+                (match (constants/check-expression-mode! (mut (.values prepared))
+                                                         (cast u32 owner)
+                                                         site
+                                                         expected
+                                                         machine
+                                                         (mut (.invocation prepared))
+                                                         true)
+                  (Err [error]
+                       (break
+                         :try
+                           (Err (constants/build-error session
+                                                       (cast u32 owner)
+                                                       error))))
+                  ; An InlinePolicy that is not written as its constructor
+                  ; is not folded here.
+                  (Ok [body]
+                      (let [(mut checked) body]
+                        (bodies/free-body! (mut checked)))
+                      (break
+                        :try
+                          (Err (Unsupported (.file (get (.declarations (.index session))
+                                                        owner))
+                                            site)))))))))))
+    (match (supported-values session false (.annotations (.model prepared)))
+      (Some [error] (break :try (Err error)))
+      (_ 0))
+    (set! (.annotation-uses (.model prepared))
+          (p/cast (ptr annotation-values/Table) 0))
+    (annotation-values/free-table! (mut (.annotation-uses prepared)))
+    (set! (.annotation-uses prepared)
+          (annotation-values/new (.alc (.files (.store session)))))
+    (Ok true)))
+
+(defn prepare-mode! [(prepared (mut Prepared))
+                     (session (mut loader/Session))
+                     (machine target/Machine)
+                     (provisional bool)]
+  (-> (Result bool Error))
+  (if (not (or (= (.phase prepared) PREPARED-FRESH)
+               (= (.phase prepared) PREPARED-REFRESH)))
+      (Err (State))
+      (let [reopening (= (.phase prepared) PREPARED-REFRESH)
+            had-values (.has-constants prepared)
+            a (.alc (.files (.store session)))
+            (mut failure) (None [Error])]
+        (set! (.phase prepared) PREPARED-ACTIVE)
+        (set! (.target prepared) (.handle machine))
+        (set! (.level prepared) (.level machine))
+        (set! (.checks prepared) (.checks machine))
+        (set! (.declarations prepared)
+              (p/cast u64 (.data (.declarations (.index session)))))
+        (set! (.source (.invocation prepared))
+              (p/cast (ptr loader/Session) (mut session)))
+        (set! (.reports (.invocation prepared)) (.diagnostics session))
+        (when (or (match (.table session) (None [] true) (_ false))
+                  (not (target/present? (.handle machine))))
+          (set! failure (Some (State))))
+        ; A session prepared without expansion is still parsed and registered
+        ; first, as the reference does before checking anything.
+        (when (match failure (None [] true) (_ false))
+          (match (source-parse/first-error (environment session))
+            (Some [diag] (set! failure (Some (Body (bodies/Source diag)))))
+            (_ (match (declaration-setup/first-error (environment session))
+                 (Some [diag] (set! failure (Some (Body (bodies/Source diag)))))
+                 (_ 0)))))
+        (when (and (= (len (.annotations (.index session))) 0)
+                   (match failure (None [] true) (_ false)))
+          (set! failure (supported session)))
+        (when (match failure (None [] true) (_ false))
+          (match (signatures/build! (mut (.model prepared))
+                                    (mut (.symbols session))
+                                    (environment session)
+                                    (target/word-bits machine))
+            (Err [error] (set! failure (Some (Signatures error))))
+            (Ok [built]
+                (signatures/free-table! (mut (.sigs prepared)))
+                (set! (.sigs prepared) built))))
+        (when (match failure (None [] true) (_ false))
+          (for decl (.declarations (.index session))
+            (when (or (value-declaration? (environment session) decl)
+                      (!= (inline-misuse (environment session) decl) 0))
+              (set! (.has-constants prepared) true)
+              (break)))
+          (when (> (len (.annotations (.index session))) 0)
+            (set! (.has-constants prepared) true))
+          (when (.has-constants prepared)
+            (when (not (and reopening had-values))
+              (set! (.values prepared) (constants/new a)))
+            (set! (.semantic (.values prepared)) (.semantic prepared))
+            (match (constants/open! (mut (.values prepared))
+                                    (mut session)
+                                    (mut (.model prepared))
+                                    (mut (.sigs prepared))
+                                    machine)
+              (Ok [_] 0)
+              (Err [error]
+                   (set! failure (Some (constants/build-error session 0 error)))))))
+        (when (match failure (None [] true) (_ false))
+          (if provisional
+              (match (constants/collect-annotation-uses! session
+                                                         (.index session))
+                (Err [error]
+                     (set! failure
+                           (Some (constants/build-error session 0 error))))
+                (Ok [table]
+                    (annotation-values/free-table! (mut (.annotation-uses prepared)))
+                    (set! (.annotation-uses prepared) table)
+                    (set! (.annotation-uses (.model prepared))
+                          (p/cast (ptr annotation-values/Table)
+                                  (mut (.annotation-uses prepared))))
+                    (set! failure
+                          (supported-contracts session
+                                               false
+                                               (p/cast (ptr annotation-values/Table)
+                                                       0)
+                                               false))))
+              (match (finish-annotations! (mut prepared) (mut session) machine)
+                (Err [error] (set! failure (Some error)))
+                (_ 0))))
+        ; Declaration validation does not execute computed initializers.
+        (when (and (.has-constants prepared)
+                   (match failure (None [] true) (_ false)))
+          (for owner (range 1 (len (.declarations (.index session))))
+            (when (not (value-declaration? (environment session)
+                                           (get (.declarations (.index session))
+                                                owner)))
+              (continue))
+            (match (constants/runtime-type! (mut (.values prepared))
+                                            (cast u32 owner)
+                                            machine
+                                            (mut (.invocation prepared)))
+              (Ok [_] 0)
+              (Err [error]
+                   (set! failure
+                         (Some (constants/build-error session
+                                                      (cast u32 owner)
+                                                      error)))
+                   (break)))))
+        (when (and (.has-constants prepared)
+                   (match failure (None [] true) (_ false)))
+          (match (constants/prepare-types! (mut (.values prepared))
+                                           machine
+                                           (mut (.invocation prepared)))
+            (Ok [_] 0)
+            (Err [error]
+                 (set! failure (Some (constants/build-error session 0 error))))))
+        ; Runtime definitions still require eager storage values. Body constants
+        ; return independent snapshots and never replace type-demand publications.
+        (when (and (.has-constants prepared)
+                   (match failure (None [] true) (_ false)))
+          (for owner (range 1 (len (.declarations (.index session))))
+            (let [decl (get (.declarations (.index session)) owner)]
+              (when (or (!= (.kind decl) 9)
+                        (not (value-declaration? (environment session) decl)))
+                (continue)))
+            (match (constants/publish! (mut (.values prepared))
+                                       (cast u32 owner)
+                                       machine
+                                       (mut (.invocation prepared)))
+              (Ok [_] 0)
+              (Err [error]
+                   (set! failure
+                         (Some (constants/build-error session
+                                                      (cast u32 owner)
+                                                      error)))
+                   (break)))))
+        (when (match failure (None [] true) (_ false))
+          (match (signatures/resolve-values! (mut (.sigs prepared))
+                                             (mut (.model prepared)))
+            (Err [error] (set! failure (Some (Body (bodies/Storage error)))))
+            (_ 0)))
+        (match failure
+          (Some [error] (set! (.phase prepared) PREPARED-FAILED) (Err error))
+          (_ (set! (.declarations prepared)
+                   (p/cast u64 (.data (.declarations (.index session)))))
+             (set! (.declaration-count prepared)
+                   (len (.declarations (.index session))))
+             (set! (.phase prepared) PREPARED-READY)
+             (Ok true))))))
+
+(defn prepare! [(prepared (mut Prepared))
+                (session (mut loader/Session))
+                (machine target/Machine)]
+  (-> (Result bool Error))
+  (prepare-mode! (mut prepared) (mut session) machine false))
+
+; Prepared borrows one unchanged source generation and one open target. A
+; projection owner must close it before committing a replacement generation.
+(defn current? [(prepared Prepared)
+                (session (mut loader/Session))
+                (machine target/Machine)] (-> bool)
+  (and (= (.phase prepared) PREPARED-READY)
+       (= (.source (.invocation prepared))
+          (p/cast (ptr loader/Session) (mut session)))
+       (= (.target prepared) (.handle machine))
+       (= (.level prepared) (.level machine))
+       (= (.checks prepared) (.checks machine))
+       (= (.declaration-count prepared) (len (.declarations (.index session))))
+       (= (.declarations prepared)
+          (p/cast u64 (.data (.declarations (.index session)))))))
+
+(defn ensure-prepared! [(prepared (mut Prepared))
+                        (session (mut loader/Session))
+                        (machine target/Machine)]
+  (-> (Result bool Error))
+  (if (or (= (.phase prepared) PREPARED-FRESH)
+          (= (.phase prepared) PREPARED-REFRESH))
+      (prepare! (mut prepared) (mut session) machine)
+      (if (current? (load prepared) (mut session) machine)
+          (match (finish-annotations! (mut prepared) (mut session) machine)
+            (Ok [_] (Ok true))
+            (Err [error] (set! (.phase prepared) PREPARED-FAILED) (Err error)))
+          (Err (State)))))
+
+(defn run-prepared-purpose! [(prepared (mut Prepared))
+                             (session (mut loader/Session))
+                             (file u32)
+                             (machine target/Machine)
+                             (executable jit/Session)
+                             (root u32)
+                             (macro bool)
+                             (scalar bool)
+                             (output target/Output)
+                             (purpose CompilationPurpose)]
+  (-> (Result CompilationProduct Error))
+  (if (not (current? (load prepared) (mut session) machine))
+      (Err (State))
+      (let [provisional (match purpose (ProvisionalCapture [_] true) (_ false))
+            (mut request)
+              (constants/RequestContext
+                :engine (p/cast (ptr constants/Engine) (mut (.values prepared)))
+                :machine machine
+                :invocation
+                  (p/cast (ptr runtime/Invocation) (mut (.invocation prepared)))
+                :types-only true
+                :validate-only provisional)
+            (mut resolver)
+              (ConstantResolver
+                :state (p/cast (ptr u8) (mut request))
+                :per-use (not provisional)
+                :resolve (p/fnptr-of constants/resolve-constant!))]
+        (match purpose
+          (SemanticValidation []
+                              (if (and (!= (p/cast u64 (.semantic prepared)) 0)
+                                       (.complete (.semantic prepared)))
+                                  (Ok (SemanticSuccess))
+                                  (match (check-prepared! (mut session)
+                                                          (.index session)
+                                                          machine
+                                                          (mut (.model prepared))
+                                                          (p/cast (ptr signatures/Table)
+                                                                  (mut (.sigs prepared)))
+                                                          (if (.has-constants prepared)
+                                                              (p/cast (ptr ConstantResolver)
+                                                                      (mut resolver))
+                                                              (p/cast (ptr ConstantResolver)
+                                                                      0)))
+                                    (Err [error]
+                                         (Err [CompilationProduct Error] error))
+                                    (Ok [_] (Ok (SemanticSuccess))))))
+          (SemanticCapture [facts]
+                           (match (check-prepared-observed! (mut session)
+                                                            (.index session)
+                                                            machine
+                                                            (mut (.model prepared))
+                                                            (p/cast (ptr signatures/Table)
+                                                                    (mut (.sigs prepared)))
+                                                            (if (.has-constants prepared)
+                                                                (p/cast (ptr ConstantResolver)
+                                                                        (mut resolver))
+                                                                (p/cast (ptr ConstantResolver)
+                                                                        0))
+                                                            facts)
+                             (Err [error]
+                                  (Err [CompilationProduct Error] error))
+                             (Ok [_] (Ok (SemanticSuccess)))))
+          (ProvisionalCapture [facts]
+                              (match (check-prepared-purpose-observed! (mut session)
+                                                                       (.index session)
+                                                                       machine
+                                                                       (mut (.model prepared))
+                                                                       (p/cast (ptr signatures/Table)
+                                                                               (mut (.sigs prepared)))
+                                                                       (if (.has-constants prepared)
+                                                                           (p/cast (ptr ConstantResolver)
+                                                                                   (mut resolver))
+                                                                           (p/cast (ptr ConstantResolver)
+                                                                                   0))
+                                                                       facts
+                                                                       true)
+                                (Err [error]
+                                     (Err [CompilationProduct Error] error))
+                                (Ok [_] (Ok (SemanticSuccess)))))
+          (NativeChecked [_] (Err (State)))
+          (_ (match (compile-selected-purpose-output! (mut session)
+                                                      (.index session)
+                                                      file
+                                                      machine
+                                                      executable
+                                                      root
+                                                      macro
+                                                      scalar
+                                                      (mut (.model prepared))
+                                                      (p/cast (ptr signatures/Table)
+                                                              (mut (.sigs prepared)))
+                                                      (p/cast (ptr StagingMetadata)
+                                                              0)
+                                                      (p/cast (ptr u64) 0)
+                                                      (if (.has-constants prepared)
+                                                          (p/cast (ptr ConstantResolver)
+                                                                  (mut resolver))
+                                                          (p/cast (ptr ConstantResolver)
+                                                                  0))
+                                                      (p/cast (ptr bodies/Body)
+                                                              0)
+                                                      (p/cast (ptr instances/Table)
+                                                              0)
+                                                      output
+                                                      (p/cast (ptr (Option staging/Plan))
+                                                              0)
+                                                      (if (and (!= (p/cast u64
+                                                                           (.semantic prepared))
+                                                                   0)
+                                                               (.complete (.semantic prepared))
+                                                               (.retain-checked prepared))
+                                                          (match purpose
+                                                            (ArtifactEmission [_]
+                                                                              (ArtifactEmission (.semantic prepared)))
+                                                            (Interpretation [_]
+                                                                            purpose)
+                                                            (UnitEmission [_]
+                                                                          purpose)
+                                                            (_ (NativeChecked (.semantic prepared))))
+                                                          (match purpose
+                                                            (ArtifactEmission [_]
+                                                                              purpose)
+                                                            (Interpretation [_]
+                                                                            purpose)
+                                                            (UnitEmission [_]
+                                                                          purpose)
+                                                            (_ (NativeEmission)))))
+               (Err [error] (Err [CompilationProduct Error] error))
+               (Ok [buffer] (Ok (NativeOutput buffer)))))))))
+
+(defn compile-adapted-purpose! [(session (mut loader/Session))
+                                (file u32)
+                                (machine target/Machine)
+                                (executable jit/Session)
+                                (root u32)
+                                (macro bool)
+                                (scalar bool)
+                                (output target/Output)
+                                (purpose CompilationPurpose)]
+  (-> (Result CompilationProduct Error))
+  (let [(mut prepared) (new-prepared session)
+        result
+          (match (prepare! (mut prepared) (mut session) machine)
+            (Err [error] (Err [CompilationProduct Error] error))
+            (_ (run-prepared-purpose! (mut prepared)
+                                      (mut session)
+                                      file
+                                      machine
+                                      executable
+                                      root
+                                      macro
+                                      scalar
+                                      output
+                                      purpose)))]
+    (close-prepared! (mut prepared))
+    result))
+
+; Keep the checked model/signatures/constants alive for a caller's query phase.
+; Capture uses this same preparation; it never repeats constant evaluation.
+; The projection owner has proved that every old declaration and binding
+; survives unchanged. End all index borrows before it commits the extension;
+; keep the type model and independently owned immutable publications in place.
+(defn suspend-extension! [(prepared (mut Prepared))
+                          (session (mut loader/Session))
+                          (machine target/Machine)]
+  (-> (Result bool Error))
+  (try
+    (when (not (current? (load prepared) (mut session) machine))
+      (break :try (Err (State))))
+    (when (.has-constants prepared)
+      (try! (match (constants/suspend! (mut (.values prepared)))
+              (Ok [_] (Ok [bool Error] true))
+              (Err [error]
+                   (Err [bool Error] (constants/build-error session 0 error))))))
+    (when (!= (p/cast u64 (.semantic prepared)) 0)
+      (let [facts (.semantic prepared)
+            a (.alc (.nodes (.model prepared)))]
+        (semantic/free-table! (mut facts))
+        (alloc/destroy [semantic/Table] a facts))
+      (set! (.semantic prepared) (p/cast (ptr semantic/Table) 0)))
+    (runtime/close! (mut (.invocation prepared)))
+    (signatures/free-table! (mut (.sigs prepared)))
+    (set! (.sigs prepared) (signatures/new (.alc (.nodes (.model prepared)))))
+    (set! (.phase prepared) PREPARED-REFRESH)
+    (Ok true)))
+
+; Register an observer before preparing the source generation. Header output
+; needs checked type/field metadata, without retaining native function bodies.
+(defn observe-prepared! [(prepared (mut Prepared))
+                         (session (mut loader/Session))
+                         (machine target/Machine)] (-> (Result bool Error))
+  (try
+    (when (= (p/cast u64 (.semantic prepared)) 0)
+      (when (not (or (= (.phase prepared) PREPARED-FRESH)
+                     (= (.phase prepared) PREPARED-REFRESH)))
+        (break :try (Err (State))))
+      (let [a (.alc (.files (.store session)))
+            facts
+              (match (alloc/create [semantic/Table] a)
+                (Some [facts] facts)
+                (_ (break :try (Err (State)))))]
+        (store! facts (semantic/new a))
+        (set! (.semantic prepared) facts)
+        (set! (.keep-bodies facts) (.retain-checked prepared))
+        (set! (.source facts) (p/cast (ptr loader/Session) (mut session)))
+        (set! (.model facts) (p/cast (ptr types/Table) (mut (.model prepared))))
+        (set! (.sigs facts)
+              (p/cast (ptr signatures/Table) (mut (.sigs prepared))))
+        (set! (.bits facts) (target/word-bits machine))))
+    (Ok true)))
+
+(defn capture-retained! [(prepared (mut Prepared))
+                         (session (mut loader/Session))
+                         (file u32)
+                         (machine target/Machine)
+                         (provisional bool)] (-> (Result bool Error))
+  (try
+    (when (>= (cast i64 file) (len (.files (.store session))))
+      (break :try (Err (State))))
+    (when (not (or (= (.phase prepared) PREPARED-FRESH)
+                   (= (.phase prepared) PREPARED-REFRESH)))
+      (when (not (current? (load prepared) (mut session) machine))
+        (break :try (Err (State))))
+      (when (and (!= (p/cast u64 (.semantic prepared)) 0)
+                 (if provisional
+                     (.available (.semantic prepared))
+                     (.complete (.semantic prepared))))
+        (break :try (Ok true))))
+    (try! (observe-prepared! (mut prepared) (mut session) machine))
+    (when (or (= (.phase prepared) PREPARED-FRESH)
+              (= (.phase prepared) PREPARED-REFRESH))
+      (try! (prepare-mode! (mut prepared) (mut session) machine provisional)))
+    (when (not provisional)
+      (match (finish-annotations! (mut prepared) (mut session) machine)
+        (Err [error]
+             (set! (.phase prepared) PREPARED-FAILED)
+             (break :try (Err error)))
+        (_ 0)))
+    (when (and (not provisional) (.available (.semantic prepared)))
+      ; Refresh body facts after provisional synthesis. Initializer/annotation
+      ; facts and their already evaluated values keep their original ownership.
+      (let [facts (.semantic prepared)]
+        (for owner (.functions (.sigs prepared))
+          (let [sig
+                  (match (get (.functions (.sigs prepared)) owner)
+                    (Some [sig] sig)
+                    (_ (zeroed signatures/Signature)))]
+            (remove! (mut (.owners facts)) (declarations/key owner (.body sig)))
+            (match (get (.variables facts) owner)
+              (Some [scope]
+                    (let [(mut scope) scope] (scopes/free-scope! (mut scope)))
+                    (remove! (mut (.variables facts)) owner))
+              (_ 0))))))
+    (match (run-prepared-purpose! (mut prepared)
+                                  (mut session)
+                                  file
+                                  machine
+                                  (zeroed jit/Session)
+                                  0
+                                  false
+                                  false
+                                  (target/ObjectOutput)
+                                  (if provisional
+                                      (ProvisionalCapture (.semantic prepared))
+                                      (SemanticCapture (.semantic prepared))))
+      (Err [error]
+           (when (not provisional) (set! (.phase prepared) PREPARED-FAILED))
+           (Err error))
+      (Ok [product]
+          (match product (SemanticSuccess [] (Ok true)) (_ (Err (State))))))))
+
+(defn check-retained! [(prepared (mut Prepared))
+                       (session (mut loader/Session))
+                       (file u32)
+                       (machine target/Machine)]
+  (-> (Result bool Error))
+  (capture-retained! (mut prepared) (mut session) file machine false))
+
+(defn provisional-retained! [(prepared (mut Prepared))
+                             (session (mut loader/Session))
+                             (file u32)
+                             (machine target/Machine)]
+  (-> (Result bool Error))
+  (capture-retained! (mut prepared) (mut session) file machine true))
+
+(defn compile-adapted-output! [(session (mut loader/Session))
+                               (file u32)
+                               (machine target/Machine)
+                               (executable jit/Session)
+                               (root u32)
+                               (macro bool)
+                               (scalar bool)
+                               (output target/Output)]
+  (-> (Result (ptr i8) Error))
+  (match (compile-adapted-purpose! (mut session)
+                                   file
+                                   machine
+                                   executable
+                                   root
+                                   macro
+                                   scalar
+                                   output
+                                   (NativeEmission))
+    (Err [error] (Err error))
+    (Ok [product]
+        (match product (NativeOutput [buffer] (Ok buffer)) (_ (Err (State)))))))
+
+(defn compile-adapted! [(session (mut loader/Session))
+                        (file u32)
+                        (machine target/Machine)
+                        (executable jit/Session)
+                        (root u32)
+                        (macro bool)
+                        (scalar bool)]
+  (-> (Result (ptr i8) Error))
+  (compile-adapted-output! (mut session)
+                           file
+                           machine
+                           executable
+                           root
+                           macro
+                           scalar
+                           (target/ObjectOutput)))
+
+(defn output! [(session (mut loader/Session))
+               (file u32)
+               (machine target/Machine)
+               (output target/Output)]
+  (-> (Result (ptr i8) Error))
+  (compile-adapted-output! (mut session)
+                           file
+                           machine
+                           (zeroed jit/Session)
+                           0
+                           false
+                           false
+                           output))
+
+(defn compile! [(session (mut loader/Session))
+                (file u32)
+                (machine target/Machine)
+                (executable jit/Session)
+                (root u32)
+                (macro bool)] (-> (Result (ptr i8) Error))
+  (compile-adapted! (mut session) file machine executable root macro false))
+
+; Scalar compile-time execution uses a single void(storage*) host boundary.
+; The source function is checked/lowered normally, including its calling convention.
+(defn jit-scalar! [(session (mut loader/Session))
+                   (owner u32)
+                   (machine target/Machine)
+                   (executable jit/Session)]
+  (-> (Result bool Error))
+  (cond (or (= owner 0)
+            (>= (cast i64 owner) (len (.declarations (.index session)))))
+          (Err (State))
+        (!= (.kind (get (.declarations (.index session)) (cast i64 owner))) 1)
+          (Err (State))
+        (or (not (target/present? (.handle executable)))
+            (!= (.level executable) (.meta-level machine)))
+          (Err (State))
+        :else
+          (match (compile-adapted! (mut session)
+                                   (.file (get (.declarations (.index session))
+                                               (cast i64 owner)))
+                                   machine
+                                   executable
+                                   owner
+                                   false
+                                   true)
+            (Ok [_] (Ok true))
+            (Err [error] (Err error)))))
+
+(defn object! [(session (mut loader/Session))
+               (file u32)
+               (machine target/Machine)]
+  (-> (Result (ptr i8) Error))
+  (compile! (mut session) file machine (zeroed jit/Session) 0 false))
+
+; The same frontend, specialization, lowering and optimization as object builds.
+; Source/model/layout scratch is released before JIT lookup or execution.
+(defn jit! [(session (mut loader/Session))
+            (file u32)
+            (machine target/Machine)
+            (executable jit/Session)]
+  (-> (Result bool Error))
+  (cond (!= (.level executable) (.level machine))
+          (Err (Target (target/error (.alc (.files (.store session)))
+                                     "jit"
+                                     "JIT and target optimization levels differ")))
+        (not (target/present? (.handle executable)))
+          (Err (Target (target/error (.alc (.files (.store session)))
+                                     "jit"
+                                     "JIT session is closed")))
+        :else
+          (match (compile! (mut session) file machine executable 0 false)
+            (Err [error] (Err error))
+            (Ok [_] (Ok true)))))
+
+; Export a declaration with its own native signature, without a process adapter.
+; The declaration ID belongs to this loaded session; zero/generic/foreign roots
+; require their respective selection or instantiation APIs, not a main fallback.
+(defn jit-function! [(session (mut loader/Session))
+                     (owner u32)
+                     (machine target/Machine)
+                     (executable jit/Session)]
+  (-> (Result bool Error))
+  (cond (or (= owner 0)
+            (>= (cast i64 owner) (len (.declarations (.index session)))))
+          (Err (State))
+        (!= (.kind (get (.declarations (.index session)) (cast i64 owner))) 1)
+          (Err (State))
+        (not (target/present? (.handle executable)))
+          (Err (Target (target/error (.alc (.files (.store session)))
+                                     "jit"
+                                     "JIT session is closed")))
+        (!= (.level executable) (.level machine))
+          (Err (Target (target/error (.alc (.files (.store session)))
+                                     "jit"
+                                     "JIT and target optimization levels differ")))
+        :else
+          (let [decl (get (.declarations (.index session)) (cast i64 owner))]
+            (match (compile! (mut session)
+                             (.file decl)
+                             machine
+                             executable
+                             owner
+                             false)
+              (Err [error] (Err error))
+              (Ok [_] (Ok true))))))
+
+; Export a uniform argv adapter for one monomorphic Code declaration. Only the
+; selected metaprogram's reachable graph is staged; ordinary source expands later.
+(defn jit-macro! [(session (mut loader/Session))
+                  (owner u32)
+                  (machine target/Machine)
+                  (executable jit/Session)]
+  (-> (Result bool Error))
+  (if (or (not (.meta executable))
+          (!= (.level executable) (.meta-level machine))
+          (= owner 0)
+          (>= (cast i64 owner) (len (.declarations (.index session)))))
+      (Err (State))
+      (match (compile! (mut session)
+                       (.file (get (.declarations (.index session))
+                                   (cast i64 owner)))
+                       machine
+                       executable
+                       owner
+                       true)
+        (Ok [_] (Ok true))
+        (Err [error] (Err error)))))
+
+(defn check! [(session (mut loader/Session))
+              (file u32)
+              (machine target/Machine)]
+  (-> (Result bool Error))
+  (if (>= (cast i64 file) (len (.files (.store session))))
+      (Err (State))
+      (match (compile-adapted-purpose! (mut session)
+                                       file
+                                       machine
+                                       (zeroed jit/Session)
+                                       0
+                                       false
+                                       false
+                                       (target/ObjectOutput)
+                                       (SemanticValidation))
+        (Err [error] (Err error))
+        (Ok [product]
+            (match product (SemanticSuccess [] (Ok true)) (_ (Err (State))))))))
+
+; Body reuse requires the original owner, not a copy of its type table.
+(defn checked-current? [(prepared (mut Prepared))
+                        (session (mut loader/Session))
+                        (machine target/Machine)] (-> bool)
+  (and (current? (load prepared) (mut session) machine)
+       (.retain-checked prepared)
+       (!= (p/cast u64 (.semantic prepared)) 0)
+       (.complete (.semantic prepared))
+       (.keep-bodies (.semantic prepared))
+       (= (.source (.semantic prepared))
+          (p/cast (ptr loader/Session) (mut session)))
+       (= (.model (.semantic prepared))
+          (p/cast (ptr types/Table) (mut (.model prepared))))))
+
+; Emit an adapter from bodies already checked in this exact model. The caller
+; owns the executable scope, while Prepared owns types and constant snapshots.
+(defn jit-checked-macro! [(prepared (mut Prepared))
+                          (session (mut loader/Session))
+                          (owner u32)
+                          (machine target/Machine)
+                          (executable jit/Session)
+                          (metadata (mut StagingMetadata))
+                          (interpreted (ptr (Option staging/Plan)))]
+  (-> (Result u64 Error))
+  (try
+    (when (or (not (checked-current? (mut prepared) (mut session) machine))
+              (not (.meta executable))
+              (!= (.level executable) (.meta-level machine))
+              (= owner 0)
+              (>= (cast i64 owner) (len (.declarations (.index session)))))
+      (break :try (Err (State))))
+    (let [(mut address) (: 0 u64)
+          (mut request)
+            (constants/RequestContext
+              :engine (p/cast (ptr constants/Engine) (mut (.values prepared)))
+              :machine machine
+              :invocation
+                (p/cast (ptr runtime/Invocation) (mut (.invocation prepared)))
+              :types-only true
+              :validate-only false)
+          (mut resolver)
+            (ConstantResolver
+              :state (p/cast (ptr u8) (mut request))
+              :per-use true
+              :resolve (p/fnptr-of constants/resolve-constant!))]
+      (try! (compile-selected-purpose-output! (mut session)
+                                              (.index session)
+                                              (.file (get (.declarations (.index session))
+                                                          (cast i64 owner)))
+                                              machine
+                                              executable
+                                              owner
+                                              true
+                                              false
+                                              (mut (.model prepared))
+                                              (p/cast (ptr signatures/Table)
+                                                      (mut (.sigs prepared)))
+                                              (p/cast (ptr StagingMetadata)
+                                                      (mut metadata))
+                                              (p/cast (ptr u64) (mut address))
+                                              (if (.has-constants prepared)
+                                                  (p/cast (ptr ConstantResolver)
+                                                          (mut resolver))
+                                                  (p/cast (ptr ConstantResolver)
+                                                          0))
+                                              (p/cast (ptr bodies/Body) 0)
+                                              (p/cast (ptr instances/Table) 0)
+                                              (target/ObjectOutput)
+                                              interpreted
+                                              (NativeChecked (.semantic prepared))))
+      (Ok address))))
+
+; The interpreted engine's program for a checked Code entry (COIL_META_INTERP=1):
+; the same checked model and constant snapshots as its image.
+(defn interpret-checked-macro! [(prepared (mut Prepared))
+                                (session (mut loader/Session))
+                                (owner u32)
+                                (machine target/Machine)
+                                (invocation (ptr runtime/Invocation))
+                                (metadata (mut StagingMetadata))
+                                (request (ptr interp/Request))]
+  (-> (Result bool Error))
+  (try
+    (when (or (not (checked-current? (mut prepared) (mut session) machine))
+              (= owner 0)
+              (>= (cast i64 owner) (len (.declarations (.index session)))))
+      (break :try (Err (State))))
+    (let [(mut request-context)
+            (constants/RequestContext
+              :engine (p/cast (ptr constants/Engine) (mut (.values prepared)))
+              :machine machine
+              :invocation
+                (p/cast (ptr runtime/Invocation) (mut (.invocation prepared)))
+              :types-only true
+              :validate-only false)
+          (mut resolver)
+            (ConstantResolver
+              :state (p/cast (ptr u8) (mut request-context))
+              :per-use true
+              :resolve (p/fnptr-of constants/resolve-constant!))]
+      (interpret-request! (mut session)
+                          (.index session)
+                          (.file (get (.declarations (.index session))
+                                      (cast i64 owner)))
+                          machine
+                          invocation
+                          owner
+                          true
+                          false
+                          (mut (.model prepared))
+                          (p/cast (ptr signatures/Table) (mut (.sigs prepared)))
+                          (p/cast (ptr StagingMetadata) (mut metadata))
+                          (if (.has-constants prepared)
+                              (p/cast (ptr ConstantResolver) (mut resolver))
+                              (p/cast (ptr ConstantResolver) 0))
+                          (p/cast (ptr bodies/Body) 0)
+                          (p/cast (ptr instances/Table) 0)
+                          request))))

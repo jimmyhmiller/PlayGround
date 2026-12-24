@@ -1,0 +1,318 @@
+(module rewrite.semantic_model)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.types" :as types)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as parameters)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.program_graph" :as graph)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+
+; An observed expression's type, the declaration whose body it is in, the
+; innermost local-scope link in scope at it (an index into LINKS) and the
+; declaration it names, as the checker resolved them.
+; LOCAL identifies the local an identifier reads within OWNER, or is 0.
+; ALIAS is the defalias the reference was written through, or 0.
+; WRITTEN is a type the expression writes, or 0.
+;; KIND is the checked node's kind (rewrite.bodies), what the source view reads a
+;; reference's role off: a call, a construction, a match arm, a local.
+;; OPERAND and SELECTOR are a field access's base type and field name, a cast's
+;; source type (what field-uses and cast-structs answer from).
+(defstruct Fact
+  [(type u32)
+   (owner u32)
+   (scope u32)
+   (decl u32)
+   (local u32)
+   (alias u32)
+   (written u32)
+   (kind u32)
+   (operand u32)
+   (selector u32)])
+
+; Keys are addresses of immutable source nodes, not transient checked IR nodes.
+; Source leases keep those buffers stable across session forks. This lets a
+; retained origin store and a consuming session name the same physical node
+; without treating their independent file numbers as interchangeable.
+;; A provisional check's error, by the syntax node it is located at (as the
+;; type facts key it, the node and its authored origin): what `check-error`
+;; answers for that node. MESSAGE is owned.
+(defstruct Failure [(key u64) (message (slice u8))])
+
+(defstruct Table
+  [(source (ptr loader/Session))
+   (model (ptr types/Table))
+   (sigs (ptr signatures/Table))
+   (links (ArrayList scopes/ScopeLink))
+   (dependencies graph/Graph)
+   (values (HashMap u64 u32))
+   (bits u32)
+   (complete bool)
+   (available bool)
+   (keep-bodies bool)
+   (partial-bodies u32)
+   (failures (ArrayList Failure))
+   (checked (HashMap u32 bodies/Body))
+   (templates (HashMap u32 bodies/Body))
+   (instances instances/Table)
+   (facts (HashMap u64 Fact))
+   (aliases (HashMap u64 Fact))
+   (owners (HashMap u64 bool))
+   ; The `let` binders the checker bound, by their syntax node: each one's fact
+   ; carries the local it introduces, the identity every read of it has.
+   (binders (HashMap u64 Fact))
+   (variables (HashMap u32 scopes/Scope))
+   (empty scopes/Scope)
+   (fields fields/Table)
+   (parameters parameters/Table)
+   (bound fields/Instances)
+   (traits (Option traits/Context))])
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :source (p/cast (ptr loader/Session) 0)
+    :model (p/cast (ptr types/Table) 0)
+    :sigs (p/cast (ptr signatures/Table) 0)
+    :links (ArrayList::new [scopes/ScopeLink] a)
+    :dependencies (graph/new a)
+    :values (HashMap::new-scalar [u64 u32] a)
+    :bits 0
+    :complete false
+    :available false
+    :keep-bodies false
+    :partial-bodies 0
+    :failures (ArrayList::new [Failure] a)
+    :checked (HashMap::new-scalar [u32 bodies/Body] a)
+    :templates (HashMap::new-scalar [u32 bodies/Body] a)
+    :instances (instances/new a)
+    :facts (HashMap::new-scalar [u64 Fact] a)
+    :aliases (HashMap::new-scalar [u64 Fact] a)
+    :binders (HashMap::new-scalar [u64 Fact] a)
+    :owners (HashMap::new-scalar [u64 bool] a)
+    :variables (HashMap::new-scalar [u32 scopes/Scope] a)
+    :empty (scopes/new a)
+    :fields (fields/new a)
+    :parameters (parameters/new a)
+    :bound (fields/new-instances a)
+    :traits (None [traits/Context])))
+
+(defn free-bodies! [(table (mut Table))] (-> void)
+  (for id (.checked table)
+    (match (get (.checked table) id)
+      (Some [body] (let [(mut body) body] (bodies/free-body! (mut body))))
+      (_ 0)))
+  (for id (.templates table)
+    (match (get (.templates table) id)
+      (Some [body] (let [(mut body) body] (bodies/free-body! (mut body))))
+      (_ 0)))
+  (clear! (mut (.checked table)))
+  (clear! (mut (.templates table))))
+
+(defn free-failures! [(failures (mut (ArrayList Failure)))] (-> void)
+  (for failure (load failures)
+    (alloc/free [u8] (.alc (load failures)) (.message failure)))
+  (free! (mut failures)))
+
+;; Record a failure at SITE of STORE, and at its authored origin, copying MESSAGE.
+(defn fail! [(failures (mut (ArrayList Failure)))
+             (store sources/Store)
+             (site sources/Site)
+             (message (slice u8))] (-> void)
+  (match (key store site)
+    (Some [physical]
+          (push-failure! (mut failures) physical message)
+          (let [tree
+                  (match (.tree (get (.files store) (cast i64 (.file site))))
+                    (Some [tree] tree)
+                    (_ (zeroed syntax/Tree)))
+                context (.context tree)]
+            (when (and (!= (p/cast u64 context) 0)
+                       (!= (p/cast u64 (.origin-store context)) 0))
+              (match (get (.origins context) (.node site))
+                (Some [(Some [origin])]
+                      (match (key (load (.origin-store context)) origin)
+                        (Some [authored]
+                              (push-failure! (mut failures) authored message))
+                        (_ 0)))
+                (_ 0)))))
+    (_ 0)))
+
+(defn push-failure! [(failures (mut (ArrayList Failure)))
+                     (at u64)
+                     (message (slice u8))] (-> void)
+  (match (alloc/alloc [u8] (.alc (load failures)) (len message))
+    (Some [text]
+          (for i (range 0 (len message))
+            (store! (p/index (data text) i) (get message i)))
+          (push! (mut failures) (Failure :key at :message text)))
+    (_ 0)))
+
+;; The failure located at SITE of STORE, as `check-error` reads it.
+(defn failure-at [(table Table) (store sources/Store) (site sources/Site)]
+  (-> (Option (slice u8)))
+  (match (key store site)
+    (Some [at]
+          (block :found
+            (for failure (.failures table)
+              (when (= (.key failure) at)
+                (break :found (Some (.message failure)))))
+            (None)))
+    (_ (None))))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free-failures! (mut (.failures table)))
+  (free-bodies! (mut table))
+  (free! (mut (.checked table)))
+  (free! (mut (.templates table)))
+  (instances/free-table! (mut (.instances table)))
+  (for owner (.variables table)
+    (match (get (.variables table) owner)
+      (Some [scope] (let [(mut owned) scope] (scopes/free-scope! (mut owned))))
+      (_ 0)))
+  (free! (mut (.variables table)))
+  (scopes/free-scope! (mut (.empty table)))
+  (free! (mut (.owners table)))
+  (free! (mut (.facts table)))
+  (free! (mut (.aliases table)))
+  (free! (mut (.binders table)))
+  (free! (mut (.links table)))
+  (graph/free-graph! (mut (.dependencies table)))
+  (free! (mut (.values table)))
+  (fields/free-table! (mut (.fields table)))
+  (parameters/free-table! (mut (.parameters table)))
+  (fields/free-instances! (mut (.bound table)))
+  (match (.traits table)
+    (Some [context]
+          (let [(mut owned) context] (traits/free-context! (mut owned))))
+    (_ 0))
+  (set! (.traits table) (None [traits/Context]))
+  (set! (.complete table) false)
+  (set! (.available table) false))
+
+(defn key [(store sources/Store) (site sources/Site)] (-> (Option u64))
+  (if (>= (cast i64 (.file site)) (len (.files store)))
+      (None)
+      (match (.tree (get (.files store) (cast i64 (.file site))))
+        (Some [tree]
+              (if (>= (cast i64 (.node site)) (len (.nodes tree)))
+                  (None)
+                  (Some (p/cast u64
+                                (p/index (.data (.nodes tree))
+                                         (cast i64 (.node site)))))))
+        (_ (None)))))
+
+(defn record! [(table (mut Table)) (site sources/Site) (fact Fact)] (-> void)
+  (let [store (.store (.source table))]
+    (match (key store site)
+      (Some [key] (set! (mut (.facts table)) key fact))
+      (_ (assert false)))
+    (let [tree
+            (match (.tree (get (.files store) (cast i64 (.file site))))
+              (Some [tree] tree)
+              (_ (zeroed syntax/Tree)))
+          context (.context tree)]
+      (when (!= (p/cast u64 context) 0)
+        (match (get (.origins context) (.node site))
+          (Some [(Some [origin])]
+                (when (!= (p/cast u64 (.origin-store context)) 0)
+                  (match (key (load (.origin-store context)) origin)
+                    (Some [key]
+                          ; Several expansions can share an authored origin. Conflicting
+                          ; inferred types make that alias ambiguous, never last-wins.
+                          (match (get (.aliases table) key)
+                            (Some [old]
+                                  (when (or (!= (.type old) (.type fact))
+                                            (!= (.owner old) (.owner fact))
+                                            (!= (.scope old) (.scope fact))
+                                            (!= (.decl old) (.decl fact))
+                                            (!= (.local old) (.local fact))
+                                            (!= (.alias old) (.alias fact))
+                                            (!= (.written old) (.written fact))
+                                            (!= (.kind old) (.kind fact))
+                                            (!= (.operand old) (.operand fact))
+                                            (!= (.selector old)
+                                                (.selector fact)))
+                                    (set! (mut (.aliases table))
+                                          key
+                                          (Fact
+                                            :type 0
+                                            :owner 0
+                                            :scope 0
+                                            :decl 0
+                                            :local 0
+                                            :alias 0
+                                            :written 0
+                                            :kind 0
+                                            :operand 0
+                                            :selector 0))))
+                            (_ (set! (mut (.aliases table)) key fact))))
+                    (_ 0))))
+          (_ 0))))))
+
+;; The checker bound the `let` binder at SITE to FACT's local.
+(defn binder! [(table (mut Table)) (site sources/Site) (fact Fact)] (-> void)
+  (match (key (.store (.source table)) site)
+    (Some [key] (set! (mut (.binders table)) key fact))
+    (_ (assert false))))
+
+(defn find [(table (ref Table)) (store sources/Store) (site sources/Site)]
+  (-> (Option Fact))
+  (match (key store site)
+    (Some [key]
+          (match (get (.facts table) key)
+            (Some [fact] (Some fact))
+            (_ (match (get (.aliases table) key)
+                 (Some [fact] (if (= (.type fact) 0) (None) (Some fact)))
+                 (_ (None))))))
+    (_ (None))))
+
+; The declaration a spelling resolved to where the checker resolved it, by
+; (module, name): what a name written in MODULE denotes as a value, for the
+; queries that ask about a bare symbol. The first resolution recorded wins.
+(defn value! [(table (mut Table))
+              (store sources/Store)
+              (symbols names/Names)
+              (module u32)
+              (site sources/Site)
+              (decl u32)] (-> void)
+  (when (and (!= decl 0) (< (cast i64 (.file site)) (len (.files store))))
+    (let [file (get (.files store) (cast i64 (.file site)))]
+      (match (.tree file)
+        (Some [tree]
+              (when (< (cast i64 (.node site)) (len (.nodes tree)))
+                (let [node (get (.nodes tree) (cast i64 (.node site)))
+                      head
+                        (cond (syntax/symbol? node) (.node site)
+                              (= (.tag node) 5) (.first node)
+                              :else 0)]
+                  (when (and (!= head 0)
+                             (syntax/symbol? (get (.nodes tree) (cast i64 head))))
+                    (let [name
+                            (declarations/site-name symbols
+                                                    tree
+                                                    (slice (.bytes file))
+                                                    head)
+                          key
+                            (p/ior (p/ishl (cast u64 module) 32)
+                                   (cast u64 name))]
+                      (when (and (!= name 0)
+                                 (not (contains? (.values table) key)))
+                        (set! (mut (.values table)) key decl)))))))
+        (_ 0)))))
+
+(defn value [(table (ref Table)) (module u32) (name u32)] (-> u32)
+  (match (get (.values table)
+              (p/ior (p/ishl (cast u64 module) 32) (cast u64 name)))
+    (Some [decl] decl)
+    (_ 0)))

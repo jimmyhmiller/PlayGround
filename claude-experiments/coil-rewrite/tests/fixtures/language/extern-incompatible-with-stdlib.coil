@@ -1,0 +1,5 @@
+; The standard library's own declaration of strlen comes first.
+(extern mylen :as "strlen" [(ptr u8) i32] (-> i32))
+
+(defn main [] (-> i32)
+  42)

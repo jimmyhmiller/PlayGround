@@ -1,0 +1,111 @@
+(module rewrite.project_profiles)
+
+; Profile application extracted from pinned c228dd539b4d, kept separate from
+; pure manifest parsing so non-compiling tools do not apply build profiles.
+(import "rewrite.project_manifest" :use *)
+(import "rewrite.cli_options" :use [argv-has-flag?])
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.io" :use *)
+
+(defn m-profile-name [(a (dyn Allocator))
+                      (argc i32)
+                      (argv (ptr (ptr i8)))
+                      (m (ptr Manifest))] (-> (slice u8))
+  (let [(mut named) ""
+        (mut i) 2]
+    (while (< i (primitive/cast i64 argc))
+      (let [arg (from-cstr (load (index argv i)))]
+        (cond (= arg "--") (set! i (primitive/cast i64 argc))
+              (and (= arg "--profile") (< (+ i 1) (primitive/cast i64 argc)))
+                (do
+                  (set! named (from-cstr (load (index argv (+ i 1)))))
+                  (set! i (+ i 2)))
+              :else (set! i (+ i 1)))))
+    (cond (> (len named) 0) named
+          (or (argv-has-flag? argc argv "-g")
+              (argv-has-flag? argc argv "--debug"))
+            "debug"
+          (argv-has-flag? argc argv "--release") "release"
+          (.debug m) "debug"
+          :else "release")))
+
+(defn m-select-profile! [(a (dyn Allocator))
+                         (argc i32)
+                         (argv (ptr (ptr i8)))
+                         (m (ptr Manifest))] (-> i64)
+  (unless (.profile-applied m)
+    (m-apply-profile! a m (m-profile-name a argc argv m))
+    (set! (.profile-applied m) true)
+    0)
+  0)
+
+(defn m-apply-profile! [(a (dyn Allocator))
+                        (m (ptr Manifest))
+                        (name (slice u8))] (-> i64)
+  (let [chain (m-profile-chain a m name)
+        (mut debug) false
+        (mut checks) false
+        (mut opt) (.optimization m)]
+    ; built-in roots: `debug` turns on DWARF, `release` sets nothing
+    (when (= (get (load chain) (- (len (load chain)) 1)) "debug")
+      (set! debug true))
+    (let [(mut k) (- (len (load chain)) 1)]
+      (while (>= k 0)
+        (let [p (m-find-profile m (get (load chain) k))]
+          (unless (= (primitive/cast i64 p) 0)
+            (when (> (len (.optimization p)) 0) (set! opt (.optimization p)))
+            (when (>= (.debug p) 0) (set! debug (= (.debug p) 1)))
+            (when (>= (.debug-checks p) 0)
+              (set! checks (= (.debug-checks p) 1)))
+            (for [u 0 (len (load (.uses p)))]
+              (push! (load (field m metaprograms)) (get (load (.uses p)) u))
+              0)
+            0))
+        (set! k (- k 1))))
+    (set! (.optimization m) opt)
+    (set! (.debug m) debug)
+    (set! (.debug-checks m) checks)
+    (set! (.profile m) name)
+    0))
+
+(defn m-profile-chain [(a (dyn Allocator)) (m (ptr Manifest)) (name (slice u8))]
+  (-> (ptr (ArrayList (slice u8))))
+  (let [out (m-new-strings a)
+        (mut at) name]
+    (loop (when (> (len (load out)) (+ (len (load (field m profiles))) 2))
+            (m-err a
+                   (.line (m-find-profile m name))
+                   (cat3-d a
+                           "profile '"
+                           (cat3-d a name "' inherits from itself"))))
+      (push! out at)
+      (let [p (m-find-profile m at)]
+        (cond (and (= (primitive/cast i64 p) 0)
+                   (or (= at "release") (= at "debug")))
+                (break)
+              (= (primitive/cast i64 p) 0) (m-unknown-profile! a m at)
+              (> (len (.inherits p)) 0) (set! at (.inherits p))
+              ; a profile that names no other starts from release, or is the
+              ; built-in it shares a name with
+              (or (= at "release") (= at "debug")) (break)
+              :else (do (push! out "release") (break)))))
+    out))
+
+(defn m-unknown-profile! [(a (dyn Allocator))
+                          (m (ptr Manifest))
+                          (name (slice u8))] (-> i64)
+  (let [w (stderr)]
+    (ps w "error: unknown profile '")
+    (ps w name)
+    (ps w "'; the profiles are release, debug")
+    (for [i 0 (len (load (field m profiles)))]
+      (let [n (.name (get (load (field m profiles)) i))]
+        (unless (or (= n "release") (= n "debug")) (ps w ", ") (ps w n) 0))
+      0)
+    (wb w 10)
+    (exit 1)
+    0))

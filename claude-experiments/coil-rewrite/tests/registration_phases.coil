@@ -1,0 +1,134 @@
+(module rewrite.tests.registration_phases)
+(import "rewrite.reporting" :as cli)
+(import "coil.io" :use [stderr])
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "rewrite.llvm_jit" :as jit)
+(import "coil.cc" :as cc)
+
+(extern phase-get :as "getenv" [(ptr i8)] (-> (ptr i8)))
+
+(extern phase-unset :as "unsetenv" [(ptr i8)] (-> i32))
+
+(deftest authored-registration-errors-respect-top-level-and-body-effect-phases
+  (for level [(: 0 u32) 2]
+    (for kind [(: 0 i64) 1 2]
+      (phase-unset c"COIL_REWRITE_REGISTRATION_PHASE")
+      (let [a (malloc-allocator)
+            (mut machine) (zeroed target/Machine)
+            (mut source)
+              (from-source (cond (= kind 0)
+                                   "(defn answer [(T Code)] (-> Code) '42) (register-derive Missing :struct answer)
+                (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+                (defn stage [] (-> Code) (setenv c\"COIL_REWRITE_REGISTRATION_PHASE\" c\"1\" 1) '42)
+                (defn main [] (-> i64) (stage))"
+                                 (= kind 1)
+                                   "(deftrait Show [Self]) (register-derive Show :struct missing)
+                (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+                (defn install [(name Code)] (-> Code) (setenv c\"COIL_REWRITE_REGISTRATION_PHASE\" c\"1\" 1) `(defn ~name [] (-> i64) 42))
+                (install main)"
+                                 :else
+                                   "(deftrait Show [Self]) (register-derive Show :struct missing)
+                (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+                (defn stage [] (-> Code) (setenv c\"COIL_REWRITE_REGISTRATION_PHASE\" c\"1\" 1) '42)
+                (defn main [] (-> i64) (stage))"))]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (expand/session! (mut source) machine 100)
+          (Err [error] (expand/free-error! a error))
+          (_ (assert false)))
+        (assert (= (!= (p/cast u64
+                               (phase-get c"COIL_REWRITE_REGISTRATION_PHASE"))
+                       0)
+                   (!= kind 2)))
+        ; A failed final trait check must retain its directive for a retry.
+        (when (= kind 0)
+          (phase-unset c"COIL_REWRITE_REGISTRATION_PHASE")
+          (match (expand/session! (mut source) machine 100)
+            (Err [error] (expand/free-error! a error))
+            (_ (assert false)))
+          (assert (!= (p/cast u64
+                              (phase-get c"COIL_REWRITE_REGISTRATION_PHASE"))
+                      0)))
+        (loader/free-session! (mut source))
+        (target/close! (mut machine)))
+      (phase-unset c"COIL_REWRITE_REGISTRATION_PHASE"))))
+
+(deftest generated-registrations-seed-first-valid-arms-without-pipeline-validation
+  (for level [(: 0 u32) 2]
+    (for text ["(module app) (deftrait Show [Self]) (defstruct Record [])
+        (defn original [(T Code)] (-> Code) '42) (defn later [(T Code)] (-> Code) '1)
+        (register-derive Show :struct original)
+        (defn install [] (-> Code) '(register-derive Show :struct later)) (install)
+        (defprimitive select :code-deriver) (defn emit [(T Code)] (-> Code) `(~(select 'Show T) ~T))
+        (defn main [] (-> i64) (emit Record))"
+               "(deftrait Show [Self]) (defn install [] (-> Code) '(register-derive Show :struct missing)) (install) (defn main [] (-> i64) 42)"
+               "(defn answer [(T Code)] (-> Code) '42) (defn install [] (-> Code) '(register-derive Missing :struct answer)) (install) (defn main [] (-> i64) 42)"]
+      (let [a (malloc-allocator)
+            (mut source) (from-source text)
+            (mut machine) (zeroed target/Machine)
+            (mut native) (zeroed jit/Session)]
+        (match (target/open-native! (mut machine) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (expand/session! (mut source) machine 100)
+          (Ok [_] 0)
+          (Err [error]
+               (cli/expansion-error source error)
+               (expand/free-error! a error)
+               (assert false)))
+        (match (jit/open-native! (mut native) a level)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (compiler/jit! (mut source) 0 machine native)
+          (Ok [_] 0)
+          (Err [error]
+               (cli/compile-error source error)
+               (compiler/free-error! a error)
+               (assert false)))
+        (let [address
+                (match (jit/lookup! native a c"main")
+                  (Ok [address] address)
+                  (_ (do (assert false) (: 0 u64))))]
+          (assert-eq (p/call-ptr (p/cast (fnptr (cc/C) [i32 (ptr (ptr i8))] i32)
+                                         (p/cast (ptr i8) address))
+                                 0
+                                 (p/cast (ptr (ptr i8)) 0))
+                     (: 42 i32)))
+        (match (jit/close! (mut native) a) (Ok [_] 0) (_ (assert false)))
+        (loader/free-session! (mut source))
+        (target/close! (mut machine))))))
+
+(deftest registration-validation-does-not-require-a-code-function
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(deftrait Show [Self]) (register-derive Show :struct missing) (defn main [] (-> i64) 42)")
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (expand/session! (mut source) machine 100)
+      (Err [error] (expand/free-error! a error))
+      (_ (assert false)))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))
+
+(deftest a-generated-registration-without-a-trait-is-not-a-pipeline-directive
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defn install [] (-> Code) '(register-derive)) (install) (defn main [] (-> i64) 42)")
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (expand/session! (mut source) machine 100)
+      (Err [error] (expand/free-error! a error))
+      (_ (assert false)))
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))

@@ -1,0 +1,496 @@
+(module rewrite.code_ops)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.code_program_ops" :as program)
+
+; Private query opcode: never exposed by read/result/arity primitive metadata.
+(const QUOTE (: 2147483648 u32))
+
+(const UNQUOTE-CODE (: 2147483649 u32))
+
+(const UNQUOTE-INT (: 2147483650 u32))
+
+(const UNQUOTE-BOOL (: 2147483651 u32))
+
+(const UNQUOTE-FLOAT (: 2147483652 u32))
+
+(const UNQUOTE-TEXT (: 2147483653 u32))
+
+(const UNQUOTE-FAIL (: 2147483654 u32))
+
+(const QQ-NEW (: 2147483655 u32))
+
+(const QQ-PUSH (: 2147483656 u32))
+
+(const QQ-SPLICE (: 2147483657 u32))
+
+(const QQ-LIST (: 2147483658 u32))
+
+(const QQ-VECTOR (: 2147483659 u32))
+
+(const QQ-SCOPE (: 2147483660 u32))
+
+(const QQ-LITERAL (: 2147483661 u32))
+
+(const QQ-SPLICE-FAIL (: 2147483662 u32))
+
+(const QQ-TOP-FAIL (: 2147483663 u32))
+
+(defn quasi? [(op u32)] (-> bool)
+  (and (>= op QQ-NEW) (<= op QQ-TOP-FAIL)))
+
+(defn unquote? [(op u32)] (-> bool)
+  (and (>= op UNQUOTE-CODE) (<= op UNQUOTE-FAIL)))
+
+; Text-or-Code operands use a tagged native transport (names and reader input).
+(const TEXT (: 4294967291 u32))
+
+; An integer, or a Code integer literal (`int->str`): the node word carries
+; Code, the argument word an integer.
+(const DECIMAL (: 4294967290 u32))
+
+(const INT->STR (: 38 u32))
+
+(const GENSYM (: 8 u32))
+
+(const CHECK-ERROR (: 83 u32))
+
+(const MODEL-STATUS (: 84 u32))
+
+(const NO-RETURN (: 6 u32))
+
+(const INTEGER (: 4294967292 u32))
+
+(const PART (: 4294967293 u32))
+
+(defn names? [(op u32)] (-> bool)
+  (or (= op 12) (= op 13) (= op LINT-PARAM)))
+
+(const NAME (: 4294967294 u32))
+
+(const UNKNOWN (: 4294967295 u32))
+
+(const TYPE-OF (: 114 u32))
+
+;; `suggest` is a warning that also proposes REPLACEMENT for its node, and
+;; `delete` one that proposes removing it: the fix is recorded in the sink's fix
+;; table for `lint --fix` and shown as the warning's `help:` line.
+;; `suggest-transaction` opens a new group of them. Three words carry a query's
+;; operands, so a Code operand past them (`suggest`'s replacement,
+;; `code-qualify-import`'s mode) travels first, through the private
+;; SUGGEST-REPLACEMENT query, which holds it for the query that follows.
+(const REPORT (: 31 u32))
+
+(const WARN (: 32 u32))
+
+(const SUGGEST (: 156 u32))
+
+(const SUGGEST-TRANSACTION (: 157 u32))
+
+(const DELETE (: 158 u32))
+
+(const SUGGEST-REPLACEMENT (: 2147483668 u32))
+
+;; `code-suggest-edits`' message: its answer type takes the word its text's
+;; length would, so the text travels first, through SUGGEST-MESSAGE.
+(const SUGGEST-MESSAGE (: 2147483669 u32))
+
+;; Does OP take a Code operand at position 2 through SUGGEST-REPLACEMENT?
+(defn third-operand? [(op u32)] (-> bool)
+  (or (= op SUGGEST) (= op program/QUALIFY-IMPORT)))
+
+;; `(lint-param KEY DEFAULT)`: the value `coil lint --lint-param KEY=VALUE` gave
+;; KEY, else DEFAULT. Its two texts travel as name parts.
+(const LINT-PARAM (: 159 u32))
+
+;; `code-macro?`: did an expansion synthesize the node; `code-macro-call?`: was
+;; the node a call the expander expanded as a macro; `code-doc`: its `;;;` doc.
+(const MACRO? (: 160 u32))
+
+(const MACRO-CALL? (: 161 u32))
+
+(const DOC (: 162 u32))
+
+(defn diagnostic? [(op u32)] (-> bool)
+  (or (= op REPORT) (= op WARN) (= op SUGGEST) (= op DELETE)))
+
+(defn read [(name (slice u8))] (-> u32)
+  (cond (= name "report") REPORT
+        (= name "warn") WARN
+        (= name "suggest") SUGGEST
+        (= name "delete") DELETE
+        (= name "lint-param") LINT-PARAM
+        (= name "code-macro?") MACRO?
+        (= name "code-macro-call?") MACRO-CALL?
+        (= name "code-doc") DOC
+        (= name "suggest-transaction") SUGGEST-TRANSACTION
+        (= name "type-of") TYPE-OF
+        (= name "code-variant-ref") 115
+        (= name "code-type-ref") 116
+        (= name "target-arch") 30
+        (= name "target-os") 46
+        (= name "code-deriver") 51
+        (= name "code-variant-qname") 49
+        (= name "code-variant-field-type") 48
+        (= name "code-variant-field-name") 47
+        (= name "code-variant-count") 19
+        (= name "code-trait-method-count") 22
+        (= name "code-trait-method-name") 23
+        (= name "code-trait-arity") 24
+        (= name "code-trait-param-name") 25
+        (= name "code-trait-param-type") 26
+        (= name "code-trait-ret-type") 27
+        (= name "code-variant-name") 20
+        (= name "code-variant-fields") 21
+        (= name "code-call-site") 113
+        (= name "code-file") 33
+        (= name "code-from-user?") 34
+        (= name "code-line") 40
+        (= name "code-src") 41
+        (= name "code-col") 42
+        (= name "str-bytes") 28
+        (= name "bytes->str") 29
+        (= name "error") 9
+        (= name "debug-checks?") 39
+        (= name "code-session-state") 76
+        (= name "code-session-stage!") 77
+        (= name "code-session-condition!") 79
+        (= name "code-session-rejected-state") 80
+        (= name "code-session-staged-state") 82
+        (= name "code-session-active?") 85
+        (= name "code-session-submission") 93
+        (= name "code-type-traits") 86
+        (= name "code-type-shape") 75
+        (= name "code-field-type") 17
+        (= name "code-field-qtype") 50
+        (= name "code-field-kind") 16
+        (= name "code-field-count") 14
+        (= name "code-field-name") 15
+        (= name "code-symbol") 12
+        (= name "code-str") 13
+        (= name "code-opaque") 71
+        (= name "code-from-opaque") 72
+        (= name "code-copy") 64
+        (= name "code-concat") 65
+        (= name "code-read") 59
+        (= name "code-exported?") 57
+        (= name "fresh-identifier") 66
+        (= name "datum->syntax") 67
+        (= name "syntax->datum") 68
+        (= name "free-identifier=?") 69
+        (= name "bound-identifier=?") 70
+        (= name "code-list-like") 74
+        (= name "code-list?") 0
+        (= name "code-sym?") 1
+        (= name "code-int?") 2
+        (= name "code-count") 3
+        (= name "code-nth") 4
+        (= name "code-sym") 5
+        (= name "code-int") 6
+        (= name "code-list-new") 60
+        (= name "code-list-push!") 61
+        (= name "code-list-done") 62
+        (= name "code-rest") 7
+        (= name "code-slice") 63
+        (= name "code-eq") 10
+        (= name "code-keyword?") 11
+        (= name "code-vector?") 54
+        (= name "code-float?") 55
+        (= name "code-float-bits") 56
+        (= name "code-string?") 73
+        (= name "code-keyword-name") 81
+        (= name "int->str") INT->STR
+        (= name "gensym") GENSYM
+        (= name "check-error") CHECK-ERROR
+        (= name "model-status") MODEL-STATUS
+        :else (program/read name)))
+
+; Result classes: boolean, i64, Code, borrowed byte slice, CodeBuilder, declared sum.
+(defn result [(op u32)] (-> u32)
+  (cond (program/member? op) (program/result op)
+        (= op 9) NO-RETURN
+        (or (= op TYPE-OF)
+            (= op 75)
+            (= op 86)
+            (= op 115)
+            (= op 116)
+            (= op CHECK-ERROR)
+            (= op MODEL-STATUS))
+          5
+        (or (= op MACRO?)
+            (= op MACRO-CALL?)
+            (= op 34)
+            (= op 39)
+            (= op 85)
+            (= op 57)
+            (= op 69)
+            (= op 70)
+            (= op 10)
+            (= op 0)
+            (= op 1)
+            (= op 2)
+            (= op 11)
+            (= op 54)
+            (= op 55)
+            (= op 73))
+          0
+        (or (= op 60) (= op 61)) 4
+        (or (= op SUGGEST-TRANSACTION)
+            (= op 19)
+            (= op 21)
+            (= op 22)
+            (= op 24)
+            (= op 40)
+            (= op 42)
+            (= op 77)
+            (= op 79)
+            (= op 93)
+            (= op 16)
+            (= op 14)
+            (= op 71)
+            (= op 3)
+            (= op 6)
+            (= op 56))
+          1
+        (or (diagnostic? op)
+            (= op GENSYM)
+            (= op 30)
+            (= op 46)
+            (= op 51)
+            (= op 49)
+            (= op 48)
+            (= op 47)
+            (= op 20)
+            (= op 23)
+            (= op 25)
+            (= op 26)
+            (= op 27)
+            (= op 113)
+            (= op 28)
+            (= op 29)
+            (= op 76)
+            (= op 80)
+            (= op 82)
+            (= op 17)
+            (= op 50)
+            (= op 15)
+            (= op 12)
+            (= op 72)
+            (= op 64)
+            (= op 65)
+            (= op 59)
+            (= op 66)
+            (= op 67)
+            (= op 68)
+            (= op 74)
+            (= op 4)
+            (= op 7)
+            (= op 62)
+            (= op 63))
+          2
+        (or (= op LINT-PARAM)
+            (= op DOC)
+            (= op 33)
+            (= op 41)
+            (= op 13)
+            (= op 5)
+            (= op 81)
+            (= op INT->STR))
+          3
+        :else UNKNOWN))
+
+(defn arity [(op u32)] (-> u32)
+  (if (program/member? op)
+      (program/arity op)
+      (if (= op SUGGEST)
+          3
+          (if (or (= op SUGGEST-TRANSACTION)
+                  (= op GENSYM)
+                  (= op MODEL-STATUS)
+                  (= op 30)
+                  (= op 46)
+                  (= op 113)
+                  (= op 60)
+                  (= op 39)
+                  (= op 85)
+                  (= op 93))
+              0
+              (if (or (= op 48) (= op 47) (= op 63) (= op 25) (= op 26))
+                  3
+                  (if (or (diagnostic? op)
+                          (= op 51)
+                          (= op 49)
+                          (= op 20)
+                          (= op 21)
+                          (= op 23)
+                          (= op 24)
+                          (= op 27)
+                          (= op 17)
+                          (= op 50)
+                          (= op 16)
+                          (= op 15)
+                          (= op 65)
+                          (= op 59)
+                          (= op 57)
+                          (= op 67)
+                          (= op 69)
+                          (= op 70)
+                          (= op 74)
+                          (= op 4)
+                          (= op 10)
+                          (= op 61))
+                      2
+                      1))))))
+
+(defn argument [(op u32) (position u32)] (-> u32)
+  (if (program/member? op)
+      (program/argument op position)
+      (if (and (= op SUGGEST) (= position 2))
+          k/CODE
+          (if (and (or (= op 47)
+                       (= op 48)
+                       (= op 23)
+                       (= op 24)
+                       (= op 25)
+                       (= op 26)
+                       (= op 27))
+                   (> position 0))
+              INTEGER
+              (if (= op 9)
+                  TEXT
+                  (if (= op 79)
+                      INTEGER
+                      (if (= op INT->STR)
+                          DECIMAL
+                          (if (and (or (= op 49)
+                                       (= op 20)
+                                       (= op 21)
+                                       (= op 17)
+                                       (= op 50)
+                                       (= op 15)
+                                       (= op 16))
+                                   (= position 1))
+                              INTEGER
+                              (if (names? op)
+                                  PART
+                                  (if (= op 72)
+                                      k/SIGNED
+                                      (if (or (and (diagnostic? op)
+                                                   (= position 1))
+                                              (= op 28)
+                                              (and (= op 59) (= position 0))
+                                              (= op 66)
+                                              (and (= op 67) (= position 1)))
+                                          NAME
+                                          (if (or (= op 61) (= op 62))
+                                              (if (= position 0)
+                                                  k/CODE-BUILDER
+                                                  k/CODE)
+                                              (if (or (= op 51)
+                                                      (= position 0)
+                                                      (= op 65)
+                                                      (= op 59)
+                                                      (= op 57)
+                                                      (= op 10)
+                                                      (= op 69)
+                                                      (= op 70)
+                                                      (= op 74))
+                                                  k/CODE
+                                                  k/SIGNED)))))))))))))
+
+(const FIELD-NAME (: 2147483664 u32))
+
+(const FIELD-KIND (: 2147483665 u32))
+
+(const FIELD-TYPE-NAME (: 2147483666 u32))
+
+(const FIELD-INDEX (: 2147483667 u32))
+
+(defn field? [(op u32)] (-> bool)
+  (and (>= op FIELD-NAME) (<= op FIELD-INDEX)))
+
+; Declaration metadata recognizes the language catalog independently of which
+; operations this backend implements. Capability is checked at a call site.
+(defn known-code? [(name (slice u8))] (-> bool)
+  (or (!= (read name) UNKNOWN)
+      (= name "binding-of")
+      (= name "bytes->str")
+      (= name "check-error")
+      (= name "code-alias-of")
+      (= name "code-call-site")
+      (= name "code-cast-structs")
+      (= name "code-col")
+      (= name "code-decl")
+      (= name "code-definition-form")
+      (= name "code-dependencies")
+      (= name "code-dependency-closure")
+      (= name "code-dependent-closure")
+      (= name "code-dependents")
+      (= name "code-deriver")
+      (= name "code-doc")
+      (= name "code-field-uses")
+      (= name "code-file")
+      (= name "code-from-user?")
+      (= name "code-import-references")
+      (= name "code-line")
+      (= name "code-macro-call?")
+      (= name "code-macro-of")
+      (= name "code-macro?")
+      (= name "code-module-binders")
+      (= name "code-module-forms")
+      (= name "code-module-imports")
+      (= name "code-module-references")
+      (= name "code-module-uses")
+      (= name "code-path")
+      (= name "code-qualify-import")
+      (= name "code-reference-form")
+      (= name "code-references-to")
+      (= name "code-resolved-uses")
+      (= name "code-session-monomorphs")
+      (= name "code-source")
+      (= name "code-source-binding")
+      (= name "code-source-imports")
+      (= name "code-source-modules")
+      (= name "code-source-references")
+      (= name "code-src")
+      (= name "code-suggest-edits")
+      (= name "code-trait-arity")
+      (= name "code-trait-method-count")
+      (= name "code-trait-method-name")
+      (= name "code-trait-param-name")
+      (= name "code-trait-param-type")
+      (= name "code-trait-ret-type")
+      (= name "code-type-ref")
+      (= name "code-variant-count")
+      (= name "code-variant-field-name")
+      (= name "code-variant-field-type")
+      (= name "code-variant-fields")
+      (= name "code-variant-name")
+      (= name "code-variant-qname")
+      (= name "code-variant-ref")
+      (= name "code-variant-sum")
+      (= name "debug-checks?")
+      (= name "definition-annotations")
+      (= name "definition-declaration")
+      (= name "definition-kind")
+      (= name "definition-source")
+      (= name "definitions-of-kind")
+      (= name "delete")
+      (= name "error")
+      (= name "gensym")
+      (= name "int->str")
+      (= name "lint-param")
+      (= name "model-status")
+      (= name "module-definitions")
+      (= name "module-header")
+      (= name "module-impls")
+      (= name "program-modules")
+      (= name "program-toolchain")
+      (= name "report")
+      (= name "resolve-at")
+      (= name "str-bytes")
+      (= name "suggest")
+      (= name "suggest-transaction")
+      (= name "target-arch")
+      (= name "target-os")
+      (= name "type-of")
+      (= name "warn")))

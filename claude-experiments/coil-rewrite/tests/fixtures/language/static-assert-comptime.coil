@@ -1,0 +1,7 @@
+(defn f [] (-> i64)
+  7)
+
+(static-assert (= (comptime (f)) 7) "ct")
+
+(defn main [] (-> i64)
+  3)

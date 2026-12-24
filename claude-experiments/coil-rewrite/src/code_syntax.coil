@@ -1,0 +1,465 @@
+(module rewrite.code_syntax)
+(import "rewrite.code_source_names" :as source-names)
+(import "rewrite.code" :as code)
+(import "rewrite.code_provenance" :as provenance)
+(import "coil.hashmap" :use [HashMap])
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.mem" :use [bits->f64])
+(import "coil.try" :use [try try!])
+
+; A generated document owns both its frontend tree and diagnostic spelling.
+; Numeric bits and lexical identities are transferred directly, never reparsed.
+; This standalone document boundary does not assign inline expansion call sites.
+(defstruct Document [(tree syntax/Tree) (source (ArrayList u8))])
+
+; Sparse written-call transport is keyed by exact Code handles, not origins:
+; two different generated occurrences can share an origin without sharing edits.
+(defstruct Written [(node u32) (raw (ptr i8))])
+
+(defstruct Tracking
+  [(written (ptr (HashMap u64 (ptr i8)))) (copies (ptr (ArrayList Written)))])
+
+(defstruct Frame [(handle (ptr i8)) (cursor code/Cursor) (node u32) (last u32)])
+
+(defn empty [(a (dyn Allocator))] (-> syntax/Tree)
+  (let [(mut nodes) (ArrayList::new [syntax/Node] a)]
+    (push! (mut nodes) (zeroed syntax/Node))
+    (syntax/Tree
+      :nodes nodes
+      :numbers (ArrayList::new [i64] a)
+      :texts (ArrayList::new [syntax/TextRange] a)
+      :bytes (ArrayList::new [u8] a)
+      :context (p/cast (ptr lexical/Table) 0))))
+
+(defn free-document! [(document (mut Document))] (-> void)
+  (syntax/free-tree! (mut (.tree document)))
+  (free! (mut (.source document))))
+
+(defn quoted! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (push-str! (mut out) "\"")
+  (for byte text
+    (cond (= byte 34) (push-str! (mut out) "\\\"")
+          (= byte 92) (push-str! (mut out) "\\\\")
+          (= byte 10) (push-str! (mut out) "\\n")
+          (= byte 13) (push-str! (mut out) "\\r")
+          (= byte 9) (push-str! (mut out) "\\t")
+          (< byte 32) (format! (mut out) "\\x{:x};" (cast u64 byte))
+          :else (push! (mut (.bytes out)) byte)))
+  (push-str! (mut out) "\""))
+
+(defn transfer! [(context (mut code/Context))
+                 (root (ptr i8))
+                 (tree (mut syntax/Tree))
+                 (text (mut StrBuf))
+                 (frames (mut (ArrayList Frame)))
+                 (active (mut (HashMap u64 bool)))
+                 (limit u32)
+                 (forest bool)
+                 (tracking (ptr Tracking))
+                 (spelling (ptr source-names/Plan))]
+  (-> (Result bool code/Error))
+  (try (let [root-tag (try! (code/tag context root))
+             (mut current) root]
+         (when (or forest (= root-tag 0))
+           (set! (mut active) (p/cast u64 root) true))
+         (push! (mut frames)
+                (Frame
+                  :handle root
+                  :cursor
+                    (if (or forest (= root-tag 0))
+                        (try! (code/cursor (mut context) root))
+                        (zeroed code/Cursor))
+                  :node 0
+                  :last 0))
+         (when (or forest (= root-tag 0))
+           (match (code/next! context (mut (.cursor (elem (mut frames) 0))))
+             (Some [child] (set! current child))
+             (_ (break :try (Ok true)))))
+         (loop (when (>= (len (.nodes tree)) (cast i64 limit))
+                 (break :try (Err (code/Capacity))))
+           (when (contains? active (p/cast u64 current))
+             (break
+               :try (Err (code/Cyclic (try! (code/origin-of context current))))))
+           (let [tag (try! (code/tag context current))
+                 tag (if (code/symbol? tag) (: 1 u32) tag)
+                 parent (elem (mut frames) (- (len frames) 1))
+                 _space
+                   (when (!= (.last parent) 0)
+                     (push-str! (mut text) (if (= (.node parent) 0) "\n" " ")))
+                 start (len (.bytes text))
+                 id (cast u32 (len (.nodes tree)))
+                 origin (code/metadata context current)]
+             (when (> start 4294967294) (break :try (Err (code/Capacity))))
+             (when (!= (p/cast u64 tracking) 0)
+               (match (get (load (.written tracking)) (p/cast u64 current))
+                 (Some [raw]
+                       (push! (.copies tracking) (Written :node id :raw raw)))
+                 (_ 0)))
+             (push! (mut (.nodes tree))
+                    (syntax/Node
+                      :lo (cast u32 start)
+                      :hi (cast u32 start)
+                      :first 0
+                      :next 0
+                      :tag tag))
+             (when (= (p/cast u64 (.context tree)) 0)
+               (match (lexical/create! (.alc (.nodes tree)))
+                 (Some [table] (set! (.context tree) table))
+                 (_ (break :try (Err (code/Capacity))))))
+             (when (not (lexical/retain-origin! (.context tree)
+                                                id
+                                                (.store context)
+                                                (try! (code/origin-of context
+                                                                      current))))
+               (break :try (Err (code/Capacity))))
+             (try! (provenance/transfer! (mut context)
+                                         current
+                                         (.context tree)
+                                         id))
+             (if (= (.last parent) 0)
+                 (set! (.first (elem (mut (.nodes tree))
+                                     (cast i64 (.node parent))))
+                       id)
+                 (set! (.next (elem (mut (.nodes tree))
+                                    (cast i64 (.last parent))))
+                       id))
+             (set! (.last parent) id)
+             (match origin
+               (Some [metadata]
+                     (when (not (syntax/set-context! (mut tree)
+                                                     id
+                                                     (.scope metadata)
+                                                     (code/definition-module metadata)
+                                                     (.origin metadata)
+                                                     (.flags metadata)
+                                                     (.datum metadata)))
+                       (break :try (Err (code/Capacity)))))
+               (_ (when (= tag 1)
+                    (let [metadata (code/effective-identity context current)]
+                      (when (.datum metadata)
+                        (when (not (syntax/set-context! (mut tree)
+                                                        id
+                                                        0
+                                                        ""
+                                                        (.origin metadata)
+                                                        (.flags metadata)
+                                                        true))
+                          (break :try (Err (code/Capacity)))))))))
+             (cond (code/list? tag)
+                     (do
+                       (push-str! (mut text) (if (= tag 6) "[" "("))
+                       (set! (mut active) (p/cast u64 current) true)
+                       (push! (mut frames)
+                              (Frame
+                                :handle current
+                                :cursor
+                                  (try! (code/cursor (mut context) current))
+                                :node id
+                                :last 0))
+                       (match (code/next! context
+                                          (mut (.cursor (elem (mut frames)
+                                                              (- (len frames) 1)))))
+                         (Some [child] (set! current child) (continue))
+                         (_ 0)))
+                   (or (= tag 8) (= tag 9))
+                     (let [value (try! (code/number context current tag))
+                           index (cast u32 (len (.numbers tree)))]
+                       (push! (mut (.numbers tree)) value)
+                       (set! (.first (elem (mut (.nodes tree)) (cast i64 id)))
+                             index)
+                       (if (= tag 8)
+                           (format! (mut text) "{}" value)
+                           (format! (mut text) "{}" (bits->f64 value))))
+                   (code/text-tag? tag)
+                     (let [value (try! (code/text context current))]
+                       (cond (= tag 1)
+                               (push-str! (mut text)
+                                          (if (= (p/cast u64 spelling) 0)
+                                              value
+                                              (source-names/spelling (load spelling)
+                                                                     current
+                                                                     value)))
+                             :else
+                               (do
+                                 (when (> (+ (len (.bytes tree)) (len value))
+                                          4294967295)
+                                   (break :try (Err (code/Capacity))))
+                                 ; Keyword names share the decoded text pool with strings.
+                                 (let [index (cast u32 (len (.texts tree)))
+                                       offset (cast u32 (len (.bytes tree)))]
+                                   (extend! (mut (.bytes tree))
+                                            (data value)
+                                            (len value))
+                                   (push! (mut (.texts tree))
+                                          (syntax/TextRange
+                                            :offset offset
+                                            :size (cast u32 (len value))))
+                                   (set! (.first (elem (mut (.nodes tree))
+                                                       (cast i64 id)))
+                                         index))
+                                 (if (= tag 10)
+                                     (do
+                                       (push-str! (mut text) ":")
+                                       (push-str! (mut text) value))
+                                     (do
+                                       (when (= tag 3)
+                                         (push-str! (mut text) "c"))
+                                       (quoted! (mut text) value))))))
+                   :else
+                     (break
+                       :try
+                         (Err (code/Expected (try! (code/origin-of context
+                                                                   current))))))
+             (when (> (len (.bytes text)) 4294967294)
+               (break :try (Err (code/Capacity))))
+             (set! (.hi (elem (mut (.nodes tree)) (cast i64 id)))
+                   (cast u32 (len (.bytes text)))))
+           (loop (let [position (- (len frames) 1)]
+                   (match (code/next! context
+                                      (mut (.cursor (elem (mut frames) position))))
+                     (Some [child] (set! current child) (break))
+                     (_ 0))
+                   (let [frame (get frames position)]
+                     (pop! (mut frames))
+                     (remove! (mut active) (p/cast u64 (.handle frame)))
+                     (when (!= (.node frame) 0)
+                       (push-str! (mut text)
+                                  (if (= (.tag (get (.nodes tree)
+                                                    (cast i64 (.node frame))))
+                                         6)
+                                      "]"
+                                      ")")))
+                     (when (> (len (.bytes text)) 4294967294)
+                       (break :try (Err (code/Capacity))))
+                     (set! (.hi (elem (mut (.nodes tree))
+                                      (cast i64 (.node frame))))
+                           (cast u32 (len (.bytes text))))
+                     (when (= (len frames) 0) (break :try (Ok true))))))))))
+
+; Limits count occurrence nodes, including the file root. DAGs must unfold into
+; occurrences because frontend sibling links and binder positions are per use.
+(defn document-in! [(context (mut code/Context))
+                    (root (ptr i8))
+                    (a (dyn Allocator))
+                    (limit u32)
+                    (forest bool)
+                    (tracking (ptr Tracking))
+                    (spelling (ptr source-names/Plan))]
+  (-> (Result Document code/Error))
+  (try (let [(mut tree) (empty a)
+             (mut text) (StrBuf::new a)
+             (mut frames) (ArrayList::new [Frame] a)
+             (mut active) (HashMap::new-scalar [u64 bool] a)
+             result
+               (if (= limit 0)
+                   (Err [bool code/Error] (code/Capacity))
+                   (transfer! (mut context)
+                              root
+                              (mut tree)
+                              (mut text)
+                              (mut frames)
+                              (mut active)
+                              limit
+                              forest
+                              tracking
+                              spelling))]
+         (free! (mut frames))
+         (free! (mut active))
+         (match result
+           (Ok [_] (Ok (Document :tree tree :source (.bytes text))))
+           (Err [error]
+                (syntax/free-tree! (mut tree))
+                (free! (mut text))
+                (Err error))))))
+
+(defn document! [(context (mut code/Context))
+                 (root (ptr i8))
+                 (a (dyn Allocator))
+                 (limit u32)
+                 (forest bool)]
+  (-> (Result Document code/Error))
+  (document-in! (mut context)
+                root
+                a
+                limit
+                forest
+                (p/cast (ptr Tracking) 0)
+                (p/cast (ptr source-names/Plan) 0)))
+
+(defn materialize-tracked! [(context (mut code/Context))
+                            (root (ptr i8))
+                            (a (dyn Allocator))
+                            (limit u32)
+                            (written (mut (HashMap u64 (ptr i8))))
+                            (copies (mut (ArrayList Written)))]
+  (-> (Result Document code/Error))
+  (let [(mut tracking)
+          (Tracking
+            :written (p/cast (ptr (HashMap u64 (ptr i8))) written)
+            :copies (p/cast (ptr (ArrayList Written)) copies))
+        before (len (load copies))
+        result
+          (document-in! (mut context)
+                        root
+                        a
+                        limit
+                        false
+                        (p/cast (ptr Tracking) (mut tracking))
+                        (p/cast (ptr source-names/Plan) 0))]
+    (match result
+      (Err [_]
+           (loop (when (<= (len (load copies)) before) (break))
+             (pop! (mut copies))))
+      (_ 0))
+    result))
+
+(defn materialize! [(context (mut code/Context))
+                    (root (ptr i8))
+                    (a (dyn Allocator))
+                    (limit u32)]
+  (-> (Result Document code/Error))
+  (document! (mut context) root a limit false))
+
+(defn materialize-forms! [(context (mut code/Context))
+                          (root (ptr i8))
+                          (a (dyn Allocator))
+                          (limit u32)]
+  (-> (Result Document code/Error))
+  (document! (mut context) root a limit true))
+
+; Exact-site replacement in one admitted immutable source tree. Only ancestors
+; are copied; untouched siblings retain their handles and lexical metadata.
+; The replacement is opaque and is never traversed or expanded here.
+(defstruct SourcePath [(node u32) (child u32)])
+
+(defn source-children [(tree syntax/Tree) (node u32)] (-> u32)
+  (let [value (get (.nodes tree) (cast i64 node))]
+    (if (code/list? (.tag value)) (.first value) 0)))
+
+(defn replace-source-in! [(context (mut code/Context))
+                          (root (ptr i8))
+                          (target (ptr i8))
+                          (replacement (ptr i8))
+                          (path (mut (ArrayList SourcePath)))
+                          (items (mut (ArrayList (ptr i8))))
+                          (written (ptr (HashMap u64 (ptr i8))))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [site (try! (code/source-site context root))
+             at (try! (code/source-site context target))
+             _value (try! (code/tag context replacement))
+             _file
+               (when (!= (.file site) (.file at))
+                 (break :try (Err (code/MissingSource))))
+             tree (code/tree context (.file site))
+             (mut changed) (.node at)
+             (mut value) replacement]
+         (push! (mut path)
+                (SourcePath
+                  :node (.node site)
+                  :child (source-children tree (.node site))))
+         (loop (when (= (len (load path)) 0)
+                 (break :try (Err (code/MissingSource))))
+           (let [position (- (len (load path)) 1)
+                 frame (get (load path) position)]
+             (when (= (.node frame) (.node at)) (break))
+             (if (= (.child frame) 0)
+                 (pop! (mut path))
+                 (do
+                   (set! (.child (elem (mut path) position))
+                         (.next (get (.nodes tree) (cast i64 (.child frame)))))
+                   (push! (mut path)
+                          (SourcePath
+                            :node (.child frame)
+                            :child (source-children tree (.child frame))))))))
+         (pop! (mut path))
+         (loop (when (= (len (load path)) 0) (break))
+           (let [frame (get (load path) (- (len (load path)) 1))
+                 node (get (.nodes tree) (cast i64 (.node frame)))
+                 parent
+                   (code/pointer context
+                                 (sources/Site
+                                   :file (.file site)
+                                   :node (.node frame)))
+                 (mut child) (.first node)]
+             (clear! (mut items))
+             (loop (when (= child 0) (break))
+               (push! (mut items)
+                      (if (= child changed)
+                          value
+                          (code/pointer context
+                                        (sources/Site
+                                          :file (.file site)
+                                          :node child))))
+               (set! child (.next (get (.nodes tree) (cast i64 child)))))
+             (set! value
+                   (try! (code/list! (mut context)
+                                     parent
+                                     (slice (load items))
+                                     (= (.tag node) 6))))
+             (when (!= (p/cast u64 written) 0)
+               (let [raw
+                       (match (get (load written) (p/cast u64 parent))
+                         (Some [raw] raw)
+                         (_ parent))]
+                 (set! written (p/cast u64 value) raw)))
+             (code/inherit! (mut context) parent value)
+             (set! changed (.node frame))
+             (pop! (mut path))))
+         (Ok value))))
+
+(defn replace-source-with! [(context (mut code/Context))
+                            (root (ptr i8))
+                            (target (ptr i8))
+                            (replacement (ptr i8))
+                            (written (ptr (HashMap u64 (ptr i8))))]
+  (-> (Result (ptr i8) code/Error))
+  (let [a (.alc (.regions context))
+        (mut path) (ArrayList::new [SourcePath] a)
+        (mut items) (ArrayList::new [(ptr i8)] a)
+        result
+          (replace-source-in! (mut context)
+                              root
+                              target
+                              replacement
+                              (mut path)
+                              (mut items)
+                              written)]
+    (free! (mut path))
+    (free! (mut items))
+    result))
+
+(defn replace-source! [(context (mut code/Context))
+                       (root (ptr i8))
+                       (target (ptr i8))
+                       (replacement (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (replace-source-with! (mut context)
+                        root
+                        target
+                        replacement
+                        (p/cast (ptr (HashMap u64 (ptr i8))) 0)))
+
+; Registered entry output must survive parsing again without merging fresh
+; bindings. Keep this naming pass separate from compiler materialization.
+(defn materialize-source-forms! [(context (mut code/Context))
+                                 (root (ptr i8))
+                                 (a (dyn Allocator))
+                                 (limit u32)]
+  (-> (Result Document code/Error))
+  (try (let [(mut names) (try! (source-names/prepare! (mut context) root limit))
+             result
+               (document-in! (mut context)
+                             root
+                             a
+                             limit
+                             true
+                             (p/cast (ptr Tracking) 0)
+                             (p/cast (ptr source-names/Plan) (mut names)))]
+         (source-names/close! (mut names))
+         result)))

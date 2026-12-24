@@ -1,0 +1,626 @@
+(module rewrite.tests.nominal_fields)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.type_reflection" :as reflection)
+(import "rewrite.field_reflection" :as field-reflection)
+(import "rewrite.bodies" :as bodies)
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as r)
+(import "rewrite.tests.type_fixtures"
+        :use
+        [from-source environment parse resolved])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn collected [(model (mut types/Table)) (s (mut loader/Session))]
+  (-> fields/Table)
+  (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed fields/Table)))))
+
+;; The whole program TEXT is refused by its declarations with MESSAGE, as the
+;; reference refuses it.
+(defn refused [(text (slice u8)) (message (slice u8))] (-> void)
+  (let [(mut s) (from-source text)
+        (mut model) (types/new (malloc-allocator))]
+    (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+      (Err [(signatures/Source [diag])] (assert-eq (.msg diag) message))
+      (Ok [table]
+          (let [(mut table) table] (fields/free-table! (mut table)))
+          (assert false))
+      (_ (assert false)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(defn owner [(s loader/Session) (name (slice u8))] (-> u32)
+  (declarations/lookup (.index s)
+                       (modules/lookup (.graph s)
+                                       (names/find (.symbols s) "fieldTest"))
+                       (names/find (.symbols s) name)))
+
+(deftest fields-share-canonical-parameter-scopes-and-source-order
+  (let [(mut s)
+          (from-source "(module fieldTest)
+          (defstruct Pair [T] [(left T) (right (ptr T))])
+          (defsum Choice [T] (Empty) (One [(value T)]) (Both [(x T) (y (ptr T))]))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collected (mut model) (mut s))]
+    (assert-eq (sizeof fields/Field) 16)
+    (assert-eq (sizeof fields/Variant) 16)
+    (assert-eq (len (.variants table)) 4)
+    (assert-eq (len (.fields table)) 5)
+    (for name ["Pair" "Choice"]
+      (let [id (owner s name)
+            definition
+              (match (get (.definitions table) id)
+                (Some [definition] definition)
+                (None [] (do (assert false) (zeroed fields/Definition))))
+            variant (get (.variants table) (cast i64 (.start definition)))]
+        (assert-eq (.arity (.header definition)) (: 1 u32))
+        (assert-eq (.count definition) (if (= name "Pair") (: 1 u32) (: 3 u32)))
+        (assert (not (.pending definition)))
+        (if (= name "Pair")
+            (let [first (get (.fields table) (cast i64 (.start variant)))
+                  type (get (.nodes model) (cast i64 (.type first)))]
+              (assert-eq (names/spelling (.symbols s) (.name first)) "left")
+              (assert-eq (.kind type) k/PARAMETER)
+              (assert-eq (.identity type) (declarations/key id 0)))
+            (do
+              (assert-eq (.count variant) (: 0 u32))
+              (assert-eq (names/spelling (.symbols s) (.name variant)) "Empty")))))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest generic-field-binding-shares-source-metadata-and-caches-complete-tuples
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Sized [T (const N i64)] [(items (array T N)) (next (ptr (Sized T N)))])
+          (defsum Choice [T] (Empty) (One [(value T)]) (Both [(x T) (y (ptr T))]))")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed kinds/Table))))
+        (mut instances) (fields/new-instances a)]
+    (for text ["(Sized i32 4)" "(Sized i64 0)" "(Choice i32)"]
+      (let [written (parse (mut model) (mut s) "fieldTest" text)
+            root (resolved (mut model) (environment s) written)
+            span
+              (match (fields/bind! (mut instances)
+                                   table
+                                   (mut model)
+                                   parameters
+                                   root)
+                (Ok [(fields/Ready [span])] span)
+                (_ (do (assert false) (zeroed fields/Span))))
+            size (len (.types instances))]
+        (match (fields/bind! (mut instances) table (mut model) parameters root)
+          (Ok [(fields/Ready [again])]
+              (assert-eq (.start span) (.start again))
+              (assert-eq (.count span) (.count again)))
+          (_ (assert false)))
+        (assert-eq (len (.types instances)) size)
+        (if (= text "(Choice i32)")
+            (do
+              (assert-eq (.count span) (: 3 u32))
+              (assert-eq (get (fields/bound-types instances span) 0)
+                         (get (fields/bound-types instances span) 1)))
+            (let [args (types/arguments model root)
+                  bound (fields/bound-types instances span)
+                  array (get bound 0)
+                  pointer (get bound 1)]
+              (assert-eq (.count span) (: 2 u32))
+              (assert-eq (.kind (get (.nodes model) (cast i64 array))) k/ARRAY)
+              (assert-eq (get (types/arguments model array) 0) (get args 0))
+              (assert-eq (get (types/arguments model array) 1) (get args 1))
+              (assert-eq (.kind (get (.nodes model) (cast i64 pointer)))
+                         k/POINTER)
+              (assert-eq (get (types/arguments model pointer) 0) root)))))
+    (fields/free-instances! (mut instances))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest malformed-fields-and-variants-fail-during-collection
+  (for source ["(defstruct Bad [(x)])"
+               "(defstruct Bad [(x :bits)])"
+               "(defstruct Bad [()])"
+               "(defstruct Bad [x])"
+               "(defstruct Bad [(x i32) (x i64)])"
+               "(defsum Bad (A) (A))"
+               "(defsum Bad (A i32))"
+               "(defsum Bad (A [] []))"
+               "(defstruct Bad [(1 i32)])"]
+    (let [(mut s) (from-source source)
+          (mut model) (types/new (malloc-allocator))]
+      (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+        (Ok [table]
+            (let [(mut owned) table] (fields/free-table! (mut owned)))
+            (assert false))
+        (Err [_] 0))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+;; The reference checks only a struct's field names for repeats; a variant's
+;; fields are positional, and one naming a field twice is accepted.
+(deftest variant-field-names-may-repeat
+  (let [(mut s) (from-source "(defsum Pair (A [(x i32) (x i64)]))")
+        (mut model) (types/new (malloc-allocator))]
+    (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+      (Ok [table] (let [(mut owned) table] (fields/free-table! (mut owned))))
+      (Err [_] (assert false)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest nominal-binding-keeps-pending-obligations-and-invalid-kinds-unpublished
+  ; A bitfield struct whose :layout names nothing is refused at its
+  ; declaration, as the reference refuses it, so it never binds.
+  (refused "(module fieldTest) (defstruct Bits :layout (unresolved-layout) [(value :bits 3)])"
+           "defstruct 'fieldTest.Bits': :layout takes a coil.layout.Layout, such as (layout/Packed) or (layout/Align 16), the alignment a power-of-two literal, with coil.layout imported :as layout")
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Sized [T (const N u8)] [(items (array T N))])
+          (defstruct Bounded [(T Trait)] [(value T)])")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed kinds/Table))))
+        (mut instances) (fields/new-instances a)]
+    (for text ["Sized"
+               "(Sized i32)"
+               "(Sized 1 4)"
+               "(Sized i32 256)"
+               "(Sized i32 i32)"]
+      (let [written (parse (mut model) (mut s) "fieldTest" text)
+            root (resolved (mut model) (environment s) written)]
+        (match (fields/bind! (mut instances) table (mut model) parameters root)
+          (Err [_] 0)
+          (Ok [_] (assert false)))
+        (assert-eq (len (.entries instances)) 0)
+        (assert-eq (len (.types instances)) 0)))
+    ; A parameter's bound is trait metadata: the fields bind as for a plain one.
+    (let [written (parse (mut model) (mut s) "fieldTest" "(Bounded i32)")
+          root (resolved (mut model) (environment s) written)
+          (mut bounded) (fields/new-instances a)]
+      (match (fields/bind! (mut bounded) table (mut model) parameters root)
+        (Ok [(fields/Ready [span])] (assert-eq (.count span) (: 1 u32)))
+        (_ (assert false)))
+      (fields/free-instances! (mut bounded)))
+    (fields/free-instances! (mut instances))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest nominal-field-substitution-is-parallel-and-preserves-shared-roots
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Pair [T U] [(left T) (right U) (one (array T 2)) (two (array T 2))])")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed kinds/Table))))
+        (mut instances) (fields/new-instances a)
+        id (owner s "Pair")
+        definition
+          (match (get (.definitions table) id)
+            (Some [definition] definition)
+            (None [] (do (assert false) (zeroed fields/Definition))))
+        variant (get (.variants table) (cast i64 (.start definition)))
+        t (.type (get (fields/fields table variant) 0))
+        u (.type (get (fields/fields table variant) 1))
+        root
+          (match (types/intern! (mut model) k/APPLICATION (cast u64 id) [u t])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))]
+    (match (fields/bind! (mut instances) table (mut model) parameters root)
+      (Ok [(fields/Ready [span])]
+          (let [bound (fields/bound-types instances span)]
+            (assert-eq (get bound 0) u)
+            (assert-eq (get bound 1) t)
+            (assert-eq (get bound 2) (get bound 3))
+            (assert-eq (get (types/arguments model (get bound 2)) 0) u)))
+      (_ (assert false)))
+    (fields/free-instances! (mut instances))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest field-aliases-resolve-to-declarations-and-variant-field-names-are-local
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defalias Public Hidden) (defstruct Hidden [(value i32)])
+          (defstruct Holder [(item Public)])
+          (defsum Choice (One [(value Public)]) (Two [(value Hidden)]))")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        hidden (owner s "Hidden")]
+    (for name ["Holder" "Choice"]
+      (let [definition
+              (match (get (.definitions table) (owner s name))
+                (Some [definition] definition)
+                (None [] (do (assert false) (zeroed fields/Definition))))]
+        (for i (range 0 (cast i64 (.count definition)))
+          (let [variant
+                  (get (.variants table) (+ (cast i64 (.start definition)) i))
+                field (get (fields/fields table variant) 0)
+                type (get (.nodes model) (cast i64 (.type field)))]
+            (assert-eq (.kind type) k/NOMINAL)
+            (assert-eq (.identity type) (cast u64 hidden))))))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest waiting-fields-rewind-partial-structs-and-sum-variants
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Waiting [(prefix i8) (value Wanted)])
+          (defsum WaitingSum (Empty) (Good [(value i64)]) (Bad [(value Wanted)]))
+          (defstruct Ready [(value i32)])")
+        (mut model) (types/new a)
+        (mut table)
+          (match (fields/build-mode! (mut model)
+                                     (mut (.symbols s))
+                                     (environment s)
+                                     64
+                                     true)
+            (Ok [table] table)
+            (_ (do (assert false) (fields/new a))))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (kinds/new a))))
+        (mut bound) (fields/new-instances a)
+        waiting (parse (mut model) (mut s) "fieldTest" "Waiting")
+        root (resolved (mut model) (environment s) waiting)]
+    (assert-eq (len (.waiting table)) 2)
+    (assert-eq (len (.definitions table)) 1)
+    (assert-eq (len (.variants table)) 1)
+    (assert-eq (len (.fields table)) 1)
+    (match (fields/bind! (mut bound) table (mut model) parameters root)
+      (Err [(fields/Annotation [error])] (assert (signatures/waiting? error)))
+      (_ (assert false)))
+    (assert-eq (len (.entries bound)) 0)
+    (let [file
+            (match (sources/add! (mut (.store s))
+                                 a
+                                 "generated-type"
+                                 "(defstruct Wanted [(value i64)])"
+                                 (r/default-reader-config))
+              (Ok [file] file)
+              (_ (do (assert false) 0)))
+          source (get (.files (.store s)) (cast i64 file))
+          tree
+            (match (.tree source)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))]
+      (match (declarations/collect! (mut (.index s))
+                                    (mut (.symbols s))
+                                    (modules/lookup (.graph s)
+                                                    (names/find (.symbols s)
+                                                                "fieldTest"))
+                                    file
+                                    tree
+                                    (slice (.bytes source)))
+        (Ok [count] (assert-eq count 1))
+        (_ (assert false))))
+    (fields/free-table! (mut table))
+    (set! table (collected (mut model) (mut s)))
+    (assert-eq (len (.waiting table)) 0)
+    (assert-eq (len (.definitions table)) 4)
+    (assert-eq (len (.variants table)) 6)
+    (assert-eq (len (.fields table)) 6)
+    (match (fields/bind! (mut bound) table (mut model) parameters root)
+      (Ok [(fields/Ready [span])] (assert-eq (.count span) (: 2 u32)))
+      (_ (assert false)))
+    (fields/free-instances! (mut bound))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest bit-layout-metadata-resolves-policy-identity-and-packs-from-the-low-bit
+  (let [(mut s)
+          (from-source "(module coil.layout) (export Layout Bits) (defsum Layout (Bits))
+          (module fieldTest) (import \"coil.layout\" :as layout)
+          (defstruct Rgb :layout (layout/Bits) [(blue :bits 5) (green :bits 6) (red :bits 5)])
+          (defstruct Wide :layout (layout/Bits) :backing u128 [(low :bits u64) (high :bits i64)])
+          (defstruct Duplicate :layout (layout/Bits) :backing u8 :backing u16 [(blue :bits 5) (green :bits 6) (red :bits 5)])")
+        (mut model) (types/new (malloc-allocator))
+        (mut table) (collected (mut model) (mut s))]
+    (for name ["Rgb" "Wide" "Duplicate"]
+      (let [id (owner s name)
+            definition
+              (match (get (.definitions table) id)
+                (Some [definition] definition)
+                (_ (do (assert false) (zeroed fields/Definition))))
+            bits
+              (match (get (.bits table) id)
+                (Some [bits] bits)
+                (_ (do (assert false) (zeroed fields/BitLayout))))
+            variant (get (.variants table) (cast i64 (.start definition)))]
+        (assert (not (.pending definition)))
+        (assert-eq (.backing bits) (if (!= name "Wide") (: 16 u32) 128))
+        (assert-eq (get (.bit-offsets table) (cast i64 (.start bits)))
+                   (: 0 u32))
+        (assert-eq (get (.bit-offsets table) (+ (cast i64 (.start bits)) 1))
+                   (if (!= name "Wide") (: 5 u32) 64))
+        (for field (fields/fields table variant)
+          (assert (!= (.type field) 0))
+          (assert-eq (.annotations field) (: 0 u32)))
+        (let [last
+                (get (fields/fields table variant)
+                     (- (cast i64 (.count variant)) 1))
+              type (get (.nodes model) (cast i64 (.type last)))]
+          (assert-eq (.kind type) (if (!= name "Wide") k/UNSIGNED k/SIGNED)))))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest bit-layouts-reject-invalid-widths-backing-and-mixed-fields
+  (for declaration ["(defstruct Bad :layout (layout/Bits) [(x :bits 0)])"
+                    "(defstruct Bad :layout (layout/Bits) :backing u8 [(x :bits 9)])"
+                    "(defstruct Bad :layout (layout/Bits) :backing f64 [(x :bits 3)])"
+                    "(defstruct Bad :layout (layout/Bits) [(x i64)])"
+                    "(defstruct Bad :layout (layout/Bits) [(x :bits f32)])"
+                    "(defstruct Bad :layout (layout/Bits) [(x :bits 65)])"
+                    "(defstruct Bad :layout (layout/Bits) :backing u128 [(x :bits 63) (y :bits 2)])"
+                    "(defstruct Bad :layout (layout/Bits) :size 8 [(x :bits 3)])"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module coil.layout) (export Layout Bits) (defsum Layout (Bits))
+        (module fieldTest) (import \"coil.layout\" :as layout) {}"
+               declaration)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)]
+        (match (fields/build! (mut model) (mut (.symbols s)) (environment s) 64)
+          (Err [(signatures/Source [_])] 0)
+          (Ok [table]
+              (let [(mut table) table] (fields/free-table! (mut table)))
+              (assert false))
+          (_ (assert false)))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+; A constructor spelled like coil.layout's Bits, in a program without
+; coil.layout, is no layout: the declaration is refused, as the reference does.
+(deftest same-spelled-layout-constructors-do-not-acquire-builtin-bit-semantics
+  (refused "(module fieldTest) (defsum Other (Bits))
+          (defstruct Unresolved :layout (Bits) [(value :bits 3)])"
+           "defstruct 'fieldTest.Unresolved': :layout takes a coil.layout.Layout, such as (layout/Packed) or (layout/Align 16), the alignment a power-of-two literal, with coil.layout imported :as layout"))
+
+(deftest ordinal-field-reflection-substitutes-types-and-rejects-invalid-indices
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Pair [T] [(left T) (right (ptr T))])
+          (defsum Single [T] (Only [(value T)]))")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut instances) (fields/new-instances a)]
+    (for text ["(Pair i32)" "(Pair u64)"]
+      (let [written (parse (mut model) (mut s) "fieldTest" text)
+            root (resolved (mut model) (environment s) written)
+            argument (get (types/arguments model root) 0)]
+        (for i (range 0 2)
+          (match (fields/at! (mut instances)
+                             table
+                             (mut model)
+                             parameters
+                             root
+                             i)
+            (Ok [(Some [field])]
+                (assert-eq (names/spelling (.symbols s) (.name field))
+                           (if (= i 0) "left" "right"))
+                (if (= i 0)
+                    (assert-eq (.type field) argument)
+                    (do
+                      (assert-eq (.kind (get (.nodes model)
+                                             (cast i64 (.type field))))
+                                 k/POINTER)
+                      (assert-eq (get (types/arguments model (.type field)) 0)
+                                 argument))))
+            (_ (assert false))))
+        (for i [-1 2 4294967296]
+          (match (fields/at! (mut instances)
+                             table
+                             (mut model)
+                             parameters
+                             root
+                             i)
+            (Err [(fields/Invalid [_])] 0)
+            (_ (assert false))))))
+    (let [written (parse (mut model) (mut s) "fieldTest" "(Single i32)")
+          root (resolved (mut model) (environment s) written)]
+      (match (fields/at! (mut instances) table (mut model) parameters root 0)
+        (Err [(fields/Invalid [_])] 0)
+        (_ (assert false))))
+    (fields/free-instances! (mut instances))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest reflected-field-kind-uses-the-instantiated-nominal-declaration
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Holder [T] [(value T)])
+          (defstruct Record [(x i64)])
+          (defsum Choice (Only))")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut instances) (fields/new-instances a)]
+    (for item [["(Holder i64)" "0"]
+               ["(Holder f32)" "1"]
+               ["(Holder bool)" "2"]
+               ["(Holder Record)" "3"]
+               ["(Holder Choice)" "4"]
+               ["(Holder (ref Record))" "5"]
+               ["(Holder (array u8 3))" "6"]
+               ["(Holder (slice u8))" "7"]
+               ["(Holder Code)" "8"]]
+      (let [written (parse (mut model) (mut s) "fieldTest" (get item 0))
+            root (resolved (mut model) (environment s) written)
+            field
+              (match (fields/at! (mut instances)
+                                 table
+                                 (mut model)
+                                 parameters
+                                 root
+                                 0)
+                (Ok [(Some [field])] field)
+                (_ (do (assert false) (zeroed fields/Field))))
+            tag
+              (match (reflection/kind-tag model (.index s) (.type field))
+                (Ok [tag] tag)
+                (_ (do (assert false) (: 99 u64))))]
+        (assert-eq tag (cast u64 (- (get (get item 1) 0) 48)))))
+    (fields/free-instances! (mut instances))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest field-metadata-materialization-owns-packed-text-and-substitutes-generics
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module fieldTest)
+          (defstruct Pair [T] [(left T) (right (ptr T))])")
+        (mut model) (types/new a)
+        (mut table) (collected (mut model) (mut s))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut instances) (fields/new-instances a)
+        written (parse (mut model) (mut s) "fieldTest" "(Pair i64)")
+        root (resolved (mut model) (environment s) written)]
+    (for op (range 0 4)
+      (let [(mut words) (ArrayList::new [u32] a)
+            offset
+              (match (field-reflection/prepare! (mut words)
+                                                7
+                                                (mut instances)
+                                                table
+                                                (mut model)
+                                                parameters
+                                                (.index s)
+                                                (.symbols s)
+                                                root
+                                                (cast u32 op))
+                (Ok [offset] offset)
+                (_ (do (assert false) (: 0 u32))))
+            (mut view) (zeroed bodies/Body)]
+        (assert-eq offset (: 7 u32))
+        (assert-eq (get words 0) (: 2 u32))
+        (if (= op 1)
+            (do
+              (assert-eq (len words) 3)
+              (assert-eq (get words 1) (: 0 u32))
+              (assert-eq (get words 2) (: 5 u32)))
+            (do
+              (set! (.operands view) (ArrayList::new [u32] a))
+              (for i (range 0 7) (push! (mut (.operands view)) (: 0 u32)))
+              (for word words (push! (mut (.operands view)) word))
+              (for i (range 0 2)
+                (let [expected
+                        (if (= op 2)
+                            (if (= i 0) "i64" "ptr")
+                            (if (= i 0) "left" "right"))
+                      packed (get words (+ i 1))]
+                  (assert-eq (get (.operands view) (cast i64 packed))
+                             (cast u32 (len expected)))
+                  (for j (range 0 (len expected))
+                    (assert-eq (bodies/linker-byte view packed (cast u32 j))
+                               (get expected j)))))
+              (free! (mut (.operands view)))))
+        (free! (mut words))))
+    (fields/free-instances! (mut instances))
+    (kinds/free-table! (mut parameters))
+    (fields/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest reflected-type-display-is-distinct-from-source-type-syntax
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module library) (export Model)
+          (defstruct Model [T] [(value T)])
+          (module fieldTest) (import \"library\" :as lib)")
+        (mut model) (types/new a)
+        (mut text) (StrBuf::new a)]
+    (for item [["u128" "u128"]
+               ["f32" "f32"]
+               ["bool" "bool"]
+               ["(lib/Model i64)" "Model"]
+               ["(mut i64)" "ptr"]
+               ["(array u8 3)" "array"]
+               ["(slice u8)" "slice"]]
+      (let [written (parse (mut model) (mut s) "fieldTest" (get item 0))
+            root (resolved (mut model) (environment s) written)]
+        (clear! (mut (.bytes text)))
+        (match (field-reflection/display! (mut text)
+                                          model
+                                          (.index s)
+                                          (.symbols s)
+                                          root)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (assert-eq (str text) (get item 1))))
+    (free! (mut text))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))

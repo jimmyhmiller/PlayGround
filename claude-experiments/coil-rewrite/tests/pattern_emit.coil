@@ -1,0 +1,129 @@
+(module rewrite.tests.pattern_emit)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.pattern_leaf" :as leaf)
+(import "rewrite.pattern_bind" :as bind)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(defn cv [T] [(result (Result T code/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(defn sv [T] [(result (Result T syntax/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+; Count occurrences by traversing edges, not distinct handles: sharing a body
+; handle twice would still duplicate macro expansion and must fail this check.
+(defn occurrences [(context (mut code/Context))
+                   (root (ptr i8))
+                   (wanted (ptr i8))] (-> i64)
+  (let [(mut work) (ArrayList::new [(ptr i8)] (malloc-allocator))
+        (mut count) 0]
+    (push! (mut work) root)
+    (loop (when (= (len work) 0) (break))
+      (let [node (get work (- (len work) 1))]
+        (pop! (mut work))
+        (when (= (p/cast u64 node) (p/cast u64 wanted))
+          (set! count (+ count 1)))
+        (when (code/list? (cv (code/tag context node)))
+          (for i (range 0 (cv (code/count! (mut context) node)))
+            (push! (mut work) (cv (code/nth! (mut context) node i)))))))
+    (free! (mut work))
+    count))
+
+(deftest decision-emission-evaluates-scrutinee-once-and-inserts-each-body-once
+  (for text ["(match (evaluate) (true (first)) (false (second)))"
+             "(match (evaluate) (0 (first)) (9 (second)) (_ (third)))"
+             "(match (evaluate) (Pair [(Some [_]) (Some [_])] (first)) (Pair [_ _] (second)) (Empty [] (third)))"
+             "(match (evaluate) (Pair [(as outer (Some [x])) (Some [y])] (first x y outer)) (Pair [_ _] (second)) (Empty [] (third)))"]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "emit"
+                                 text
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root (cv (code/admit! (mut context) file))
+          form (cv (code/nth! (mut context) root 0))
+          scrutinee (cv (code/nth! (mut context) form 1))
+          (mut input) (sv (syntax/read! (mut context) form a))
+          (mut program)
+            (match (matrix/compile! (.schema input) 1 (slice (.patterns input)))
+              (Ok [value] value)
+              (_ (do (assert false) (zeroed matrix/Program))))
+          (mut words) (ArrayList::new [(ptr i8)] a)
+          (mut bodies) (ArrayList::new [(ptr i8)] a)]
+      (for name ["match"
+                 "let*"
+                 "if"
+                 "do"
+                 "block*"
+                 "break"
+                 "="
+                 "_"
+                 "pattern-fail"
+                 "pattern-default"]
+        (push! (mut words) (sv (emit/fresh! (mut context) name))))
+      (for arm (.arms input)
+        (push! (mut bodies)
+               (cv (code/nth! (mut context)
+                              (.source arm)
+                              (cast i64 (.body arm))))))
+      (let [vocabulary (cv (code/list! (mut context) form (slice words) true))
+            (mut layout) (sv (emit/prepare! (mut context) program vocabulary a))
+            (mut plans)
+              (sv (leaf/plans! (mut context) input program (mut layout)))
+            (mut bound) (ArrayList::new [(ptr i8)] a)
+            (mut resolved) (ArrayList::new [(ptr i8)] a)]
+        (for i (range 0 (len plans))
+          (clear! (mut resolved))
+          (let [plan (get plans i)]
+            (for wrapper (.wrappers plan)
+              (assert (!= (.kind wrapper) 1))
+              (push! (mut resolved) (p/cast (ptr i8) 0)))
+            (push! (mut bound)
+                   (sv (bind/apply! (mut context)
+                                    layout
+                                    plan
+                                    (slice resolved)
+                                    (get bodies i)
+                                    form)))))
+        (let [result
+                (sv (emit/emit! (mut context)
+                                input
+                                program
+                                layout
+                                (slice bound)
+                                scrutinee
+                                form))]
+          (when (= text
+                   "(match (evaluate) (Pair [(Some [_]) (Some [_])] (first)) (Pair [_ _] (second)) (Empty [] (third)))")
+            (assert (.sharing layout)))
+          (assert-eq (occurrences (mut context) result scrutinee) 1)
+          (for body bodies
+            (assert-eq (occurrences (mut context) result body) 1))
+          (assert-eq (p/cast u64 (cv (code/nth! (mut context) result 0)))
+                     (p/cast u64 (get words 1)))
+          (when (.sharing layout)
+            (assert (!= (.scope (code/effective-identity context
+                                                         (.shared layout)))
+                        (.scope (code/effective-identity context (.done layout))))))
+          (free! (mut bound))
+          (free! (mut resolved))
+          (leaf/free-plans! (mut plans))
+          (emit/free-layout! (mut layout))))
+      (free! (mut words))
+      (free! (mut bodies))
+      (matrix/free-program! (mut program))
+      (syntax/free-input! (mut input))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))

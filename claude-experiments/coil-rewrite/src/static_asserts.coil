@@ -1,0 +1,232 @@
+(module rewrite.static_asserts)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.scalar_ops" :as ops)
+(import "rewrite.constant_values" :as values)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+(import "coil.arraylist" :use [ArrayList])
+
+; A static assertion folds after layout and reflection queries became literals,
+; with the reference's operator set and messages: integers and bools, if/and/or,
+; casts, arithmetic and comparisons. A value is unsigned when its cast or either
+; operand is; comparisons yield signed truth.
+(defstruct Folded [(value i64) (unsigned bool)])
+
+(defn folded [(value i64) (unsigned bool)] (-> Folded)
+  (Folded :value value :unsigned unsigned))
+
+(defn overflows? [(op u32) (l i64) (r i64) (unsigned bool)] (-> bool)
+  (cond (= op 35)
+          (let [sum (p/iadd l r)]
+            (if unsigned
+                (< (p/cast u64 sum) (p/cast u64 l))
+                (< (p/iand (p/ixor l sum) (p/ixor r sum)) 0)))
+        (= op 36)
+          (if unsigned
+              (< (p/cast u64 l) (p/cast u64 r))
+              (< (p/iand (p/ixor l r) (p/ixor l (p/isub l r))) 0))
+        unsigned
+          (and (!= l 0)
+               (!= (p/cast i64
+                           (p/udiv (p/cast u64 (p/imul l r)) (p/cast u64 l)))
+                   r))
+        (= l 0) false
+        ; MIN / -1 itself overflows the division that checks it
+        (= l -1) (= r (p/ishl 1 63))
+        :else (!= (/ (p/imul l r) l) r)))
+
+(defn fold-in [(model types/Table)
+               (body ir/Body)
+               (callees (slice Callee))
+               (arguments (slice Folded))
+               (depth u32)
+               (id u32)] (-> (Result Folded (slice u8)))
+  (fold model body id callees arguments depth))
+
+(defn binary [(op u32) (left Folded) (right Folded)]
+  (-> (Result Folded (slice u8)))
+  (try (let [l (.value left)
+             r (.value right)
+             unsigned (or (.unsigned left) (.unsigned right))
+             lu (p/cast u64 l)
+             ru (p/cast u64 r)]
+         (when (ops/comparison? op)
+           (break
+             :try
+               (Ok (folded (if (cond (= op 20) (= l r)
+                                     (= op 21) (!= l r)
+                                     unsigned
+                                       (cond (= op 16) (< lu ru)
+                                             (= op 17) (<= lu ru)
+                                             (= op 18) (> lu ru)
+                                             :else (>= lu ru))
+                                     :else
+                                       (cond (= op 16) (< l r)
+                                             (= op 17) (<= l r)
+                                             (= op 18) (> l r)
+                                             :else (>= l r)))
+                               1
+                               0)
+                           false))))
+         (when (and (>= op 35) (<= op 37))
+           (break
+             :try (Ok (folded (if (overflows? op l r unsigned) 1 0) unsigned))))
+         (when (and (>= op 32) (<= op 34))
+           (break
+             :try (Err "static-assert: a rotate or high multiply does not fold")))
+         (when (and (>= op 3) (<= op 6) (= r 0))
+           (break :try (Err "static-assert: divide/mod by zero")))
+         (Ok (folded (cond (= op 0) (p/iadd l r)
+                           (= op 1) (p/isub l r)
+                           (= op 2) (p/imul l r)
+                           (= op 3)
+                             (if unsigned (p/cast i64 (p/udiv lu ru)) (/ l r))
+                           (= op 4)
+                             (if unsigned (p/cast i64 (p/urem lu ru)) (% l r))
+                           (= op 5) (p/cast i64 (p/udiv lu ru))
+                           (= op 6) (p/cast i64 (p/urem lu ru))
+                           (= op 7) (p/iand l r)
+                           (= op 8) (p/ior l r)
+                           (= op 9) (p/ixor l r)
+                           (= op 10) (p/ishl l r)
+                           :else
+                             (if unsigned
+                                 (p/cast i64 (p/ishr lu ru))
+                                 (p/ishr l r)))
+                     unsigned)))))
+
+; Calls inline, as the reference does, into an :inline (Always) callee whose
+; checked body the caller supplies; nesting stops at depth 16.
+(defstruct Callee [(instance u32) (body ir/Body)])
+
+(defn callee [(callees (slice Callee)) (instance u32)] (-> (Option ir/Body))
+  (block :found
+    (for c callees
+      (when (= (.instance c) instance) (break :found (Some (.body c)))))
+    (None)))
+
+(defn child [(body ir/Body) (node ir/Node) (i u32)] (-> u32)
+  (get (.operands body) (+ (cast i64 (.start node)) (cast i64 i))))
+
+(defn fold [(model types/Table)
+            (body ir/Body)
+            (id u32)
+            (callees (slice Callee))
+            (arguments (slice Folded))
+            (depth u32)] (-> (Result Folded (slice u8)))
+  (try (let [node (get (.nodes body) (cast i64 id))
+             kind (.kind node)
+             type (get (.nodes model) (cast i64 (.type node)))]
+         (cond (= kind ir/INTEGER)
+                 (Ok (folded (p/cast i64
+                                     (.identity (get (.nodes model)
+                                                     (cast i64 (.payload node)))))
+                             false))
+               (= kind ir/BOOLEAN)
+                 (Ok (folded (cast i64 (.payload node)) false))
+               (ir/constant? kind)
+                 (match (ir/constant-data model node)
+                   (Some [value]
+                         (if (= (.flags value)
+                                (p/iand (.flags value) values/LITERAL))
+                             (Ok (folded (p/cast i64 (.low value))
+                                         (= (.kind type) k/UNSIGNED)))
+                             (Err "static-assert: only int literals, sizeof/alignof/offsetof, casts, arithmetic and comparisons are allowed")))
+                   (_ (Err "static-assert: only int literals, sizeof/alignof/offsetof, casts, arithmetic and comparisons are allowed")))
+               (and (or (= kind ir/ASCRIPTION) (= kind ir/SEQUENCE))
+                    (= (.count node) 1))
+                 (fold-in model
+                          body
+                          callees
+                          arguments
+                          depth
+                          (child body node 0))
+               ; An inlined callee lends its scalar operands: a borrow of a folded value
+               ; and the read through it are that value.
+               (and (or (= kind ir/BORROW) (= kind ir/LOAD))
+                    (= (.count node) 1))
+                 (fold-in model
+                          body
+                          callees
+                          arguments
+                          depth
+                          (child body node 0))
+               (= kind ir/CAST)
+                 (Ok (folded (.value (try! (fold-in model
+                                                    body
+                                                    callees
+                                                    arguments
+                                                    depth
+                                                    (child body node 0))))
+                             (= (.kind type) k/UNSIGNED)))
+               (= kind ir/CONDITIONAL)
+                 (if (!= (.value (try! (fold-in model
+                                                body
+                                                callees
+                                                arguments
+                                                depth
+                                                (child body node 0))))
+                         0)
+                     (fold-in model
+                              body
+                              callees
+                              arguments
+                              depth
+                              (child body node 1))
+                     (fold-in model
+                              body
+                              callees
+                              arguments
+                              depth
+                              (child body node 2)))
+               (= kind ir/BINARY)
+                 (binary (.payload node)
+                         (try! (fold-in model
+                                        body
+                                        callees
+                                        arguments
+                                        depth
+                                        (child body node 0)))
+                         (try! (fold-in model
+                                        body
+                                        callees
+                                        arguments
+                                        depth
+                                        (child body node 1))))
+               (and (= kind ir/PARAMETER)
+                    (< (cast i64 (.payload node)) (len arguments)))
+                 (Ok (get arguments (cast i64 (.payload node))))
+               (and (= kind ir/CALL) (< depth 16))
+                 (match (callee callees (.payload node))
+                   (Some [inlined]
+                         (let [(mut given)
+                                 (ArrayList::new [Folded] (.alc (.nodes body)))
+                               (mut failed) (None [(slice u8)])]
+                           (for i (range 0 (cast i64 (.count node)))
+                             (match (fold-in model
+                                             body
+                                             callees
+                                             arguments
+                                             depth
+                                             (child body node (cast u32 i)))
+                               (Ok [value] (push! (mut given) value))
+                               (Err [reason]
+                                    (set! failed (Some reason))
+                                    (break))))
+                           (let [result
+                                   (match failed
+                                     (Some [reason]
+                                           (Err [Folded (slice u8)] reason))
+                                     (_ (fold model
+                                              inlined
+                                              (.root inlined)
+                                              callees
+                                              (slice given)
+                                              (+ depth 1))))]
+                             (free! (mut given))
+                             result)))
+                   (_ (Err "static-assert: only int literals, sizeof/alignof/offsetof, casts, arithmetic and comparisons are allowed")))
+               :else
+                 (Err "static-assert: only int literals, sizeof/alignof/offsetof, casts, arithmetic and comparisons are allowed")))))

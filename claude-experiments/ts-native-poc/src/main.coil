@@ -1,0 +1,5 @@
+(module poc.main)
+(import "poc.program" :as lower)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (lower/main argc argv))

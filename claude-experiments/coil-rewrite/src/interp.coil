@@ -1,0 +1,4260 @@
+(module rewrite.interp)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format! from-cstr to-cstr])
+(import "coil.io" :use [stderr])
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "rewrite.interp_memory" :as mem)
+(import "rewrite.interp_native" :as native)
+(import "rewrite.interp_ir" :as llvm-ir)
+(import "rewrite.interp_vector" :as vectors)
+(import "rewrite.interp_table" :as table)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.ownership_calls" :as ownership-calls)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.constant_values" :as constants)
+(import "rewrite.c_exports" :as c-exports)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_ops" :as codeops)
+(import "rewrite.code_results" :as results)
+(import "rewrite.code_program_ops" :as program-ops)
+(import "rewrite.constant_capture" :as capture)
+(import "rewrite.loader" :as loader)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as r)
+
+;; The bytecode interpreter, ported from the original compiler's interp.coil.
+;; It consumes the same checked, ownership-elaborated, specialized IR the native
+;; backends consume (rewrite.bodies), compiles each reached function to a
+;; register bytecode and runs it with a real memory model: pointers are host
+;; addresses, `alloc-stack` bumps per-call frame memory, heap allocations call
+;; malloc, and extern calls are real C calls (rewrite.interp_native).
+;;
+;; Every IR node computes one value into its own i64 cell (see
+;; rewrite.interp_memory). A node whose result is an aggregate (a struct, sum,
+;; array, slice, vector or trait object) keeps its bytes in a slot of the
+;; activation, allocated once per call like an entry-block alloca, and its cell
+;; holds the slot's address. Aggregate values are never written after they are
+;; built; a place (a fresh borrow, a field, a static) is separate storage.
+;; Anything the interpreter does not implement stops with a clear error.
+
+;; ============================ the request ====================================
+;; What the compiler hands the interpreter: the checked bodies of every scheduled
+;; function instance, and how to run them. The bodies are owned here.
+(defstruct Request
+  [(bodies (HashMap u32 ir/Body))
+   (argc i64)
+   (argv i64)
+   (status i64)
+   ; 0 run the program's main; 1 prepare a metaprogram the compiler calls
+   ; repeatedly; 2 run a comptime fold once and report its value
+   (mode i64)
+   ; running a metaprogram or comptime fold for the compiler, which changes what
+   ; a refusal tells the user to do instead
+   (metaprogram bool)
+   ; a prepared metaprogram or fold: the interpreter that keeps its storage
+   (program (ptr Interp))
+   ; a fold's value: scalar and text results in `output`; an object result is
+   ; handed to `hook` while its storage is live. `regions` and `functions` are
+   ; {count, rows of three words} tables for reading the value back.
+   (object bool)
+   (output (array u64 2))
+   (hook (fnptr (cc/C) [(ptr u8) (ptr u8)] void))
+   (hook-state (ptr u8))
+   (regions (ptr u64))
+   (functions (ptr u64))])
+
+(defn new-request [(a (dyn Allocator)) (argc i64) (argv i64)] (-> Request)
+  (Request
+    :bodies (HashMap::new-scalar [u32 ir/Body] a)
+    :argc argc
+    :argv argv
+    :status 0
+    :mode 0
+    :metaprogram false
+    :program (p/cast (ptr Interp) 0)
+    :object false
+    :output [(: 0 u64) 0]
+    :hook (p/cast (fnptr (cc/C) [(ptr u8) (ptr u8)] void) (p/cast (ptr i8) 0))
+    :hook-state (p/cast (ptr u8) 0)
+    :regions (p/cast (ptr u64) 0)
+    :functions (p/cast (ptr u64) 0)))
+
+;; A metaprogram's or a fold's request: its interpreter outlives the compilation.
+(defn new-meta-request [(a (dyn Allocator)) (mode i64)] (-> Request)
+  (let [(mut request) (new-request a 0 0)]
+    (set! (.mode request) mode)
+    (set! (.metaprogram request) true)
+    request))
+
+(defn free-request! [(request (mut Request))] (-> void)
+  (for id (.bodies request)
+    (match (get (.bodies request) id)
+      (Some [body] (let [(mut owned) body] (ir/free-body! (mut owned))))
+      (_ 0)))
+  (free! (mut (.bodies request)))
+  (mem/free! (p/cast i64 (.regions request)))
+  (mem/free! (p/cast i64 (.functions request)))
+  (when (!= (p/cast u64 (.program request)) 0)
+    (free-interp! (.program request)))
+  (set! (.program request) (p/cast (ptr Interp) 0)))
+
+(defn add-body! [(request (mut Request)) (id u32) (body ir/Body)] (-> void)
+  (set! (mut (.bodies request)) id body))
+
+;; The compilation's tables, borrowed for the run.
+(defstruct Tables
+  [(session (ptr loader/Session))
+   (env resolver/Environment)
+   (model (ptr types/Table))
+   (registry (ptr instances/Table))
+   (layouts (ptr layout/Table))
+   (source (ptr fields/Table))
+   (parameters (ptr kinds/Table))
+   (ownership (ptr own/Table))
+   (drops (ptr ownership-calls/Table))
+   (plans (ptr (HashMap u32 flow/Plan)))
+   (object-functions (ptr (HashMap u32 u32)))
+   (exports (ptr (ArrayList c-exports/Entry)))
+   (invocation (ptr runtime/Invocation))
+   ; coil.meta-runtime's callback cells a metaprogram's closure may read,
+   ; borrowed only while execute! prepares it
+   (runtime-cells (slice RuntimeCell))
+   (main u32)])
+
+;; A coil.meta-runtime cell accessor (a declaration) and the compiler callback
+;; its cell holds.
+(defstruct RuntimeCell [(owner u32) (callback i64) (width i64)])
+
+;; ============================ bytecode =======================================
+(defstruct Instr [(op i64) (a i64) (b i64) (c i64) (d i64)])
+
+(const OP-CONST 1)
+
+(const OP-MOV 2)
+
+(const OP-JMP 3)
+
+(const OP-JZ 4)
+
+(const OP-JNZ 5)
+
+(const OP-JEQ 6)
+
+(const OP-IBIN 7)
+
+(const OP-FBIN 8)
+
+(const OP-UNARY 9)
+
+(const OP-ICANON 10)
+
+(const OP-I2F 11)
+
+(const OP-F2I 12)
+
+(const OP-F2F 13)
+
+(const OP-LOAD 14)
+
+(const OP-LOADAGG 15)
+
+(const OP-STORE 16)
+
+(const OP-STOREAGG 17)
+
+(const OP-SLOT 18)
+
+(const OP-ZERO 19)
+
+(const OP-PUT 20)
+
+(const OP-PUTI 21)
+
+(const OP-SPILL 22)
+
+(const OP-SPILLAGG 23)
+
+(const OP-FIELD 24)
+
+(const OP-INDEX 25)
+
+(const OP-ALLOCA 26)
+
+(const OP-ALLOCN 27)
+
+(const OP-HEAP 28)
+
+(const OP-FREE 29)
+
+(const OP-TAG 30)
+
+(const OP-CALL 31)
+
+(const OP-CALLPTR 32)
+
+(const OP-CALLNATIVE 33)
+
+(const OP-TAILCALL 34)
+
+(const OP-RET 35)
+
+(const OP-TRAP 36)
+
+(const OP-BITGET 37)
+
+(const OP-BITSET 38)
+
+(const OP-STATIC 39)
+
+(const OP-STATICSET 40)
+
+(const OP-LLVMIR 41)
+
+(const OP-VECTOR 42)
+
+(const OP-DROP 43)
+
+(const OP-MAKEDYN 44)
+
+(const OP-DYNDATA 45)
+
+(const OP-DYNMETHOD 46)
+
+(const OP-VLOAD 47)
+
+(const OP-VSTORE 48)
+
+(const OP-FENCE 49)
+
+(const OP-HOOK 50)
+
+(const OP-META 51)
+
+(const OP-CAPTURE 52)
+
+(const OP-TABLE 53)
+
+;; One compiled function instance. state: 0 not compiled, 1 compiled.
+;; result: 0 scalar, 1 aggregate (copied to the caller's buffer), 2 void.
+(defstruct Func
+  [(state i64)
+   (code (ArrayList Instr))
+   (pool (ArrayList i64))
+   (cells i64)
+   (slots i64)
+   (params i64)
+   (base i64)
+   (result i64)
+   (result-size i64)
+   (max-args i64)
+   (instance u32)])
+
+;; A native call site: the C function (0 for a call through a pointer) and plan.
+(defstruct Site [(address i64) (plan native/Plan)])
+
+;; A static cell: its address and whether its initializer has run.
+(defstruct Static [(address i64) (ready bool) (size i64)])
+
+;; How C calls interpreted function i: state 0 = not yet asked, 1 = `plan`,
+;; 2 = its signature has types C cannot express.
+(defstruct Callback [(state i64) (plan native/Plan) (name (slice u8))])
+
+;; What a callback thunk carries: the interpreter and the function it enters.
+(defstruct Target [(cx (ptr Interp)) (fidx i64)])
+
+;; How to destroy a value of one type: its Drop implementation (an instance, or
+;; 0), then by kind (0 nothing, 1 struct, 2 sum, 3 array) its parts: a struct's
+;; steps, a sum's per-variant step ranges (`start` indexes `count` (start,
+;; count) pairs in the step list), or an array's element type, extent and stride.
+(defstruct Glue
+  [(implementation i64)
+   (kind i64)
+   (start i64)
+   (count i64)
+   (element u32)
+   (extent i64)
+   (stride i64)])
+
+(defstruct GlueStep [(offset i64) (type u32)])
+
+;; A value by name (named static cells, resolved C symbols).
+(defstruct Named [(name (slice u8)) (value i64)])
+
+(defn lookup [(names (ArrayList Named)) (name (slice u8))] (-> (Option i64))
+  (block :found
+    (for entry names
+      (when (= (.name entry) name) (break :found (Some (.value entry)))))
+    (None)))
+
+;; An exit handler interpreted code registered with atexit or __cxa_atexit.
+(defstruct ExitHandler [(f i64) (arg i64) (with-arg bool)])
+
+(defstruct Interp
+  [(a (dyn Allocator))
+   (tables Tables)
+   (request (ptr Request))
+   (funcs (ArrayList Func))
+   (messages (ArrayList (slice u8)))
+   (sites (ArrayList Site))
+   (irs (ArrayList llvm-ir/Site))
+   (vectors (ArrayList vectors/Site))
+   (statics (ArrayList Static))
+   (named-statics (ArrayList Named))
+   (objects (HashMap u32 i64))
+   (links (ArrayList Named))
+   ; callback thunks: one per instance, made on the first function pointer
+   (callbacks (ArrayList Callback))
+   (targets i64)
+   (thunks i64)
+   (nthunks i64)
+   (exit-handlers (ArrayList ExitHandler))
+   (wide-types (HashMap u32 i64))
+   ; the metaprogram runtime's invocation, for Code operations (null otherwise)
+   (invocation (ptr runtime/Invocation))
+   ; storage the program's lifetime owns, and the parts of it a compile-time
+   ; value may point into (literal bytes, static cells, static objects)
+   (owned (ArrayList i64))
+   (regions (ArrayList capture/Region))
+   ; drop glue, prepared ahead of any run: by type, an index into `glues`
+   (glue-index (HashMap u32 i64))
+   (glues (ArrayList Glue))
+   (glue-steps (ArrayList GlueStep))
+   ; every function the program can run is compiled: nothing reads the
+   ; compiler's tables once a metaprogram's interpreter is sealed
+   (sealed bool)
+   (main-thread i64)])
+
+;; ============================ types ==========================================
+(defn model [(cx (ptr Interp))] (-> (ptr types/Table))
+  (.model (.tables cx)))
+
+(defn tnode [(cx (ptr Interp)) (t u32)] (-> types/Node)
+  (get (.nodes (load (model cx))) (cast i64 t)))
+
+(defn tkind [(cx (ptr Interp)) (t u32)] (-> u32)
+  (.kind (tnode cx t)))
+
+(defn targs [(cx (ptr Interp)) (t u32)] (-> (slice u32))
+  (types/arguments (load (model cx)) t))
+
+(defn void-type? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [kind (tkind cx t)] (or (= kind k/VOID) (= kind k/NEVER))))
+
+(defn never? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (= (tkind cx t) k/NEVER))
+
+;; A type whose values live in memory: the cell holds the bytes' address.
+(defn boxed? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [kind (tkind cx t)]
+    (or (= kind k/ARRAY)
+        (= kind k/NOMINAL)
+        (= kind k/APPLICATION)
+        (= kind k/DYNAMIC-TRAIT)
+        (= kind k/SLICE)
+        (= kind k/VECTOR))))
+
+(defn float? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (= (tkind cx t) k/FLOAT))
+
+(defn integer? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [kind (tkind cx t)] (or (= kind k/SIGNED) (= kind k/UNSIGNED))))
+
+(defn signed? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (= (tkind cx t) k/SIGNED))
+
+;; The bit width a cell of this scalar type keeps canonical.
+(defn bits [(cx (ptr Interp)) (t u32)] (-> i64)
+  (let [node (tnode cx t)
+        kind (.kind node)]
+    (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/FLOAT))
+            (p/cast i64 (.identity node))
+          (= kind k/BOOL) 1
+          :else 64)))
+
+(defn wide? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (and (integer? cx t) (> (bits cx t) 64)))
+
+(defn pointee [(cx (ptr Interp)) (t u32)] (-> u32)
+  (ir/pointee (load (model cx)) t))
+
+(defn type-layout [(cx (ptr Interp)) (t u32)] (-> layout/Layout)
+  (let [tables (.tables cx)
+        layouts (.layouts tables)]
+    (match (layout/get! (mut layouts)
+                        (load (.source tables))
+                        (.index (.env tables))
+                        (load (.parameters tables))
+                        t)
+      (Ok [record] record)
+      (Err [_]
+           (do
+             (mem/idie2 "no storage layout for type " (type-text cx t))
+             (zeroed layout/Layout))))))
+
+(defn size-of [(cx (ptr Interp)) (t u32)] (-> i64)
+  (if (void-type? cx t) 0 (p/cast i64 (.size (type-layout cx t)))))
+
+(defn align-of [(cx (ptr Interp)) (t u32)] (-> i64)
+  (if (void-type? cx t) 1 (cast i64 (.alignment (type-layout cx t)))))
+
+;; Bytes a scalar cell of this type occupies in memory.
+(defn scalar-size [(cx (ptr Interp)) (t u32)] (-> i64)
+  (let [size (size-of cx t)]
+    (if (or (= size 1) (= size 2) (= size 4) (= size 8))
+        size
+        (do (mem/idie2 "a scalar of an unsupported size: " (type-text cx t)) 8))))
+
+(defn type-text [(cx (ptr Interp)) (t u32)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a cx))]
+    (match (type-text/write! (mut out) (load (model cx)) (.env (.tables cx)) t)
+      (Err [_] (format! (mut out) "type #{}" t))
+      (_ 0))
+    (str out)))
+
+;; The nominal declaration behind a struct or sum type.
+(defn definition [(cx (ptr Interp)) (t u32)] (-> fields/Definition)
+  (match (get (.definitions (load (.source (.tables cx))))
+              (cast u32 (.identity (tnode cx t))))
+    (Some [definition] definition)
+    (_ (do
+         (mem/idie2 "no field definition for " (type-text cx t))
+         (zeroed fields/Definition)))))
+
+(defn bound-span [(cx (ptr Interp)) (t u32)] (-> fields/Span)
+  (type-layout cx t)
+  (match (get (.entries (.bound (load (.layouts (.tables cx))))) t)
+    (Some [span] span)
+    (_ (do
+         (mem/idie2 "no bound fields for " (type-text cx t))
+         (zeroed fields/Span)))))
+
+(defn owner-of [(cx (ptr Interp)) (t u32)] (-> u32)
+  (cast u32 (.identity (tnode cx t))))
+
+(defn explicit? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (and (ir/nominal? (load (model cx)) t)
+       (fields/explicit? (load (.source (.tables cx))) (owner-of cx t))))
+
+;; The byte offset of struct field `ordinal`.
+(defn field-offset [(cx (ptr Interp)) (t u32) (ordinal u32)] (-> i64)
+  (if (explicit? cx t)
+      (p/cast i64
+              (fields/explicit-offset (load (.source (.tables cx)))
+                                      (owner-of cx t)
+                                      ordinal))
+      (let [record (type-layout cx t)]
+        (p/cast i64
+                (get (.offsets (load (.layouts (.tables cx))))
+                     (+ (cast i64 (.start record)) (cast i64 ordinal)))))))
+
+;; The flattened bound-type position of field `field` of variant `tag`.
+(defn variant-position [(cx (ptr Interp)) (t u32) (tag u32) (field u32)]
+  (-> i64)
+  (let [span (bound-span cx t)
+        variant
+          (fields/variant-span (load (.source (.tables cx)))
+                               (definition cx t)
+                               span
+                               tag)]
+    (+ (- (cast i64 (.start variant)) (cast i64 (.start span)))
+       (cast i64 field))))
+
+;; The byte offset, from the sum's address, of field `field` of variant `tag`.
+(defn variant-offset [(cx (ptr Interp)) (t u32) (tag u32) (field u32)] (-> i64)
+  (let [record (type-layout cx t)]
+    (p/cast i64
+            (get (.offsets (load (.layouts (.tables cx))))
+                 (+ (cast i64 (.start record))
+                    (variant-position cx t tag field))))))
+
+(defn variant-field-type [(cx (ptr Interp)) (t u32) (tag u32) (field u32)]
+  (-> u32)
+  (let [span (bound-span cx t)]
+    (get (.types (.bound (load (.layouts (.tables cx)))))
+         (+ (cast i64 (.start span)) (variant-position cx t tag field)))))
+
+(defn field-type [(cx (ptr Interp)) (t u32) (ordinal u32)] (-> u32)
+  (let [span (bound-span cx t)]
+    (get (.types (.bound (load (.layouts (.tables cx)))))
+         (+ (cast i64 (.start span)) (cast i64 ordinal)))))
+
+(defn variant-count [(cx (ptr Interp)) (t u32) (tag u32)] (-> u32)
+  (let [def (definition cx t)]
+    (.count (get (.variants (load (.source (.tables cx))))
+                 (+ (cast i64 (.start def)) (cast i64 tag))))))
+
+(defn sum-type? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [def (definition cx t)
+        first
+          (get (.variants (load (.source (.tables cx))))
+               (cast i64 (.start def)))]
+    (not (and (= (.count def) 1) (= (.name first) 0)))))
+
+(defn array-element [(cx (ptr Interp)) (t u32)] (-> u32)
+  (get (targs cx t) 0))
+
+(defn array-extent [(cx (ptr Interp)) (t u32)] (-> i64)
+  (p/cast i64 (.identity (tnode cx (get (targs cx t) 1)))))
+
+;; ============================ instances ======================================
+(defn registry [(cx (ptr Interp))] (-> (ptr instances/Table))
+  (.registry (.tables cx)))
+
+(defn instance-owner [(cx (ptr Interp)) (id u32)] (-> u32)
+  (.owner (get (.instances (load (registry cx))) (cast i64 id))))
+
+(defn instance-sig [(cx (ptr Interp)) (id u32)] (-> signatures/Signature)
+  (match (get (.functions (.signatures (load (registry cx)))) id)
+    (Some [sig] sig)
+    (_ (do
+         (mem/idie "a function instance has no signature")
+         (zeroed signatures/Signature)))))
+
+(defn parameter-type [(cx (ptr Interp)) (sig signatures/Signature) (i i64)]
+  (-> u32)
+  (.type (get (.parameters (.signatures (load (registry cx))))
+              (+ (cast i64 (.start sig)) i))))
+
+(defn instance-name [(cx (ptr Interp)) (id u32)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a cx))]
+    (match (artifact-names/qualified! (mut out)
+                                      (.env (.tables cx))
+                                      (instance-owner cx id))
+      (Err [_] (push-str! (mut out) "<unnamed function>"))
+      (_ 0))
+    (str out)))
+
+;; The C symbol an extern instance links to, as native emission names it.
+(defn link-name [(cx (ptr Interp)) (id u32)] (-> (slice u8))
+  (let [owner (instance-owner cx id)
+        env (.env (.tables cx))
+        decl (get (.declarations (.index env)) (cast i64 owner))
+        site
+          (match (get (.linkers (.signatures (load (registry cx)))) id)
+            (Some [site] site)
+            (None [] 0))]
+    (if (= site 0)
+        (names/spelling (.symbols env) (.name decl))
+        (let [file (get (.files (.store env)) (cast i64 (.file decl)))]
+          (match (.tree file)
+            (Some [tree] (s/symbol-name tree (slice (.bytes file)) site))
+            (None [] ""))))))
+
+;; The instance a C symbol names when this program defines it with export-c.
+(defn export-instance [(cx (ptr Interp)) (symbol (slice u8))] (-> u32)
+  (block :found
+    (for entry (load (.exports (.tables cx)))
+      (when (c-exports/symbol-same? entry
+                                    (c-exports/Entry
+                                      :owner 0
+                                      :symbol symbol
+                                      :default false
+                                      :site (.site entry)))
+        (let [registry (registry cx)]
+          (for id (range 1 (len (.instances (load registry))))
+            (when (and (= (.owner (get (.instances (load registry)) id))
+                          (.owner entry))
+                       (contains? (.functions (.signatures (load registry)))
+                                  (cast u32 id))
+                       (not (signatures/foreign? (instance-sig cx (cast u32 id)))))
+              (break :found (cast u32 id)))))))
+    (: 0 u32)))
+
+;; ============================ the context ====================================
+(defn new-interp [(a (dyn Allocator)) (tables Tables) (request (ptr Request))]
+  (-> (ptr Interp))
+  (let [cx (p/cast (ptr Interp) (mem/calloc! (sizeof Interp)))
+        count (len (.instances (load (.registry tables))))]
+    (store! cx
+            (Interp
+              :a a
+              :tables tables
+              :request request
+              :funcs (ArrayList::new [Func] a)
+              :messages (ArrayList::new [(slice u8)] a)
+              :sites (ArrayList::new [Site] a)
+              :irs (ArrayList::new [llvm-ir/Site] a)
+              :vectors (ArrayList::new [vectors/Site] a)
+              :statics (ArrayList::new [Static] a)
+              :named-statics (ArrayList::new [Named] a)
+              :objects (HashMap::new-scalar [u32 i64] a)
+              :links (ArrayList::new [Named] a)
+              :callbacks (ArrayList::new [Callback] a)
+              :targets 0
+              :thunks 0
+              :nthunks 0
+              :exit-handlers (ArrayList::new [ExitHandler] a)
+              :wide-types (HashMap::new-scalar [u32 i64] a)
+              :invocation (.invocation tables)
+              :owned (ArrayList::new [i64] a)
+              :regions (ArrayList::new [capture/Region] a)
+              :glue-index (HashMap::new-scalar [u32 i64] a)
+              :glues (ArrayList::new [Glue] a)
+              :glue-steps (ArrayList::new [GlueStep] a)
+              :sealed false
+              :main-thread 0))
+    (for i (range 0 count)
+      (push! (mut (.funcs cx))
+             (Func
+               :state 0
+               :code (ArrayList::new [Instr] a)
+               :pool (ArrayList::new [i64] a)
+               :cells 0
+               :slots 0
+               :params 0
+               :base 0
+               :result 0
+               :result-size 0
+               :max-args 0
+               :instance (cast u32 i))))
+    cx))
+
+;; Storage the program owns until it is released.
+(defn own! [(cx (ptr Interp)) (size i64)] (-> i64)
+  (let [block (mem/calloc! size)] (push! (mut (.owned cx)) block) block))
+
+(defn region! [(cx (ptr Interp)) (start i64) (size i64) (tag u64)] (-> void)
+  (push! (mut (.regions cx))
+         (capture/Region
+           :start (p/cast u64 start)
+           :size (p/cast u64 size)
+           :tag tag)))
+
+(defn message! [(cx (ptr Interp)) (text (slice u8))] (-> i64)
+  (push! (mut (.messages cx)) text)
+  (- (len (.messages cx)) 1))
+
+;; ============================ compiling a body ===============================
+;; One function's bytecode under construction. Cells 0..nodes are the nodes'
+;; own; `aliases` lets a node that forwards a value (a local read, a sequence's
+;; last form) share its source's cell. Parameters follow the node cells.
+(defstruct Builder
+  [(cx (ptr Interp))
+   (body ir/Body)
+   (instance u32)
+   (sig signatures/Signature)
+   (code (ArrayList Instr))
+   (pool (ArrayList i64))
+   (aliases (ArrayList i64))
+   (cells i64)
+   (params i64)
+   (slots (ArrayList i64))
+   (slot-top i64)
+   (labels (ArrayList i64))
+   (heads (ArrayList i64))
+   (exits (ArrayList i64))
+   (loop-slots (ArrayList i64))
+   (cleanup-heads (HashMap u64 i64))
+   (cleanup-next (ArrayList i64))
+   (plan flow/Plan)
+   (planned bool)])
+
+(defn node [(fb (ref Builder)) (id u32)] (-> ir/Node)
+  (get (.nodes (.body fb)) (cast i64 id)))
+
+(defn child [(fb (ref Builder)) (n ir/Node) (i u32)] (-> u32)
+  (get (.operands (.body fb)) (+ (cast i64 (.start n)) (cast i64 i))))
+
+(defn operand [(fb (ref Builder)) (at i64)] (-> u32)
+  (get (.operands (.body fb)) at))
+
+(defn ntype [(fb (ref Builder)) (id u32)] (-> u32)
+  (.type (node fb id)))
+
+(defn emit! [(fb (mut Builder)) (op i64) (a i64) (b i64) (c i64) (d i64)]
+  (-> void)
+  (push! (mut (.code fb))
+         (Instr
+           :op op
+           :a a
+           :b b
+           :c c
+           :d d)))
+
+(defn new-label! [(fb (mut Builder))] (-> i64)
+  (push! (mut (.labels fb)) -1)
+  (- (len (.labels fb)) 1))
+
+(defn bind-label! [(fb (mut Builder)) (label i64)] (-> void)
+  (set! (mut (.labels fb)) label (len (.code fb))))
+
+(defn temp! [(fb (mut Builder))] (-> i64)
+  (let [cell (.cells fb)] (set! (.cells fb) (+ cell 1)) cell))
+
+(defn cell [(fb (ref Builder)) (id u32)] (-> i64)
+  (let [alias (get (.aliases fb) (cast i64 id))]
+    (if (>= alias 0) alias (cast i64 id))))
+
+(defn alias! [(fb (mut Builder)) (id u32) (to i64)] (-> void)
+  (set! (mut (.aliases fb)) (cast i64 id) to))
+
+;; A slot of `size` bytes for node `id`'s storage, once per node.
+(defn slot! [(fb (mut Builder)) (id u32) (size i64)] (-> i64)
+  (let [prior (get (.slots fb) (cast i64 id))]
+    (if (>= prior 0)
+        prior
+        (let [at (mem/align-up (.slot-top fb) 16)]
+          (set! (.slot-top fb) (+ at (if (< size 1) 1 size)))
+          (set! (mut (.slots fb)) (cast i64 id) at)
+          at))))
+
+;; Storage not tied to one node (a spilled array behind a slice).
+(defn scratch-slot! [(fb (mut Builder)) (size i64)] (-> i64)
+  (let [at (mem/align-up (.slot-top fb) 16)]
+    (set! (.slot-top fb) (+ at (if (< size 1) 1 size)))
+    at))
+
+(defn pool! [(fb (mut Builder)) (value i64)] (-> i64)
+  (push! (mut (.pool fb)) value)
+  (- (len (.pool fb)) 1))
+
+(defn trap! [(fb (mut Builder)) (message (slice u8))] (-> void)
+  (emit! (mut fb) OP-TRAP (message! (.cx fb) message) 0 0 0))
+
+;; ---- cleanups -----------------------------------------------------------------
+;; Drops the ownership plan places at node `id`, before its own operation or after
+;; it, in plan order.
+(defn cleanups! [(fb (mut Builder)) (id u32) (before bool)] (-> void)
+  (when (.planned fb)
+    (let [(mut entry)
+            (match (get (.cleanup-heads fb)
+                        (declarations/key id (if before (: 1 u32) (: 0 u32))))
+              (Some [first] first)
+              (_ -1))
+          plan (.plan fb)]
+      (loop (when (< entry 0) (break))
+        (let [action (get (.cleanups plan) entry)
+              owner (get (.owners plan) (cast i64 (.owner action)))
+              kind (p/udiv (.key owner) 4294967296)
+              index (cast u32 (.key owner))
+              cx (.cx fb)]
+          (if (= kind 1)
+              ; a parameter: its address when it lives in memory, else its cell's
+              (let [type (parameter-type cx (.sig fb) (cast i64 index))]
+                (when (!= type (.type owner))
+                  (mem/idie "an ownership cleanup names a parameter of another type"))
+                (prepare-drop! cx (.type owner))
+                (emit! (mut fb)
+                       OP-DROP
+                       (+ (cast i64 (len (.nodes (.body fb)))) (cast i64 index))
+                       (cast i64 (.type owner))
+                       (if (boxed? cx type) 0 1)
+                       0))
+              (let [type (ntype fb index)
+                    place
+                      (and (ir/reference? (load (model cx)) type)
+                           (= (pointee cx type) (.type owner)))]
+                (when (and (not place) (!= type (.type owner)))
+                  (mem/idie "an ownership cleanup names a value of another type"))
+                (prepare-drop! cx (.type owner))
+                (emit! (mut fb)
+                       OP-DROP
+                       (cell fb index)
+                       (cast i64 (.type owner))
+                       (if (or place (boxed? cx type)) 0 1)
+                       0)))
+          (set! entry (get (.cleanup-next fb) entry)))))))
+
+;; ---- values -----------------------------------------------------------------
+;; Copy node `src`'s value into cell `dst`.
+(defn move! [(fb (mut Builder)) (dst i64) (src u32)] (-> void)
+  (when (!= dst (cell fb src)) (emit! (mut fb) OP-MOV dst (cell fb src) 0 0)))
+
+;; Load a value of type `t` from the address in cell `address` into node `id`.
+(defn load! [(fb (mut Builder)) (id u32) (dst i64) (address i64) (t u32)]
+  (-> void)
+  (let [cx (.cx fb)]
+    (cond (void-type? cx t) 0
+          (boxed? cx t)
+            (emit! (mut fb)
+                   OP-LOADAGG
+                   dst
+                   address
+                   (size-of cx t)
+                   (slot! (mut fb) id (size-of cx t)))
+          :else
+            (emit! (mut fb)
+                   OP-LOAD
+                   dst
+                   address
+                   (scalar-size cx t)
+                   (if (signed? cx t) 1 0)))))
+
+;; Store the value of node `value` (type `t`) at the address in cell `address`.
+(defn store-value! [(fb (mut Builder)) (address i64) (value u32) (t u32)]
+  (-> void)
+  (let [cx (.cx fb)]
+    (cond (void-type? cx t) 0
+          (boxed? cx t)
+            (emit! (mut fb)
+                   OP-STOREAGG
+                   address
+                   (cell fb value)
+                   (size-of cx t)
+                   0)
+          :else
+            (emit! (mut fb)
+                   OP-STORE
+                   address
+                   (cell fb value)
+                   (scalar-size cx t)
+                   0))))
+
+;; Write node `value` of type `t` into the aggregate at cell `base` + `offset`.
+(defn put! [(fb (mut Builder)) (base i64) (offset i64) (value u32) (t u32)]
+  (-> void)
+  (let [cx (.cx fb)]
+    (cond (void-type? cx t) 0
+          (boxed? cx t)
+            (emit! (mut fb)
+                   OP-PUT
+                   base
+                   offset
+                   (cell fb value)
+                   (p/ior (size-of cx t) (p/ishl 1 32)))
+          :else
+            (emit! (mut fb)
+                   OP-PUT
+                   base
+                   offset
+                   (cell fb value)
+                   (scalar-size cx t)))))
+
+;; The C view of a type, for a native call's plan.
+(defn ctype [(cx (ptr Interp)) (t u32)] (-> native/CType)
+  (let [kind (tkind cx t)
+        a (.a cx)]
+    (cond (void-type? cx t)
+            (native/CType
+              :kind 3
+              :size 0
+              :align 1
+              :signed false
+              :bits 0
+              :vector false
+              :leaves (ArrayList::new [native/Leaf] a))
+          (= kind k/FLOAT)
+            (native/CType
+              :kind 1
+              :size (size-of cx t)
+              :align (align-of cx t)
+              :signed false
+              :bits (bits cx t)
+              :vector false
+              :leaves (ArrayList::new [native/Leaf] a))
+          (boxed? cx t)
+            (let [(mut leaves) (ArrayList::new [native/Leaf] a)]
+              (leaves! cx t 0 (mut leaves))
+              (native/CType
+                :kind 2
+                :size (size-of cx t)
+                :align (align-of cx t)
+                :signed false
+                :bits 64
+                :vector (= kind k/VECTOR)
+                :leaves leaves))
+          :else
+            (native/CType
+              :kind 0
+              :size (size-of cx t)
+              :align (align-of cx t)
+              :signed (signed? cx t)
+              :bits (bits cx t)
+              :vector false
+              :leaves (ArrayList::new [native/Leaf] a)))))
+
+;; A type's scalar leaves, at their offsets from `base`.
+(defn leaves! [(cx (ptr Interp))
+               (t u32)
+               (base i64)
+               (out (mut (ArrayList native/Leaf)))] (-> void)
+  (let [kind (tkind cx t)]
+    (cond (= kind k/FLOAT)
+            (push! (mut out)
+                   (native/Leaf
+                     :off base
+                     :size (size-of cx t)
+                     :float true))
+          (or (= kind k/ARRAY) (= kind k/VECTOR))
+            (let [element (array-element cx t)
+                  size (size-of cx element)]
+              (for i (range 0 (array-extent cx t))
+                (leaves! cx element (+ base (* i size)) (mut out))))
+          (or (= kind k/SLICE) (= kind k/DYNAMIC-TRAIT))
+            (do
+              (push! (mut out)
+                     (native/Leaf
+                       :off base
+                       :size 8
+                       :float false))
+              (push! (mut out)
+                     (native/Leaf
+                       :off (+ base 8)
+                       :size 8
+                       :float false)))
+          (ir/nominal? (load (model cx)) t)
+            (let [owner (owner-of cx t)
+                  source (load (.source (.tables cx)))]
+              (cond (contains? (.bits source) owner)
+                      (push! (mut out)
+                             (native/Leaf
+                               :off base
+                               :size (size-of cx t)
+                               :float false))
+                    (sum-type? cx t)
+                      ; a sum: its tag and payload words are integer data
+                      (let [size (size-of cx t)]
+                        (for w (range 0 (/ (+ size 7) 8))
+                          (push! (mut out)
+                                 (native/Leaf
+                                   :off (+ base (* w 8))
+                                   :size
+                                     (if (< (- size (* w 8)) 8)
+                                         (- size (* w 8))
+                                         8)
+                                   :float false))))
+                    :else
+                      (for i (range 0 (cast i64 (variant-count cx t 0)))
+                        (leaves! cx
+                                 (field-type cx t (cast u32 i))
+                                 (+ base (field-offset cx t (cast u32 i)))
+                                 (mut out)))))
+          (void-type? cx t) 0
+          :else
+            (push! (mut out)
+                   (native/Leaf
+                     :off base
+                     :size (size-of cx t)
+                     :float false)))))
+
+;; Whether C can express a type (compile-time-only types cannot be laid out).
+(defn c-type? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [kind (tkind cx t)]
+    (not (or (= kind k/CODE)
+             (= kind k/CODE-BUILDER)
+             (= kind k/PARAMETER)
+             (wide? cx t)))))
+
+(defn site! [(cx (ptr Interp))
+             (address i64)
+             (types (slice u32))
+             (nfixed i64)
+             (result u32)] (-> i64)
+  (let [a (.a cx)
+        (mut ctypes) (ArrayList::new [native/CType] a)
+        (mut ret) (ctype cx result)]
+    (for t types (push! (mut ctypes) (ctype cx t)))
+    (let [plan (native/plan a (slice ctypes) nfixed ret)]
+      (for i (range 0 (len ctypes)) (native/free-ctype! (elem (mut ctypes) i)))
+      (free! (mut ctypes))
+      (native/free-ctype! (mut ret))
+      (push! (mut (.sites cx)) (Site :address address :plan plan))
+      (- (len (.sites cx)) 1))))
+
+;; ---- the node compiler ---------------------------------------------------------
+(defn compile-children! [(fb (mut Builder)) (n ir/Node)] (-> void)
+  (for i (range 0 (cast i64 (.count n)))
+    (compile-node! (mut fb) (child fb n (cast u32 i)))))
+
+(defn compile-node! [(fb (mut Builder)) (id u32)] (-> void)
+  (let [n (node fb id)
+        kind (.kind n)
+        cx (.cx fb)]
+    (cond (= kind ir/CONDITIONAL) (compile-conditional! (mut fb) id n)
+          (= kind ir/MATCH) (compile-match! (mut fb) id n)
+          (= kind ir/LOOP) (compile-loop! (mut fb) id n)
+          (= kind ir/STATIC) (compile-static! (mut fb) id n)
+          (= kind ir/INDIRECT-CALL) (compile-indirect! (mut fb) id n)
+          (= kind ir/QUASI-CONTAINER) (compile-quasi-container! (mut fb) id n)
+          ; its operand is never evaluated: a top-level splice is refused as it runs
+          (= kind ir/QUASI-TOP-SPLICE)
+            (let [zero (const-cell! (mut fb) 0)]
+              (query! (mut fb)
+                      id
+                      codeops/QQ-TOP-FAIL
+                      zero
+                      zero
+                      zero
+                      (.site n)
+                      1))
+          :else
+            (do
+              (compile-children! (mut fb) n)
+              (cleanups! (mut fb) id true)
+              (compile-op! (mut fb) id n)
+              (when (not (never? cx (.type n))) (cleanups! (mut fb) id false))))))
+
+(defn compile-conditional! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        condition (child fb n 0)
+        left (child fb n 1)
+        right (child fb n 2)
+        valued (not (void-type? cx (.type n)))
+        otherwise (new-label! (mut fb))
+        end (new-label! (mut fb))]
+    (compile-node! (mut fb) condition)
+    (emit! (mut fb) OP-JZ (cell fb condition) otherwise 0 0)
+    (compile-node! (mut fb) left)
+    (when (and valued (not (never? cx (ntype fb left))))
+      (move! (mut fb) (cast i64 id) left))
+    (emit! (mut fb) OP-JMP end 0 0 0)
+    (bind-label! (mut fb) otherwise)
+    (compile-node! (mut fb) right)
+    (when (and valued (not (never? cx (ntype fb right))))
+      (move! (mut fb) (cast i64 id) right))
+    (bind-label! (mut fb) end)
+    (when (not (never? cx (.type n))) (cleanups! (mut fb) id false))))
+
+;; The scrutinee is the sum's address; each arm is selected by its variant's tag,
+;; and a `(_ …)` arm (tag 4294967295) takes every other variant.
+(defn compile-match! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        scrutinee (child fb n 0)
+        arms (- (cast i64 (.count n)) 1)
+        valued (not (void-type? cx (.type n)))
+        tag (temp! (mut fb))
+        end (new-label! (mut fb))
+        (mut labels) (ArrayList::new [i64] (.a cx))
+        (mut fallback) -1]
+    (compile-node! (mut fb) scrutinee)
+    (emit! (mut fb) OP-TAG tag (cell fb scrutinee) 0 0)
+    (for i (range 0 arms)
+      (let [label (new-label! (mut fb))
+            arm-tag (operand fb (+ (cast i64 (.payload n)) i))]
+        (push! (mut labels) label)
+        (if (= arm-tag 4294967295)
+            (set! fallback label)
+            (emit! (mut fb) OP-JEQ tag (cast i64 arm-tag) label 0))))
+    (if (>= fallback 0)
+        (emit! (mut fb) OP-JMP fallback 0 0 0)
+        (trap! (mut fb)
+               "match: no variant matched (non-exhaustive match reached at runtime)"))
+    (for i (range 0 arms)
+      (let [arm (child fb n (cast u32 (+ i 1)))]
+        (bind-label! (mut fb) (get labels i))
+        (compile-node! (mut fb) arm)
+        (when (and valued (not (never? cx (ntype fb arm))))
+          (move! (mut fb) (cast i64 id) arm))
+        (emit! (mut fb) OP-JMP end 0 0 0)))
+    (free! (mut labels))
+    (bind-label! (mut fb) end)
+    (when (not (never? cx (.type n))) (cleanups! (mut fb) id false))))
+
+(defn compile-loop! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [control (cast i64 (.payload n))
+        head (new-label! (mut fb))
+        exit (new-label! (mut fb))]
+    (set! (mut (.heads fb)) control head)
+    (set! (mut (.exits fb)) control exit)
+    (bind-label! (mut fb) head)
+    (compile-children! (mut fb) n)
+    (cleanups! (mut fb) id true)
+    (emit! (mut fb) OP-JMP head 0 0 0)
+    (bind-label! (mut fb) exit)
+    (when (not (never? (.cx fb) (.type n))) (cleanups! (mut fb) id false))))
+
+(defn compile-break! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        control (cast i64 (.payload n))
+        target (get (.targets (.body fb)) control)
+        loop-type (ntype fb target)]
+    (cond (void-type? cx loop-type) 0
+          (= (.count n) 0) (emit! (mut fb) OP-CONST (cast i64 target) 0 0 0)
+          :else
+            (let [value (child fb n 0)
+                  source (ntype fb value)]
+              (cond (never? cx source) 0
+                    (and (ir/reference? (load (model cx)) source)
+                         (!= source loop-type))
+                      ; a place decays to the loop's value type at the exit
+                      (load! (mut fb)
+                             target
+                             (cast i64 target)
+                             (cell fb value)
+                             loop-type)
+                    :else (move! (mut fb) (cast i64 target) value))))
+    (emit! (mut fb) OP-JMP (get (.exits fb) control) 0 0 0)))
+
+(defn compile-static! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        target (pointee cx (.type n))
+        size (size-of cx target)
+        sid (static! (mut fb) id n size)
+        skip (new-label! (mut fb))]
+    (emit! (mut fb) OP-STATIC (cast i64 id) sid skip 0)
+    (when (= (.count n) 1)
+      (let [value (child fb n 0)]
+        (compile-node! (mut fb) value)
+        (emit! (mut fb)
+               OP-STATICSET
+               (cast i64 id)
+               sid
+               (cell fb value)
+               (if (boxed? cx target)
+                   (p/ior size (p/ishl 1 32))
+                   (if (void-type? cx target) 0 (scalar-size cx target))))))
+    (when (= (.count n) 0) (emit! (mut fb) OP-STATICSET (cast i64 id) sid -1 0))
+    (bind-label! (mut fb) skip)
+    (cleanups! (mut fb) id true)
+    (cleanups! (mut fb) id false)))
+
+;; A static cell: one per node of this instance, or the one cell its linker
+;; symbol names across the program.
+(defn static! [(fb (mut Builder)) (id u32) (n ir/Node) (size i64)] (-> i64)
+  (let [cx (.cx fb)]
+    (match (ir/static-symbol (.body fb) n)
+      (Some [start]
+            (let [symbol (linker-text cx (.body fb) start)]
+              (match (lookup (.named-statics cx) symbol)
+                (Some [_]
+                      (mem/idie2 "duplicate static storage symbol: " symbol))
+                (_ 0))
+              (let [address (own! cx size)]
+                (region! cx
+                         address
+                         size
+                         (p/ior capture/REGION-STATIC
+                                (p/ishl (cast u64 (pointee cx (.type n))) 8)))
+                (push! (mut (.named-statics cx))
+                       (Named :name symbol :value address))
+                (push! (mut (.statics cx))
+                       (Static
+                         :address address
+                         :ready false
+                         :size size))
+                (- (len (.statics cx)) 1))))
+      (_ (let [address (own! cx size)]
+           (region! cx
+                    address
+                    size
+                    (p/ior capture/REGION-STATIC
+                           (p/ishl (cast u64 (pointee cx (.type n))) 8)))
+           (push! (mut (.statics cx))
+                  (Static
+                    :address address
+                    :ready false
+                    :size size))
+           (- (len (.statics cx)) 1))))))
+
+;; A linker name spelled in the body's operand pool, as persistent bytes.
+(defn linker-text [(cx (ptr Interp)) (body ir/Body) (start u32)] (-> (slice u8))
+  (let [size (cast i64 (get (.operands body) (cast i64 start)))
+        bytes (own! cx (+ size 1))]
+    (for i (range 0 size)
+      (store! (p/cast (ptr u8) (+ bytes i))
+              (ir/linker-byte body start (cast u32 i))))
+    (store! (p/cast (ptr u8) (+ bytes size)) (: 0 u8))
+    (slice::new [u8] (p/cast (ptr u8) bytes) size)))
+
+(defn text-of [(fb (ref Builder)) (n ir/Node)] (-> (slice u8))
+  (let [range (get (.texts (.body fb)) (cast i64 (.payload n)))]
+    (subslice (.bytes (.body fb))
+              (cast i64 (.offset range))
+              (+ (cast i64 (.offset range)) (cast i64 (.size range))))))
+
+;; Persistent NUL-terminated bytes: a string literal's storage. Each use gets its
+;; own, as the native backends give each literal its own global.
+(defn intern-bytes [(cx (ptr Interp)) (text (slice u8))] (-> i64)
+  (let [n (len text)
+        address (own! cx (+ n 1))]
+    (region! cx address (+ n 1) capture/REGION-BYTES)
+    (for i (range 0 n) (store! (p/cast (ptr u8) (+ address i)) (get text i)))
+    (store! (p/cast (ptr u8) (+ address n)) (: 0 u8))
+    address))
+
+;; A persistent slice value {data, length} over fresh bytes.
+(defn slice-object [(cx (ptr Interp)) (text (slice u8))] (-> i64)
+  (let [object (own! cx 16)]
+    (mem/mem-store object (intern-bytes cx text) 8)
+    (mem/mem-store (+ object 8) (len text) 8)
+    object))
+
+(defn int-constant [(cx (ptr Interp)) (t u32) (value u64)] (-> i64)
+  (mem/canon-int (p/cast i64 value) (bits cx t) (signed? cx t)))
+
+(defn compile-op! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        kind (.kind n)
+        t (.type n)
+        dst (cast i64 id)
+        model (load (model cx))]
+    (cond (= kind ir/INTEGER)
+            (emit! (mut fb)
+                   OP-CONST
+                   dst
+                   (int-constant cx t (.identity (tnode cx (.payload n))))
+                   0
+                   0)
+          (= kind ir/CONST-PARAMETER)
+            (emit! (mut fb)
+                   OP-CONST
+                   dst
+                   (int-constant cx t (.identity (tnode cx (.payload n))))
+                   0
+                   0)
+          (= kind ir/BOOLEAN)
+            (emit! (mut fb) OP-CONST dst (cast i64 (.payload n)) 0 0)
+          (= kind ir/FLOAT)
+            (let [binary64 (p/cast i64 (.identity (tnode cx (.payload n))))]
+              (emit! (mut fb)
+                     OP-CONST
+                     dst
+                     (if (= (bits cx t) 32)
+                         (mem/f64-bits->f32-bits binary64)
+                         binary64)
+                     0
+                     0))
+          (= kind ir/PARAMETER)
+            (alias! (mut fb)
+                    id
+                    (+ (cast i64 (len (.nodes (.body fb))))
+                       (cast i64 (.payload n))))
+          (= kind ir/LOCAL) (alias! (mut fb) id (cell fb (.payload n)))
+          (= kind ir/ASCRIPTION) (alias! (mut fb) id (cell fb (child fb n 0)))
+          (or (= kind ir/SEQUENCE) (= kind ir/LET))
+            (when (> (.count n) 0)
+              (alias! (mut fb) id (cell fb (child fb n (- (.count n) 1)))))
+          (= kind ir/DISCARD) 0
+          (or (= kind ir/CAST) (= kind ir/C-PROMOTION))
+            (compile-cast! (mut fb) id n)
+          (= kind ir/BINARY)
+            (let [left (child fb n 0)
+                  right (child fb n 1)
+                  operand
+                    (if (never? cx (ntype fb left))
+                        (ntype fb right)
+                        (ntype fb left))
+                  op (cast i64 (.payload n))]
+              (if (float? cx operand)
+                  (emit! (mut fb)
+                         OP-FBIN
+                         dst
+                         (cell fb left)
+                         (cell fb right)
+                         (p/ior op (p/ishl (bits cx operand) 8)))
+                  (emit! (mut fb)
+                         OP-IBIN
+                         dst
+                         (cell fb left)
+                         (cell fb right)
+                         (p/ior (p/ior op (p/ishl (bits cx operand) 8))
+                                (p/ishl (if (signed? cx operand) 1 0) 16)))))
+          (= kind ir/UNARY)
+            (emit! (mut fb)
+                   OP-UNARY
+                   dst
+                   (cell fb (child fb n 0))
+                   0
+                   (p/ior (p/ior (cast i64 (.payload n)) (p/ishl (bits cx t) 8))
+                          (p/ishl (if (signed? cx t) 1 0) 16)))
+          (= kind ir/LOAD) (load! (mut fb) id dst (cell fb (child fb n 0)) t)
+          (= kind ir/STORE)
+            (let [value (child fb n 1)]
+              (when (not (never? cx (ntype fb value)))
+                (store-value! (mut fb)
+                              (cell fb (child fb n 0))
+                              value
+                              (pointee cx (ntype fb (child fb n 0))))))
+          (= kind ir/ALLOC)
+            (let [target (pointee cx t)]
+              (if (= (.count n) 0)
+                  (emit! (mut fb)
+                         OP-ALLOCA
+                         dst
+                         (size-of cx target)
+                         (align-of cx target)
+                         0)
+                  (emit! (mut fb)
+                         OP-ALLOCN
+                         dst
+                         (cell fb (child fb n 0))
+                         (size-of cx target)
+                         0)))
+          (= kind ir/HEAP)
+            (emit! (mut fb) OP-HEAP dst (size-of cx (pointee cx t)) 0 0)
+          (= kind ir/FREE)
+            (emit! (mut fb) OP-FREE (cell fb (child fb n 0)) 0 0 0)
+          (= kind ir/BORROW)
+            (let [value (child fb n 0)
+                  source (ntype fb value)]
+              (if (or (= (.payload n) 1) (= (.payload n) 3))
+                  (if (boxed? cx source)
+                      (emit! (mut fb)
+                             OP-SPILLAGG
+                             dst
+                             (cell fb value)
+                             (size-of cx source)
+                             (slot! (mut fb) id (size-of cx source)))
+                      (emit! (mut fb)
+                             OP-SPILL
+                             dst
+                             (cell fb value)
+                             (scalar-size cx source)
+                             (slot! (mut fb) id 8)))
+                  (alias! (mut fb) id (cell fb value))))
+          (= kind ir/FIELD)
+            (let [base (child fb n 0)
+                  parent (pointee cx (ntype fb base))]
+              (emit! (mut fb)
+                     OP-FIELD
+                     dst
+                     (cell fb base)
+                     (field-offset cx parent (.payload n))
+                     0))
+          (= kind ir/INDEX)
+            (let [base (child fb n 0)
+                  storage (pointee cx (ntype fb base))
+                  stride
+                    (if (= (.payload n) 1)
+                        (size-of cx (array-element cx storage))
+                        (size-of cx storage))]
+              (emit! (mut fb)
+                     OP-INDEX
+                     dst
+                     (cell fb base)
+                     (cell fb (child fb n 1))
+                     stride))
+          (= kind ir/PAYLOAD)
+            (let [start (cast i64 (.payload n))
+                  src (operand fb start)
+                  root (pointee cx (ntype fb src))
+                  tag (operand fb (+ start 1))
+                  field (operand fb (+ start 2))]
+              (emit! (mut fb)
+                     OP-FIELD
+                     dst
+                     (cell fb src)
+                     (variant-offset cx root tag field)
+                     0))
+          (or (= kind ir/ZEROED) (= kind ir/EMPTY-SLICE))
+            (if (boxed? cx t)
+                (emit! (mut fb)
+                       OP-ZERO
+                       dst
+                       (slot! (mut fb) id (size-of cx t))
+                       (size-of cx t)
+                       0)
+                (emit! (mut fb) OP-CONST dst 0 0 0))
+          (= kind ir/STRUCT)
+            (do
+              (emit! (mut fb)
+                     OP-ZERO
+                     dst
+                     (slot! (mut fb) id (size-of cx t))
+                     (size-of cx t)
+                     0)
+              (for i (range 0 (cast i64 (.count n)))
+                (let [value (child fb n (cast u32 i))
+                      ordinal (operand fb (+ (cast i64 (.payload n)) i))]
+                  (put! (mut fb)
+                        dst
+                        (field-offset cx t ordinal)
+                        value
+                        (ntype fb value)))))
+          (= kind ir/SUM)
+            (let [tag (operand fb (cast i64 (.payload n)))
+                  selectors (cast i64 (ir/selectors n))]
+              (emit! (mut fb)
+                     OP-ZERO
+                     dst
+                     (slot! (mut fb) id (size-of cx t))
+                     (size-of cx t)
+                     0)
+              (emit! (mut fb) OP-PUTI dst 0 (cast i64 tag) 4)
+              (for i (range 0 (cast i64 (.count n)))
+                (let [value (child fb n (cast u32 i))
+                      ordinal (operand fb (+ selectors i))]
+                  (put! (mut fb)
+                        dst
+                        (variant-offset cx t tag ordinal)
+                        value
+                        (ntype fb value)))))
+          (= kind ir/ARRAY)
+            (let [stride (size-of cx (array-element cx t))]
+              (emit! (mut fb)
+                     OP-ZERO
+                     dst
+                     (slot! (mut fb) id (size-of cx t))
+                     (size-of cx t)
+                     0)
+              (for i (range 0 (cast i64 (.count n)))
+                (let [value (child fb n (cast u32 i))]
+                  (put! (mut fb) dst (* i stride) value (ntype fb value)))))
+          (= kind ir/STATIC-ELEMENTS)
+            (let [stride (size-of cx (array-element cx t))]
+              (emit! (mut fb)
+                     OP-ZERO
+                     dst
+                     (slot! (mut fb) id (size-of cx t))
+                     (size-of cx t)
+                     0)
+              (for i (range 0 (cast i64 (.count n)))
+                (let [value (child fb n (cast u32 i))]
+                  (put! (mut fb)
+                        dst
+                        (* (ir/element-index (.body fb) n (cast u32 i)) stride)
+                        value
+                        (ntype fb value)))))
+          (= kind ir/ARRAY-SLICE)
+            (let [value (child fb n 0)
+                  source (ntype fb value)
+                  array (ir/array-type model source)
+                  extent (array-extent cx array)
+                  pointer
+                    (if (ir/array? model source)
+                        ; an array value is spilled, so the slice views fresh storage
+                        (let [temp (temp! (mut fb))]
+                          (emit! (mut fb)
+                                 OP-SPILLAGG
+                                 temp
+                                 (cell fb value)
+                                 (size-of cx array)
+                                 (scratch-slot! (mut fb) (size-of cx array)))
+                          temp)
+                        (cell fb value))]
+              (emit! (mut fb) OP-ZERO dst (slot! (mut fb) id 16) 16 0)
+              (emit! (mut fb) OP-PUT dst 0 pointer 8)
+              (emit! (mut fb) OP-PUTI dst 8 extent 8))
+          (= kind ir/STRING)
+            (emit! (mut fb) OP-CONST dst (slice-object cx (text-of fb n)) 0 0)
+          (= kind ir/CSTRING)
+            (emit! (mut fb) OP-CONST dst (intern-bytes cx (text-of fb n)) 0 0)
+          (= kind ir/KEYWORD)
+            (emit! (mut fb)
+                   OP-CONST
+                   dst
+                   (keyword-object cx t (text-of fb n))
+                   0
+                   0)
+          (ir/constant? kind) (compile-constant! (mut fb) id n)
+          (= kind ir/FUNCTION-ADDRESS)
+            (emit! (mut fb) OP-CONST dst (function-address cx (.payload n)) 0 0)
+          (= kind ir/CALL) (compile-call! (mut fb) id n)
+          (= kind ir/BREAK) (compile-break! (mut fb) id n)
+          (= kind ir/CONTINUE)
+            (emit! (mut fb)
+                   OP-JMP
+                   (get (.heads fb) (cast i64 (.payload n)))
+                   0
+                   0
+                   0)
+          (= kind ir/MAKE-DYN)
+            (let [methods (- (cast i64 (.count n)) 1)
+                  table (own! cx (* (if (< methods 1) 1 methods) 8))
+                  start (pool! (mut fb) table)]
+              (pool! (mut fb) (cell fb (child fb n 0)))
+              (for i (range 0 methods)
+                (pool! (mut fb) (cell fb (child fb n (cast u32 (+ i 1))))))
+              (emit! (mut fb)
+                     OP-MAKEDYN
+                     dst
+                     (slot! (mut fb) id 16)
+                     start
+                     methods))
+          (= kind ir/DYNAMIC-DATA)
+            (emit! (mut fb) OP-DYNDATA dst (cell fb (child fb n 0)) 0 0)
+          (= kind ir/DYNAMIC-METHOD)
+            (emit! (mut fb)
+                   OP-DYNMETHOD
+                   dst
+                   (cell fb (child fb n 0))
+                   (cast i64 (.payload n))
+                   0)
+          (or (= kind ir/BIT-GET) (= kind ir/BIT-SET))
+            (compile-bits! (mut fb) id n)
+          (ir/explicit-load? kind)
+            (if (boxed? cx t)
+                (mem/idie "a volatile or alias load reads a scalar")
+                (emit! (mut fb)
+                       OP-VLOAD
+                       dst
+                       (cell fb (child fb n 0))
+                       (scalar-size cx t)
+                       (if (signed? cx t) 1 0)))
+          (ir/explicit-store? kind)
+            (let [value (child fb n 1)
+                  vt (ntype fb value)]
+              (when (boxed? cx vt)
+                (mem/idie "a volatile or alias store writes a scalar"))
+              (when (not (never? cx vt))
+                (emit! (mut fb)
+                       OP-VSTORE
+                       (cell fb (child fb n 0))
+                       (cell fb value)
+                       (scalar-size cx vt)
+                       0)))
+          (= kind ir/FENCE) (emit! (mut fb) OP-FENCE 0 0 0 0)
+          (= kind ir/LLVM-IR)
+            (let [site (llvm-ir-site! (mut fb) n)
+                  start
+                    (pool! (mut fb)
+                           (if (boxed? cx t)
+                               (slot! (mut fb) id (size-of cx t))
+                               -1))]
+              (for i (range 0 (cast i64 (.count n)))
+                (pool! (mut fb) (cell fb (child fb n (cast u32 i)))))
+              (emit! (mut fb) OP-LLVMIR dst site start (cast i64 (.count n))))
+          (= kind ir/VECTOR)
+            (let [site (vector-site! (mut fb) n)
+                  start
+                    (pool! (mut fb)
+                           (if (boxed? cx t)
+                               (slot! (mut fb) id (size-of cx t))
+                               -1))]
+              (for i (range 0 (cast i64 (.count n)))
+                (pool! (mut fb) (cell fb (child fb n (cast u32 i)))))
+              (emit! (mut fb) OP-VECTOR dst site start (cast i64 (.count n))))
+          (= kind ir/LINKER-ADDRESS)
+            (let [symbol (linker-text cx (.body fb) (.payload n))]
+              (trap! (mut fb)
+                     (concat cx
+                             "the bytecode interpreter reaches a linker symbol only by calling it, and this program takes the address of "
+                             symbol)))
+          ; a literal beyond i64's range in a 64-bit type: its low word
+          (= kind ir/WIDE-INTEGER)
+            (if (wide? cx t)
+                (mem/idie "a wide integer literal reached the interpreter (interpreter bug)")
+                (emit! (mut fb)
+                       OP-CONST
+                       dst
+                       (int-constant cx t (.low (ir/wide-integer (.body fb) n)))
+                       0
+                       0))
+          (= kind ir/MACHINE-CODE)
+            (mem/idie "machine code inside a function body (interpreter bug)")
+          (or (= kind ir/CODE-OP)
+              (= kind ir/QUOTE)
+              (= kind ir/UNQUOTE)
+              (= kind ir/QUASI-SCOPE)
+              (= kind ir/QUASI-LITERAL)
+              (= kind ir/QUASI-CONTAINER)
+              (= kind ir/QUASI-SPLICE)
+              (= kind ir/QUASI-TOP-SPLICE)
+              (ir/field-table? kind))
+            (compile-meta! (mut fb) id n)
+          :else
+            (mem/idie (concat cx
+                              "unimplemented IR node kind reached the interpreter: "
+                              (int-text cx (cast i64 kind)))))))
+
+(defn concat [(cx (ptr Interp)) (left (slice u8)) (right (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a cx))]
+    (push-str! (mut out) left)
+    (push-str! (mut out) right)
+    (str out)))
+
+(defn int-text [(cx (ptr Interp)) (v i64)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a cx))] (format! (mut out) "{}" v) (str out)))
+
+;; LLVM cast semantics over canonical cells.
+(defn compile-cast! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        value (child fb n 0)
+        from (ntype fb value)
+        to (.type n)
+        dst (cast i64 id)
+        src (cell fb value)
+        from-kind (tkind cx from)
+        to-kind (tkind cx to)
+        pointer-to (or (= to-kind k/POINTER) (= to-kind k/FUNCTION))]
+    (cond (never? cx from) 0
+          (= from to) (alias! (mut fb) id src)
+          (or (boxed? cx from) (boxed? cx to))
+            (mem/idie (concat cx
+                              "a cast between aggregate types: "
+                              (type-text cx to)))
+          (and (= from-kind k/FLOAT) (= to-kind k/FLOAT))
+            (emit! (mut fb)
+                   OP-F2F
+                   dst
+                   src
+                   (/ (bits cx to) 8)
+                   (/ (bits cx from) 8))
+          (= from-kind k/FLOAT)
+            (emit! (mut fb)
+                   OP-F2I
+                   dst
+                   src
+                   (/ (bits cx from) 8)
+                   (p/ior (bits cx to) (p/ishl (if (signed? cx to) 1 0) 8)))
+          (= to-kind k/FLOAT)
+            (emit! (mut fb)
+                   OP-I2F
+                   dst
+                   src
+                   (/ (bits cx to) 8)
+                   (if (signed? cx from) 1 0))
+          ; inttoptr zero-extends a narrow integer
+          pointer-to (emit! (mut fb) OP-ICANON dst src (bits cx from) 0)
+          :else
+            (emit! (mut fb)
+                   OP-ICANON
+                   dst
+                   src
+                   (bits cx to)
+                   (if (signed? cx to) 1 0)))))
+
+;; An LLVM-IR constant: a scalar's bits, a literal's bytes, or a static object.
+(defn compile-constant! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        t (.type n)
+        dst (cast i64 id)
+        model (load (model cx))
+        value
+          (match (ir/constant-data model n)
+            (Some [value] value)
+            (_ (do
+                 (if (and (= (.kind n) ir/CONSTANT)
+                          (= (.kind (get (.declarations (.index (.env (.tables cx))))
+                                         (cast i64 (.payload n))))
+                             12))
+                     (let [(mut name) (StrBuf::new (.a cx))]
+                       (match (artifact-names/qualified! (mut name)
+                                                         (.env (.tables cx))
+                                                         (.payload n))
+                         (_ 0))
+                       (mem/idie (concat cx
+                                         "declared storage is defined in another unit, which the interpreter cannot reach: "
+                                         (str name))))
+                     (mem/idie "a constant reached the interpreter without its value"))
+                 (zeroed constants/Value))))]
+    (cond (constants/object-value? value)
+            (let [address (object-address cx (cast u32 (.low value)))]
+              (if (= (.type value) t)
+                  (let [temp (temp! (mut fb))]
+                    (emit! (mut fb) OP-CONST temp address 0 0)
+                    (load! (mut fb) id dst temp t))
+                  (emit! (mut fb) OP-CONST dst address 0 0)))
+          (constants/byte-value? value)
+            (let [text
+                    (match (constants/bytes (load (.constants model)) value)
+                      (Some [text] text)
+                      (_ (do (mem/idie "a constant's bytes are missing") "")))]
+              (emit! (mut fb)
+                     OP-CONST
+                     dst
+                     (if (ir/text-type? model t true)
+                         (intern-bytes cx text)
+                         (slice-object cx text))
+                     0
+                     0))
+          (wide? cx t)
+            (mem/idie "a wide integer constant reached the interpreter (interpreter bug)")
+          :else
+            (emit! (mut fb)
+                   OP-CONST
+                   dst
+                   (if (float? cx t)
+                       (p/cast i64 (.low value))
+                       (int-constant cx t (.low value)))
+                   0
+                   0))))
+
+;; A static object's storage, laid out once: a def's identity is its address.
+(defn object-address [(cx (ptr Interp)) (id u32)] (-> i64)
+  (match (get (.objects cx) id)
+    (Some [address] address)
+    (_ (let [table (load (.constants (load (model cx))))
+             object (get (.objects table) (cast i64 id))
+             root (constants/item table (.root object))
+             ; an array item's type is its element's
+             size
+               (cond (= (.kind root) constants/ARRAY)
+                       (* (cast i64 (.count root)) (size-of cx (.type root)))
+                     (= (.kind root) constants/BYTES-ITEM)
+                       (+ (p/cast i64 (.high root)) 1)
+                     :else (size-of cx (.type root)))
+             address (own! cx size)]
+         ; recorded before writing: an item may point back at this object
+         (set! (mut (.objects cx)) id address)
+         (region! cx
+                  address
+                  size
+                  (p/ior capture/REGION-OBJECT (p/ishl (cast u64 id) 8)))
+         (write-item! cx (.root object) address)
+         address))))
+
+(defn write-item! [(cx (ptr Interp)) (id u32) (address i64)] (-> void)
+  (let [table (load (.constants (load (model cx))))
+        item (constants/item table id)
+        kind (.kind item)
+        t (.type item)]
+    (cond (= kind constants/SCALAR)
+            (if (wide? cx t)
+                (mem/idie "a wide integer in a static object (interpreter bug)")
+                (mem/mem-store address
+                               (p/cast i64 (.low item))
+                               (scalar-size cx t)))
+          (= kind constants/BYTES-ITEM)
+            (let [text (constants/run table item)]
+              (for i (range 0 (len text))
+                (store! (p/cast (ptr u8) (+ address i)) (get text i))))
+          (= kind constants/NULL) 0
+          (= kind constants/ADDRESS)
+            (mem/mem-store address (p/cast i64 (.low item)) 8)
+          (= kind constants/POINTER)
+            (mem/mem-store address (object-address cx (cast u32 (.low item))) 8)
+          (= kind constants/FUNCTION)
+            (let [instance
+                    (match (get (load (.object-functions (.tables cx)))
+                                (cast u32 (.low item)))
+                      (Some [instance] instance)
+                      (_ (do
+                           (mem/idie "a static object names an unscheduled function")
+                           (: 0 u32))))]
+              (mem/mem-store address (function-address cx instance) 8))
+          (= kind constants/SLICE)
+            (do
+              (when (!= (.count item) 0)
+                (mem/mem-store address
+                               (object-address cx (cast u32 (.low item)))
+                               8))
+              (mem/mem-store (+ address 8) (p/cast i64 (.high item)) 8))
+          (= kind constants/ARRAY)
+            (let [stride (size-of cx t)]
+              (for i (range 0 (cast i64 (.count item)))
+                (write-item! cx
+                             (constants/item-child table item (cast u32 i))
+                             (+ address (* i stride)))))
+          (= kind constants/STRUCT)
+            (for i (range 0 (cast i64 (.count item)))
+              (write-item! cx
+                           (constants/item-child table item (cast u32 i))
+                           (+ address (field-offset cx t (cast u32 i)))))
+          (= kind constants/VARIANT)
+            (let [tag (cast u32 (.low item))]
+              (mem/mem-store address (cast i64 tag) 4)
+              (for i (range 0 (cast i64 (.count item)))
+                (write-item! cx
+                             (constants/item-child table item (cast u32 i))
+                             (+ address (variant-offset cx t tag (cast u32 i))))))
+          :else (mem/idie "an unknown static object item kind"))))
+
+;; A keyword: coil.core's KeywordValue holding its name, as persistent storage.
+(defn keyword-object [(cx (ptr Interp)) (t u32) (name (slice u8))] (-> i64)
+  (let [object (own! cx (size-of cx t))
+        at (+ object (variant-offset cx t 0 0))]
+    (mem/mem-store at (intern-bytes cx name) 8)
+    (mem/mem-store (+ at 8) (len name) 8)
+    object))
+
+;; Bit-struct fields are read and written through their backing integer; a
+;; backing wider than 64 bits is reached through the 64-bit word holding the field.
+(defn compile-bits! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        base (child fb n 0)
+        parent (pointee cx (ntype fb base))
+        source (load (.source (.tables cx)))
+        layout
+          (match (get (.bits source) (owner-of cx parent))
+            (Some [bits] bits)
+            (_ (do
+                 (mem/idie "bit access on a struct without a bit layout")
+                 (zeroed fields/BitLayout))))
+        (mut low)
+          (cast i64
+                (get (.bit-offsets source)
+                     (+ (cast i64 (.start layout)) (cast i64 (.payload n)))))
+        (mut backing) (cast i64 (.backing layout))
+        window
+          (if (<= backing 64)
+              0
+              (let [word (* (/ low 64) 8)
+                    last (- (/ backing 8) 8)
+                    at (if (< word last) word last)]
+                (set! low (- low (* at 8)))
+                (set! backing 64)
+                at))
+        bytes (if (> window 0) 8 (size-of cx parent))
+        t (.type n)
+        width (bits cx t)
+        address (if (> window 0) (temp! (mut fb)) (cell fb base))]
+    (when (> window 0)
+      (emit! (mut fb) OP-FIELD address (cell fb base) window 0))
+    (if (= (.kind n) ir/BIT-GET)
+        (emit! (mut fb)
+               OP-BITGET
+               (cast i64 id)
+               address
+               low
+               (p/ior (p/ior width (p/ishl (if (signed? cx t) 1 0) 8))
+                      (p/ishl bytes 16)))
+        (let [value (child fb n 1)]
+          (emit! (mut fb)
+                 OP-BITSET
+                 address
+                 (cell fb value)
+                 low
+                 (p/ior width (p/ishl bytes 16)))
+          (alias! (mut fb) id (cell fb value))))))
+
+;; ---- calls ------------------------------------------------------------------------
+;; The pool record of a call: [result slot or -1, argument cells...].
+(defn call-pool! [(fb (mut Builder)) (id u32) (n ir/Node) (first u32)] (-> i64)
+  (let [cx (.cx fb)
+        t (.type n)
+        start
+          (pool! (mut fb)
+                 (if (boxed? cx t) (slot! (mut fb) id (size-of cx t)) -1))]
+    (for i (range (cast i64 first) (cast i64 (.count n)))
+      (pool! (mut fb) (cell fb (child fb n (cast u32 i)))))
+    start))
+
+(defn compile-call! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        callee (.payload n)
+        sig (instance-sig cx callee)
+        dst (cast i64 id)]
+    (if (signatures/foreign? sig)
+        (compile-extern-call! (mut fb) id n callee sig)
+        (do
+          (ensure-compiled! cx callee)
+          (emit! (mut fb)
+                 OP-CALL
+                 dst
+                 (cast i64 callee)
+                 (call-pool! (mut fb) id n 0)
+                 (cast i64 (.count n)))))))
+
+;; An extern call: to this program's own definition when it exports the symbol
+;; with export-c, to the metaprogram host when its hook owns the symbol, and
+;; otherwise to the process's C function.
+(defn compile-extern-call! [(fb (mut Builder))
+                            (id u32)
+                            (n ir/Node)
+                            (callee u32)
+                            (sig signatures/Signature)] (-> void)
+  (let [cx (.cx fb)
+        name (link-name cx callee)
+        dst (cast i64 id)
+        exported (export-instance cx name)]
+    (cond (!= exported 0)
+            (do
+              (ensure-compiled! cx exported)
+              (emit! (mut fb)
+                     OP-CALL
+                     dst
+                     (cast i64 exported)
+                     (call-pool! (mut fb) id n 0)
+                     (cast i64 (.count n))))
+          (hook-owns? name)
+            (emit! (mut fb)
+                   OP-HOOK
+                   dst
+                   (message! cx name)
+                   (call-pool! (mut fb) id n 0)
+                   (cast i64 (.count n)))
+          :else
+            (let [address (native-target cx name)]
+              (if (= address 0)
+                  (table-call! (mut fb) id n name 0)
+                  (let [(mut types) (ArrayList::new [u32] (.a cx))
+                        nfixed
+                          (if (signatures/c-variadic? sig)
+                              (cast i64 (.count sig))
+                              (cast i64 (.count n)))]
+                    (for i (range 0 (cast i64 (.count n)))
+                      (push! (mut types)
+                             (if (< i nfixed)
+                                 (parameter-type cx sig i)
+                                 (ntype fb (child fb n (cast u32 i))))))
+                    (let [site
+                            (site! cx
+                                   address
+                                   (slice types)
+                                   nfixed
+                                   (.result sig))]
+                      (free! (mut types))
+                      (emit! (mut fb)
+                             OP-CALLNATIVE
+                             dst
+                             site
+                             (call-pool! (mut fb) id n 0)
+                             (cast i64 (.count n))))))))))
+
+;; A call to C symbol `name` the process has no address for: the built-in
+;; table's entry when it has one (always so on a host without native calls).
+;; Its pool record is [result slot or -1, result canonicalization, arguments...],
+;; the canonicalization being the declared integer result's bits and signedness.
+(defn table-call! [(fb (mut Builder))
+                   (id u32)
+                   (n ir/Node)
+                   (name (slice u8))
+                   (first u32)] (-> void)
+  (let [cx (.cx fb)
+        entry (table/entry name)
+        t (.type n)
+        kind (tkind cx t)]
+    (cond (< entry 0)
+            (trap! (mut fb)
+                   (concat cx
+                           (if (native/available?)
+                               "extern has no C symbol in this process: "
+                               "extern is not in the interpreter's built-in table (no native calls on this host): ")
+                           name))
+          (and (boxed? cx t) (> (size-of cx t) 8))
+            (trap! (mut fb)
+                   (concat cx
+                           "a built-in table function returns an aggregate over 8 bytes, and none does: "
+                           name))
+          :else
+            (let [start
+                    (pool! (mut fb)
+                           (if (boxed? cx t)
+                               (slot! (mut fb) id (size-of cx t))
+                               -1))]
+              (pool! (mut fb)
+                     (if (and (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+                              (< (bits cx t) 64))
+                         (p/ior (bits cx t) (if (= kind k/SIGNED) 256 0))
+                         0))
+              (for i (range (cast i64 first) (cast i64 (.count n)))
+                (pool! (mut fb) (cell fb (child fb n (cast u32 i)))))
+              (emit! (mut fb)
+                     OP-TABLE
+                     (cast i64 id)
+                     entry
+                     start
+                     (- (cast i64 (.count n)) (cast i64 first)))))))
+
+;; The linker symbol a call-through-pointer operand names, if any: the
+;; bytecode interpreter reaches a linker symbol only by calling it.
+(defn linked-callee [(fb (ref Builder)) (id u32)] (-> (Option u32))
+  (let [n (node fb id)]
+    (cond (= (.kind n) ir/LINKER-ADDRESS) (Some id)
+          (and (or (= (.kind n) ir/CAST) (= (.kind n) ir/ASCRIPTION))
+               (= (.count n) 1))
+            (linked-callee fb (child fb n 0))
+          :else (None))))
+
+(defn compile-indirect! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        pointer (child fb n 0)
+        ft (ntype fb pointer)
+        args (targs cx ft)
+        nparams (- (len args) 2)
+        result (get args (- (len args) 1))
+        dst (cast i64 id)
+        params (subslice args 1 (+ 1 nparams))
+        c-callable
+          (and (native/available?)
+               (c-type? cx result)
+               (block :all
+                 (for p params (when (not (c-type? cx p)) (break :all false)))
+                 true))]
+    (match (linked-callee fb pointer)
+      (Some [linked]
+            (let [symbol (linker-text cx (.body fb) (.payload (node fb linked)))
+                  exported (export-instance cx symbol)]
+              (for i (range 1 (cast i64 (.count n)))
+                (compile-node! (mut fb) (child fb n (cast u32 i))))
+              (cleanups! (mut fb) id true)
+              (cond (!= exported 0)
+                      (do
+                        (ensure-compiled! cx exported)
+                        (emit! (mut fb)
+                               OP-CALL
+                               dst
+                               (cast i64 exported)
+                               (call-pool! (mut fb) id n 1)
+                               (- (cast i64 (.count n)) 1)))
+                    :else
+                      (let [address (native-target cx symbol)]
+                        (if (= address 0)
+                            (table-call! (mut fb) id n symbol 1)
+                            (emit! (mut fb)
+                                   OP-CALLNATIVE
+                                   dst
+                                   (site! cx address params nparams result)
+                                   (call-pool! (mut fb) id n 1)
+                                   (- (cast i64 (.count n)) 1)))))))
+      (_ (do
+           (compile-children! (mut fb) n)
+           (cleanups! (mut fb) id true)
+           (let [site (if c-callable (site! cx 0 params nparams result) -1)
+                 start
+                   (pool! (mut fb)
+                          (if (boxed? cx (.type n))
+                              (slot! (mut fb) id (size-of cx (.type n)))
+                              -1))]
+             (pool! (mut fb) site)
+             (for i (range 1 (cast i64 (.count n)))
+               (pool! (mut fb) (cell fb (child fb n (cast u32 i)))))
+             (emit! (mut fb)
+                    OP-CALLPTR
+                    dst
+                    (cell fb pointer)
+                    start
+                    (- (cast i64 (.count n)) 1))))))
+    (when (not (never? cx (.type n))) (cleanups! (mut fb) id false))))
+
+;; ---- native targets ------------------------------------------------------------
+(extern interp.pthread-create
+        :as
+        "pthread_create"
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (fnptr (cc/C) [(ptr i8)] (ptr i8)) (ptr i8)]
+        (-> i32))
+
+(extern interp.pthread-attr-init
+        :as
+        "pthread_attr_init"
+        :cc
+        (cc/C)
+        [(ptr i8)]
+        (-> i32))
+
+(extern interp.pthread-attr-destroy
+        :as
+        "pthread_attr_destroy"
+        :cc
+        (cc/C)
+        [(ptr i8)]
+        (-> i32))
+
+(extern interp.pthread-attr-setstacksize
+        :as
+        "pthread_attr_setstacksize"
+        :cc
+        (cc/C)
+        [(ptr i8) i64]
+        (-> i32))
+
+(extern interp.pthread-attr-getstacksize
+        :as
+        "pthread_attr_getstacksize"
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i64)]
+        (-> i32))
+
+;; int pthread_join(pthread_t, void**): pthread_t is an integer on glibc and a
+;; pointer on Darwin. The one C symbol keeps the signature coil.thread gives it,
+;; so a program linking both declares it once; the thread is its opaque bits.
+(defn interp-public-name [(name Code)] (-> Code)
+  (p/syntax->datum name))
+
+(defn interp-join-abi [] (-> Code)
+  (let [darwin
+          `(do
+             (extern ~(interp-public-name `interp.pthread-join-raw)
+                     :as
+                     "pthread_join"
+                     :cc
+                     (cc/C)
+                     [(ptr i8) (ptr (ptr i8))]
+                     (-> i32))
+             (defn ~(interp-public-name `interp.pthread-join) [(thread (ptr i64))]
+               (-> i32)
+               (interp.pthread-join-raw (p/cast (ptr i8) (load thread))
+                                        (p/cast (ptr (ptr i8)) 0))))]
+    (os/os-pick `(do
+                   (extern ~(interp-public-name `interp.pthread-join-raw)
+                           :as
+                           "pthread_join"
+                           :cc
+                           (cc/C)
+                           [u64 (ptr (ptr i8))]
+                           (-> i32))
+                   (defn ~(interp-public-name `interp.pthread-join) [(thread (ptr i64))]
+                     (-> i32)
+                     (interp.pthread-join-raw (p/cast u64 (load thread))
+                                              (p/cast (ptr (ptr i8)) 0))))
+                darwin
+                darwin)))
+
+(meta (interp-join-abi))
+
+;; Threads an interpreted program creates run interpreted code, whose native
+;; frames are far larger than the compiled program's would be; they get at least
+;; the stack the compiler gives its own deep pipeline.
+(defn thread-stack-size [] (-> i64)
+  268435456)
+
+;; What an interpreted program's pthread_create calls: the real one, with the
+;; requested stack raised to thread-stack-size when it is smaller. A caller's
+;; attributes are restored afterwards (pthread_create copies them).
+(defn interp-pthread-create :cc (cc/C) [(thread (ptr i8))
+                                        (attr (ptr i8))
+                                        (start (fnptr (cc/C)
+                                                      [(ptr i8)]
+                                                      (ptr i8)))
+                                        (arg (ptr i8))] (-> i32)
+  (let [want (thread-stack-size)]
+    (if (= (p/cast i64 attr) 0)
+        ; pthread_attr_t is 64 bytes on Darwin and 56 on glibc, 8-aligned
+        (let [(mut own) (zeroed (array i64 16))
+              ap (p/cast (ptr i8) (mut own))
+              init (interp.pthread-attr-init ap)]
+          (if (!= init (: 0 i32))
+              init
+              (let [_ (interp.pthread-attr-setstacksize ap want)
+                    result (interp.pthread-create thread ap start arg)]
+                (interp.pthread-attr-destroy ap)
+                result)))
+        (let [(mut have) (: 0 i64)]
+          (interp.pthread-attr-getstacksize attr (p/cast (ptr i64) (mut have)))
+          (if (>= have want)
+              (interp.pthread-create thread attr start arg)
+              (let [_ (interp.pthread-attr-setstacksize attr want)
+                    result (interp.pthread-create thread attr start arg)]
+                (interp.pthread-attr-setstacksize attr have)
+                result))))))
+
+;; Exit handlers registered by interpreted code run while the interpreter that
+;; owns their callback thunks is still alive: when the program returns, or at
+;; process exit (exit() called from inside the program).
+(defn current-interp-cell [] (-> (ptr (ptr Interp)))
+  (p/alloc-static (ptr Interp)))
+
+(defn register-exit! [(f i64) (arg i64) (with-arg bool)] (-> i32)
+  (let [cx (load (current-interp-cell))]
+    (if (= (p/cast i64 cx) 0)
+        (: -1 i32)
+        (do
+          (push! (mut (.exit-handlers cx))
+                 (ExitHandler
+                   :f f
+                   :arg arg
+                   :with-arg with-arg))
+          (: 0 i32)))))
+
+(defn interp-atexit :cc (cc/C) [(f (ptr i8))] (-> i32)
+  (register-exit! (p/cast i64 f) 0 false))
+
+(defn interp-cxa-atexit :cc (cc/C) [(f (ptr i8)) (arg (ptr i8)) (dso (ptr i8))]
+  (-> i32)
+  (register-exit! (p/cast i64 f) (p/cast i64 arg) true))
+
+(defn run-exit-handlers! [(cx (ptr Interp))] (-> void)
+  (loop (when (= (len (.exit-handlers cx)) 0) (break))
+    (let [handler
+            (match (pop! (mut (.exit-handlers cx)))
+              (Some [h] h)
+              (_ (zeroed ExitHandler)))]
+      (if (.with-arg handler)
+          (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8)] void)
+                              (p/cast (ptr i8) (.f handler)))
+                      (p/cast (ptr i8) (.arg handler)))
+          (p/call-ptr (p/cast (fnptr (cc/C) [] void)
+                              (p/cast (ptr i8) (.f handler))))))))
+
+(defn exit-hook :cc (cc/C) [] (-> void)
+  (let [cx (load (current-interp-cell))]
+    (when (!= (p/cast i64 cx) 0) (run-exit-handlers! cx))))
+
+(extern interp.atexit :as "atexit" :cc (cc/C) [(fnptr (cc/C) [] void)] (-> i32))
+
+;; The native address a call to C symbol `name` goes to, or 0.
+(defn native-target [(cx (ptr Interp)) (name (slice u8))] (-> i64)
+  (cond (not (native/available?)) 0
+        (= name "pthread_create")
+          (p/cast i64 (p/cast (ptr i8) (p/fnptr-of interp-pthread-create)))
+        (= name "atexit")
+          (p/cast i64 (p/cast (ptr i8) (p/fnptr-of interp-atexit)))
+        (= name "__cxa_atexit")
+          (p/cast i64 (p/cast (ptr i8) (p/fnptr-of interp-cxa-atexit)))
+        :else
+          (match (lookup (.links cx) name)
+            (Some [address] address)
+            (_ (let [address (native/symbol (.a cx) name)]
+                 (push! (mut (.links cx)) (Named :name name :value address))
+                 address)))))
+
+;; A built-in table call. qsort and pthread_create run their interpreted
+;; callbacks here, as the original's table does: qsort as a stable insertion
+;; sort, and a thread's start routine synchronously to completion (the handle
+;; gets a nonzero id; pthread_join has nothing left to wait for).
+(defn table-entry! [(cx (ptr Interp)) (entry i64) (args (ptr i64)) (n i64)]
+  (-> i64)
+  (cond (= entry table/QSORT)
+          (table-qsort! cx
+                        (load (p/index args 0))
+                        (load (p/index args 1))
+                        (load (p/index args 2))
+                        (load (p/index args 3)))
+        (= entry table/PTHREAD-CREATE)
+          (let [fidx (callback-index cx (load (p/index args 2)))
+                (mut argument) (load (p/index args 3))]
+            (when (< fidx 0)
+              (mem/idie "pthread_create: start routine is not a Coil function pointer"))
+            (vm-exec cx fidx (p/cast (ptr i64) (mut argument)) 1 0)
+            (mem/mem-store (load (p/index args 0)) 1 8)
+            0)
+        (= entry table/PTHREAD-JOIN) 0
+        :else (table/call! entry args n)))
+
+(defn table-qsort! [(cx (ptr Interp))
+                    (base i64)
+                    (count i64)
+                    (size i64)
+                    (compare i64)] (-> i64)
+  (let [fidx (callback-index cx compare)
+        tmp (mem/malloc! (if (< size 1) 1 size))
+        (mut pair) [(: 0 i64) 0]]
+    (when (< fidx 0)
+      (mem/idie "qsort: comparator is not a Coil function pointer"))
+    (for i (range 1 count)
+      (let [(mut j) i]
+        (loop (when (<= j 0) (break))
+          (let [left (+ base (* (- j 1) size))
+                right (+ base (* j size))]
+            (set! (mut pair) 0 left)
+            (set! (mut pair) 1 right)
+            (if (> (mem/canon-int (vm-exec cx
+                                           fidx
+                                           (p/cast (ptr i64) (mut pair))
+                                           2
+                                           0)
+                                  32
+                                  true)
+                   0)
+                (do
+                  (mem/memcopy tmp left size)
+                  (mem/memcopy left right size)
+                  (mem/memcopy right tmp size)
+                  (set! j (- j 1)))
+                (break)))
+          (when (aborting? cx) (break))))
+      (when (aborting? cx) (break)))
+    (mem/free! tmp)
+    0))
+
+;; A function's address as a value: an interpreted function's callback thunk,
+;; an extern's native address.
+(defn function-address [(cx (ptr Interp)) (instance u32)] (-> i64)
+  (let [sig (instance-sig cx instance)]
+    (if (signatures/foreign? sig)
+        (let [name (link-name cx instance)
+              exported (export-instance cx name)]
+          (cond (!= exported 0) (function-address cx exported)
+                (not (native/available?))
+                  (do
+                    (mem/idie2 "fnptr-of an extern needs native calls, which this host lacks: "
+                               name)
+                    0)
+                (hook-owns? name)
+                  (do
+                    (mem/idie2 "fnptr-of: a host callback has no address in this process: "
+                               name)
+                    0)
+                :else
+                  (let [address (native-target cx name)]
+                    (when (= address 0)
+                      (mem/idie2 "fnptr-of: no C symbol in this process: " name))
+                    address)))
+        (do (ensure-compiled! cx instance) (callback-address cx instance)))))
+
+;; ============================ compiling functions =============================
+(defn ensure-compiled! [(cx (ptr Interp)) (fidx u32)] (-> void)
+  (when (= (.state (get (.funcs cx) (cast i64 fidx))) 0)
+    (when (.sealed cx)
+      (mem/idie "a function was not compiled before its metaprogram ran (interpreter bug)"))
+    (set! (.state (elem (mut (.funcs cx)) (cast i64 fidx))) 1)
+    (compile-func! cx fidx)))
+
+(defn wide-message [(cx (ptr Interp)) (fidx u32)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (.a cx))
+        mode (.mode (load (.request cx)))
+        root (= fidx (.main (.tables cx)))
+        ; a fold's root is the compile-time thunk the original names coil.ct.thunk,
+        ; and a program's entry keeps the unqualified name it links under
+        name
+          (cond (and (= mode 2) root) "coil.ct.thunk"
+                (and (= mode 0) root) "main"
+                :else (instance-name cx fidx))]
+    (format! (mut out)
+             "the {} does not support integers wider than 64 bits (i128, u128) yet, and '{}' computes with one; {}"
+             (if (.metaprogram (load (.request cx)))
+                 "interpreted metaprogram engine"
+                 "interpreter")
+             name
+             (if (.metaprogram (load (.request cx)))
+                 "unset COIL_META_INTERP to run it on the native engine"
+                 "build with the LLVM backend (the default) or --backend arm64"))
+    (str out)))
+
+(defn compile-func! [(cx (ptr Interp)) (fidx u32)] (-> void)
+  ; A `declare`d function's definition is machine code in another unit's
+  ; object. The interpreter has no object to link, so running one here would
+  ; silently return 0 from an empty body.
+  (when (= (.kind (get (.declarations (.index (.env (.tables cx))))
+                       (cast i64 (instance-owner cx fidx))))
+           2)
+    (mem/idie (concat cx
+                      (concat cx "declared function '" (instance-name cx fidx))
+                      "' has no body in this unit; the interpreter cannot run a function defined in a prebuilt object")))
+  (let [a (.a cx)
+        sig (instance-sig cx fidx)
+        body
+          (match (get (.bodies (load (.request cx))) fidx)
+            (Some [body] body)
+            (_ (do
+                 (mem/idie (concat cx
+                                   (concat cx
+                                           "function '"
+                                           (instance-name cx fidx))
+                                   "' has no checked body for the interpreter"))
+                 (zeroed ir/Body))))
+        count (len (.nodes body))
+        plan (get (load (.plans (.tables cx))) fidx)
+        (mut fb)
+          (Builder
+            :cx cx
+            :body body
+            :instance fidx
+            :sig sig
+            :code (ArrayList::new [Instr] a)
+            :pool (ArrayList::new [i64] a)
+            :aliases (ArrayList::new [i64] a)
+            :cells (+ (cast i64 count) (cast i64 (.count sig)))
+            :params (cast i64 (.count sig))
+            :slots (ArrayList::new [i64] a)
+            :slot-top 0
+            :labels (ArrayList::new [i64] a)
+            :heads (ArrayList::new [i64] a)
+            :exits (ArrayList::new [i64] a)
+            :loop-slots (ArrayList::new [i64] a)
+            :cleanup-heads (HashMap::new-scalar [u64 i64] a)
+            :cleanup-next (ArrayList::new [i64] a)
+            :plan (zeroed flow/Plan)
+            :planned false)]
+    (when (wide-function? cx fidx body) (mem/idie (wide-message cx fidx)))
+    (for _ (range 0 (cast i64 count))
+      (push! (mut (.aliases fb)) -1)
+      (push! (mut (.slots fb)) -1))
+    (for _ (.targets body)
+      (push! (mut (.heads fb)) -1)
+      (push! (mut (.exits fb)) -1))
+    (match plan
+      (Some [found]
+            (set! (.plan fb) found)
+            (set! (.planned fb) true)
+            (let [actions (.cleanups found)]
+              (for _ actions (push! (mut (.cleanup-next fb)) -1))
+              (for i (range 0 (len actions))
+                (let [index (- (- (len actions) 1) i)
+                      action (get actions index)
+                      key
+                        (declarations/key (.node action)
+                                          (if (.before action)
+                                              (: 1 u32)
+                                              (: 0 u32)))]
+                  (set! (mut (.cleanup-next fb))
+                        index
+                        (match (get (.cleanup-heads fb) key)
+                          (Some [first] first)
+                          (_ -1)))
+                  (set! (mut (.cleanup-heads fb)) key index)))))
+      (_ 0))
+    (if (!= (ir/machine-body body) 0)
+        (trap! (mut fb)
+               "the bytecode interpreter runs no machine code, and this program calls a machine-code function")
+        (let [request (load (.request cx))]
+          (compile-node! (mut fb) (.root body))
+          ; a fold's object value is read back from inside the root's own frame,
+          ; while the storage it borrows from that frame is still live
+          (when (and (= (.mode request) 2)
+                     (.object request)
+                     (= fidx (.main (.tables cx))))
+            (emit! (mut fb)
+                   OP-CAPTURE
+                   (cell fb (.root body))
+                   (if (boxed? cx (.result sig)) 0 1)
+                   0
+                   0))
+          (emit! (mut fb)
+                 OP-RET
+                 (if (void-type? cx (.result sig)) -1 (cell fb (.root body)))
+                 0
+                 0
+                 0)))
+    (resolve-labels! (mut fb))
+    (mark-tail-calls! cx (mut fb))
+    (let [result (.result sig)
+          (mut max-args) 0]
+      (for ins (.code fb)
+        (when (or (= (.op ins) OP-CALL)
+                  (= (.op ins) OP-CALLPTR)
+                  (= (.op ins) OP-CALLNATIVE)
+                  (= (.op ins) OP-HOOK)
+                  (= (.op ins) OP-TABLE)
+                  (= (.op ins) OP-LLVMIR)
+                  (= (.op ins) OP-VECTOR)
+                  (= (.op ins) OP-META))
+          (when (> (.d ins) max-args) (set! max-args (.d ins)))))
+      (let [f (elem (mut (.funcs cx)) (cast i64 fidx))]
+        (free! (mut (.code f)))
+        (free! (mut (.pool f)))
+        (set! (.code f) (.code fb))
+        (set! (.pool f) (.pool fb))
+        (set! (.cells f) (.cells fb))
+        (set! (.slots f) (.slot-top fb))
+        (set! (.params f) (.params fb))
+        (set! (.base f) (cast i64 count))
+        (set! (.result f)
+              (cond (void-type? cx result) 2 (boxed? cx result) 1 :else 0))
+        (set! (.result-size f) (if (boxed? cx result) (size-of cx result) 0))
+        (set! (.max-args f) max-args)))
+    (when (> (trace-level) 0) (trace-func! cx fidx body))
+    (free! (mut (.aliases fb)))
+    (free! (mut (.slots fb)))
+    (free! (mut (.labels fb)))
+    (free! (mut (.heads fb)))
+    (free! (mut (.exits fb)))
+    (free! (mut (.loop-slots fb)))
+    (free! (mut (.cleanup-heads fb)))
+    (free! (mut (.cleanup-next fb)))))
+
+(defn jump-op? [(op i64)] (-> bool)
+  (or (= op OP-JMP) (= op OP-JZ) (= op OP-JNZ) (= op OP-JEQ) (= op OP-STATIC)))
+
+;; Replace every jump's label with its instruction index.
+(defn resolve-labels! [(fb (mut Builder))] (-> void)
+  (for i (range 0 (len (.code fb)))
+    (let [ins (get (.code fb) i)
+          op (.op ins)]
+      (cond (= op OP-JMP)
+              (set! (.a (elem (mut (.code fb)) i)) (get (.labels fb) (.a ins)))
+            (or (= op OP-JZ) (= op OP-JNZ))
+              (set! (.b (elem (mut (.code fb)) i)) (get (.labels fb) (.b ins)))
+            (or (= op OP-JEQ) (= op OP-STATIC))
+              (set! (.c (elem (mut (.code fb)) i)) (get (.labels fb) (.c ins)))
+            :else 0))))
+
+;; A type a tail call can carry: a value with no storage of its own behind it,
+;; so nothing it holds can point into the frame the call releases.
+(defn tail-scalar? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [kind (tkind cx t)]
+    (or (and (integer? cx t) (<= (bits cx t) 64))
+        (= kind k/BOOL)
+        (= kind k/FLOAT)
+        (= kind k/FUNCTION))))
+
+(defn tail-result? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (or (tail-scalar? cx t) (void-type? cx t)))
+
+;; A CALL followed -- through nothing but jumps and moves -- by the RET of its value is in
+;; tail position. It becomes a TAILCALL when it can release the caller's frame:
+;; every argument and both results are scalars (the rule the LLVM backend's
+;; musttail follows), so no argument can be an address in that frame.
+(defn mark-tail-calls! [(cx (ptr Interp)) (fb (mut Builder))] (-> void)
+  (when (tail-result? cx (.result (.sig fb)))
+    (let [n (len (.code fb))]
+      (for i (range 0 n)
+        (let [ins (get (.code fb) i)]
+          (when (= (.op ins) OP-CALL)
+            ; through jumps, and moves of the call's value into a join
+            (let [(mut j) (+ i 1)
+                  (mut steps) 0
+                  (mut value) (.a ins)]
+              (loop (when (or (>= j n) (>= steps n)) (break))
+                (let [next (get (.code fb) j)]
+                  (cond (= (.op next) OP-JMP) (set! j (.a next))
+                        (and (= (.op next) OP-MOV) (= (.b next) value))
+                          (do (set! value (.a next)) (set! j (+ j 1)))
+                        :else (break)))
+                (set! steps (+ steps 1)))
+              (when (and (< j n)
+                         (= (.op (get (.code fb) j)) OP-RET)
+                         (or (= (.a (get (.code fb) j)) value)
+                             (= (.a (get (.code fb) j)) -1)))
+                (let [callee (instance-sig cx (cast u32 (.b ins)))]
+                  (when (and (tail-result? cx (.result callee))
+                             (= (void-type? cx (.result callee))
+                                (void-type? cx (.result (.sig fb))))
+                             (block :all
+                               (for k (range 0 (cast i64 (.count callee)))
+                                 (when (not (tail-scalar? cx
+                                                          (parameter-type cx
+                                                                          callee
+                                                                          k)))
+                                   (break :all false)))
+                               true))
+                    (set! (.op (elem (mut (.code fb)) i)) OP-TAILCALL)))))))))))
+
+;; ---- integers wider than 64 bits ----------------------------------------------------
+;; A cell holds 64 bits, so a function computing with a wider integer is refused.
+(defn wide-type? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (let [kind (tkind cx t)]
+    (cond (integer? cx t) (> (bits cx t) 64)
+          (or (= kind k/POINTER)
+              (= kind k/REFERENCE)
+              (= kind k/MUTABLE-REFERENCE)
+              (= kind k/ARRAY)
+              (= kind k/SLICE)
+              (= kind k/VECTOR))
+            (wide-type? cx (get (targs cx t) 0))
+          (= kind k/FUNCTION)
+            (block :found
+              (for i (range 1 (len (targs cx t)))
+                (when (wide-type? cx (get (targs cx t) i)) (break :found true)))
+              false)
+          (ir/nominal? (load (model cx)) t)
+            (match (get (.wide-types cx) t)
+              (Some [known] (= known 1))
+              (_ (do
+                   (set! (mut (.wide-types cx)) t 0)
+                   (let [span (bound-span cx t)
+                         wide
+                           (block :found
+                             (for field (fields/bound-types (.bound (load (.layouts (.tables cx))))
+                                                            span)
+                               (when (wide-type? cx field) (break :found true)))
+                             false)]
+                     (set! (mut (.wide-types cx)) t (if wide 1 0))
+                     wide))))
+          :else false)))
+
+(defn wide-signature? [(cx (ptr Interp)) (fidx u32)] (-> bool)
+  (let [sig (instance-sig cx fidx)]
+    (or (wide-type? cx (.result sig))
+        (block :found
+          (for i (range 0 (cast i64 (.count sig)))
+            (when (wide-type? cx (parameter-type cx sig i)) (break :found true)))
+          false))))
+
+;; Whether node `n` itself names a wide type, as the original's wide scan asks.
+(defn wide-node? [(cx (ptr Interp)) (body ir/Body) (n ir/Node)] (-> bool)
+  (let [kind (.kind n)
+        t (.type n)]
+    (cond (or (= kind ir/WIDE-INTEGER)
+              (= kind ir/CAST)
+              (= kind ir/ZEROED)
+              (= kind ir/LLVM-IR)
+              (= kind ir/STRUCT)
+              (= kind ir/SUM)
+              (ir/constant? kind)
+              (= kind ir/INTEGER))
+            (wide-type? cx t)
+          (or (= kind ir/ALLOC) (= kind ir/HEAP) (= kind ir/STATIC))
+            (wide-type? cx t)
+          (or (= kind ir/CALL) (= kind ir/FUNCTION-ADDRESS))
+            (wide-signature? cx (.payload n))
+          (= kind ir/INDIRECT-CALL)
+            (wide-type? cx
+                        (.type (get (.nodes body)
+                                    (cast i64
+                                          (get (.operands body)
+                                               (cast i64 (.start n)))))))
+          :else false)))
+
+(defn wide-function? [(cx (ptr Interp)) (fidx u32) (body ir/Body)] (-> bool)
+  (or (wide-signature? cx fidx)
+      (block :found
+        (for n (.nodes body)
+          (when (and (> (.type n) 0) (wide-node? cx body n))
+            (break :found true)))
+        false)))
+
+;; ============================ the metaprogram host hooks =======================
+;; The metaprogram engine runs a metaprogram by interpreting it in-process. Two
+;; registered hooks make that work without this module depending on the host:
+;;   (1) an EXTERN HOOK: a call to a symbol the hook owns goes to the hook (the
+;;       compiler's own metaprogram runtime) ahead of any C symbol;
+;;   (2) an ABORT CHECK: a metaprogram-level failure must unwind the interpreted
+;;       frames cleanly rather than stop the compiler; the VM polls it.
+;; Both unset, the interpreter behaves exactly as `coil interp`.
+(defstruct ExternHook
+  [(set i64)
+   (call (fnptr (cc/C) [(ptr u8) i64 (ptr i64) i64] i64))
+   (owns (fnptr (cc/C) [(ptr u8) i64] i64))])
+
+(defstruct AbortHook [(set i64) (check (fnptr (cc/C) [] i64))])
+
+(defn extern-hook [] (-> (ptr ExternHook))
+  (p/alloc-static ExternHook))
+
+(defn abort-hook [] (-> (ptr AbortHook))
+  (p/alloc-static AbortHook))
+
+(defn set-extern-hook! [(call (fnptr (cc/C) [(ptr u8) i64 (ptr i64) i64] i64))
+                        (owns (fnptr (cc/C) [(ptr u8) i64] i64))] (-> void)
+  (let [hook (extern-hook)]
+    (set! (.call hook) call)
+    (set! (.owns hook) owns)
+    (set! (.set hook) 1)))
+
+(defn clear-extern-hook! [] (-> void)
+  (set! (.set (extern-hook)) 0))
+
+(defn set-abort-check! [(check (fnptr (cc/C) [] i64))] (-> void)
+  (let [hook (abort-hook)] (set! (.check hook) check) (set! (.set hook) 1)))
+
+(defn clear-abort-check! [] (-> void)
+  (set! (.set (abort-hook)) 0))
+
+(defn hook-owns? [(name (slice u8))] (-> bool)
+  (let [hook (extern-hook)]
+    (and (!= (.set hook) 0)
+         (!= (p/call-ptr (.owns hook) (data name) (len name)) 0))))
+
+(defn aborting? [(cx (ptr Interp))] (-> bool)
+  (or (and (!= (p/cast u64 (.invocation cx)) 0)
+           (!= (.failed (load (.invocation cx))) 0))
+      (let [hook (abort-hook)]
+        (and (!= (.set hook) 0) (!= (p/call-ptr (.check hook)) 0)))))
+
+;; ============================ callbacks ========================================
+;; An interpreted function's pointer is a native thunk, so C can call it back.
+(defn callback-address [(cx (ptr Interp)) (fidx u32)] (-> i64)
+  (if (not (native/available?))
+      (+ (fnptr-base) (cast i64 fidx))
+      (thunk-address cx fidx)))
+
+;; Without native calls an interpreted function's pointer is fnptr-base plus its
+;; index, as in the original: large, nonzero and distinctive, so it is never
+;; null or a small integer. Only the interpreter can call it.
+(defn fnptr-base [] (-> i64)
+  2251799813685248)
+
+(defn thunk-address [(cx (ptr Interp)) (fidx u32)] (-> i64)
+  (when (= (.thunks cx) 0)
+    (let [n (len (.funcs cx))
+          targets (mem/malloc! (* (if (> n 0) n 1) (sizeof Target)))]
+      (for i (range 0 n)
+        (store! (p/index (p/cast (ptr Target) targets) i)
+                (Target :cx cx :fidx i))
+        (push! (mut (.callbacks cx))
+               (Callback
+                 :state 0
+                 :plan (zeroed native/Plan)
+                 :name "")))
+      (set! (.targets cx) targets)
+      (set! (.nthunks cx) n)
+      (set! (.thunks cx)
+            (native/make-thunks n
+                                targets
+                                (sizeof Target)
+                                (native/callback-stub (p/cast i64
+                                                              (p/cast (ptr i8)
+                                                                      (p/fnptr-of callback-dispatch))))))))
+  ; decide now, while only the compiling thread runs, how C would call it
+  (when (= (.state (get (.callbacks cx) (cast i64 fidx))) 0)
+    (set! (.name (elem (mut (.callbacks cx)) (cast i64 fidx)))
+          (instance-name cx fidx))
+    (let [sig (instance-sig cx fidx)
+          (mut types) (ArrayList::new [u32] (.a cx))
+          (mut fits) (c-type? cx (.result sig))]
+      (for i (range 0 (cast i64 (.count sig)))
+        (let [t (parameter-type cx sig i)]
+          (when (not (c-type? cx t)) (set! fits false))
+          ; a by-reference aggregate parameter is the aggregate C passes by value
+          (push! (mut types)
+                 (if (and (ir/reference? (load (model cx)) t)
+                          (boxed? cx (pointee cx t)))
+                     (pointee cx t)
+                     t))))
+      (if fits
+          (let [a (.a cx)
+                (mut ctypes) (ArrayList::new [native/CType] a)
+                (mut ret) (ctype cx (.result sig))]
+            (for t types (push! (mut ctypes) (ctype cx t)))
+            (set! (.plan (elem (mut (.callbacks cx)) (cast i64 fidx)))
+                  (native/plan a (slice ctypes) (len ctypes) ret))
+            (for i (range 0 (len ctypes))
+              (native/free-ctype! (elem (mut ctypes) i)))
+            (free! (mut ctypes))
+            (native/free-ctype! (mut ret))
+            (set! (.state (elem (mut (.callbacks cx)) (cast i64 fidx))) 1))
+          (set! (.state (elem (mut (.callbacks cx)) (cast i64 fidx))) 2))
+      (free! (mut types))))
+  (+ (.thunks cx) (* (cast i64 fidx) (native/thunk-bytes))))
+
+;; The interpreted function a function pointer value denotes, or -1 for any
+;; other address (a native function).
+(defn callback-index [(cx (ptr Interp)) (v i64)] (-> i64)
+  (cond (not (native/available?))
+          (let [fidx (- v (fnptr-base))]
+            (if (and (>= fidx 0) (< fidx (len (.funcs cx)))) fidx -1))
+        (= (.thunks cx) 0) -1
+        :else
+          (let [off (- v (.thunks cx))
+                tb (native/thunk-bytes)]
+            (if (and (>= off 0) (< off (* (.nthunks cx) tb)) (= (% off tb) 0))
+                (/ off tb)
+                -1))))
+
+;; A native caller entered interpreted code through a thunk: read its arguments
+;; under the function's C signature, run it, and leave the result in the frame
+;; for the callback stub to return.
+(defn callback-dispatch :cc (cc/C) [(frame (ptr native/NativeFrame))] (-> i64)
+  (let [target (p/cast (ptr Target) (.nvec frame))
+        cx (.cx target)
+        fidx (.fidx target)
+        callback (get (.callbacks cx) fidx)]
+    (when (!= (.state callback) 1)
+      (mem/idie2 "C called a function whose signature C cannot express: "
+                 (.name callback)))
+    (let [plan (.plan callback)
+          n (len (.args plan))
+          (mut fm) (mem/frame-new)
+          cells
+            (p/cast (ptr i64)
+                    (mem/frame-alloc (mut fm) (* (if (> n 0) n 1) 8) 8))]
+      (for i (range 0 n)
+        (let [arg (get (.args plan) i)
+              dst
+                (if (>= (.kind arg) 2)
+                    (mem/frame-alloc (mut fm)
+                                     (if (> (.size arg) 0) (.size arg) 1)
+                                     16)
+                    0)]
+          (store! (p/index cells i) (native/receive-arg frame plan i dst))))
+      (let [r (.ret plan)
+            retbuf
+              (if (and (not (.ret-void plan)) (>= (.kind r) 2))
+                  (mem/frame-alloc (mut fm) (if (> (.size r) 0) (.size r) 1) 16)
+                  0)
+            v (vm-exec cx fidx cells n retbuf)]
+        (native/return! frame plan v)
+        (mem/frame-free! (mut fm))
+        0))))
+
+;; ============================ tracing ===========================================
+;; COIL_INTERP_TRACE=1 prints each compiled function's nodes and bytecode, and
+;; =2 also each instruction as it runs: a debugging aid for the interpreter.
+(extern interp.getenv :as "getenv" :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn trace-level [] (-> i64)
+  (let [cell (p/alloc-static i64)]
+    (when (= (load cell) 0)
+      (let [text (interp.getenv c"COIL_INTERP_TRACE")]
+        (store! cell
+                (if (= (p/cast i64 text) 0)
+                    1
+                    (+ 1 (- (cast i64 (load (p/cast (ptr u8) text))) 48))))))
+    (- (load cell) 1)))
+
+(defn trace-func! [(cx (ptr Interp)) (fidx u32) (body ir/Body)] (-> void)
+  (fmt (stderr)
+       "== function {} '{}' ({} nodes, root {})\n"
+       fidx
+       (instance-name cx fidx)
+       (len (.nodes body))
+       (.root body))
+  (for id (range 1 (len (.nodes body)))
+    (let [n (get (.nodes body) id)]
+      (fmt (stderr)
+           "  %{} kind {} type {} ({}) payload {} operands ["
+           id
+           (.kind n)
+           (.type n)
+           (type-text cx (.type n))
+           (.payload n))
+      (for i (range 0 (cast i64 (.count n)))
+        (fmt (stderr) " %{}" (get (.operands body) (+ (cast i64 (.start n)) i))))
+      (fmt (stderr) " ]\n")))
+  (let [f (get (.funcs cx) (cast i64 fidx))]
+    (for pc (range 0 (len (.code f)))
+      (let [ins (get (.code f) pc)]
+        (fmt (stderr)
+             "  {}: op {} a {} b {} c {} d {}\n"
+             pc
+             (.op ins)
+             (.a ins)
+             (.b ins)
+             (.c ins)
+             (.d ins))))))
+
+;; ============================ the VM ===========================================
+;; The call an activation ended with in tail position: the function and its
+;; arguments in a buffer of their own (the activation's storage is freed with
+;; it). `fidx` is -1 when it returned instead.
+(defstruct Tail [(fidx i64) (args (ptr i64)) (argc i64)])
+
+;; Run compiled function `fidx` with `argc` argument cells; return its result
+;; cell (an aggregate result is copied to `retbuf`, whose address is returned).
+;; Recursion uses the host stack, one activation per call, except a call in tail
+;; position, which ends its caller's activation and runs in this loop instead.
+(defn vm-exec [(cx (ptr Interp))
+               (fidx i64)
+               (argv (ptr i64))
+               (argc i64)
+               (retbuf i64)] (-> i64)
+  (let [(mut tail)
+          (Tail
+            :fidx -1
+            :args (p/cast (ptr i64) 0)
+            :argc 0)
+        (mut callee) fidx
+        (mut args) argv
+        (mut nargs) argc
+        (mut owned) (: 0 i64)
+        (mut result) (: 0 i64)]
+    (loop (set! (.fidx tail) -1)
+      (set! result
+            (vm-run cx callee args nargs retbuf (p/cast (ptr Tail) (mut tail))))
+      ; the activation copied its arguments into its cells first thing
+      (mem/free! owned)
+      (when (< (.fidx tail) 0) (break))
+      (set! callee (.fidx tail))
+      (set! args (.args tail))
+      (set! nargs (.argc tail))
+      (set! owned (p/cast i64 (.args tail))))
+    result))
+
+(defn fence! [] (-> i64)
+  (p/llvm-ir i64 [] "fence seq_cst\nret i64 0"))
+
+(defn cell-at [(cells (ptr i64)) (i i64)] (-> i64)
+  (load (p/index cells i)))
+
+(defn set-cell! [(cells (ptr i64)) (i i64) (v i64)] (-> void)
+  (store! (p/index cells i) v))
+
+(defn pool-at [(pool (ptr i64)) (i i64)] (-> i64)
+  (load (p/index pool i)))
+
+;; Gather a call's argument cells (named in the pool) into `buffer`.
+(defn gather! [(cells (ptr i64))
+               (pool (ptr i64))
+               (start i64)
+               (count i64)
+               (buffer (ptr i64))] (-> (ptr i64))
+  (for i (range 0 count)
+    (store! (p/index buffer i) (cell-at cells (pool-at pool (+ start i)))))
+  buffer)
+
+(defn vm-run [(cx (ptr Interp))
+              (fidx i64)
+              (argv (ptr i64))
+              (argc i64)
+              (retbuf i64)
+              (tail (ptr Tail))] (-> i64)
+  (ensure-compiled! cx (cast u32 fidx))
+  (let [f (get (.funcs cx) fidx)
+        ncells (if (< (.cells f) 1) 1 (.cells f))
+        nargs (if (< (.max-args f) 1) 1 (.max-args f))
+        cells-bytes (mem/align-up (* (+ ncells nargs) 8) 16)
+        block (mem/calloc! (+ (+ cells-bytes (.slots f)) 16))
+        cells (p/cast (ptr i64) block)
+        argbuf (p/cast (ptr i64) (+ block (* ncells 8)))
+        base (mem/align-up (+ block cells-bytes) 16)
+        code (p/cast (ptr Instr) (.data (.code f)))
+        pool (p/cast (ptr i64) (.data (.pool f)))
+        params-base (.base f)
+        (mut fm) (mem/frame-new)
+        (mut pc) (: 0 i64)
+        (mut retval) (: 0 i64)]
+    (for i (range 0 (if (< argc (.params f)) argc (.params f)))
+      (set-cell! cells (+ params-base i) (load (p/index argv i))))
+    (loop (let [ins (load (p/index code pc))
+                op (.op ins)
+                a (.a ins)
+                b (.b ins)
+                c (.c ins)
+                d (.d ins)]
+            (when (> (trace-level) 1)
+              (fmt (stderr)
+                   "    [{}] {}: op {} a {} b {} c {} d {}\n"
+                   fidx
+                   pc
+                   op
+                   a
+                   b
+                   c
+                   d))
+            (set! pc (+ pc 1))
+            (cond (= op OP-MOV) (set-cell! cells a (cell-at cells b))
+                  (= op OP-CONST) (set-cell! cells a b)
+                  (= op OP-JMP) (set! pc a)
+                  (= op OP-JZ) (when (= (cell-at cells a) 0) (set! pc b))
+                  (= op OP-IBIN)
+                    (set-cell! cells
+                               a
+                               (mem/int-binary (p/iand d 255)
+                                               (p/iand (p/ishr d 8) 255)
+                                               (!= (p/iand (p/ishr d 16) 1) 0)
+                                               (cell-at cells b)
+                                               (cell-at cells c)))
+                  (= op OP-LOAD)
+                    (set-cell! cells
+                               a
+                               (mem/mem-load (cell-at cells b) c (!= d 0)))
+                  (= op OP-STORE)
+                    (mem/mem-store (cell-at cells a) (cell-at cells b) c)
+                  (= op OP-FIELD) (set-cell! cells a (+ (cell-at cells b) c))
+                  (= op OP-INDEX)
+                    (set-cell! cells
+                               a
+                               (+ (cell-at cells b) (* (cell-at cells c) d)))
+                  (= op OP-CALL)
+                    (let [rb
+                            (if (>= (pool-at pool c) 0)
+                                (+ base (pool-at pool c))
+                                0)
+                          args (gather! cells pool (+ c 1) d argbuf)]
+                      (set-cell! cells a (vm-exec cx b args d rb))
+                      (when (aborting? cx) (break)))
+                  (= op OP-TAILCALL)
+                    (let [own
+                            (p/cast (ptr i64)
+                                    (mem/malloc! (* (if (< d 1) 1 d) 8)))]
+                      (gather! cells pool (+ c 1) d own)
+                      (set! (.fidx tail) b)
+                      (set! (.args tail) own)
+                      (set! (.argc tail) d)
+                      (break))
+                  (= op OP-RET)
+                    (do
+                      (set! retval
+                            (cond (< a 0) 0
+                                  (= (.result f) 1)
+                                    (do
+                                      (mem/memcopy retbuf
+                                                   (cell-at cells a)
+                                                   (.result-size f))
+                                      retbuf)
+                                  :else (cell-at cells a)))
+                      (break))
+                  (= op OP-JNZ) (when (!= (cell-at cells a) 0) (set! pc b))
+                  (= op OP-JEQ) (when (= (cell-at cells a) b) (set! pc c))
+                  (= op OP-TAG)
+                    (set-cell! cells a (mem/mem-load (cell-at cells b) 4 false))
+                  (= op OP-FBIN)
+                    (set-cell! cells
+                               a
+                               (mem/float-binary (p/iand d 255)
+                                                 (p/iand (p/ishr d 8) 255)
+                                                 (cell-at cells b)
+                                                 (cell-at cells c)))
+                  (= op OP-UNARY)
+                    (set-cell! cells
+                               a
+                               (mem/int-unary (p/iand d 255)
+                                              (p/iand (p/ishr d 8) 255)
+                                              (!= (p/iand (p/ishr d 16) 1) 0)
+                                              (cell-at cells b)))
+                  (= op OP-ICANON)
+                    (set-cell! cells
+                               a
+                               (mem/canon-int (cell-at cells b) c (!= d 0)))
+                  (= op OP-I2F)
+                    (set-cell! cells
+                               a
+                               (mem/int->float (cell-at cells b) c (!= d 0)))
+                  (= op OP-F2I)
+                    (set-cell! cells
+                               a
+                               (mem/float->int (cell-at cells b)
+                                               c
+                                               (p/iand d 255)
+                                               (!= (p/ishr d 8) 0)))
+                  (= op OP-F2F)
+                    (set-cell! cells a (mem/float->float (cell-at cells b) c d))
+                  (= op OP-LOADAGG)
+                    (let [slot (+ base d)]
+                      (mem/memcopy slot (cell-at cells b) c)
+                      (set-cell! cells a slot))
+                  (= op OP-STOREAGG)
+                    (mem/memcopy (cell-at cells a) (cell-at cells b) c)
+                  (= op OP-SLOT) (set-cell! cells a (+ base b))
+                  (= op OP-ZERO)
+                    (let [slot (+ base b)]
+                      (mem/memzero slot c)
+                      (set-cell! cells a slot))
+                  (= op OP-PUT)
+                    (let [at (+ (cell-at cells a) b)
+                          size (p/iand d 4294967295)]
+                      (if (!= (p/ishr d 32) 0)
+                          (mem/memcopy at (cell-at cells c) size)
+                          (mem/mem-store at (cell-at cells c) size)))
+                  (= op OP-PUTI) (mem/mem-store (+ (cell-at cells a) b) c d)
+                  (= op OP-SPILL)
+                    (let [slot (+ base d)]
+                      (mem/mem-store slot (cell-at cells b) c)
+                      (set-cell! cells a slot))
+                  (= op OP-SPILLAGG)
+                    (let [slot (+ base d)]
+                      (mem/memcopy slot (cell-at cells b) c)
+                      (set-cell! cells a slot))
+                  (= op OP-ALLOCA)
+                    (set-cell! cells a (mem/frame-alloc (mut fm) b c))
+                  (= op OP-ALLOCN)
+                    (set-cell! cells
+                               a
+                               (mem/frame-alloc (mut fm)
+                                                (mem/align-up (* (cell-at cells
+                                                                          b)
+                                                                 c)
+                                                              16)
+                                                16))
+                  (= op OP-HEAP) (set-cell! cells a (mem/malloc! b))
+                  (= op OP-FREE) (mem/free! (cell-at cells a))
+                  (= op OP-CALLPTR)
+                    (let [fp (cell-at cells b)
+                          callee (callback-index cx fp)
+                          rb
+                            (if (>= (pool-at pool c) 0)
+                                (+ base (pool-at pool c))
+                                0)
+                          site (pool-at pool (+ c 1))
+                          args (gather! cells pool (+ c 2) d argbuf)]
+                      (if (>= callee 0)
+                          (set-cell! cells a (vm-exec cx callee args d rb))
+                          (do
+                            (when (< site 0)
+                              (mem/idie "call-ptr: not a function pointer C can call"))
+                            (when (= fp 0)
+                              (mem/idie "call-ptr: a null function pointer"))
+                            (set-cell! cells
+                                       a
+                                       (native/invoke! (.plan (get (.sites cx)
+                                                                   site))
+                                                       fp
+                                                       args
+                                                       rb))))
+                      (when (aborting? cx) (break)))
+                  (= op OP-CALLNATIVE)
+                    (let [rb
+                            (if (>= (pool-at pool c) 0)
+                                (+ base (pool-at pool c))
+                                0)
+                          args (gather! cells pool (+ c 1) d argbuf)
+                          site (get (.sites cx) b)]
+                      (set-cell! cells
+                                 a
+                                 (native/invoke! (.plan site)
+                                                 (.address site)
+                                                 args
+                                                 rb))
+                      (when (aborting? cx) (break)))
+                  (= op OP-HOOK)
+                    (let [args (gather! cells pool (+ c 1) d argbuf)
+                          name (get (.messages cx) b)
+                          hook (extern-hook)]
+                      (set-cell! cells
+                                 a
+                                 (p/call-ptr (.call hook)
+                                             (data name)
+                                             (len name)
+                                             args
+                                             d))
+                      (when (aborting? cx) (break)))
+                  (= op OP-TABLE)
+                    (let [rb
+                            (if (>= (pool-at pool c) 0)
+                                (+ base (pool-at pool c))
+                                0)
+                          spec (pool-at pool (+ c 1))
+                          args (gather! cells pool (+ c 2) d argbuf)
+                          v (table-entry! cx b args d)]
+                      (set-cell! cells
+                                 a
+                                 (cond (!= rb 0) (do (mem/mem-store rb v 8) rb)
+                                       (!= spec 0)
+                                         (mem/canon-int v
+                                                        (p/iand spec 255)
+                                                        (!= (p/iand spec 256) 0))
+                                       :else v))
+                      (when (aborting? cx) (break)))
+                  (= op OP-TRAP) (mem/idie (get (.messages cx) a))
+                  (= op OP-BITGET)
+                    (let [width (p/iand d 255)
+                          bytes (p/ishr d 16)
+                          value
+                            (mem/lshr (mem/mem-load (cell-at cells b)
+                                                    bytes
+                                                    false)
+                                      c)]
+                      (set-cell! cells
+                                 a
+                                 (if (< width 64)
+                                     (mem/canon-int value
+                                                    width
+                                                    (!= (p/iand (p/ishr d 8) 1)
+                                                        0))
+                                     value)))
+                  (= op OP-BITSET)
+                    (let [width (p/iand d 255)
+                          bytes (p/ishr d 16)
+                          address (cell-at cells a)
+                          mask (if (>= width 64) -1 (- (p/ishl 1 width) 1))
+                          old (mem/mem-load address bytes false)
+                          merged
+                            (p/ior (p/iand old (p/ixor (p/ishl mask c) -1))
+                                   (p/ishl (p/iand (cell-at cells b) mask) c))]
+                      (mem/mem-store address merged bytes))
+                  (= op OP-STATIC)
+                    (let [s (get (.statics cx) b)]
+                      (when (.ready s)
+                        (set-cell! cells a (.address s))
+                        (set! pc c)))
+                  (= op OP-STATICSET)
+                    (let [s (get (.statics cx) b)
+                          size (p/iand d 4294967295)]
+                      (when (>= c 0)
+                        (if (!= (p/ishr d 32) 0)
+                            (mem/memcopy (.address s) (cell-at cells c) size)
+                            (when (> size 0)
+                              (mem/mem-store (.address s)
+                                             (cell-at cells c)
+                                             size))))
+                      (set! (.ready (elem (mut (.statics cx)) b)) true)
+                      (set-cell! cells a (.address s)))
+                  (= op OP-LLVMIR)
+                    (let [rb
+                            (if (>= (pool-at pool c) 0)
+                                (+ base (pool-at pool c))
+                                0)
+                          args (gather! cells pool (+ c 1) d argbuf)]
+                      (set-cell! cells
+                                 a
+                                 (llvm-ir/run! (elem (mut (.irs cx)) b) args rb))
+                      (when (aborting? cx) (break)))
+                  (= op OP-VECTOR)
+                    (let [rb
+                            (if (>= (pool-at pool c) 0)
+                                (+ base (pool-at pool c))
+                                0)
+                          args (gather! cells pool (+ c 1) d argbuf)]
+                      (set-cell! cells
+                                 a
+                                 (vectors/run! (get (.vectors cx) b) args rb)))
+                  (= op OP-DROP)
+                    (let [address
+                            (if (= c 0)
+                                (cell-at cells a)
+                                (p/cast i64 (p/index cells a)))]
+                      (drop-value! cx (cast u32 b) address)
+                      (when (aborting? cx) (break)))
+                  (= op OP-MAKEDYN)
+                    (let [table (pool-at pool c)
+                          slot (+ base b)]
+                      (for i (range 0 d)
+                        (mem/mem-store (+ table (* i 8))
+                                       (cell-at cells
+                                                (pool-at pool (+ c (+ 2 i))))
+                                       8))
+                      (mem/mem-store slot
+                                     (cell-at cells (pool-at pool (+ c 1)))
+                                     8)
+                      (mem/mem-store (+ slot 8) table 8)
+                      (set-cell! cells a slot))
+                  (= op OP-DYNDATA)
+                    (set-cell! cells a (mem/mem-load (cell-at cells b) 8 false))
+                  (= op OP-DYNMETHOD)
+                    (let [table (mem/mem-load (+ (cell-at cells b) 8) 8 false)]
+                      (set-cell! cells
+                                 a
+                                 (mem/mem-load (+ table (* c 8)) 8 false)))
+                  (= op OP-VLOAD)
+                    (set-cell! cells
+                               a
+                               (volatile-read (cell-at cells b) c (!= d 0)))
+                  (= op OP-VSTORE)
+                    (volatile-write! (cell-at cells a) (cell-at cells b) c)
+                  (= op OP-FENCE) (fence!)
+                  (= op OP-CAPTURE)
+                    (let [request (load (.request cx))]
+                      (when (not (aborting? cx))
+                        (p/call-ptr (.hook request)
+                                    (.hook-state request)
+                                    (p/cast (ptr u8)
+                                            (if (= b 0)
+                                                (cell-at cells a)
+                                                (p/cast i64 (p/index cells a)))))))
+                  (= op OP-META)
+                    (do
+                      (meta-op! cx cells base a b pool c d)
+                      (when (aborting? cx) (break)))
+                  :else (mem/idie "VM: bad opcode"))))
+    (mem/frame-free! (mut fm))
+    (mem/free! block)
+    retval))
+
+;; Volatile accesses keep the hardware access width.
+(defn volatile-read [(address i64) (size i64) (signed bool)] (-> i64)
+  (let [value
+          (cond (= size 1)
+                  (cast i64 (p/volatile-load u8 (p/cast (ptr u8) address)))
+                (= size 2)
+                  (cast i64 (p/volatile-load u16 (p/cast (ptr u16) address)))
+                (= size 4)
+                  (cast i64 (p/volatile-load u32 (p/cast (ptr u32) address)))
+                (= size 8)
+                  (p/cast i64 (p/volatile-load u64 (p/cast (ptr u64) address)))
+                :else (do (mem/idie "volatile-load: unsupported scalar size") 0))]
+    (mem/canon-int value (* size 8) signed)))
+
+(defn volatile-write! [(address i64) (value i64) (size i64)] (-> void)
+  (cond (= size 1)
+          (p/volatile-store! (p/cast (ptr u8) address) (p/cast u8 value))
+        (= size 2)
+          (p/volatile-store! (p/cast (ptr u16) address) (p/cast u16 value))
+        (= size 4)
+          (p/volatile-store! (p/cast (ptr u32) address) (p/cast u32 value))
+        (= size 8)
+          (p/volatile-store! (p/cast (ptr u64) address) (p/cast u64 value))
+        :else (do (mem/idie "volatile-store!: unsupported scalar size") 0)))
+
+;; ============================ drop glue ==========================================
+;; Destroying a value of type `t`: its Drop implementation, then its fields
+;; (struct fields last to first; the live variant's fields of a sum; array
+;; elements last to first), as the native drop helpers do. The glue is prepared
+;; when a cleanup is compiled, with every Drop implementation it reaches, so
+;; running it needs none of the compiler's tables.
+(defn facts [(cx (ptr Interp)) (t u32)] (-> own/Facts)
+  (match (get (.known (load (.ownership (.tables cx)))) t)
+    (Some [facts] facts)
+    (_ (do
+         (mem/idie2 "no ownership facts for " (type-text cx t))
+         (zeroed own/Facts)))))
+
+(defn drops? [(cx (ptr Interp)) (t u32)] (-> bool)
+  (.drop (facts cx t)))
+
+;; The glue index for `t`, preparing it (and its parts') on first use.
+(defn prepare-drop! [(cx (ptr Interp)) (t u32)] (-> i64)
+  (match (get (.glue-index cx) t)
+    (Some [index] index)
+    (_ (let [value (facts cx t)
+             kind (tkind cx t)
+             implementation
+               (if (= (.implementation value) 0)
+                   0
+                   (match (get (.entries (load (.drops (.tables cx)))) t)
+                     (Some [entry]
+                           (do
+                             (when (= (.instance entry) 0)
+                               (mem/idie2 "no Drop instance for "
+                                          (type-text cx t)))
+                             (ensure-compiled! cx (.instance entry))
+                             (cast i64 (.instance entry))))
+                     (_ (do
+                          (mem/idie2 "no Drop instance for " (type-text cx t))
+                          0))))
+             index (len (.glues cx))]
+         (push! (mut (.glues cx))
+                (Glue
+                  :implementation implementation
+                  :kind 0
+                  :start 0
+                  :count 0
+                  :element 0
+                  :extent 0
+                  :stride 0))
+         (set! (mut (.glue-index cx)) t index)
+         (cond (= kind k/ARRAY)
+                 (let [element (array-element cx t)
+                       extent (array-extent cx t)]
+                   (when (and (> extent 0) (drops? cx element))
+                     (prepare-drop! cx element)
+                     (let [g (elem (mut (.glues cx)) index)]
+                       (set! (.kind g) 3)
+                       (set! (.element g) element)
+                       (set! (.extent g) extent)
+                       (set! (.stride g) (size-of cx element)))))
+               (ir/nominal? (load (model cx)) t)
+                 (if (sum-type? cx t)
+                     (let [def (definition cx t)
+                           variants (cast i64 (.count def))
+                           ranges (len (.glue-steps cx))]
+                       ; reserve one (start, count) pair per variant, then fill each
+                       (for _ (range 0 variants)
+                         (push! (mut (.glue-steps cx))
+                                (GlueStep :offset 0 :type 0)))
+                       (for tag (range 0 variants)
+                         (let [start (len (.glue-steps cx))
+                               count
+                                 (cast i64 (variant-count cx t (cast u32 tag)))]
+                           (for i (range 0 count)
+                             (let [index (cast u32 (- (- count 1) i))
+                                   field
+                                     (variant-field-type cx
+                                                         t
+                                                         (cast u32 tag)
+                                                         index)]
+                               (when (drops? cx field)
+                                 (prepare-drop! cx field)
+                                 (push! (mut (.glue-steps cx))
+                                        (GlueStep
+                                          :offset
+                                            (variant-offset cx
+                                                            t
+                                                            (cast u32 tag)
+                                                            index)
+                                          :type field)))))
+                           (set! (mut (.glue-steps cx))
+                                 (+ ranges tag)
+                                 (GlueStep
+                                   :offset start
+                                   :type
+                                     (cast u32 (- (len (.glue-steps cx)) start))))))
+                       (let [g (elem (mut (.glues cx)) index)]
+                         (set! (.kind g) 2)
+                         (set! (.start g) ranges)
+                         (set! (.count g) variants)))
+                     (let [start (len (.glue-steps cx))
+                           count (cast i64 (variant-count cx t 0))]
+                       (for i (range 0 count)
+                         (let [index (cast u32 (- (- count 1) i))
+                               field (field-type cx t index)]
+                           (when (drops? cx field)
+                             (prepare-drop! cx field)
+                             (push! (mut (.glue-steps cx))
+                                    (GlueStep
+                                      :offset (field-offset cx t index)
+                                      :type field)))))
+                       (let [g (elem (mut (.glues cx)) index)]
+                         (set! (.kind g) 1)
+                         (set! (.start g) start)
+                         (set! (.count g) (- (len (.glue-steps cx)) start)))))
+               :else 0)
+         index))))
+
+(defn drop-value! [(cx (ptr Interp)) (t u32) (address i64)] (-> void)
+  (match (get (.glue-index cx) t)
+    (Some [index] (run-glue! cx index address))
+    (_ (mem/idie "drop glue was not prepared (interpreter bug)"))))
+
+(defn glue-of [(cx (ptr Interp)) (t u32)] (-> i64)
+  (match (get (.glue-index cx) t)
+    (Some [index] index)
+    (_ (do (mem/idie "drop glue was not prepared (interpreter bug)") 0))))
+
+(defn run-glue! [(cx (ptr Interp)) (index i64) (address i64)] (-> void)
+  (let [g (get (.glues cx) index)]
+    (when (!= (.implementation g) 0)
+      (let [(mut cell) address]
+        (vm-exec cx (.implementation g) (p/cast (ptr i64) (mut cell)) 1 0)))
+    (when (not (aborting? cx))
+      (cond (= (.kind g) 1)
+              (for i (range 0 (.count g))
+                (let [step (get (.glue-steps cx) (+ (.start g) i))]
+                  (run-glue! cx
+                             (glue-of cx (.type step))
+                             (+ address (.offset step)))))
+            (= (.kind g) 2)
+              (let [tag (mem/mem-load address 4 false)]
+                (when (and (>= tag 0) (< tag (.count g)))
+                  (let [range (get (.glue-steps cx) (+ (.start g) tag))]
+                    (for i (range 0 (cast i64 (.type range)))
+                      (let [step (get (.glue-steps cx) (+ (.offset range) i))]
+                        (run-glue! cx
+                                   (glue-of cx (.type step))
+                                   (+ address (.offset step))))))))
+            (= (.kind g) 3)
+              (let [element (glue-of cx (.element g))]
+                (for i (range 0 (.extent g))
+                  (run-glue! cx
+                             element
+                             (+ address (* (- (- (.extent g) 1) i) (.stride g))))))
+            :else 0))))
+
+;; ============================ inline IR and vectors ===============================
+;; An IR type for Coil type `t`, built from the same layouts every value uses.
+(defn ir-type! [(cx (ptr Interp)) (site (mut llvm-ir/Site)) (t u32)] (-> i64)
+  (let [kind (tkind cx t)]
+    (cond (void-type? cx t) (llvm-ir/add-type! (mut site) (llvm-ir/void-type))
+          (= kind k/FLOAT)
+            (llvm-ir/add-type! (mut site) (llvm-ir/float-type (bits cx t)))
+          (or (= kind k/SIGNED) (= kind k/UNSIGNED) (= kind k/BOOL))
+            (llvm-ir/add-type! (mut site)
+                               (llvm-ir/int-type (bits cx t) (signed? cx t)))
+          (or (= kind k/VECTOR) (= kind k/ARRAY))
+            (let [element (ir-type! cx (mut site) (array-element cx t))]
+              (llvm-ir/sequence-type! (mut site)
+                                      (if (= kind k/VECTOR)
+                                          llvm-ir/VECTOR
+                                          llvm-ir/ARRAY)
+                                      element
+                                      (array-extent cx t)))
+          (or (= kind k/SLICE) (= kind k/DYNAMIC-TRAIT))
+            (let [first (llvm-ir/add-type! (mut site) (llvm-ir/pointer-type))
+                  second
+                    (llvm-ir/add-type! (mut site)
+                                       (if (= kind k/SLICE)
+                                           (llvm-ir/int-type 64 true)
+                                           (llvm-ir/pointer-type)))
+                  start (len (.members site))]
+              (llvm-ir/add-member! (mut site) first 0)
+              (llvm-ir/add-member! (mut site) second 8)
+              (llvm-ir/struct-type! (mut site) start 2 16 8))
+          (ir/nominal? (load (model cx)) t)
+            (if (sum-type? cx t)
+                ; a sum is opaque to IR: its bytes, as an array of words
+                (let [word
+                        (llvm-ir/add-type! (mut site)
+                                           (llvm-ir/int-type 8 false))]
+                  (llvm-ir/sequence-type! (mut site)
+                                          llvm-ir/ARRAY
+                                          word
+                                          (size-of cx t)))
+                (let [count (cast i64 (variant-count cx t 0))
+                      (mut parts) (ArrayList::new [i64] (.a cx))]
+                  (for i (range 0 count)
+                    (push! (mut parts)
+                           (ir-type! cx
+                                     (mut site)
+                                     (field-type cx t (cast u32 i)))))
+                  (let [start (len (.members site))]
+                    (for i (range 0 count)
+                      (llvm-ir/add-member! (mut site)
+                                           (get parts i)
+                                           (field-offset cx t (cast u32 i))))
+                    (free! (mut parts))
+                    (llvm-ir/struct-type! (mut site)
+                                          start
+                                          count
+                                          (size-of cx t)
+                                          (align-of cx t)))))
+          :else (llvm-ir/add-type! (mut site) (llvm-ir/pointer-type)))))
+
+(defn llvm-ir-site! [(fb (mut Builder)) (n ir/Node)] (-> i64)
+  (let [cx (.cx fb)
+        (mut site) (llvm-ir/new-site (.a cx) (text-of fb n))]
+    (for i (range 0 (cast i64 (.count n)))
+      (let [t (ir-type! cx (mut site) (ntype fb (child fb n (cast u32 i))))]
+        (push! (mut (.args site)) t)))
+    (set! (.result site) (ir-type! cx (mut site) (.type n)))
+    (push! (mut (.irs cx)) site)
+    (- (len (.irs cx)) 1)))
+
+(defn shape [(cx (ptr Interp)) (t u32)] (-> vectors/Shape)
+  (let [kind (tkind cx t)
+        vector (= kind k/VECTOR)
+        element (if (or vector (= kind k/POINTER)) (get (targs cx t) 0) t)
+        ekind (tkind cx element)
+        lanes (if vector (array-extent cx t) 1)
+        size (if (void-type? cx element) 0 (size-of cx element))
+        bytes (if (void-type? cx t) 0 (size-of cx t))]
+    (vectors/Shape :vector
+                   vector
+                   :lanes
+                   lanes
+                   :kind
+                   (cond (= ekind k/FLOAT) 1
+                         (= ekind k/BOOL) 2
+                         (or (= ekind k/POINTER) (= ekind k/FUNCTION)) 3
+                         :else 0)
+                   :bits
+                   (bits cx element)
+                   :signed
+                   (signed? cx element)
+                   :size
+                   size
+                   ; a vector of bools whose layout is smaller than a byte per lane holds a bit per lane
+                   :packed
+                   (and vector (= ekind k/BOOL) (< bytes lanes))
+                   :bytes
+                   bytes)))
+
+(defn vector-site! [(fb (mut Builder)) (n ir/Node)] (-> i64)
+  (let [cx (.cx fb)
+        (mut operands) (ArrayList::new [vectors/Shape] (.a cx))]
+    (for i (range 0 (cast i64 (.count n)))
+      (push! (mut operands) (shape cx (ntype fb (child fb n (cast u32 i))))))
+    (push! (mut (.vectors cx))
+           (vectors/Site
+             :op (.payload n)
+             :result (shape cx (.type n))
+             :operands operands))
+    (- (len (.vectors cx)) 1)))
+
+;; ============================ metaprograms ==========================================
+;; Code operations call the compiler's metaprogram runtime (rewrite.code_runtime)
+;; with the words the native lowering passes it (rewrite.llvm_meta): an opcode, a
+;; node, an argument and an upper word, the site and the owner. A failed query
+;; marks the invocation, and every interpreted frame then unwinds.
+
+;; The result shapes of a query: 0 bool, 1 a word (integer, Code, builder),
+;; 2 text, 3 a tagged answer, 4 a tagged answer carrying a Code payload,
+;; 5 no result (never returns), 6 a program query's answer (its payload
+;; fields from the answer words, laid out by program-answer-layout).
+(defn query-shape [(cx (ptr Interp)) (op u32) (t u32)] (-> i64)
+  (let [class (codeops/result op)]
+    (cond (= class codeops/NO-RETURN) 5
+          (and (= class results/TAGGED) (program-ops/member? op)) 6
+          (= class results/TAGGED)
+            (if (and (results/code-answer? op)
+                     (results/code-payload? (load (model cx))
+                                            (load (.source (.tables cx)))
+                                            t))
+                4
+                3)
+          (= class 0) 0
+          (or (= class 1) (= class 2) (= class 4)) 1
+          :else 2)))
+
+(defn const-cell! [(fb (mut Builder)) (value i64)] (-> i64)
+  (let [cell (temp! (mut fb))] (emit! (mut fb) OP-CONST cell value 0 0) cell))
+
+;; The data pointer and length of the text value in node `id`'s cell.
+(defn text-word! [(fb (mut Builder)) (id u32) (offset i64)] (-> i64)
+  (let [address (temp! (mut fb))
+        word (temp! (mut fb))]
+    (emit! (mut fb) OP-FIELD address (cell fb id) offset 0)
+    (emit! (mut fb) OP-LOAD word address 8 0)
+    word))
+
+(defn query! [(fb (mut Builder))
+              (id u32)
+              (op u32)
+              (node i64)
+              (argument i64)
+              (upper i64)
+              (site u32)
+              (shape i64)] (-> void)
+  (let [cx (.cx fb)
+        t (ntype fb id)
+        slot
+          (if (or (= shape 2) (= shape 3) (= shape 4) (= shape 6))
+              (slot! (mut fb) id (if (= shape 2) 16 (size-of cx t)))
+              -1)
+        start (pool! (mut fb) node)]
+    (pool! (mut fb) argument)
+    (pool! (mut fb) upper)
+    (pool! (mut fb) (cast i64 site))
+    (pool! (mut fb) (cast i64 (.owner (.body fb))))
+    (pool! (mut fb) slot)
+    (when (= shape 6) (pool! (mut fb) (program-answer-layout cx t)))
+    (emit! (mut fb) OP-META (cast i64 id) (cast i64 op) start shape)))
+
+;; A program query's answer sum T, as the interpreter lays it out: {variants,
+;; then per variant (fields, then per field (offset, enum?)) in rows of
+;; 1 + 2 * PAYLOAD-WORDS words}, or 0 when no variant carries a payload. The
+;; payload variants share code_results' shape: each field is Code (a pointer)
+;; or a payloadless sum, stored as its tag.
+(defn program-answer-layout [(cx (ptr Interp)) (t u32)] (-> i64)
+  (match (results/shape (load (model cx)) (load (.source (.tables cx))) t)
+    (Ok [(Some [shape])]
+        (let [variants (cast i64 (.count (definition cx t)))
+              stride (+ 1 (* 2 (cast i64 results/PAYLOAD-WORDS)))
+              table (own! cx (* 8 (+ 1 (* variants stride))))]
+          (mem/mem-store table variants 8)
+          (for v (range 0 variants)
+            (let [row (+ table (* 8 (+ 1 (* v stride))))
+                  count (cast i64 (variant-count cx t (cast u32 v)))]
+              (mem/mem-store row count 8)
+              (for i (range 0 count)
+                (mem/mem-store (+ row (* 8 (+ 1 (* 2 i))))
+                               (variant-offset cx t (cast u32 v) (cast u32 i))
+                               8)
+                (mem/mem-store (+ row (* 8 (+ 2 (* 2 i))))
+                               (if (= (p/iand (.enums shape)
+                                              (p/ishl (: 1 u32) (cast u32 i)))
+                                      0)
+                                   0
+                                   1)
+                               8))))
+          table))
+    (Ok [(None [])] 0)
+    (Err [_]
+         (do
+           (mem/idie2 "a program query answers with a sum whose payload variants do not share one shape: "
+                      (type-text cx t))
+           0))))
+
+;; The I-th auxiliary answer word of the invocation's header.
+(defn answer-word [(state (ptr runtime/Invocation)) (i i64)] (-> i64)
+  (p/cast i64
+          (cond (= i 0) (.length state)
+                (= i 1) (.second state)
+                (= i 2) (.third state)
+                :else (.fourth state))))
+
+(defn kind-of [(fb (ref Builder)) (id u32)] (-> u32)
+  (tkind (.cx fb) (ntype fb id)))
+
+(defn code-kind? [(kind u32)] (-> bool)
+  (or (= kind k/CODE) (= kind k/CODE-BUILDER)))
+
+(defn compile-meta! [(fb (mut Builder)) (id u32) (n ir/Node)] (-> void)
+  (let [cx (.cx fb)
+        kind (.kind n)
+        model (load (model cx))
+        zero (const-cell! (mut fb) 0)]
+    (when (= (p/cast u64 (.invocation cx)) 0)
+      (mem/idie "Code operations run only in a metaprogram: this program uses one at run time"))
+    (cond (= kind ir/QUOTE)
+            (query! (mut fb)
+                    id
+                    codeops/QUOTE
+                    zero
+                    (const-cell! (mut fb) (cast i64 (.payload n)))
+                    zero
+                    (.site n)
+                    1)
+          (= kind ir/QUASI-SCOPE)
+            (query! (mut fb) id codeops/QQ-SCOPE zero zero zero (.site n) 1)
+          (= kind ir/QUASI-LITERAL)
+            (query! (mut fb)
+                    id
+                    codeops/QQ-LITERAL
+                    zero
+                    (const-cell! (mut fb) (cast i64 (.payload n)))
+                    (cell fb (child fb n 0))
+                    (.site n)
+                    1)
+          (or (= kind ir/UNQUOTE) (= kind ir/QUASI-SPLICE))
+            (let [value (child fb n 0)
+                  vkind (kind-of fb value)
+                  vt (ntype fb value)
+                  op
+                    (cond (and (= kind ir/QUASI-SPLICE)
+                               (not (code-kind? vkind)))
+                            codeops/QQ-SPLICE-FAIL
+                          (code-kind? vkind) codeops/UNQUOTE-CODE
+                          (or (= vkind k/SIGNED) (= vkind k/UNSIGNED))
+                            codeops/UNQUOTE-INT
+                          (= vkind k/BOOL) codeops/UNQUOTE-BOOL
+                          (= vkind k/FLOAT) codeops/UNQUOTE-FLOAT
+                          (ir/text-type? model vt false) codeops/UNQUOTE-TEXT
+                          :else codeops/UNQUOTE-FAIL)
+                  argument
+                    (cond (or (= op codeops/UNQUOTE-INT)
+                              (= op codeops/UNQUOTE-BOOL))
+                            (cell fb value)
+                          (= op codeops/UNQUOTE-FLOAT)
+                            (if (= (bits cx vt) 32)
+                                (let [wide (temp! (mut fb))]
+                                  (emit! (mut fb)
+                                         OP-F2F
+                                         wide
+                                         (cell fb value)
+                                         8
+                                         4)
+                                  wide)
+                                (cell fb value))
+                          (= op codeops/UNQUOTE-TEXT)
+                            (text-word! (mut fb) value 0)
+                          :else zero)
+                  upper
+                    (if (= op codeops/UNQUOTE-TEXT)
+                        (text-word! (mut fb) value 8)
+                        zero)]
+              (query! (mut fb)
+                      id
+                      op
+                      (if (= op codeops/UNQUOTE-CODE) (cell fb value) zero)
+                      argument
+                      upper
+                      (.site n)
+                      1))
+          (ir/field-table? kind)
+            (let [op (- kind ir/FIELD-TABLE)
+                  value (child fb n 0)
+                  table (field-table cx (.body fb) n)
+                  argument
+                    (if (= op 3) (text-word! (mut fb) value 0) (cell fb value))
+                  upper (if (= op 3) (text-word! (mut fb) value 8) zero)]
+              (query! (mut fb)
+                      id
+                      (+ codeops/FIELD-NAME op)
+                      (const-cell! (mut fb) table)
+                      argument
+                      upper
+                      (.site n)
+                      (if (or (= op 1) (= op 3)) 1 2)))
+          (codeops/names? (.payload n))
+            ; each part is three words: value, length and kind (0 Code, 1 integer, 2 text)
+            (let [count (cast i64 (.count n))
+                  buffer (temp! (mut fb))]
+              (emit! (mut fb)
+                     OP-ZERO
+                     buffer
+                     (slot! (mut fb) id (* (if (< count 1) 1 count) 24))
+                     (* count 24)
+                     0)
+              (for i (range 0 count)
+                (let [part (child fb n (cast u32 i))
+                      pkind (kind-of fb part)
+                      text (ir/text-type? model (ntype fb part) false)]
+                  (if text
+                      (do
+                        (emit! (mut fb)
+                               OP-PUT
+                               buffer
+                               (* i 24)
+                               (text-word! (mut fb) part 0)
+                               8)
+                        (emit! (mut fb)
+                               OP-PUT
+                               buffer
+                               (+ (* i 24) 8)
+                               (text-word! (mut fb) part 8)
+                               8)
+                        (emit! (mut fb) OP-PUTI buffer (+ (* i 24) 16) 2 8))
+                      (do
+                        (emit! (mut fb) OP-PUT buffer (* i 24) (cell fb part) 8)
+                        (emit! (mut fb)
+                               OP-PUTI
+                               buffer
+                               (+ (* i 24) 16)
+                               (if (= pkind k/CODE) 0 1)
+                               8)))))
+              (query! (mut fb)
+                      id
+                      (.payload n)
+                      buffer
+                      (const-cell! (mut fb) count)
+                      zero
+                      (.site n)
+                      (if (= (.payload n) 12) 1 2)))
+          :else
+            (let [op (.payload n)
+                  count (cast i64 (.count n))
+                  shape (query-shape cx op (.type n))
+                  naming
+                    (or (codeops/diagnostic? op)
+                        (= op 28)
+                        (= op 9)
+                        (= op 59)
+                        (= op 66)
+                        (= op 67)
+                        (= op program-ops/SUGGEST-EDITS))
+                  position (if (or (= op 28) (= op 9) (= op 59) (= op 66)) 0 1)
+                  name (if naming (child fb n (cast u32 position)) 0)
+                  name-code (and naming (= (kind-of fb name) k/CODE))
+                  ; `int->str` of an integer passes it in the argument word.
+                  word-input
+                    (or (= op 72)
+                        (= op 79)
+                        (and (= op codeops/INT->STR)
+                             (!= (kind-of fb (child fb n 0)) k/CODE)))
+                  node
+                    (cond (= op 59) (cell fb (child fb n 1))
+                          (or word-input
+                              (= count 0)
+                              (= op 28)
+                              (= op 9)
+                              (= op 66))
+                            zero
+                          :else (cell fb (child fb n 0)))
+                  argument
+                    (cond word-input (cell fb (child fb n 0))
+                          naming
+                            (if name-code
+                                (cell fb name)
+                                (text-word! (mut fb) name 0))
+                          (>= count 2) (cell fb (child fb n 1))
+                          :else zero)
+                  upper
+                    (cond (= (codeops/result op) results/TAGGED)
+                            (const-cell! (mut fb) (cast i64 (.type n)))
+                          naming
+                            (if name-code
+                                (const-cell! (mut fb) -1)
+                                (text-word! (mut fb) name 8))
+                          (= count 3) (cell fb (child fb n 2))
+                          :else zero)]
+              ; `suggest`'s replacement is its fourth word: it travels first
+              (when (and (= op program-ops/SUGGEST-EDITS) (not name-code))
+                (query-into! (mut fb)
+                             (temp! (mut fb))
+                             codeops/SUGGEST-MESSAGE
+                             zero
+                             (text-word! (mut fb) name 0)
+                             (text-word! (mut fb) name 8)
+                             (.site n)))
+              (when (codeops/third-operand? op)
+                (query-into! (mut fb)
+                             (temp! (mut fb))
+                             codeops/SUGGEST-REPLACEMENT
+                             (cell fb (child fb n 2))
+                             zero
+                             zero
+                             (.site n)))
+              (query! (mut fb) id op node argument upper (.site n) shape)))))
+
+;; A quasiquoted container: the builder exists before its parts are evaluated,
+;; and each part is pushed (or spliced) as soon as it has its value.
+(defn compile-quasi-container! [(fb (mut Builder)) (id u32) (n ir/Node)]
+  (-> void)
+  (let [zero (const-cell! (mut fb) 0)
+        builder (temp! (mut fb))]
+    (when (= (p/cast u64 (.invocation (.cx fb))) 0)
+      (mem/idie "Code operations run only in a metaprogram: this program uses one at run time"))
+    (query! (mut fb) id codeops/QQ-NEW zero zero zero (.site n) 1)
+    (emit! (mut fb) OP-MOV builder (cast i64 id) 0 0)
+    (for i (range 0 (cast i64 (.count n)))
+      (let [part (child fb n (cast u32 i))
+            source (node fb part)]
+        (compile-node! (mut fb) part)
+        (let [scratch (temp! (mut fb))]
+          (query-into! (mut fb)
+                       scratch
+                       (if (= (.kind source) ir/QUASI-SPLICE)
+                           codeops/QQ-SPLICE
+                           codeops/QQ-PUSH)
+                       builder
+                       (cell fb part)
+                       zero
+                       (.site source)))))
+    (query! (mut fb)
+            id
+            (if (= (.payload n) 1) codeops/QQ-VECTOR codeops/QQ-LIST)
+            builder
+            zero
+            zero
+            (.site n)
+            1)
+    (cleanups! (mut fb) id true)
+    (cleanups! (mut fb) id false)))
+
+;; A word-result query into a temporary cell.
+(defn query-into! [(fb (mut Builder))
+                   (dst i64)
+                   (op u32)
+                   (node i64)
+                   (argument i64)
+                   (upper i64)
+                   (site u32)] (-> void)
+  (let [start (pool! (mut fb) node)]
+    (pool! (mut fb) argument)
+    (pool! (mut fb) upper)
+    (pool! (mut fb) (cast i64 site))
+    (pool! (mut fb) (cast i64 (.owner (.body fb))))
+    (pool! (mut fb) -1)
+    (emit! (mut fb) OP-META dst (cast i64 op) start 1)))
+
+;; A reflection field table: {count, entries}, entries a word each (field kinds)
+;; or text {data, length} (names).
+(defn field-table [(cx (ptr Interp)) (body ir/Body) (n ir/Node)] (-> i64)
+  (let [count (cast i64 (get (.operands body) (cast i64 (.payload n))))
+        scalar (= (.kind n) (+ ir/FIELD-TABLE 1))
+        entries (own! cx (* (if (< count 1) 1 count) (if scalar 8 16)))
+        table (own! cx 16)]
+    (for i (range 0 count)
+      (let [entry (get (.operands body) (+ (cast i64 (.payload n)) (+ i 1)))]
+        (if scalar
+            (mem/mem-store (+ entries (* i 8)) (cast i64 entry) 8)
+            (let [text (linker-text cx body entry)]
+              (mem/mem-store (+ entries (* i 16)) (p/cast i64 (data text)) 8)
+              (mem/mem-store (+ entries (+ (* i 16) 8)) (len text) 8)))))
+    (mem/mem-store table count 8)
+    (mem/mem-store (+ table 8) entries 8)
+    table))
+
+;; Run one query and leave its result in the node's representation.
+(defn meta-op! [(cx (ptr Interp))
+                (cells (ptr i64))
+                (base i64)
+                (dst i64)
+                (op i64)
+                (pool (ptr i64))
+                (start i64)
+                (shape i64)] (-> void)
+  (let [state (.invocation cx)
+        value
+          (runtime/query state
+                         (cast u32 op)
+                         (p/cast (ptr i8) (cell-at cells (pool-at pool start)))
+                         (cell-at cells (pool-at pool (+ start 1)))
+                         (cell-at cells (pool-at pool (+ start 2)))
+                         (cast u32 (pool-at pool (+ start 3)))
+                         (cast u32 (pool-at pool (+ start 4))))
+        slot (+ base (pool-at pool (+ start 5)))]
+    (cond (= shape 0) (set-cell! cells dst (mem/b01 (!= value 0)))
+          (= shape 1) (set-cell! cells dst (p/cast i64 value))
+          (= shape 2)
+            (do
+              (mem/mem-store slot (p/cast i64 value) 8)
+              (mem/mem-store (+ slot 8) (p/cast i64 (.length state)) 8)
+              (set-cell! cells dst slot))
+          (= shape 3)
+            (do
+              (mem/mem-store slot (cast i64 (p/cast u32 value)) 4)
+              (set-cell! cells dst slot))
+          (= shape 4)
+            (do
+              (mem/mem-store slot (cast i64 (p/cast u32 value)) 4)
+              (mem/mem-store (+ slot 8) (p/cast i64 (.length state)) 8)
+              (set-cell! cells dst slot))
+          (= shape 6)
+            (let [tag (cast i64 (p/cast u32 value))
+                  table (pool-at pool (+ start 6))
+                  stride (+ 1 (* 2 (cast i64 results/PAYLOAD-WORDS)))]
+              (mem/mem-store slot tag 4)
+              (when (and (!= table 0) (< tag (mem/mem-load table 8 false)))
+                (let [row (+ table (* 8 (+ 1 (* tag stride))))]
+                  (for i (range 0 (mem/mem-load row 8 false))
+                    (let [offset
+                            (mem/mem-load (+ row (* 8 (+ 1 (* 2 i)))) 8 false)
+                          word (answer-word state i)]
+                      (if (= (mem/mem-load (+ row (* 8 (+ 2 (* 2 i)))) 8 false)
+                             0)
+                          (mem/mem-store (+ slot offset) word 8)
+                          (mem/mem-store (+ slot offset) word 4))))))
+              (set-cell! cells dst slot))
+          :else (set-cell! cells dst 0))))
+
+;; ============================ running a program ========================================
+;; The interpreter runs on a thread with the stack the compiler gives its own
+;; deep pipeline, as interpreted code's host frames are far larger than compiled ones.
+(defstruct Launch [(cx (ptr Interp)) (result i64)])
+
+(defn launch-body :cc (cc/C) [(state (ptr i8))] (-> (ptr i8))
+  (let [launch (p/cast (ptr Launch) state)]
+    (set! (.result launch) (run-main! (.cx launch)))
+    (p/cast (ptr i8) 0)))
+
+(defn run! [(cx (ptr Interp))] (-> i64)
+  (let [(mut launch) (Launch :cx cx :result 0)
+        (mut attr) (zeroed (array i64 16))
+        (mut thread) (zeroed (array i64 2))
+        ap (p/cast (ptr i8) (mut attr))]
+    (interp.pthread-attr-init ap)
+    (interp.pthread-attr-setstacksize ap (thread-stack-size))
+    (when (!= (interp.pthread-create (p/cast (ptr i8) (mut thread))
+                                     ap
+                                     (p/fnptr-of launch-body)
+                                     (p/cast (ptr i8) (mut launch)))
+              (: 0 i32))
+      (mem/idie "cannot start the interpreter's thread"))
+    (interp.pthread-attr-destroy ap)
+    (interp.pthread-join (p/cast (ptr i64) (mut thread)))
+    (.result launch)))
+
+(defn exit-hook-installed [] (-> (ptr bool))
+  (p/alloc-static bool))
+
+;; Run `main`: it receives as many of (argc, argv) as it declares.
+(defn run-main! [(cx (ptr Interp))] (-> i64)
+  (let [main (.main (.tables cx))
+        request (load (.request cx))]
+    (store! (current-interp-cell) cx)
+    (when (not (load (exit-hook-installed)))
+      (store! (exit-hook-installed) true)
+      (interp.atexit (p/fnptr-of exit-hook)))
+    (ensure-compiled! cx main)
+    (let [f (get (.funcs cx) (cast i64 main))
+          (mut args) (zeroed (array i64 2))]
+      (set! (mut args) 0 (.argc request))
+      (set! (mut args) 1 (.argv request))
+      (let [result
+              (vm-exec cx
+                       (cast i64 main)
+                       (p/cast (ptr i64) (mut args))
+                       (if (> (.params f) 2) 2 (.params f))
+                       0)]
+        (run-exit-handlers! cx)
+        (store! (current-interp-cell) (p/cast (ptr Interp) 0))
+        (if (= (.result f) 2) 0 result)))))
+
+;; ============================ the entry ================================================
+;; Run the program's entry, or refuse it: a program the interpreter cannot run
+;; because it computes with an integer wider than 64 bits is refused before it
+;; starts, where its source is at hand to say where. The run's result is the
+;; request's status.
+(defn execute! [(request (mut Request)) (tables Tables)] (-> (Option r/Diag))
+  (let [cx
+          (new-interp (malloc-allocator)
+                      tables
+                      (p/cast (ptr Request) (mut request)))]
+    (if (= (.mode request) 0)
+        (match (wide-refusal cx)
+          (Some [diag] (Some diag))
+          (_ (do (set! (.status request) (run! cx)) (None))))
+        ; Metaprograms compile completely now, while the compiler's tables live;
+        ; a refusal stops the compiler as the original's interpreted engine does.
+        (do
+          (ensure-compiled! cx (.main tables))
+          (install-runtime-cells! cx)
+          (set! (.program request) cx)
+          ; what a fold's value may point into, for reading it back
+          (when (= (.mode request) 2)
+            (set! (.regions request) (region-rows cx))
+            (set! (.functions request) (function-rows cx)))
+          (when (= (.mode request) 2) (fold! cx (mut request)))
+          (set! (.sealed cx) true)
+          (None)))))
+
+;; Each coil.meta-runtime cell the program holds gets the compiler's callback
+;; before the program first runs, as an image's rewrite.meta.install entry
+;; stores them: the cell's accessor runs and the callback goes where it points.
+(defn install-runtime-cells! [(cx (ptr Interp))] (-> void)
+  (for cell (.runtime-cells (.tables cx))
+    (for fidx (range 0 (len (.funcs cx)))
+      (when (and (= (.state (get (.funcs cx) fidx)) 1)
+                 (= (instance-owner cx (cast u32 fidx)) (.owner cell)))
+        (let [address (call! cx (cast u32 fidx) (p/cast (ptr i64) 0) 0 0)]
+          (when (= address 0)
+            (mem/idie "a coil.meta-runtime cell accessor returned no cell"))
+          (mem/mem-store address (.callback cell) (.width cell))))))
+  (set! (.runtime-cells (.tables cx)) (zeroed (slice RuntimeCell))))
+
+;; Run a fold's root once: its value goes to the request's output, or for an
+;; object to the hook while it is still live. The region and function tables
+;; say what the value may point into.
+(defn fold! [(cx (ptr Interp)) (request (mut Request))] (-> void)
+  (let [main (.main (.tables cx))
+        f (get (.funcs cx) (cast i64 main))
+        result (.result (instance-sig cx main))
+        retbuf (if (= (.result f) 1) (own! cx (.result-size f)) 0)
+        value (call! cx main (p/cast (ptr i64) 0) 0 retbuf)]
+
+    (when (not (aborting? cx))
+      ; an object value went to the hook from inside the root (OP-CAPTURE)
+      (when (not (.object request))
+        (let [out
+                (p/cast i64
+                        (p/cast (ptr (array u64 2)) (mut (.output request))))]
+          (cond (= (.result f) 1)
+                  (mem/memcopy out
+                               value
+                               (if (> (.result-size f) 16) 16 (.result-size f)))
+                (= (.result f) 0)
+                  (mem/mem-store out value (scalar-size cx result))
+                :else 0))))))
+
+;; {count, (start, size, tag)...}: what a compile-time value may point into.
+(defn region-rows [(cx (ptr Interp))] (-> (ptr u64))
+  (let [count (len (.regions cx))
+        rows (p/cast (ptr u64) (mem/calloc! (* (+ 1 (* count 3)) 8)))]
+    (store! rows (cast u64 count))
+    (for i (range 0 count)
+      (let [r (get (.regions cx) i)]
+        (store! (p/index rows (+ 1 (* i 3))) (.start r))
+        (store! (p/index rows (+ 2 (* i 3))) (.size r))
+        (store! (p/index rows (+ 3 (* i 3))) (.tag r))))
+    rows))
+
+;; {count, (address, function reference, 0)...}: the functions a value may name,
+;; by source identity, as an evaluator image lists its own.
+(defn function-rows [(cx (ptr Interp))] (-> (ptr u64))
+  (let [pool (.constants (load (model cx)))
+        (mut entries) (ArrayList::new [u64] (.a cx))]
+    (for i (range 0 (len (.callbacks cx)))
+      (when (!= (.state (get (.callbacks cx) i)) 0)
+        (let [id (cast u32 i)
+              registry (registry cx)]
+          (push! (mut entries)
+                 (p/cast u64 (+ (.thunks cx) (* i (native/thunk-bytes)))))
+          (push! (mut entries)
+                 (cast u64
+                       (constants/add-function! (mut pool)
+                                                (instance-owner cx id)
+                                                (instances/arguments (load registry)
+                                                                     id))))
+          (push! (mut entries) 0))))
+    (let [count (/ (len entries) 3)
+          rows (p/cast (ptr u64) (mem/calloc! (* (+ 1 (len entries)) 8)))]
+      (store! rows (cast u64 count))
+      (for i (range 0 (len entries))
+        (store! (p/index rows (+ i 1)) (get entries i)))
+      (free! (mut entries))
+      rows)))
+
+;; Call function `fidx` of a prepared program with argument cells, on a thread
+;; with the interpreter's stack.
+(defstruct Call
+  [(cx (ptr Interp))
+   (fidx i64)
+   (args (ptr i64))
+   (count i64)
+   (retbuf i64)
+   (result i64)])
+
+(defn call-body :cc (cc/C) [(state (ptr i8))] (-> (ptr i8))
+  (let [call (p/cast (ptr Call) state)]
+    (set! (.result call)
+          (vm-exec (.cx call)
+                   (.fidx call)
+                   (.args call)
+                   (.count call)
+                   (.retbuf call)))
+    (p/cast (ptr i8) 0)))
+
+(defn call! [(cx (ptr Interp))
+             (fidx u32)
+             (args (ptr i64))
+             (count i64)
+             (retbuf i64)] (-> i64)
+  (let [(mut call)
+          (Call
+            :cx cx
+            :fidx (cast i64 fidx)
+            :args args
+            :count count
+            :retbuf retbuf
+            :result 0)
+        (mut attr) (zeroed (array i64 16))
+        (mut thread) (zeroed (array i64 2))
+        ap (p/cast (ptr i8) (mut attr))]
+    (interp.pthread-attr-init ap)
+    (interp.pthread-attr-setstacksize ap (thread-stack-size))
+    (when (!= (interp.pthread-create (p/cast (ptr i8) (mut thread))
+                                     ap
+                                     (p/fnptr-of call-body)
+                                     (p/cast (ptr i8) (mut call)))
+              (: 0 i32))
+      (mem/idie "cannot start the interpreter's thread"))
+    (interp.pthread-attr-destroy ap)
+    (interp.pthread-join (p/cast (ptr i64) (mut thread)))
+    (.result call)))
+
+;; A prepared metaprogram's entry: the function the compilation selected.
+(defn entry [(cx (ptr Interp))] (-> u32)
+  (.main (.tables cx)))
+
+;; Run a prepared metaprogram's entry with Code argument cells; its Code result.
+(defn call-entry! [(cx (ptr Interp)) (args (slice (ptr i8)))] (-> (ptr i8))
+  (p/cast (ptr i8)
+          (call! cx (entry cx) (p/cast (ptr i64) (data args)) (len args) 0)))
+
+;; Release a prepared program: its compiled code, call plans, callback thunks
+;; and the storage it owns.
+(defn free-interp! [(cx (ptr Interp))] (-> void)
+  (for i (range 0 (len (.funcs cx)))
+    (let [f (elem (mut (.funcs cx)) i)]
+      (free! (mut (.code f)))
+      (free! (mut (.pool f)))))
+  (free! (mut (.funcs cx)))
+  (for i (range 0 (len (.sites cx)))
+    (native/free-plan! (mut (.plan (elem (mut (.sites cx)) i)))))
+  (free! (mut (.sites cx)))
+  (for i (range 0 (len (.callbacks cx)))
+    (when (= (.state (get (.callbacks cx) i)) 1)
+      (native/free-plan! (mut (.plan (elem (mut (.callbacks cx)) i))))))
+  (free! (mut (.callbacks cx)))
+  (when (!= (.thunks cx) 0)
+    (native/release-code (.thunks cx) (native/thunks-size (.nthunks cx)))
+    (mem/free! (.targets cx)))
+  (for block (.owned cx) (mem/free! block))
+  (free! (mut (.owned cx)))
+  (free! (mut (.regions cx)))
+  (free! (mut (.messages cx)))
+  (free! (mut (.statics cx)))
+  (free! (mut (.named-statics cx)))
+  (free! (mut (.objects cx)))
+  (free! (mut (.links cx)))
+  (free! (mut (.glue-index cx)))
+  (free! (mut (.glues cx)))
+  (free! (mut (.glue-steps cx)))
+  (free! (mut (.wide-types cx)))
+  (free! (mut (.exit-handlers cx)))
+  (for i (range 0 (len (.irs cx)))
+    (llvm-ir/free-site! (elem (mut (.irs cx)) i)))
+  (free! (mut (.irs cx)))
+  (for i (range 0 (len (.vectors cx)))
+    (free! (mut (.operands (elem (mut (.vectors cx)) i)))))
+  (free! (mut (.vectors cx)))
+  (mem/free! (p/cast i64 cx)))
+
+;; The functions a program runs, from its entry through calls, function
+;; addresses and trait-object methods, in the order a preorder walk meets them.
+(defn reachable [(cx (ptr Interp))] (-> (ArrayList u32))
+  (let [(mut out) (ArrayList::new [u32] (.a cx))
+        (mut seen) (HashMap::new-scalar [u32 bool] (.a cx))
+        (mut work) (ArrayList::new [u32] (.a cx))
+        (mut k) 0]
+    (push! (mut out) (.main (.tables cx)))
+    (set! (mut seen) (.main (.tables cx)) true)
+    (loop (when (>= k (len out)) (break))
+      (let [fidx (get out k)]
+        (match (get (.bodies (load (.request cx))) fidx)
+          (Some [body]
+                (clear! (mut work))
+                (push! (mut work) (.root body))
+                (loop (when (= (len work) 0) (break))
+                  (let [id
+                          (match (pop! (mut work)) (Some [id] id) (_ (: 0 u32)))
+                        n (get (.nodes body) (cast i64 id))]
+                    (when (or (= (.kind n) ir/CALL)
+                              (= (.kind n) ir/FUNCTION-ADDRESS))
+                      (when (not (contains? seen (.payload n)))
+                        (set! (mut seen) (.payload n) true)
+                        (push! (mut out) (.payload n))))
+                    ; children in reverse, so the first is walked first
+                    (for i (range 0 (cast i64 (.count n)))
+                      (push! (mut work)
+                             (get (.operands body)
+                                  (+ (cast i64 (.start n))
+                                     (- (- (cast i64 (.count n)) 1) i))))))))
+          (_ 0))
+        (set! k (+ k 1))))
+    (free! (mut seen))
+    (free! (mut work))
+    out))
+
+;; The first node of a body, in preorder, that itself names a wide type.
+(defn wide-site [(cx (ptr Interp)) (body ir/Body)] (-> u32)
+  (let [(mut work) (ArrayList::new [u32] (.a cx))
+        (mut found) (: 0 u32)]
+    (push! (mut work) (.root body))
+    (loop (when (or (= (len work) 0) (!= found 0)) (break))
+      (let [id (match (pop! (mut work)) (Some [id] id) (_ (: 0 u32)))
+            n (get (.nodes body) (cast i64 id))]
+        (if (and (wide-node? cx body n) (!= (.site n) 0))
+            (set! found id)
+            (for i (range 0 (cast i64 (.count n)))
+              (push! (mut work)
+                     (get (.operands body)
+                          (+ (cast i64 (.start n))
+                             (- (- (cast i64 (.count n)) 1) i))))))))
+    (free! (mut work))
+    found))
+
+(defn wide-refusal [(cx (ptr Interp))] (-> (Option r/Diag))
+  (let [(mut order) (reachable cx)
+        (mut result) (None [r/Diag])]
+    (for fidx order
+      (when (match (get (.bodies (load (.request cx))) fidx)
+              (Some [body] (wide-function? cx fidx body))
+              (_ (and (contains? (.functions (.signatures (load (registry cx))))
+                                 fidx)
+                      (wide-signature? cx fidx))))
+        (let [env (.env (.tables cx))
+              decl
+                (get (.declarations (.index env))
+                     (cast i64 (instance-owner cx fidx)))
+              file (get (.files (.store env)) (cast i64 (.file decl)))
+              site
+                (match (get (.bodies (load (.request cx))) fidx)
+                  (Some [body]
+                        (let [id (wide-site cx body)]
+                          (if (= id 0)
+                              (.node decl)
+                              (.site (get (.nodes body) (cast i64 id))))))
+                  (_ (.node decl)))]
+          (match (.tree file)
+            (Some [tree]
+                  (set! result
+                        (Some (s/diagnostic tree
+                                            (.file decl)
+                                            site
+                                            (wide-message cx fidx)))))
+            (_ (mem/idie (wide-message cx fidx)))))
+        (break)))
+    (free! (mut order))
+    result))
+
+;; ============================ engine selection =========================================
+;; COIL_META_INTERP=1 runs every metaprogram and comptime fold on this
+;; interpreter instead of compiling it; unset, empty or 0 keeps the native
+;; engine. Any other value is refused (meta-selection-error).
+(defn meta-setting [] (-> (slice u8))
+  (let [text (interp.getenv c"COIL_META_INTERP")]
+    (if (= (p/cast i64 text) 0) "" (from-cstr text))))
+
+(defn meta-requested? [] (-> bool)
+  (= (meta-setting) "1"))
+
+(defn meta-selection-error [] (-> (Option (slice u8)))
+  (let [text (meta-setting)]
+    (if (or (= text "") (= text "0") (= text "1"))
+        (None)
+        (Some "COIL_META_INTERP must be unset, 0 or 1"))))

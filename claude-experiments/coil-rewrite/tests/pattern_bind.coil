@@ -1,0 +1,143 @@
+(module rewrite.tests.pattern_bind)
+(import "rewrite.pattern_bind" :as binding)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(defn cv [T] [(result (Result T code/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(defn sv [T] [(result (Result T syntax/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(deftest shared-arm-projection-retains-borrowed-binders-and-normalization-requests
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "projection"
+                               "(match value (Pair [(as whole (Some [x])) (mut y) [head & tail]] body) (_ fallback))"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (cv (code/admit! (mut context) file))
+        form (cv (code/nth! (mut context) root 0))
+        value (cv (code/nth! (mut context) form 1))
+        (mut input) (sv (syntax/read! (mut context) form a))
+        arm (get (.arms input) 0)
+        (mut plan) (sv (binding/project! (mut context) (.pattern arm) value a))
+        fields (cv (code/nth! (mut context) (.pattern arm) 1))
+        alias (cv (code/nth! (mut context) fields 0))
+        whole (cv (code/nth! (mut context) alias 1))
+        inner (cv (code/nth! (mut context) alias 2))
+        inner-fields (cv (code/nth! (mut context) inner 1))
+        x (cv (code/nth! (mut context) inner-fields 0))]
+    (assert-eq (len (.wrappers plan)) 4)
+    (for i (range 0 4)
+      (assert-eq (.kind (get (.wrappers plan) i)) (get [(: 0 u32) 2 1 0] i)))
+    (assert-eq (p/cast u64 (get (.slots plan) 0)) (p/cast u64 whole))
+    (assert-eq (p/cast u64 (get (.slots plan) 3)) (p/cast u64 x))
+    (assert-eq (p/cast u64 (.value (get (.wrappers plan) 0)))
+               (p/cast u64 whole))
+    (assert-eq (p/cast u64 (.pattern (get (.wrappers plan) 1)))
+               (p/cast u64 (cv (code/nth! (mut context) fields 1))))
+    (assert-eq (p/cast u64 (.pattern (get (.wrappers plan) 2)))
+               (p/cast u64 (cv (code/nth! (mut context) fields 2))))
+    (let [(mut layout) (zeroed emit/Layout)
+          (mut resolved) (ArrayList::new [(ptr i8)] a)
+          body (cv (code/nth! (mut context) (.source arm) 2))]
+      (for i (range 0 10)
+        (set! (mut (.words layout))
+              i
+              (sv (emit/fresh! (mut context)
+                               (get ["match"
+                                     "let*"
+                                     "if"
+                                     "do"
+                                     "block*"
+                                     "break"
+                                     "="
+                                     "_"
+                                     "pattern-fail"
+                                     "pattern-default"]
+                                    i)))))
+      (for _ (.wrappers plan) (push! (mut resolved) (p/cast (ptr i8) 0)))
+      (match (binding/apply! (mut context)
+                             layout
+                             plan
+                             (slice resolved)
+                             body
+                             form)
+        (Err [(syntax/Invalid [_ message])]
+             (assert-eq message "structural projection has not been normalized"))
+        (_ (assert false)))
+      ; An empty vector is a valid normalization result. The planner must
+      ; distinguish it from an unresolved request rather than dropping errors.
+      (set! (mut resolved) 2 (cv (code/list! (mut context) form [] true)))
+      (let [out
+              (sv (binding/apply! (mut context)
+                                  layout
+                                  plan
+                                  (slice resolved)
+                                  body
+                                  form))]
+        (assert-eq (p/cast u64 (cv (code/nth! (mut context) out 1)))
+                   (p/cast u64 value))
+        (let [projected (cv (code/nth! (mut context) out 2))
+              structural-let (cv (code/nth! (mut context) projected 2))
+              mutable-let (cv (code/nth! (mut context) structural-let 2))
+              mutable-pairs (cv (code/nth! (mut context) mutable-let 1))
+              nested-match (cv (code/nth! (mut context) mutable-let 2))
+              nested-arm (cv (code/nth! (mut context) nested-match 2))
+              nested-binders (cv (code/nth! (mut context) nested-arm 1))]
+          (assert-eq (cv (code/text context
+                                    (cv (code/nth! (mut context) projected 0))))
+                     "Pair")
+          (assert-eq (p/cast u64 (cv (code/nth! (mut context) mutable-pairs 0)))
+                     (p/cast u64 (cv (code/nth! (mut context) fields 1))))
+          (assert-eq (p/cast u64 (cv (code/nth! (mut context) nested-match 1)))
+                     (p/cast u64 whole))
+          (assert-eq (p/cast u64
+                             (cv (code/nth! (mut context) nested-binders 0)))
+                     (p/cast u64 x))
+          (assert-eq (p/cast u64 (cv (code/nth! (mut context) nested-arm 2)))
+                     (p/cast u64 body))))
+      (free! (mut resolved)))
+    (binding/free! (mut plan))
+    (syntax/free-input! (mut input))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest deep-shared-projections-use-an-explicit-stack-and-omit-unbound-tests
+  (for named [false true]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          builder (cv (code/builder! (mut context)))
+          prototype (cv (code/freeze! (mut context) builder))
+          link (cv (code/atom! (mut context) prototype 1 "Link"))
+          leaf (cv (code/atom! (mut context) prototype 1 (if named "x" "_")))
+          (mut pattern) leaf
+          depth 2048]
+      (for _ (range 0 depth)
+        (let [fields (cv (code/list! (mut context) prototype [pattern] true))]
+          (set! pattern
+                (cv (code/list! (mut context) prototype [link fields] false)))))
+      (let [(mut input) (syntax/new a)
+            domain (sv (syntax/domain! (mut input)))]
+        (sv (syntax/normalize! (mut input) (mut context) pattern domain))
+        (let [(mut plan)
+                (sv (binding/project! (mut context) pattern prototype a))]
+          (assert-eq (len (.wrappers plan)) (if named depth 0))
+          (assert-eq (len (.slots plan)) depth)
+          (binding/free! (mut plan)))
+        (syntax/free-input! (mut input)))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))

@@ -1,0 +1,215 @@
+(module rewrite.tests.interp)
+(import "rewrite.interp_memory" :as mem)
+(import "rewrite.interp_ir" :as llvm-ir)
+(import "rewrite.interp_vector" :as vectors)
+(import "rewrite.interp_table" :as table)
+(import "rewrite.vector_ops" :as v)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.mem" :use [bits->f64 f64-bits])
+(import "coil.primitive" :as p)
+
+;; Integer cells are canonical: sign- or zero-extended from their width.
+(deftest integer-cells-wrap-to-their-width
+  (assert (= (mem/canon-int 255 8 true) -1))
+  (assert (= (mem/canon-int -1 8 false) 255))
+  (assert (= (mem/canon-int 65536 16 false) 0))
+  (assert (= (mem/int-binary 0 8 true 127 1) -128))
+  (assert (= (mem/int-binary 0 8 false 255 1) 0))
+  (assert (= (mem/int-binary 2 32 true 65536 65536) 0))
+  (assert (= (mem/int-binary 1 64 false 0 1) -1)))
+
+(deftest integer-division-follows-aarch64
+  ; a zero divisor gives zero, and its remainder is the dividend
+  (assert (= (mem/int-binary 3 64 true 7 0) 0))
+  (assert (= (mem/int-binary 4 64 true 7 0) 7))
+  (assert (= (mem/int-binary 3 64 true -7 2) -3))
+  (assert (= (mem/int-binary 4 64 true -7 2) -1))
+  ; the most negative value divided by -1 wraps
+  (assert (= (mem/int-binary 3 64 true (p/ishl 1 63) -1) (p/ishl 1 63)))
+  (assert (= (mem/int-binary 3 8 false (mem/canon-int -2 8 false) 2) 127)))
+
+(deftest shifts-compares-and-rotates
+  ; a 64-bit shift count is taken modulo 64
+  (assert (= (mem/int-binary 10 64 true 1 65) 2))
+  (assert (= (mem/int-binary 11 8 true -128 1) -64))
+  (assert (= (mem/int-binary 11 8 false 128 1) 64))
+  (assert (= (mem/int-binary 16 64 false -1 1) 0))
+  (assert (= (mem/int-binary 16 64 true -1 1) 1))
+  (assert (= (mem/int-binary 32 8 false 129 1) 3))
+  (assert (= (mem/int-binary 33 8 false 1 1) 128))
+  (assert (= (mem/int-binary 34 64 false -1 -1) -2)))
+
+(deftest float-cells-hold-their-bits
+  (let [three (f64-bits 3.0)
+        half (f64-bits 0.5)]
+    (assert (= (bits->f64 (mem/float-binary 2 64 three half)) 1.5))
+    (assert (= (mem/float->int (f64-bits -2.75) 8 64 true) -2))
+    (assert (= (bits->f64 (mem/int->float -5 8 true)) -5.0))
+    (assert (= (mem/bits->f32 (mem/f64-bits->f32-bits half)) (: 0.5 f32)))))
+
+(deftest memory-loads-extend-and-frames-reuse-chunks
+  (let [block (mem/calloc! 16)
+        (mut frame) (mem/frame-new)]
+    (mem/mem-store block -2 2)
+    (assert (= (mem/mem-load block 2 true) -2))
+    (assert (= (mem/mem-load block 2 false) 65534))
+    (assert (= (mem/mem-load (+ block 2) 2 false) 0))
+    (mem/memcopy (+ block 8) block 2)
+    (assert (= (mem/mem-load (+ block 8) 2 true) -2))
+    (let [first (mem/frame-alloc (mut frame) 24 8)
+          second (mem/frame-alloc (mut frame) 4 16)]
+      (assert (= (p/iand second 15) 0))
+      (assert (>= second (+ first 24))))
+    (mem/frame-free! (mut frame))
+    (mem/free! block)))
+
+;; A site with i64 arguments and the given result type.
+(defn site [(text (slice u8)) (count i64) (bits i64)] (-> llvm-ir/Site)
+  (let [(mut s) (llvm-ir/new-site (malloc-allocator) text)]
+    (for _ (range 0 count)
+      (push! (mut (.args s))
+             (llvm-ir/add-type! (mut s) (llvm-ir/int-type bits true))))
+    (set! (.result s) (llvm-ir/add-type! (mut s) (llvm-ir/int-type bits true)))
+    s))
+
+(deftest inline-ir-runs-straight-line-ssa
+  (let [(mut s)
+          (site "%s = add $t0 $0, $1\n%m = mul i64 %s, 3\nret $ret %m" 2 64)
+        (mut args) [(: 4 i64) 5]]
+    (assert (= (llvm-ir/run! (mut s) (p/cast (ptr i64) (mut args)) 0) 27))
+    ; a parsed body runs again with new arguments
+    (set! (mut args) 0 10)
+    (assert (= (llvm-ir/run! (mut s) (p/cast (ptr i64) (mut args)) 0) 45))
+    (llvm-ir/free-site! (mut s))))
+
+(deftest inline-ir-keeps-the-result-width
+  (let [(mut s) (site "%s = add i8 $0, $1\nret i8 %s" 2 8)
+        (mut args) [(: 100 i64) 100]]
+    (assert (= (llvm-ir/run! (mut s) (p/cast (ptr i64) (mut args)) 0) -56))
+    (llvm-ir/free-site! (mut s))))
+
+(deftest inline-ir-compares-and-selects
+  (let [(mut s)
+          (site "%c = icmp slt i64 $0, $1\n%r = select i1 %c, i64 $1, i64 $0\nret i64 %r"
+                2
+                64)
+        (mut args) [(: -3 i64) 2]]
+    (assert (= (llvm-ir/run! (mut s) (p/cast (ptr i64) (mut args)) 0) 2))
+    (set! (mut args) 0 9)
+    (assert (= (llvm-ir/run! (mut s) (p/cast (ptr i64) (mut args)) 0) 9))
+    (llvm-ir/free-site! (mut s))))
+
+(deftest inline-ir-reads-and-writes-memory
+  (let [(mut s)
+          (llvm-ir/new-site (malloc-allocator)
+                            "%v = load i32, ptr $0\n%w = add i32 %v, 1\nstore i32 %w, ptr $0\nret i32 %w")
+        block (mem/calloc! 8)]
+    (push! (mut (.args s)) (llvm-ir/add-type! (mut s) (llvm-ir/pointer-type)))
+    (set! (.result s) (llvm-ir/add-type! (mut s) (llvm-ir/int-type 32 true)))
+    (mem/mem-store block 41 4)
+    (let [(mut args) [block]]
+      (assert (= (llvm-ir/run! (mut s) (p/cast (ptr i64) (mut args)) 0) 42))
+      (assert (= (mem/mem-load block 4 true) 42)))
+    (llvm-ir/free-site! (mut s))
+    (mem/free! block)))
+
+(defn lanes [(count i64) (bits i64) (signed bool)] (-> vectors/Shape)
+  (vectors/Shape
+    :vector true
+    :lanes count
+    :kind 0
+    :bits bits
+    :signed signed
+    :size (/ bits 8)
+    :packed false
+    :bytes (* count (/ bits 8))))
+
+(defn scalar [(bits i64) (signed bool)] (-> vectors/Shape)
+  (vectors/Shape
+    :vector false
+    :lanes 1
+    :kind 0
+    :bits bits
+    :signed signed
+    :size (/ bits 8)
+    :packed false
+    :bytes (/ bits 8)))
+
+(defn vsite [(op u32)
+             (result vectors/Shape)
+             (operand vectors/Shape)
+             (count i64)] (-> vectors/Site)
+  (let [(mut operands) (ArrayList::new [vectors/Shape] (malloc-allocator))]
+    (for _ (range 0 count) (push! (mut operands) operand))
+    (vectors/Site
+      :op op
+      :result result
+      :operands operands)))
+
+(deftest vector-lanes-saturate-and-reduce
+  (let [x (mem/calloc! 4)
+        y (mem/calloc! 4)
+        out (mem/calloc! 4)
+        shape (lanes 4 8 false)]
+    (for i (range 0 4)
+      (mem/mem-store (+ x i) (if (= i 3) 250 (* 100 i)) 1)
+      (mem/mem-store (+ y i) 100 1))
+    (let [(mut args) [x y]
+          (mut add) (vsite v/ADD-SAT shape shape 2)
+          (mut sum) (vsite v/REDUCE-ADD (scalar 8 false) shape 1)]
+      (vectors/run! add (p/cast (ptr i64) (mut args)) out)
+      (assert (= (mem/mem-load out 1 false) 100))
+      (assert (= (mem/mem-load (+ out 1) 1 false) 200))
+      ; 300 and 350 saturate at the lane's maximum
+      (assert (= (mem/mem-load (+ out 2) 1 false) 255))
+      (assert (= (mem/mem-load (+ out 3) 1 false) 255))
+      ; 0 + 100 + 200 + 250 wraps in u8
+      (assert (= (vectors/run! sum (p/cast (ptr i64) (mut args)) 0)
+                 (p/iand 550 255)))
+      (free! (mut (.operands add)))
+      (free! (mut (.operands sum))))
+    (mem/free! x)
+    (mem/free! y)
+    (mem/free! out)))
+
+;; The built-in table a host without native calls dispatches externs through.
+(deftest built-in-table-names-its-entries
+  (assert (= (table/entry "strlen") table/STRLEN))
+  (assert (= (table/entry "pthread_create") table/PTHREAD-CREATE))
+  (assert (= (table/entry "fmod") -1))
+  (assert (= (table/name table/QSORT) "qsort"))
+  (assert (table/owned? table/QSORT))
+  (assert (not (table/owned? table/MEMCMP))))
+
+(deftest built-in-table-calls-libc
+  (let [text "hello\0"
+        (mut args) [(p/cast i64 (data text)) 0 10]]
+    (assert (= (table/call! table/STRLEN (p/cast (ptr i64) (mut args)) 1) 5))
+    (set! (mut args) 0 (p/cast i64 (data "-42 rest\0")))
+    (assert (= (table/call! table/STRTOL (p/cast (ptr i64) (mut args)) 3) -42))
+    (assert (= (table/call! table/ATOI (p/cast (ptr i64) (mut args)) 1) -42)))
+  (let [(mut args) [(f64-bits 2.25)]]
+    (assert (= (bits->f64 (table/call! table/SQRT
+                                       (p/cast (ptr i64) (mut args))
+                                       1))
+               1.5)))
+  (let [(mut args) [(mem/f32->bits (: -2.5 f32))]]
+    (assert (= (mem/bits->f32 (table/call! table/FLOORF
+                                           (p/cast (ptr i64) (mut args))
+                                           1))
+               (: -3.0 f32))))
+  ; div's div_t comes back packed: quot in the low word, rem above it
+  (let [(mut args) [(: -7 i64) 2]
+        packed (table/call! table/DIV (p/cast (ptr i64) (mut args)) 2)]
+    (assert (= (mem/canon-int packed 32 true) -3))
+    (assert (= (p/ishr packed 32) -1)))
+  (let [a (mem/calloc! 8)
+        b (mem/calloc! 8)
+        (mut args) [a b 8]]
+    (mem/mem-store b 7 1)
+    (assert (< (table/call! table/MEMCMP (p/cast (ptr i64) (mut args)) 3) 0))
+    (assert (= (table/call! table/MEMCPY (p/cast (ptr i64) (mut args)) 3) a))
+    (assert (= (mem/mem-load a 1 false) 7))
+    (mem/free! a)
+    (mem/free! b)))

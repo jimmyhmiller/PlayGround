@@ -1,0 +1,7 @@
+(defn f [] (-> i64)
+  1)
+
+(export-c [f :as "a b"])
+
+(defn main [] (-> i64)
+  42)

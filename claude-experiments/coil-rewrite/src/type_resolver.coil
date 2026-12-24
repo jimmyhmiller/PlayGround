@@ -1,0 +1,694 @@
+(module rewrite.type_resolver)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.declarations" :as declarations)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+; Borrowed snapshots: their owning session must remain alive and unchanged for
+; this pass. No resolution state survives a call or crosses compilation sessions.
+(defstruct Environment
+  [(bindings bindings/Table)
+   (graph modules/Graph)
+   (store sources/Store)
+   (symbols names/Names)
+   (index declarations/Index)])
+
+(defsum Error
+  (Invalid [(id u32)])
+  (InvalidName [(module u32) (name u32)])
+  (Missing [(module u32) (name u32) (mask u32)])
+  (Ambiguous [(module u32) (name u32) (first u32) (second u32)])
+  (Storage [(error types/Error)]))
+
+; Read-only source spelling lookup, shared by type and call resolution. Fully
+; qualified source spellings do not need a copied combined interner entry.
+;; coil.core's Keyword, when the program reaches it.
+(defn keyword-declaration [(env Environment)] (-> u32)
+  (let [core
+          (modules/lookup (.graph env) (names/find (.symbols env) "coil.core"))
+        found (lookup-direct-text env core "Keyword" (: 32 u32))]
+    (if (= (.second found) 0) (.first found) 0)))
+
+(defn lookup-direct-text [(env Environment)
+                          (module u32)
+                          (text (slice u8))
+                          (mask u32)]
+  (-> bindings/Resolution)
+  (if (>= (cast i64 module) (len (.modules (.graph env))))
+      (bindings/Resolution :first 0 :second 0)
+      (let [a (.alc (.files (.store env)))
+            name (names/find (.symbols env) text)
+            slash (names/slash-position text)
+            (mut dot) (: -1 i64)
+            (mut result) (bindings/Resolution :first 0 :second 0)]
+        (for i (range 0 (len text))
+          (let [byte (get text i)]
+            (when (or (= byte 47) (= byte 36) (= byte 58))
+              (set! dot -1)
+              (break))
+            (when (= byte 46) (set! dot i))))
+        (if (< slash 0)
+            (set! result
+                  (bindings/unqualified a
+                                        (.bindings env)
+                                        (.graph env)
+                                        (.store env)
+                                        (.symbols env)
+                                        (.index env)
+                                        module
+                                        name
+                                        mask))
+            (let [qualifier (names/find (.symbols env) (subslice text 0 slash))
+                  member
+                    (names/find (.symbols env)
+                                (subslice text (+ slash 1) (len text)))]
+              (when (and (!= qualifier 0) (!= member 0))
+                (set! (.first result)
+                      (bindings/qualified a
+                                          (.bindings env)
+                                          (.graph env)
+                                          (.store env)
+                                          (.symbols env)
+                                          (.index env)
+                                          module
+                                          qualifier
+                                          member
+                                          mask)))))
+        (when (and (< slash 0) (> dot 0) (= (.first result) 0))
+          (let [target
+                  (modules/lookup-context (.graph env)
+                                          (names/find (.symbols env)
+                                                      (subslice text 0 dot)))
+                member
+                  (names/find (.symbols env)
+                              (subslice text (+ dot 1) (len text)))]
+            (when (!= member 0)
+              (match target
+                (Some [target]
+                      (set! (.first result)
+                            (bindings/local-context (.bindings env)
+                                                    (.index env)
+                                                    (.graph env)
+                                                    (.symbols env)
+                                                    target
+                                                    member
+                                                    mask)))
+                (_ 0)))))
+        result)))
+
+;; The `defalias` declaration a lookup of TEXT in MODULE crosses: the same
+;; lookup as lookup-direct-text, with each step reporting its alias.
+(defn alias-of [(env Environment) (module u32) (text (slice u8)) (mask u32)]
+  (-> u32)
+  (if (>= (cast i64 module) (len (.modules (.graph env))))
+      0
+      (let [a (.alc (.files (.store env)))
+            (mut trace) (: 0 u32)
+            slash (names/slash-position text)]
+        (if (< slash 0)
+            (let [found
+                    (bindings/unqualified-traced a
+                                                 (.bindings env)
+                                                 (.graph env)
+                                                 (.store env)
+                                                 (.symbols env)
+                                                 (.index env)
+                                                 module
+                                                 (names/find (.symbols env)
+                                                             text)
+                                                 mask
+                                                 (p/cast (ptr u32) (mut trace)))]
+              (if (and (!= (.first found) 0) (= (.second found) 0)) trace 0))
+            (let [qualifier (names/find (.symbols env) (subslice text 0 slash))
+                  member
+                    (names/find (.symbols env)
+                                (subslice text (+ slash 1) (len text)))]
+              (if (or (= qualifier 0) (= member 0))
+                  0
+                  (let [found
+                          (bindings/qualified-traced a
+                                                     (.bindings env)
+                                                     (.graph env)
+                                                     (.store env)
+                                                     (.symbols env)
+                                                     (.index env)
+                                                     module
+                                                     qualifier
+                                                     member
+                                                     mask
+                                                     (p/cast (ptr u32)
+                                                             (mut trace)))]
+                    (if (!= found 0) trace 0))))))))
+
+; Symbol-to-symbol def forms are loader primitive aliases, not value globals.
+; Follow canonical targets iteratively, with the reference's 64-hop bound.
+(defn primitive-alias-text [(env Environment) (module u32) (text (slice u8))]
+  (-> bindings/Resolution)
+  (let [(mut found) (lookup-direct-text env module text (: 8704 u32))
+        absent (bindings/Resolution :first 0 :second 0)]
+    ; A primitive's fully qualified spelling, `coil.primitive/NAME`, names it
+    ; in every module without an import, as the reference binds each primitive
+    ; under its declaring module's full name; hygienic macros emit these. The
+    ; chain below accepts only primitives and their aliases.
+    (when (= (.first found) 0)
+      (let [slash (names/slash-position text)]
+        (when (> slash 0)
+          (match (modules/lookup-context (.graph env)
+                                         (names/find (.symbols env)
+                                                     (subslice text 0 slash)))
+            (Some [target]
+                  (let [member
+                          (names/find (.symbols env)
+                                      (subslice text (+ slash 1) (len text)))]
+                    (when (!= member 0)
+                      (set! (.first found)
+                            (bindings/local-context (.bindings env)
+                                                    (.index env)
+                                                    (.graph env)
+                                                    (.symbols env)
+                                                    target
+                                                    member
+                                                    (: 8704 u32))))))
+            (_ 0)))))
+    (for depth (range 0 65)
+      (when (or (= (.first found) 0) (!= (.second found) 0)) (break))
+      (let [decl (get (.declarations (.index env)) (cast i64 (.first found)))]
+        (when (= (.kind decl) 13) (break))
+        (when (= depth 64) (set! found absent) (break))
+        (let [file (get (.files (.store env)) (cast i64 (.file decl)))]
+          (set! found absent)
+          (match (.tree file)
+            (Some [tree]
+                  (let [head
+                          (.first (get (.nodes tree) (cast i64 (.node decl))))
+                        name (.next (get (.nodes tree) (cast i64 head)))
+                        target (.next (get (.nodes tree) (cast i64 name)))
+                        node (get (.nodes tree) (cast i64 target))]
+                    (when (and (!= target 0)
+                               (= (.next node) 0)
+                               (syntax/symbol? node))
+                      (let [raw (syntax/text tree (slice (.bytes file)) node)
+                            qualified (>= (names/slash-position raw) 0)]
+                        (set! found
+                              (if qualified
+                                  (lookup-direct-text env
+                                                      (.module decl)
+                                                      raw
+                                                      (: 8704 u32))
+                                  (bindings/Resolution
+                                    :first
+                                      (bindings/local-context (.bindings env)
+                                                              (.index env)
+                                                              (.graph env)
+                                                              (.symbols env)
+                                                              (.module decl)
+                                                              (declarations/site-name (.symbols env)
+                                                                                      tree
+                                                                                      (slice (.bytes file))
+                                                                                      target)
+                                                              (: 8704 u32))
+                                    :second 0)))))))
+            (_ 0)))))
+    (if (and (!= (.first found) 0)
+             (= (.kind (get (.declarations (.index env))
+                            (cast i64 (.first found))))
+                13))
+        found
+        absent)))
+
+(defn lookup-text [(env Environment) (module u32) (text (slice u8)) (mask u32)]
+  (-> bindings/Resolution)
+  (let [direct (lookup-direct-text env module text mask)]
+    (if (and (= (.first direct) 0)
+             (or (= mask 0) (!= (p/iand mask (: 8192 u32)) 0)))
+        (primitive-alias-text env module text)
+        direct)))
+
+(defn primitive-text [(env Environment)
+                      (module u32)
+                      (text (slice u8))
+                      (mask u32)] (-> bindings/Resolution)
+  (if (= (p/iand mask (: 8192 u32)) 0)
+      (bindings/Resolution :first 0 :second 0)
+      (lookup-text env module text (: 8192 u32))))
+
+; Context-bearing Code can name a fully qualified global independently of
+; lexical capture. This canonical spelling is distinct from written source
+; qualification; member names may contain generated characters such as `$`.
+(defn canonical-global [(env Environment) (text (slice u8)) (mask u32)]
+  (-> bindings/Resolution)
+  (let [split (names/qualification-position text)
+        (mut result) (bindings/Resolution :first 0 :second 0)]
+    (when (and (< (names/slash-position text) 0) (> split 0))
+      (let [target
+              (modules/lookup-context (.graph env)
+                                      (names/find (.symbols env)
+                                                  (subslice text 0 split)))
+            member
+              (names/find (.symbols env) (subslice text (+ split 1) (len text)))]
+        (when (!= member 0)
+          (match target
+            (Some [target]
+                  (set! (.first result)
+                        (bindings/local-context (.bindings env)
+                                                (.index env)
+                                                (.graph env)
+                                                (.symbols env)
+                                                target
+                                                member
+                                                mask)))
+            (_ 0)))))
+    result))
+
+; Exact introduced binders take precedence over definition-site free globals.
+; This lookup also serves Code before materialization and canonical type names.
+(defn lookup-identity [(env Environment)
+                       (module u32)
+                       (text (slice u8))
+                       (scope u64)
+                       (definition (slice u8))
+                       (datum bool)
+                       (mask u32)]
+  (-> bindings/Resolution)
+  (block :lookup
+    (when datum (break :lookup (primitive-text env module text mask)))
+    (when (= scope 0) (break :lookup (lookup-text env module text mask)))
+    (let [definition-name
+            (if (= (len definition) 0) 0 (names/find (.symbols env) definition))
+          exact
+            (if (and (!= (len definition) 0) (= definition-name 0))
+                0
+                (names/find-scoped (.symbols env)
+                                   (names/find (.symbols env) text)
+                                   scope
+                                   definition-name))
+          bound
+            (if (= exact 0)
+                0
+                (bindings/local-context (.bindings env)
+                                        (.index env)
+                                        (.graph env)
+                                        (.symbols env)
+                                        module
+                                        exact
+                                        mask))]
+      (when (!= bound 0)
+        (break
+          :lookup (bindings/Resolution :first bound :second 0)))
+      (when (= (len definition) 0)
+        (break :lookup (primitive-text env module text mask)))
+      (match (modules/lookup-definition-context (.graph env) definition-name)
+        (Some [target]
+              (let [bound
+                      (if (= exact 0)
+                          0
+                          (bindings/local-context (.bindings env)
+                                                  (.index env)
+                                                  (.graph env)
+                                                  (.symbols env)
+                                                  target
+                                                  exact
+                                                  mask))]
+                (if (!= bound 0)
+                    (bindings/Resolution :first bound :second 0)
+                    (lookup-text env target text mask))))
+        (_ (bindings/Resolution :first 0 :second 0))))))
+
+; Scoped references resolve in their definition module. Fresh lexical identities
+; and unscoped data cannot capture function globals. Primitive parser bindings
+; still resolve by spelling, matching the original before lexical call lookup.
+(defn lookup-site [(env Environment)
+                   (module u32)
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (site u32)
+                   (mask u32)]
+  (-> bindings/Resolution)
+  (let [text (syntax/text tree src (get (.nodes tree) (cast i64 site)))]
+    (match (lexical/identity (.context tree) site)
+      (Some [id]
+            (let [definition (lexical/module-name (.context tree) id)
+                  ordinary
+                    (lookup-identity env
+                                     module
+                                     text
+                                     (.scope id)
+                                     definition
+                                     (.datum id)
+                                     mask)
+                  contextual
+                    (or (= (.provenance id) lexical/STRIPPED)
+                        (= (.provenance id) lexical/DERIVED)
+                        (= (.provenance id) lexical/FRESH)
+                        (and (= (.provenance id) lexical/AUTHORED)
+                             (> (.scope id) 0)))]
+              ; Preserve exact introduced bindings and ambiguities. Raw authored
+              ; spelling and context-free fresh/data identifiers cannot gain global
+              ; capture merely by containing a namespace-looking prefix.
+              (if (and (= (.first ordinary) 0)
+                       (= (.second ordinary) 0)
+                       contextual
+                       (not (.datum id))
+                       (or (= (.scope id) 0) (> (len definition) 0)))
+                  (canonical-global env text mask)
+                  ordinary)))
+      (_ (lookup-text env module text mask)))))
+
+;; The candidates of an unqualified name, in import order, from the module its
+;; lookup resolves it in: its definition module when it is scoped.
+(defn identity-candidates! [(env Environment)
+                            (module u32)
+                            (text (slice u8))
+                            (scope u64)
+                            (definition (slice u8))
+                            (datum bool)
+                            (mask u32)
+                            (out (mut (ArrayList u32)))] (-> void)
+  (let [home
+          (cond datum 0
+                (= scope 0) module
+                (= (len definition) 0) 0
+                :else
+                  (match (modules/lookup-definition-context (.graph env)
+                                                            (names/find (.symbols env)
+                                                                        definition))
+                    (Some [target] target)
+                    (_ 0)))]
+    (when (and (!= home 0)
+               (< (cast i64 home) (len (.modules (.graph env))))
+               (< (names/slash-position text) 0))
+      (let [name (names/find (.symbols env) text)]
+        (when (!= name 0)
+          (bindings/unqualified-candidates! (.alc (.files (.store env)))
+                                            (.bindings env)
+                                            (.graph env)
+                                            (.store env)
+                                            (.symbols env)
+                                            (.index env)
+                                            home
+                                            name
+                                            mask
+                                            (mut out)))))))
+
+(defn site-candidates! [(env Environment)
+                        (module u32)
+                        (tree syntax/Tree)
+                        (src (slice u8))
+                        (site u32)
+                        (mask u32)
+                        (out (mut (ArrayList u32)))] (-> void)
+  (let [text (syntax/text tree src (get (.nodes tree) (cast i64 site)))]
+    (match (lexical/identity (.context tree) site)
+      (Some [id]
+            (identity-candidates! env
+                                  module
+                                  text
+                                  (.scope id)
+                                  (lexical/module-name (.context tree) id)
+                                  (.datum id)
+                                  mask
+                                  (mut out)))
+      (_ (identity-candidates! env module text 0 "" false mask (mut out))))))
+
+(defn declaration [(env Environment) (module u32) (name u32) (mask u32)]
+  (-> (Result u32 Error))
+  (if (or (>= (cast i64 module) (len (.modules (.graph env))))
+          (= name 0)
+          (>= (cast i64 name) (len (.entries (.symbols env)))))
+      (Err (InvalidName module name))
+      (let [text (names/spelling (.symbols env) name)
+            result
+              (match (names/identity (.symbols env) name)
+                (Some [id]
+                      (lookup-identity env
+                                       module
+                                       text
+                                       (.scope id)
+                                       (if (= (.module id) 0)
+                                           ""
+                                           (names/spelling (.symbols env)
+                                                           (.module id)))
+                                       false
+                                       mask))
+                (_ (lookup-text env module text mask)))]
+        (cond (= (.first result) 0) (Err (Missing module name mask))
+              (!= (.second result) 0)
+                (Err (Ambiguous module name (.first result) (.second result)))
+              :else (Ok (.first result))))))
+
+; The reference Code classifier parses supplied syntax without resolving free
+; nominal names through its author namespace. Identifiers, including application
+; heads, retain exact lexical identity. Unknown names stay pending.
+(defn code-declaration [(env Environment) (module u32) (name u32) (mask u32)]
+  (-> (Result u32 Error))
+  (block
+    :lookup
+      (let [identity (names/identity (.symbols env) name)
+            text (names/spelling (.symbols env) name)]
+        (when (match identity (Some [_] true) (_ false))
+          (let [exact (bindings/direct (.index env) module name mask)]
+            (when (!= exact 0) (break :lookup (Ok exact))))
+          (break :lookup (Err (Missing module name mask))))
+        (let [(mut qualified) false]
+          (for byte text
+            (when (= byte 47) (break :lookup (Err (Missing module name mask))))
+            (when (= byte 46) (set! qualified true)))
+          (when (not qualified)
+            (break :lookup (Err (Missing module name mask)))))
+        (let [found (lookup-direct-text env module text mask)]
+          (cond (= (.first found) 0) (Err (Missing module name mask))
+                (!= (.second found) 0)
+                  (Err (Ambiguous module name (.first found) (.second found)))
+                :else (Ok (.first found)))))))
+
+(defstruct Frame [(id u32) (cursor u32)])
+
+; NativeCc is the compiler's standard convention value type. Bind through the
+; ordinary value resolver so imports, aliases and visibility retain their meaning.
+; Other expressions and defcc names remain written until convention evaluation.
+(defn native-convention [(env Environment) (identity u64)] (-> (Option u64))
+  (let [module (cast u32 (p/udiv identity 4294967296))
+        name (cast u32 identity)]
+    (match (declaration env module name (: 16384 u32))
+      (Err [_] (None))
+      (Ok [target]
+          (match (get (.members (.index env)) target)
+            (None [] (None))
+            (Some [key]
+                  (let [owner
+                          (get (.declarations (.index env))
+                               (cast i64 (p/udiv key 4294967296)))
+                        variant
+                          (get (.declarations (.index env)) (cast i64 target))
+                        text (names/spelling (.symbols env) (.name variant))]
+                    (if (and (= (.kind owner) 5)
+                             (= (names/spelling (.symbols env) (.name owner))
+                                "NativeCc")
+                             (= (names/spelling (.symbols env)
+                                                (get (.modules (.graph env))
+                                                     (cast i64 (.module owner))))
+                                "coil.cc"))
+                        (cond (= text "C") (Some (: 0 u64))
+                              (= text "Fast") (Some (: 8 u64))
+                              (= text "Cold") (Some (: 9 u64))
+                              (= text "Tail") (Some (: 18 u64))
+                              (= text "SwiftTail") (Some (: 20 u64))
+                              :else (None))
+                        (None)))))))))
+
+; Bind nominal and constant references, rebuilding only affected ancestors.
+; Constant references carry declaration IDs, not evaluated values. Direct
+; NativeCc constructor values resolve here; arbitrary convention expressions,
+; defcc names wait for convention evaluation. Known dynamic trait names bind
+; to declaration identity; descriptor layout and bounds remain separate.
+; A cursor frame processes each DAG edge once, without native recursion or
+; enqueuing every sibling before descending. Successful memo entries are local.
+(defn resolve-policy! [(table (mut types/Table))
+                       (env Environment)
+                       (root u32)
+                       (written bool)
+                       (missing bool)]
+  (-> (Result u32 Error))
+  (let [a (.alc (.nodes table))
+        limit (len (.nodes table))
+        (mut pending) (ArrayList::new [Frame] a)
+        (mut memo) (HashMap::new-scalar [u32 u32] a)
+        (mut args) (ArrayList::new [u32] a)
+        (mut failure) (None [Error])]
+    (if (or (= root 0) (>= (cast i64 root) limit))
+        (set! failure (Some (Invalid root)))
+        (push! (mut pending) (Frame :id root :cursor 0)))
+    (loop (when (or (= (len pending) 0)
+                    (match failure (Some [_] true) (None [] false)))
+            (break))
+      (let [position (- (len pending) 1)
+            frame (get pending position)
+            id (.id frame)
+            node (get (.nodes table) (cast i64 id))]
+        (cond (contains? memo id) (pop! (mut pending))
+              (< (.cursor frame) (.count node))
+                (let [child
+                        (get (.arguments table)
+                             (+ (cast i64 (.start node))
+                                (cast i64 (.cursor frame))))]
+                  (set! (.cursor (elem (mut pending) position))
+                        (+ (.cursor frame) 1))
+                  (when (not (contains? memo child))
+                    (push! (mut pending) (Frame :id child :cursor 0))))
+              :else
+                (let [(mut kind) (.kind node)
+                      (mut identity) (.identity node)
+                      (mut changed) false]
+                  (clear! (mut args))
+                  (for child (types/arguments table id)
+                    (match (get memo child)
+                      (None [] (set! failure (Some (Invalid child))))
+                      (Some [value]
+                            (when (!= child value) (set! changed true))
+                            (push! (mut args) value))))
+                  (when (= kind k/WRITTEN-CONVENTION-VALUE)
+                    (match (native-convention env identity)
+                      (Some [value]
+                            (set! kind k/RESOLVED-CONVENTION)
+                            (set! identity value)
+                            (set! changed true))
+                      (None [] 0)))
+                  ; A defcc name is that convention: identities past 2^32 name one.
+                  (when (= kind k/WRITTEN-CONVENTION-NAME)
+                    (let [module (cast u32 (p/udiv identity 4294967296))
+                          name (cast u32 identity)]
+                      (match (declaration env module name (: 2048 u32))
+                        (Ok [target]
+                            (set! kind k/RESOLVED-CONVENTION)
+                            (set! identity
+                                  (+ (: 4294967296 u64) (cast u64 target)))
+                            (set! changed true))
+                        (Err [_] 0))))
+                  (when (= kind k/DYNAMIC)
+                    (let [module (cast u32 (p/udiv identity 4294967296))
+                          name (cast u32 identity)]
+                      (match (declaration env module name (: 64 u32))
+                        (Ok [target]
+                            (set! kind k/DYNAMIC-TRAIT)
+                            (set! identity (cast u64 target))
+                            (set! changed true))
+                        ; Trait bounds and generated traits still need their semantic pass.
+                        (Err [_] 0))))
+                  ; A written nominal application must supply arguments. Bare
+                  ; nominal types use UNRESOLVED-TYPE, including zero-field structs.
+                  (when (and written
+                             (= kind k/UNRESOLVED-APPLICATION)
+                             (= (.count node) 0))
+                    (set! failure (Some (Invalid id))))
+                  (when (or (= kind k/UNRESOLVED-TYPE)
+                            (= kind k/UNRESOLVED-APPLICATION)
+                            (= kind k/UNRESOLVED-CONSTANT))
+                    (let [module (cast u32 (p/udiv identity 4294967296))
+                          name (cast u32 (p/iand identity 4294967295))
+                          constant (= kind k/UNRESOLVED-CONSTANT)]
+                      (match (if written
+                                 (declaration env
+                                              module
+                                              name
+                                              (if constant
+                                                  (: 256 u32)
+                                                  (: 48 u32)))
+                                 (code-declaration env
+                                                   module
+                                                   name
+                                                   (if constant
+                                                       (: 256 u32)
+                                                       (: 48 u32))))
+                        (Err [error]
+                             (when (and (or written
+                                            (match error
+                                              (Missing [_ _ _] false)
+                                              (_ true)))
+                                        (not (and missing
+                                                  (match error
+                                                    (Missing [_ _ _] true)
+                                                    (_ false)))))
+                               (set! failure (Some error))))
+                        (Ok [target]
+                            (set! identity (cast u64 target))
+                            (set! kind
+                                  (cond constant k/CONSTANT-REFERENCE
+                                        (= kind k/UNRESOLVED-TYPE) k/NOMINAL
+                                        :else k/APPLICATION))
+                            (set! changed true)))))
+                  (when (and (= kind k/CONSTANT-REFERENCE)
+                             (= (.count node) 0)
+                             (<= identity 4294967295))
+                    (match (types/value-constant! (mut table)
+                                                  (cast u32 identity))
+                      (Err [error] (set! failure (Some (Storage error))))
+                      (Ok [(Some [id])]
+                          (let [value (get (.nodes table) (cast i64 id))]
+                            (set! kind (.kind value))
+                            (set! identity (.identity value))
+                            (set! changed true)))
+                      ; A Keyword constant is the keyword it names, interned when read.
+                      (_ (match (types/keyword-constant (load table)
+                                                        (cast u32 identity)
+                                                        (keyword-declaration env))
+                           (Some [text]
+                                 (let [name (names/find (.symbols env) text)]
+                                   (if (= name 0)
+                                       (set! failure (Some (Invalid id)))
+                                       (do
+                                         (set! kind k/KEYWORD-CONSTANT)
+                                         (set! identity (cast u64 name))
+                                         (set! changed true)))))
+                           (_ 0)))))
+                  (when (match failure (None [] true) (Some [_] false))
+                    (match (if changed
+                               (types/intern! (mut table)
+                                              kind
+                                              identity
+                                              (slice args))
+                               (Ok [u32 types/Error] id))
+                      (Err [error] (set! failure (Some (Storage error))))
+                      (Ok [value] (set! (mut memo) id value))))
+                  (pop! (mut pending))))))
+    (let [result
+            (match failure
+              (Some [error] (Err [u32 Error] error))
+              (None []
+                    (match (get memo root)
+                      (Some [value] (Ok [u32 Error] value))
+                      (None [] (Err [u32 Error] (Invalid root))))))]
+      (free! (mut args))
+      (free! (mut memo))
+      (free! (mut pending))
+      result)))
+
+(defn resolve-mode! [(table (mut types/Table))
+                     (env Environment)
+                     (root u32)
+                     (written bool)] (-> (Result u32 Error))
+  (resolve-policy! (mut table) env root written false))
+
+; Bound arguments can retain unknown nominal types until the bound is used.
+; Known names still resolve through the ordinary authored namespace and aliases.
+(defn resolve-bound! [(table (mut types/Table)) (env Environment) (root u32)]
+  (-> (Result u32 Error))
+  (resolve-policy! (mut table) env root true true))
+
+(defn resolve-names! [(table (mut types/Table)) (env Environment) (root u32)]
+  (-> (Result u32 Error))
+  (resolve-mode! (mut table) env root true))
+
+; Code reflection classifies parsed shapes without applying language-level
+; nominal arity validation to the quoted forms it receives.
+(defn resolve-code! [(table (mut types/Table)) (env Environment) (root u32)]
+  (-> (Result u32 Error))
+  (resolve-mode! (mut table) env root false))

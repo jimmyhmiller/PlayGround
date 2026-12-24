@@ -1,0 +1,96 @@
+(module rewrite.tests.project_test)
+(import "rewrite.project_test" :use [Plan parse select-suites!])
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn parse-values [(a (dyn Allocator)) (values (slice (slice u8)))] (-> Plan)
+  (let [(mut argv) (ArrayList::new [(ptr i8)] a)]
+    (for value values (push! (mut argv) (to-cstr a value)))
+    (push! (mut argv) (p/cast (ptr i8) 0))
+    (parse a (cast i32 (len values)) (.data argv))))
+
+(deftest project-options-separate-discovery-runner-and-build-values
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        plan
+          (parse-values a
+                        ["coil"
+                         "test"
+                         "path fragment"
+                         "--suite"
+                         "fast"
+                         "--jobs=3"
+                         "--list"
+                         "--no-run"
+                         "--filter"
+                         "a ' ; $literal"
+                         "--verbose=2"
+                         "--profile"
+                         "dev"
+                         "-O2"])]
+    (match (.error (.forward plan)) (None [] 0) (_ (assert false)))
+    (assert-eq (.jobs plan) 3)
+    (assert (.list plan))
+    (assert (.no-run (.forward plan)))
+    (assert-eq (len (.want plan)) 1)
+    (assert-eq (get (.want plan) 0) "fast")
+    (assert-eq (get (.selectors plan) 0) "path fragment")
+    (assert-eq (len (.runner (.forward plan))) 3)
+    (assert-eq (get (.runner (.forward plan)) 1) "a ' ; $literal")
+    (assert-eq (get (.runner (.forward plan)) 2) "--verbose=2")
+    (assert-eq (len (.compiler (.forward plan))) 3)
+    (assert-eq (from-cstr (get (.compiler (.forward plan)) 1)) "dev")
+    (ScratchArena::close! arena)))
+
+(deftest project-usage-errors-preserve-command-specific-contracts
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)]
+    (for values [["coil" "test" "--jobs" "0"]
+                 ["coil" "test" "--jobs" "oops"]
+                 ["coil" "test" "--jobs=-1" "tests"]
+                 ["coil" "test" "--jobs" ""]]
+      (let [plan (parse-values a values)]
+        (match (.error (.forward plan))
+          (Some [error] (assert-eq error "--jobs needs a positive count"))
+          (_ (assert false)))))
+    (let [plan (parse-values a ["coil" "test" "--"])]
+      (match (.error (.forward plan))
+        (Some [error] (assert-eq error "unknown project test flag '--'"))
+        (_ (assert false))))
+    (let [plan (parse-values a ["coil" "test" "-o" "program"])]
+      (match (.error (.forward plan))
+        (Some [error]
+              (assert-eq error
+                         "coil test owns its output path; -o is not allowed"))
+        (_ (assert false))))
+    (ScratchArena::close! arena)))
+
+(deftest suite-selection-validates-all-names-and-preserves-manifest-order
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        manifest
+          (project/parse-manifest a
+                                  "[package]\nname=\"app\"\n[test.suites.fast]\nroots=[\"tests\"]\ndefault=true\n[test.suites.slow]\nroots=[\"slow\"]\ndefault=false\n")]
+    (match (select-suites! a manifest [])
+      (Ok [selected]
+          (assert-eq (len selected) 1)
+          (assert-eq (.name (get selected 0)) "fast"))
+      (_ (assert false)))
+    (match (select-suites! a manifest ["slow" "fast"])
+      (Ok [selected]
+          (assert-eq (len selected) 2)
+          (assert-eq (.name (get selected 0)) "fast"))
+      (_ (assert false)))
+    (match (select-suites! a manifest ["all" "absent"])
+      (Err [error]
+           (assert-eq error "unknown test suite 'absent' (known: fast, slow)"))
+      (_ (assert false)))
+    (ScratchArena::close! arena)))

@@ -1,0 +1,184 @@
+(module rewrite.tests.trait_requirements)
+(import "rewrite.trait_requirements" :as requirements)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.loader" :as loader)
+(import "coil.primitive" :as p)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+
+(deftest associated-bound-arguments-retain-forward-binders-and-substitute-as-one-batch
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module origin) (export Bound) (deftrait Bound [Self A B C])
+           (module app) (import \"origin\" :as api)
+           (defn f [(T (api/Bound U (ptr U) U) api/Bound (api/Bound U (fnptr)) (7 U) (api/Bound Missing)) U] [(x T)] (-> T) x)")
+        env (environment source)
+        module
+          (modules/lookup (.graph source) (names/find (.symbols source) "app"))
+        owner
+          (declarations/lookup (.index source)
+                               module
+                               (names/find (.symbols source) "f"))
+        decl (get (.declarations (.index source)) (cast i64 owner))
+        file (get (.files (.store source)) (cast i64 (.file decl)))
+        tree
+          (match (.tree file)
+            (Some [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        text (slice (.bytes file))
+        header
+          (match (headers/scoped (.store source)
+                                 tree
+                                 text
+                                 (.index source)
+                                 owner)
+            (Ok [header] header)
+            (_ (do (assert false) (zeroed headers/Header))))
+        (mut model) (types/new a)
+        (mut variables) (scopes/new a)
+        (mut pool) (ArrayList::new [u32] a)
+        (mut bindings) (HashMap::new-scalar [u32 u32] a)]
+    (match (kinds/bind-scope! (mut model)
+                              (mut variables)
+                              tree
+                              text
+                              (.file decl)
+                              owner
+                              (.parameters header))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [context
+            (reader/Context
+              :module module
+              :file (.file decl)
+              :word-bits 64
+              :variables variables)
+          entry (.first (s/at tree (.parameters header)))
+          first (s/next tree (.first (s/at tree entry)))
+          requirement
+            (match (requirements/append! (mut pool)
+                                         (mut model)
+                                         (mut (.symbols source))
+                                         env
+                                         owner
+                                         tree
+                                         text
+                                         context
+                                         first)
+              (Ok [bound] bound)
+              (_ (do (assert false) (zeroed requirements/Requirement))))
+          args (requirements/arguments (slice pool) requirement)
+          parameter (get args 0)
+          canonical (get (.nodes model) (cast i64 parameter))]
+      (assert-eq (.count requirement) (: 3 u32))
+      (assert-eq (.kind canonical) k/PARAMETER)
+      (assert-eq (.identity canonical) (declarations/key owner 1))
+      (assert-eq (get args 2) parameter)
+      (assert-eq (.kind (get (.nodes model) (cast i64 (get args 1)))) k/POINTER)
+      (assert-eq (get (types/arguments model (get args 1)) 0) parameter)
+      (let [i64-type
+              (match (types/intern! (mut model) k/SIGNED 64 [])
+                (Ok [id] id)
+                (_ (do (assert false) (: 0 u32))))]
+        (set! (mut bindings) parameter i64-type)
+        (let [(mut replaced)
+                (match (requirements/substitute! (mut model)
+                                                 (slice pool)
+                                                 requirement
+                                                 bindings)
+                  (Ok [types] types)
+                  (_ (do (assert false) (ArrayList::new [u32] a))))]
+          (assert-eq (get replaced 0) i64-type)
+          (assert-eq (get replaced 2) i64-type)
+          (assert-eq (get (types/arguments model (get replaced 1)) 0) i64-type)
+          (let [(mut solver) (infer/new a owner)]
+            (match (requirements/constrain! (mut solver)
+                                            model
+                                            (requirements/arguments (slice pool)
+                                                                    requirement)
+                                            (slice replaced))
+              (Ok [(requirements/Holds)] 0)
+              (_ (assert false)))
+            (match (get (.bindings solver) parameter)
+              (Some [type] (assert-eq type i64-type))
+              (_ (assert false)))
+            (set! (elem (mut replaced) 2) (get replaced 1))
+            (match (requirements/constrain! (mut solver)
+                                            model
+                                            (requirements/arguments (slice pool)
+                                                                    requirement)
+                                            (slice replaced))
+              (Ok [(requirements/Mismatch)] 0)
+              (_ (assert false)))
+            (match (requirements/constrain! (mut solver)
+                                            model
+                                            [(: 0 u32)]
+                                            [i64-type])
+              (Ok [(requirements/Pending)] 0)
+              (_ (assert false)))
+            (infer/free-solver! (mut solver)))
+          (free! (mut replaced))))
+      (let [bare (s/next tree first)]
+        (match (requirements/append! (mut pool)
+                                     (mut model)
+                                     (mut (.symbols source))
+                                     env
+                                     owner
+                                     tree
+                                     text
+                                     context
+                                     bare)
+          (Ok [bound]
+              (assert-eq (.trait bound) (.trait requirement))
+              (assert-eq (.count bound) (: 0 u32)))
+          (_ (assert false)))
+        (for bad [(s/next tree bare) (s/next tree (s/next tree bare))]
+          (match (requirements/append! (mut pool)
+                                       (mut model)
+                                       (mut (.symbols source))
+                                       env
+                                       owner
+                                       tree
+                                       text
+                                       context
+                                       bad)
+            (Err [_] 0)
+            (_ (assert false)))
+          (assert-eq (len pool) 3))
+        (let [unknown (s/next tree (s/next tree (s/next tree bare)))]
+          (match (requirements/append! (mut pool)
+                                       (mut model)
+                                       (mut (.symbols source))
+                                       env
+                                       owner
+                                       tree
+                                       text
+                                       context
+                                       unknown)
+            (Ok [bound]
+                (assert-eq (.count bound) (: 1 u32))
+                (assert-eq (.kind (get (.nodes model)
+                                       (cast i64
+                                             (get (requirements/arguments (slice pool)
+                                                                          bound)
+                                                  0))))
+                           k/UNRESOLVED-TYPE))
+            (_ (assert false))))))
+    (free! (mut bindings))
+    (free! (mut pool))
+    (scopes/free-scope! (mut variables))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

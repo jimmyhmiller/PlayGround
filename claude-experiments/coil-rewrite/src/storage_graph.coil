@@ -1,0 +1,237 @@
+(module rewrite.storage_graph)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try])
+
+; A storage dependency differs from a type argument: pointer/slice/function
+; representations do not embed pointee/argument storage. Nominal fields can
+; introduce cycles even though the canonical type-argument graph is acyclic.
+; Frame state: 0 unentered, 1 entered/finite so far, 2 entered/pending child.
+(defstruct Frame [(id u32) (cursor u32) (start u32) (count u32) (state u32)])
+
+(defstruct Table
+  [(finite (HashMap u32 bool))
+   (order (ArrayList u32))
+   (active (HashMap u32 bool))
+   (pending (HashMap u32 bool))
+   (work (ArrayList Frame))])
+
+(defsum Error
+  (Invalid [(type u32)])
+  (Cycle [(type u32) (parent u32)])
+  (Expansion [(type u32)])
+  (Fields [(error fields/Error)])
+  (Limit))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :finite (HashMap::new-scalar [u32 bool] a)
+    :order (ArrayList::new [u32] a)
+    :active (HashMap::new-scalar [u32 bool] a)
+    :pending (HashMap::new-scalar [u32 bool] a)
+    :work (ArrayList::new [Frame] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.finite table)))
+  (free! (mut (.order table)))
+  (free! (mut (.active table)))
+  (free! (mut (.pending table)))
+  (free! (mut (.work table))))
+
+(defn nominal? [(kind u32)] (-> bool)
+  (or (= kind k/NOMINAL) (= kind k/APPLICATION)))
+
+(defn symbolic? [(kind u32)] (-> bool)
+  (or (= kind k/PARAMETER)
+      (= kind k/PARAMETER-APPLICATION)
+      (= kind k/PACK)
+      (= kind k/UNRESOLVED-TYPE)
+      (= kind k/UNRESOLVED-APPLICATION)
+      (= kind k/UNRESOLVED-CONSTANT)
+      (= kind k/CONSTANT-REFERENCE)))
+
+; Validate storage shape before reading dependencies. This is deliberately not
+; complete type legality: finite storage does not prove reference-field rules,
+; evaluated annotations, concrete types, ownership, LLVM legality or ABI.
+(defn enter! [(source fields/Table)
+              (bound (mut fields/Instances))
+              (model (mut types/Table))
+              (parameters kinds/Table)
+              (id u32)] (-> (Result Frame Error))
+  (try (let [node (get (.nodes model) (cast i64 id))
+             kind (.kind node)
+             args (types/arguments model id)
+             count (len args)
+             (mut frame)
+               (Frame
+                 :id id
+                 :cursor 0
+                 :start 0
+                 :count 0
+                 :state 1)]
+         (for child args
+           (when (or (= child 0) (>= child id)) (break :try (Err (Invalid id)))))
+         (cond (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+                 (when (or (!= count 0)
+                           (= (.identity node) 0)
+                           (> (.identity node) 65535))
+                   (break :try (Err (Invalid id))))
+               (= kind k/FLOAT)
+                 (when (or (!= count 0)
+                           (not (or (= (.identity node) 32)
+                                    (= (.identity node) 64))))
+                   (break :try (Err (Invalid id))))
+               (or (= kind k/BOOL)
+                   (= kind k/CODE)
+                   (= kind k/CODE-BUILDER)
+                   (= kind k/EXTERNREF))
+                 (when (or (!= count 0) (!= (.identity node) 0))
+                   (break :try (Err (Invalid id))))
+               (or (= kind k/POINTER)
+                   (= kind k/REFERENCE)
+                   (= kind k/MUTABLE-REFERENCE)
+                   (= kind k/SLICE))
+                 (when (or (!= count 1) (!= (.identity node) 0))
+                   (break :try (Err (Invalid id))))
+               (= kind k/DYNAMIC-TRAIT)
+                 (when (or (!= count 0) (= (.identity node) 0))
+                   (break :try (Err (Invalid id))))
+               (= kind k/FUNCTION)
+                 (when (or (< count 2) (!= (.identity node) 0))
+                   (break :try (Err (Invalid id))))
+               (or (= kind k/ARRAY) (= kind k/VECTOR))
+                 (do
+                   (when (or (!= count 2) (!= (.identity node) 0))
+                     (break :try (Err (Invalid id))))
+                   (set! (.start frame) (.start node))
+                   (set! (.count frame) 1)
+                   (let [extent (get (.nodes model) (cast i64 (get args 1)))]
+                     (cond (symbolic? (.kind extent)) (set! (.state frame) 2)
+                           (or (!= (.kind extent) k/INTEGER-CONSTANT)
+                               (!= (.count extent) 0)
+                               (< (p/cast i64 (.identity extent)) 0)
+                               (and (= kind k/VECTOR) (= (.identity extent) 0)))
+                             (break :try (Err (Invalid id)))
+                           :else 0)))
+               (nominal? kind)
+                 (do
+                   (when (and (= kind k/NOMINAL) (!= count 0))
+                     (break :try (Err (Invalid id))))
+                   (when (and (> count 0) (not (instances/bounded? model [id])))
+                     (break :try (Err (Expansion id))))
+                   (match (fields/bind! (mut bound)
+                                        source
+                                        (mut model)
+                                        parameters
+                                        id)
+                     (Err [error] (break :try (Err (Fields error))))
+                     (Ok [(fields/Pending)] (set! (.state frame) 2))
+                     (Ok [(fields/Ready [span])]
+                         (set! (.start frame) (.start span))
+                         (set! (.count frame) (.count span)))))
+               (or (symbolic? kind) (= kind k/DYNAMIC)) (set! (.state frame) 2)
+               :else (break :try (Err (Invalid id))))
+         (Ok frame))))
+
+; Tables belong to the same append-only model and immutable source/kind tables
+; as the field instance registry. Rebuild them if generated declarations change.
+; True proves finite storage dependencies; false means unresolved obligations.
+; order is dependency-first and contains only individually proven finite nodes.
+; An unsuccessful root may leave proven finite children cached, never that root.
+(defn check! [(table (mut Table))
+              (source fields/Table)
+              (bound (mut fields/Instances))
+              (model (mut types/Table))
+              (parameters kinds/Table)
+              (root u32)] (-> (Result bool Error))
+  (if (or (= root 0) (>= (cast i64 root) (len (.nodes model))))
+      (Err (Invalid root))
+      (if (contains? (.finite table) root)
+          (Ok true)
+          (let [(mut failure) (None [Error])
+                (mut complete) false]
+            (push! (mut (.work table))
+                   (Frame
+                     :id root
+                     :cursor 0
+                     :start 0
+                     :count 0
+                     :state 0))
+            (loop (when (or (= (len (.work table)) 0)
+                            (match failure (Some [_] true) (None [] false)))
+                    (break))
+              (let [position (- (len (.work table)) 1)
+                    frame (get (.work table) position)
+                    id (.id frame)]
+                (if (= (.state frame) 0)
+                    (cond (or (contains? (.finite table) id)
+                              (contains? (.pending table) id))
+                            (do
+                              (pop! (mut (.work table)))
+                              (when (and (contains? (.pending table) id)
+                                         (> (len (.work table)) 0))
+                                (set! (.state (elem (mut (.work table))
+                                                    (- (len (.work table)) 1)))
+                                      2)))
+                          (contains? (.active table) id)
+                            (set! failure
+                                  (Some (Cycle id
+                                               (if (> position 0)
+                                                   (.id (get (.work table)
+                                                             (- position 1)))
+                                                   0))))
+                          :else
+                            (match (enter! source
+                                           (mut bound)
+                                           (mut model)
+                                           parameters
+                                           id)
+                              (Err [error] (set! failure (Some error)))
+                              (Ok [entered]
+                                  (set! (mut (.active table)) id true)
+                                  (set! (mut (.work table)) position entered))))
+                    (if (< (.cursor frame) (.count frame))
+                        (let [kind (.kind (get (.nodes model) (cast i64 id)))
+                              child
+                                (if (nominal? kind)
+                                    (get (.types bound)
+                                         (+ (cast i64 (.start frame))
+                                            (cast i64 (.cursor frame))))
+                                    (get (.arguments model)
+                                         (+ (cast i64 (.start frame))
+                                            (cast i64 (.cursor frame)))))]
+                          (set! (.cursor (elem (mut (.work table)) position))
+                                (+ (.cursor frame) 1))
+                          (if (>= (len (.work table)) 4294967295)
+                              (set! failure (Some (Limit)))
+                              (push! (mut (.work table))
+                                     (Frame
+                                       :id child
+                                       :cursor 0
+                                       :start 0
+                                       :count 0
+                                       :state 0))))
+                        (do
+                          (remove! (mut (.active table)) id)
+                          (set! complete (= (.state frame) 1))
+                          (if complete
+                              (do
+                                (set! (mut (.finite table)) id true)
+                                (push! (mut (.order table)) id))
+                              (set! (mut (.pending table)) id true))
+                          (pop! (mut (.work table)))
+                          (when (and (not complete) (> (len (.work table)) 0))
+                            (set! (.state (elem (mut (.work table))
+                                                (- (len (.work table)) 1)))
+                                  2)))))))
+            (clear! (mut (.work table)))
+            (clear! (mut (.active table)))
+            (clear! (mut (.pending table)))
+            (match failure (Some [error] (Err error)) (None [] (Ok complete)))))))

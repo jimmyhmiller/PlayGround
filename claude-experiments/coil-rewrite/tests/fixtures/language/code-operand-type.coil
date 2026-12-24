@@ -1,0 +1,7 @@
+(import "coil.primitive" :as p)
+
+(defn wordm [] (-> Code)
+  (p/code-int (cast i64 (sizeof isize))))
+
+(defn main [] (-> i64)
+  42)

@@ -1,0 +1,1440 @@
+(module rewrite.ownership_flow)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [Allocator])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+; A stable binding is (0, initializer ID) or (1, parameter ordinal).
+; Discarded/borrowed temporaries use (2, expression ID), pending transferred
+; operands (3, expression ID). Neither has a live-state slot.
+; Input is a validated concrete body and its matching concrete signature table.
+; Planning materializes concrete affine binding transfers in the same body.
+; This plan is not permission to emit an owner body without destructor insertion.
+; Cleanup anchors describe evaluation edges, before IR rewriting. before=true
+; runs after operand evaluation but before the transfer/store itself; rewriting
+; must preserve those computed operands. Otherwise cleanup follows the expression.
+(defstruct Owner [(key u64) (type u32) (drop bool)])
+
+(defstruct Cleanup [(node u32) (owner u32) (before bool)])
+
+(defstruct Plan [(owners (ArrayList Owner)) (cleanups (ArrayList Cleanup))])
+
+(defsum Error
+  (Types [(error own/Error)])
+  (Invalid [(node u32)])
+  ;; Owners are named by their key. A join's reason: 0 between branches, 1
+  ;; between match arms, 2 between a block's exits, 3 across a loop iteration.
+  (Moved [(node u32) (owner u64)])
+  (Join [(node u32) (owner u64) (type u32) (reason u32)])
+  ;; A move out of what ROOT, a local or parameter, lends (zero: no variable).
+  (BorrowedAddress [(node u32)])
+  (BorrowedMove [(node u32) (root u32)])
+  (ProjectionMove [(node u32) (owner u64)])
+  (BorrowedTemporary [(node u32)])
+  (Assignment [(node u32)])
+  (TakePart [(node u32) (root u32)])
+  ;; A move out of an explicit (mut …) loan, or out of a part of a temporary.
+  (BorrowedLoan [(node u32) (type u32)])
+  (TemporaryMove [(node u32) (type u32)])
+  ;; A defer cleanup that moves an owner from outside it, or reads one moved
+  ;; before the cleanup runs. DEFER is the defer form's syntax site.
+  (CleanupMove [(node u32) (owner u64) (defer u32)])
+  (CleanupRead [(node u32) (owner u64) (defer u32)]))
+
+; A block's body is a break to itself: its exits need only agree with each
+; other. A loop's break leaves an iteration, so it repeats the entry state.
+(defstruct Control
+  [(entry i64) (exit i64) (owners u32) (exits bool) (block bool)])
+
+; Branch frames use joined for reachable arms; acquisition frames use it
+; for the cached last effectful operand (index + 1, zero means none).
+(defstruct Frame
+  [(id u32) (mode u32) (next u32) (effect u32) (saved i64) (joined bool)])
+
+(defstruct Work
+  [(slots (HashMap u64 u32))
+   (states (ArrayList u8))
+   (snapshots (ArrayList u8))
+   (active (ArrayList u32))
+   (transfers (HashMap u32 u32))
+   (controls (HashMap u32 Control))
+   (stack (ArrayList Frame))
+   (effects (ArrayList u64))
+   (reachable bool)
+   (scoped bool)
+   (scrutinees (HashMap u32 u32))
+   (wild (HashMap u32 u32))
+   (takes (HashMap u32 bool))
+   (take bool)
+   (cleanups (HashMap u32 u32))])
+
+; Core's escape hatches. `take!`'s body moves out of its (mut T), and a call
+; consumes the whole binding it takes from; calls names calls to it by callee.
+; `forget` consumes its owner without destroying it.
+;; Cleanups maps each node of a (defer …) cleanup's copies to that defer's
+;; syntax site.
+(defstruct Escapes
+  [(calls (HashMap u32 bool))
+   (take bool)
+   (forget bool)
+   (cleanups (HashMap u32 u32))])
+
+; Mode 5 transfers a freshly owned spill through explicit alias wrappers.
+; Mode 4 transfers an aggregate through a borrowed physical ABI operand.
+; It propagates through alias borrows, while a source-level loan stays a read.
+; States: 0 outside lifetime, 1 live, 2 moved. Only affine bindings have slots.
+; Snapshot rows contain one byte per owner, never a copy of typed nodes/names.
+(defn free-plan! [(plan (mut Plan))] (-> void)
+  (free! (mut (.owners plan)))
+  (free! (mut (.cleanups plan))))
+
+(defn child [(body ir/Body) (node ir/Node) (i u32)] (-> u32)
+  (get (.operands body) (+ (cast i64 (.start node)) (cast i64 i))))
+
+(defn remember! [(plan (mut Plan))
+                 (work (mut Work))
+                 (key u64)
+                 (type u32)
+                 (facts own/Facts)
+                 (live bool)] (-> void)
+  (when (.affine facts)
+    (when (and live (.scoped work))
+      (push! (mut (.active work)) (cast u32 (len (.owners plan)))))
+    (set! (mut (.slots work)) key (cast u32 (len (.owners plan))))
+    (push! (mut (.owners plan))
+           (Owner
+             :key key
+             :type type
+             :drop (.drop facts)))
+    (push! (mut (.states work)) (if live (: 1 u8) (: 0 u8)))))
+
+(defn snapshot! [(work (mut Work))] (-> i64)
+  (let [start (len (.snapshots work))]
+    (for state (.states work) (push! (mut (.snapshots work)) state))
+    start))
+
+(defn save! [(work (mut Work)) (start i64)] (-> void)
+  (for i (range 0 (len (.states work)))
+    (set! (mut (.snapshots work)) (+ start i) (get (.states work) i))))
+
+(defn restore! [(work (mut Work)) (start i64)] (-> void)
+  (for i (range 0 (len (.states work)))
+    (set! (mut (.states work)) i (get (.snapshots work) (+ start i)))))
+
+(defn trim! [(work (mut Work)) (start i64)] (-> void)
+  (loop (when (<= (len (.snapshots work)) start) (break))
+    (pop! (mut (.snapshots work)))))
+
+(defn same! [(plan Plan) (work (ref Work)) (start i64) (node u32) (reason u32)]
+  (-> (Result bool Error))
+  (try
+    (for i (range 0 (len (.states work)))
+      (when (!= (get (.states work) i) (get (.snapshots work) (+ start i)))
+        (let [owner (get (.owners plan) i)]
+          (break :try (Err (Join node (.key owner) (.type owner) reason))))))
+    (Ok true)))
+
+(defn cleanup! [(plan (mut Plan))
+                (work (mut Work))
+                (node u32)
+                (slot u32)
+                (before bool)] (-> void)
+  (when (and (= (get (.states work) (cast i64 slot)) 1)
+             (.drop (get (.owners plan) (cast i64 slot))))
+    (push! (mut (.cleanups plan))
+           (Cleanup
+             :node node
+             :owner slot
+             :before before))))
+
+(defn leave! [(plan (mut Plan)) (work (mut Work)) (node u32) (depth i64)]
+  (-> void)
+  ; Emit in actual activation order. Keep records until their syntax frames
+  ; unwind so a conditional can restore its other path without copying stacks.
+  (for i (range depth (len (.active work)))
+    (let [slot (get (.active work) (- (- (len (.active work)) 1) (- i depth)))]
+      (if (< (cast i64 slot) (len (.states work)))
+          (do
+            (cleanup! (mut plan) (mut work) node slot true)
+            (set! (mut (.states work)) (cast i64 slot) (: 0 u8)))
+          (push! (mut (.cleanups plan))
+                 (Cleanup
+                   :node node
+                   :owner slot
+                   :before true))))))
+
+; Follow only place-preserving edges, never expression evaluation edges.
+(defn place [(body ir/Body) (root u32)] (-> u64)
+  (let [(mut at) root]
+    (loop (let [node (get (.nodes body) (cast i64 at))
+                kind (.kind node)]
+            (cond (= kind ir/LOCAL) (break (declarations/key 0 (.payload node)))
+                  (= kind ir/PARAMETER)
+                    (break (declarations/key 1 (.payload node)))
+                  (and (= (.count node) 1)
+                       (or (= kind ir/BORROW)
+                           (= kind ir/LOAD)
+                           (= kind ir/ASCRIPTION)))
+                    (set! at (child body node 0))
+                  :else (break (: 18446744073709551615 u64)))))))
+
+;; The defer whose cleanup NODE is in, when OWNER was introduced outside that
+;; cleanup; otherwise zero.
+(defn foreign-cleanup [(work (ref Work)) (body ir/Body) (node u32) (owner u64)]
+  (-> u32)
+  (match (get (.cleanups work) node)
+    (Some [defer]
+          (let [kind (p/udiv owner 4294967296)]
+            (cond (= kind 1) defer
+                  (= kind 0)
+                    (match (get (.cleanups work) (cast u32 owner))
+                      (Some [inner] (if (= inner defer) 0 defer))
+                      (_ defer))
+                  :else 0)))
+    (_ 0)))
+
+(defn access! [(plan Plan)
+               (work (mut Work))
+               (body ir/Body)
+               (node u32)
+               (mode u32)] (-> (Result bool Error))
+  (try
+    (match (get (.slots work) (place body node))
+      (Some [slot]
+            (let [state (get (.states work) (cast i64 slot))
+                  key (.key (get (.owners plan) (cast i64 slot)))
+                  defer (foreign-cleanup work body node key)]
+              (when (= state 0) (break :try (Err (Invalid node))))
+              ; A cleanup runs at every exit: it may read an outer owner, never move it.
+              (when (and (!= defer 0) (or (= mode 1) (= mode 4)))
+                (break :try (Err (CleanupMove node key defer))))
+              (when (and (= state 2) (!= mode 2))
+                (break
+                  :try
+                    (Err (if (!= defer 0)
+                             (CleanupRead node key defer)
+                             (Moved node key)))))
+              (when (or (= mode 1) (= mode 4))
+                (set! (mut (.states work)) (cast i64 slot) (: 2 u8)))))
+      (_ 0))
+    (Ok true)))
+
+(defn mode [(model types/Table) (node ir/Node) (parent-mode u32) (i u32)]
+  (-> u32)
+  (let [kind (.kind node)]
+    (cond (or (= kind ir/ASCRIPTION) (= kind ir/LOAD)) parent-mode
+          (or (= kind ir/SEQUENCE) (= kind ir/LET))
+            (if (= (+ i 1) (.count node))
+                parent-mode
+                (if (= kind ir/LET) (: 1 u32) (: 3 u32)))
+          (or (= kind ir/CONDITIONAL) (= kind ir/MATCH))
+            (if (= i 0) (: 0 u32) parent-mode)
+          (= kind ir/DISCARD) 3
+          (= kind ir/BORROW)
+            (if (or (= parent-mode 4) (= parent-mode 2) (= parent-mode 5))
+                parent-mode
+                0)
+          (or (= kind ir/FIELD) (= kind ir/INDEX)) 0
+          (= kind ir/STORE) (if (= i 0) (: 2 u32) (: 1 u32))
+          (= kind ir/LOOP) 3
+          :else 1)))
+
+;; A defer elaboration's carrier cell: fresh storage that owns nothing until
+;; a way out writes its value there.
+(defn carrier? [(body ir/Body) (initializer u32)] (-> bool)
+  (let [node (get (.nodes body) (cast i64 initializer))]
+    (and (= (.kind node) ir/BORROW)
+         (= (.payload node) 3)
+         (= (.count node) 1)
+         (let [value (get (.nodes body) (cast i64 (child body node 0)))]
+           (and (= (.kind value) ir/ZEROED) (= (.payload value) 1))))))
+
+(defn owned-initializer [(model types/Table) (body ir/Body) (root u32)] (-> u32)
+  (let [(mut at) root]
+    (loop (let [node (get (.nodes body) (cast i64 at))]
+            (when (= (.kind node) ir/ASCRIPTION)
+              (set! at (child body node 0))
+              (continue))
+            (when (!= (.kind node) ir/BORROW) (break (: 0 u32)))
+            (when (or (= (.payload node) 1)
+                      (= (.payload node) 3)
+                      (= (.payload node) 4))
+              (break (ir/pointee model (.type node))))
+            (when (not (or (= (.payload node) 0) (= (.payload node) 2)))
+              (break (: 0 u32)))
+            (set! at (child body node 0))))))
+
+(defn explicit-loan? [(body ir/Body) (root u32)] (-> bool)
+  (let [(mut at) root]
+    (loop (let [node (get (.nodes body) (cast i64 at))]
+            (when (and (= (.kind node) ir/BORROW) (= (.payload node) 2))
+              (break true))
+            (when (not (or (= (.kind node) ir/ASCRIPTION)
+                           (and (= (.kind node) ir/BORROW)
+                                (= (.payload node) 0))))
+              (break false))
+            (set! at (child body node 0))))))
+
+; A source-level value binding can initially share its aggregate place. Once
+; concrete ownership is known, a move needs an independent destination: the
+; source may be reinitialized while the moved destination remains live.
+(defn materialize! [(model types/Table)
+                    (body (mut ir/Body))
+                    (plan (mut Plan))
+                    (transfers (HashMap u32 u32))]
+  (-> (Result bool Error))
+  (try
+    (when (= (len transfers) 0) (break :try (Ok true)))
+    (let [count (len (.nodes body))
+          a (.alc (.nodes body))
+          (mut mapping) (ArrayList::new [u32] a)
+          (mut shift) (: 0 u32)]
+      (when (or (>= (+ count (len transfers)) 4294967295)
+                (>= (+ (len (.operands body)) (len transfers)) 4294967295))
+        (break :try (Err (Invalid (.root body)))))
+      (reserve! (mut mapping) count)
+      (for i (range 0 count)
+        (when (contains? transfers (cast u32 i)) (set! shift (+ shift 1)))
+        (push! (mut mapping) (+ (cast u32 i) shift)))
+      (for _ (range 0 (len transfers))
+        (push! (mut (.nodes body)) (zeroed ir/Node)))
+      ; Move backwards so every original node is read before its slot can be
+      ; overwritten. Only the dense ID map is scratch; bodies are never copied.
+      (for step (range 1 count)
+        (let [old (- count step)
+              id (get mapping old)
+              (mut node) (get (.nodes body) old)]
+          (for j (range 0 (cast i64 (.count node)))
+            (let [slot (+ (cast i64 (.start node)) j)]
+              (set! (mut (.operands body))
+                    slot
+                    (get mapping (cast i64 (get (.operands body) slot))))))
+          (when (= (.kind node) ir/LOCAL)
+            (set! (.payload node) (get mapping (cast i64 (.payload node)))))
+          (when (= (.kind node) ir/PAYLOAD)
+            (let [slot (cast i64 (.payload node))]
+              (set! (mut (.operands body))
+                    slot
+                    (get mapping (cast i64 (get (.operands body) slot))))))
+          (match (get transfers (cast u32 old))
+            (Some [type]
+                  (let [source (child body node 0)
+                        start (cast u32 (len (.operands body)))
+                        load (- id 1)]
+                    (push! (mut (.operands body)) source)
+                    (set! (mut (.nodes body))
+                          (cast i64 load)
+                          (ir/Node
+                            :kind ir/LOAD
+                            :type type
+                            :site (.site node)
+                            :start start
+                            :count 1
+                            :payload 0))
+                    (set! (mut (.operands body)) (cast i64 (.start node)) load)
+                    (set! (.payload node)
+                          (if (= (.kind (get (.nodes model)
+                                             (cast i64 (.type node))))
+                                 k/MUTABLE-REFERENCE)
+                              (: 3 u32)
+                              (: 1 u32)))))
+            (_ 0))
+          (set! (mut (.nodes body)) (cast i64 id) node)))
+      (set! (.root body) (get mapping (cast i64 (.root body))))
+      (for i (range 0 (len (.targets body)))
+        (set! (mut (.targets body))
+              i
+              (get mapping (cast i64 (get (.targets body) i)))))
+      (for i (range 0 (len (.owners plan)))
+        (let [owner (elem (mut (.owners plan)) i)
+              kind (cast u32 (p/udiv (.key owner) 4294967296))]
+          (when (!= kind 1)
+            (set! (.key owner)
+                  (declarations/key kind
+                                    (get mapping
+                                         (cast i64 (cast u32 (.key owner)))))))))
+      (for i (range 0 (len (.cleanups plan)))
+        (let [action (elem (mut (.cleanups plan)) i)]
+          (set! (.node action) (get mapping (cast i64 (.node action))))))
+      (free! (mut mapping)))
+    (Ok true)))
+
+(defn temporary! [(plan (mut Plan))
+                  (work (mut Work))
+                  (model types/Table)
+                  (body ir/Body)
+                  (position i64)
+                  (borrow u32)
+                  (type u32)] (-> (Result bool Error))
+  (try
+    (let [(mut at) (- position 1)
+          (mut anchor) (: 0 u32)
+          (mut call) false]
+      (loop (when (< at 0) (break))
+        (let [frame (get (.stack work) at)
+              node (get (.nodes body) (cast i64 (.id frame)))
+              kind (.kind node)]
+          (cond (or (= kind ir/ASCRIPTION)
+                    (and (= kind ir/BORROW)
+                         (or (= (.payload node) 0) (= (.payload node) 2))))
+                  (set! at (- at 1))
+                (or (= kind ir/CALL) (= kind ir/INDIRECT-CALL))
+                  (do
+                    (when (and (!= anchor 0)
+                               (not (ir/reference? model
+                                                   (.type (get (.nodes body)
+                                                               (cast i64 anchor))))))
+                      (break))
+                    (set! anchor (.id frame))
+                    (set! call true)
+                    (break))
+                (or (= kind ir/FIELD) (= kind ir/LOAD) (= kind ir/DISCARD))
+                  (do (set! anchor (.id frame)) (set! at (- at 1)))
+                :else (break))))
+      (when (or (= anchor 0)
+                (and (not call)
+                     (ir/reference? model
+                                    (.type (get (.nodes body) (cast i64 anchor))))))
+        (break :try (Err (BorrowedTemporary borrow))))
+      (let [owner (cast u32 (len (.owners plan)))]
+        ; Destroy the exact borrowed storage, not a second spill of its rvalue.
+        (push! (mut (.owners plan))
+               (Owner
+                 :key (declarations/key 2 borrow)
+                 :type type
+                 :drop true))
+        (if call
+            (push! (mut (.active work)) owner)
+            (push! (mut (.cleanups plan))
+                   (Cleanup
+                     :node anchor
+                     :owner owner
+                     :before false)))))
+    (Ok true)))
+
+(defn acquisition? [(kind u32)] (-> bool)
+  (or (= kind ir/CALL)
+      (= kind ir/INDIRECT-CALL)
+      (= kind ir/STRUCT)
+      (= kind ir/SUM)
+      (= kind ir/ARRAY)
+      (= kind ir/STATIC)))
+
+; Effect bits are lazy: ordinary bodies and calls without affine place
+; operands allocate nothing. Structural children precede their parents.
+(defn effect? [(bits (ArrayList u64)) (id u32)] (-> bool)
+  (!= (p/iand (get bits (cast i64 (p/udiv (cast u64 id) 64)))
+              (p/ishl (: 1 u64) (p/urem (cast u64 id) 64)))
+      0))
+
+(defn effects! [(plan Plan)
+                (work (mut Work))
+                (properties own/Table)
+                (body ir/Body)] (-> void)
+  (when (= (len (.effects work)) 0)
+    (for _ (range 0 (/ (+ (len (.nodes body)) 63) 64))
+      (push! (mut (.effects work)) (: 0 u64)))
+    (for id (range 1 (len (.nodes body)))
+      (let [node (get (.nodes body) id)
+            kind (.kind node)
+            (mut effect)
+              (or (= kind ir/CALL)
+                  (= kind ir/INDIRECT-CALL)
+                  (= kind ir/STORE)
+                  (= kind ir/LLVM-IR)
+                  (= kind ir/VECTOR)
+                  (= kind ir/CODE-OP)
+                  (ir/field-query? kind)
+                  (ir/field-table? kind)
+                  (ir/explicit-memory? kind)
+                  (= kind ir/FENCE)
+                  (= kind ir/BIT-SET)
+                  (= kind ir/HEAP)
+                  (= kind ir/FREE)
+                  (= kind ir/LOOP)
+                  (= kind ir/BREAK)
+                  (= kind ir/CONTINUE)
+                  (match (get (.known properties) (.type node))
+                    (Some [facts] (.drop facts))
+                    (_ false)))]
+        (for i (range 0 (cast i64 (.count node)))
+          (when (effect? (.effects work) (child body node (cast u32 i)))
+            (set! effect true)))
+        (when (= kind ir/LET)
+          (for i (range 0 (- (cast i64 (.count node)) 1))
+            (match (get (.slots work)
+                        (declarations/key 0 (child body node (cast u32 i))))
+              (Some [slot]
+                    (when (.drop (get (.owners plan) (cast i64 slot)))
+                      (set! effect true)))
+              (_ 0))))
+        (when effect
+          (let [word (cast i64 (p/udiv (cast u64 id) 64))]
+            (set! (mut (.effects work))
+                  word
+                  (p/ior (get (.effects work) word)
+                         (p/ishl (: 1 u64) (p/urem (cast u64 id) 64))))))))))
+
+; Namespace 3 owns an evaluated value until its parent acquires it. Unlike a
+; borrowed temporary, it is relinquished on normal completion, not destroyed.
+(defn pending! [(plan (mut Plan))
+                (work (mut Work))
+                (model types/Table)
+                (properties own/Table)
+                (sigs signatures/Table)
+                (body ir/Body)
+                (node ir/Node)
+                (index u32)
+                (position i64)] (-> (Result bool Error))
+  (try
+    (when (or (>= (+ index 1) (.count node))
+              (and (= (.kind node) ir/INDIRECT-CALL) (= index 0)))
+      (break :try (Ok true)))
+    (let [id (child body node index)
+          value (get (.nodes body) (cast i64 id))
+          type
+            (cond (= (.kind node) ir/CALL)
+                    (let [sig
+                            (match (get (.functions sigs) (.payload node))
+                              (Some [sig] sig)
+                              (_ (break :try (Err (Invalid id)))))]
+                      (if (>= index (.count sig))
+                          (.type value)
+                          (.type (get (.parameters sigs)
+                                      (+ (cast i64 (.start sig))
+                                         (cast i64 index))))))
+                  (= (.kind node) ir/INDIRECT-CALL)
+                    (ir/indirect-parameter model body node index)
+                  :else (.type value))]
+      (when (ir/reference? model type) (break :try (Ok true)))
+      (let [facts
+              (match (get (.known properties) type)
+                (Some [facts] facts)
+                (_ (break :try (Err (Invalid id)))))]
+        (when (and (.affine facts)
+                   (ir/reference? model (.type value))
+                   (= (.kind value) ir/BORROW)
+                   (or (= (.payload value) 0) (= (.payload value) 2)))
+          (when (not (.joined (get (.stack work) position)))
+            (effects! plan (mut work) properties body)
+            (for i (range 0 (cast i64 (.count node)))
+              (when (effect? (.effects work) (child body node (cast u32 i)))
+                (set! (.effect (elem (mut (.stack work)) position))
+                      (+ (cast u32 i) 1))))
+            (set! (.joined (elem (mut (.stack work)) position)) true))
+          ; Pure trailing operands cannot alter the moved place. Preserve incoming
+          ; storage in that case, including its eligibility for a tail jump.
+          (when (> (.effect (get (.stack work) position)) (+ index 1))
+            (set! (mut (.transfers work)) id type)))
+        (when (.drop facts)
+          (let [owner (cast u32 (len (.owners plan)))]
+            (push! (mut (.owners plan))
+                   (Owner
+                     :key (declarations/key 3 id)
+                     :type type
+                     :drop true))
+            (push! (mut (.active work)) owner)))))
+    (Ok true)))
+
+; A match on an owning temporary gives each arm its payload: an arm is a let
+; of its payload places, whose bindings become owners for the arm, moved by a
+; load and otherwise dropped in reverse field order when the arm ends. A
+; wildcard arm owns the whole temporary. Scrutinees maps the temporary's spill
+; to its match; wild maps a wildcard arm to the temporary's owner.
+;; Would the owner's drop glue destroy the part PLACE names? Only when every
+;; enclosing part on the way down has glue of its own: a ManuallyDrop never drops
+;; its field, so moving that field out is what it is for.
+(defn glue-reaches? [(model types/Table)
+                     (properties own/Table)
+                     (body ir/Body)
+                     (place u32)] (-> bool)
+  (let [(mut at) place]
+    (loop (let [node (get (.nodes body) (cast i64 at))
+                kind (.kind node)]
+            (cond (and (> (.count node) 0)
+                       (or (= kind ir/FIELD) (= kind ir/INDEX)))
+                    (let [base (child body node 0)
+                          type (.type (get (.nodes body) (cast i64 base)))
+                          whole
+                            (if (ir/reference? model type)
+                                (ir/pointee model type)
+                                type)]
+                      (match (get (.known properties) whole)
+                        (Some [facts] (when (not (.drop facts)) (break false)))
+                        (_ 0))
+                      (set! at base))
+                  (and (= (.count node) 1)
+                       (or (= kind ir/BORROW)
+                           (= kind ir/LOAD)
+                           (= kind ir/ASCRIPTION)))
+                    (set! at (child body node 0))
+                  :else (break true))))))
+
+;; The binding a field or element place is part of, or none.
+(defn projection-root [(body ir/Body) (place-node u32)] (-> u64)
+  (let [(mut at) place-node
+        (mut part) false]
+    (loop (let [node (get (.nodes body) (cast i64 at))
+                kind (.kind node)]
+            (cond (and (> (.count node) 0)
+                       (or (= kind ir/FIELD) (= kind ir/INDEX)))
+                    (do (set! part true) (set! at (child body node 0)))
+                  (and (= (.count node) 1)
+                       (or (= kind ir/BORROW)
+                           (= kind ir/LOAD)
+                           (= kind ir/ASCRIPTION)))
+                    (set! at (child body node 0))
+                  :else
+                    (break (if part
+                               (place body at)
+                               (: 18446744073709551615 u64))))))))
+
+(defn arm-owners [(body ir/Body) (arm ir/Node)] (-> u32)
+  (- (.count arm) 1))
+
+; The binding a take! argument names, through fields and elements: the take
+; consumes it whole, and refuses a part of an owner.
+(defn take-root! [(plan Plan) (work (mut Work)) (body ir/Body) (argument u32)]
+  (-> (Result bool Error))
+  (try (let [(mut at) argument
+             (mut part) (: 0 u32)]
+         (loop (let [node (get (.nodes body) (cast i64 at))
+                     kind (.kind node)]
+                 (cond (or (= kind ir/LOCAL) (= kind ir/PARAMETER)) (break)
+                       (and (= (.count node) 1)
+                            (or (= kind ir/BORROW)
+                                (= kind ir/LOAD)
+                                (= kind ir/ASCRIPTION)))
+                         (set! at (child body node 0))
+                       (and (> (.count node) 0)
+                            (or (= kind ir/FIELD) (= kind ir/INDEX)))
+                         (do
+                           (when (= part 0) (set! part at))
+                           (set! at (child body node 0)))
+                       :else (break :try (Ok true)))))
+         (let [key (place body at)]
+           (match (get (.slots work) key)
+             (Some [_]
+                   (when (!= part 0) (break :try (Err (TakePart part at))))
+                   (access! plan (mut work) body at 1))
+             (_ (Ok true)))))))
+
+;; The local or parameter a place is reached from, through its parts and
+;; borrows, or zero.
+(defn root-variable [(body ir/Body) (place-node u32)] (-> u32)
+  (let [(mut at) place-node]
+    (loop (let [node (get (.nodes body) (cast i64 at))
+                kind (.kind node)]
+            (cond (or (= kind ir/LOCAL) (= kind ir/PARAMETER)) (break at)
+                  (and (> (.count node) 0)
+                       (or (= kind ir/FIELD) (= kind ir/INDEX)))
+                    (set! at (child body node 0))
+                  (and (= (.count node) 1)
+                       (or (= kind ir/BORROW)
+                           (= kind ir/LOAD)
+                           (= kind ir/ASCRIPTION)))
+                    (set! at (child body node 0))
+                  :else (break (: 0 u32)))))))
+
+;; A move of the affine value at VALUE, a place no binding owns whole: a part
+;; of an owner, a part of a temporary, or what a reference lends.
+(defn consume-part! [(plan Plan)
+                     (work (ref Work))
+                     (model types/Table)
+                     (properties own/Table)
+                     (body ir/Body)
+                     (node u32)
+                     (value u32)
+                     (facts own/Facts)] (-> (Result bool Error))
+  (try (let [root (projection-root body value)]
+         (match (get (.slots work) root)
+           (Some [slot]
+                 (when (glue-reaches? model properties body value)
+                   (break
+                     :try
+                       (Err (ProjectionMove node
+                                            (.key (get (.owners plan)
+                                                       (cast i64 slot))))))))
+           (_ (cond (and (.drop facts) (ir/spilled-temporary? body value))
+                      (break
+                        :try
+                          (Err (TemporaryMove node
+                                              (ir/pointee model
+                                                          (.type (get (.nodes body)
+                                                                      (cast i64
+                                                                            value)))))))
+                    (and (not (.take work))
+                         (ir/reference? model
+                                        (.type (get (.nodes body)
+                                                    (cast i64 value))))
+                         (or (= (owned-initializer model body value) 0)
+                             (explicit-loan? body value)))
+                      (break
+                        :try
+                          (Err (BorrowedMove node (root-variable body value))))
+                    :else 0)))
+         (Ok true))))
+
+(defn check! [(plan (mut Plan))
+              (work (mut Work))
+              (model types/Table)
+              (properties own/Table)
+              (sigs signatures/Table)
+              (result-type u32)
+              (body ir/Body)]
+  (-> (Result bool Error))
+  (try
+    (push! (mut (.stack work))
+           (Frame
+             :id (.root body)
+             :mode (if (ir/reference? model result-type) (: 0 u32) (: 1 u32))
+             :next 0
+             :effect 0
+             :saved -1
+             :joined false))
+    (loop (when (= (len (.stack work)) 0) (break))
+      (let [position (- (len (.stack work)) 1)
+            frame (get (.stack work) position)
+            node (get (.nodes body) (cast i64 (.id frame)))
+            kind (.kind node)]
+        ; A completed child can end a path. Structural parents still unwind their
+        ; scopes, but no later sibling on that path is visited.
+        (when (= (.next frame) 0)
+          (when (acquisition? kind)
+            (set! (.saved (elem (mut (.stack work)) position))
+                  (len (.active work))))
+          (when (= kind ir/LOOP)
+            (let [entry (snapshot! (mut work))
+                  exit (snapshot! (mut work))]
+              (set! (.saved (elem (mut (.stack work)) position)) entry)
+              (set! (mut (.controls work))
+                    (.payload node)
+                    (Control
+                      :entry entry
+                      :exit exit
+                      :owners (cast u32 (len (.active work)))
+                      :exits false
+                      :block
+                        (let [body
+                                (get (.nodes body)
+                                     (cast i64 (child body node 0)))]
+                          (and (= (.kind body) ir/BREAK)
+                               (= (.payload body) (.payload node)))))))))
+        ; An explicit (mut …) loan where the operand takes ownership.
+        (when (and (= (.next frame) 0)
+                   (.reachable work)
+                   (= kind ir/BORROW)
+                   (= (.payload node) 2)
+                   (= (.mode frame) 4))
+          (let [type (ir/pointee model (.type node))]
+            (match (get (.known properties) type)
+              (Some [facts]
+                    (when (.drop facts)
+                      (break :try (Err (BorrowedLoan (.id frame) type)))))
+              (_ 0))))
+        (when (and (= kind ir/CALL)
+                   (= (.next frame) 1)
+                   (.reachable work)
+                   (contains? (.takes work) (.payload node)))
+          (try! (take-root! plan (mut work) body (child body node 0))))
+        (when (and (acquisition? kind) (> (.next frame) 0) (.reachable work))
+          (try! (pending! (mut plan)
+                          (mut work)
+                          model
+                          properties
+                          sigs
+                          body
+                          node
+                          (- (.next frame) 1)
+                          position)))
+        (when (and (= (.next frame) 0) (= kind ir/LET) (.reachable work))
+          (match (get (.wild work) (.id frame))
+            (Some [slot]
+                  (set! (mut (.states work)) (cast i64 slot) (: 1 u8))
+                  (when (.scoped work) (push! (mut (.active work)) slot)))
+            (_ 0)))
+        (when (and (> (.next frame) 0)
+                   (= kind ir/LET)
+                   (< (.next frame) (.count node))
+                   (.reachable work))
+          (let [initializer (child body node (- (.next frame) 1))]
+            (match (get (.slots work) (declarations/key 0 initializer))
+              (Some [slot]
+                    (set! (mut (.states work))
+                          (cast i64 slot)
+                          (if (carrier? body initializer) (: 2 u8) (: 1 u8)))
+                    (when (.scoped work) (push! (mut (.active work)) slot)))
+              (_ 0))))
+        (when (and (or (= kind ir/CONDITIONAL) (= kind ir/MATCH))
+                   (> (.next frame) 0))
+          (if (= (.next frame) 1)
+              (when (.reachable work)
+                (let [entry (snapshot! (mut work))
+                      _join (snapshot! (mut work))]
+                  (set! (.saved (elem (mut (.stack work)) position)) entry)))
+              (when (>= (.saved frame) 0)
+                (let [joined (+ (.saved frame) (len (.states work)))]
+                  (when (.reachable work)
+                    (if (.joined frame)
+                        (try! (same! plan
+                                     work
+                                     joined
+                                     (.id frame)
+                                     (if (= kind ir/MATCH) (: 1 u32) (: 0 u32))))
+                        (do
+                          (save! (mut work) joined)
+                          (set! (.joined (elem (mut (.stack work)) position))
+                                true))))
+                  (restore! (mut work) (.saved frame))
+                  (set! (.reachable work) true)))))
+        (if (and (.reachable work) (< (.next frame) (.count node)))
+            (let [id (child body node (.next frame))
+                  child-node (get (.nodes body) (cast i64 id))
+                  (mut how) (mode model node (.mode frame) (.next frame))]
+              (when (= kind ir/CALL)
+                (let [called
+                        (match (get (.functions sigs) (.payload node))
+                          (Some [sig] sig)
+                          (_ (break :try (Err (Invalid (.id frame))))))
+                      parameter
+                        (if (>= (.next frame) (.count called))
+                            (.type child-node)
+                            (.type (get (.parameters sigs)
+                                        (+ (cast i64 (.start called))
+                                           (cast i64 (.next frame))))))]
+                  (set! how
+                        (if (ir/reference? model parameter)
+                            (: 0 u32)
+                            (if (ir/reference? model (.type child-node))
+                                (: 4 u32)
+                                (: 1 u32))))))
+              (when (= kind ir/INDIRECT-CALL)
+                (set! how
+                      (if (= (.next frame) 0)
+                          (: 0 u32)
+                          (if (ir/reference? model
+                                             (ir/indirect-parameter model
+                                                                    body
+                                                                    node
+                                                                    (.next frame)))
+                              (: 0 u32)
+                              (if (ir/reference? model (.type child-node))
+                                  (: 4 u32)
+                                  (: 1 u32))))))
+              (when (and (= kind ir/STORE)
+                         (= (.next frame) 0)
+                         (= (.kind (get (.nodes model)
+                                        (cast i64 (.type child-node))))
+                            k/POINTER))
+                (set! how 0))
+              ; The borrow creating a binding's owned slot transfers its initializer.
+              (when (and (= kind ir/BORROW)
+                         (contains? (.slots work)
+                                    (declarations/key 0 (.id frame))))
+                (set! how
+                      (if (contains? (.transfers work) (.id frame))
+                          (: 4 u32)
+                          (if (or (= (.payload node) 0) (= (.payload node) 2))
+                              (: 5 u32)
+                              (: 1 u32)))))
+              (when (and (= kind ir/BORROW)
+                         (= (.mode frame) 5)
+                         (or (= (.payload node) 1) (= (.payload node) 3)))
+                (set! how 1))
+              ; An owning place join acquires the selected fresh storage. Its
+              ; branches transfer ownership without materializing or destroying it.
+              (when (and (= kind ir/BORROW) (= (.payload node) 4)) (set! how 5))
+              ; Consuming a fresh owning place transfers its object. Reads of
+              ; existing/explicitly loaned places keep the ordinary move checks.
+              (when (and (= kind ir/LOAD)
+                         (ir/reference? model (.type child-node)))
+                (set! how
+                      (if (and (!= (owned-initializer model body id) 0)
+                               (not (explicit-loan? body id))
+                               (or (= (.mode frame) 1) (= (.mode frame) 4)))
+                          (: 5 u32)
+                          (: 0 u32))))
+              (set! (.next (elem (mut (.stack work)) position))
+                    (+ (.next frame) 1))
+              (push! (mut (.stack work))
+                     (Frame
+                       :id id
+                       :mode how
+                       :next 0
+                       :effect 0
+                       :saved -1
+                       :joined false)))
+            (do
+              (when (or (= kind ir/CONDITIONAL) (= kind ir/MATCH))
+                (let [current (get (.stack work) position)]
+                  (when (>= (.saved current) 0)
+                    (set! (.reachable work) (.joined current))
+                    (when (.joined current)
+                      (restore! (mut work)
+                                (+ (.saved current) (len (.states work)))))
+                    (trim! (mut work) (.saved current)))))
+              (when (and (.reachable work)
+                         (or (= kind ir/LOCAL) (= kind ir/PARAMETER)))
+                (when (and (= (.mode frame) 4)
+                           (ir/reference? model (.type node))
+                           (not (contains? (.slots work)
+                                           (place body (.id frame)))))
+                  (let [facts
+                          (match (get (.known properties)
+                                      (ir/pointee model (.type node)))
+                            (Some [facts] facts)
+                            (_ (zeroed own/Facts)))]
+                    (when (.affine facts)
+                      (break :try (Err (BorrowedMove (.id frame) (.id frame)))))))
+                (try! (access! plan
+                               (mut work)
+                               body
+                               (.id frame)
+                               (if (= (.mode frame) 3) (: 0 u32) (.mode frame)))))
+              (when (and (.reachable work)
+                         (= kind ir/LOAD)
+                         (or (= (.mode frame) 1) (= (.mode frame) 4)))
+                (let [facts
+                        (match (get (.known properties) (.type node))
+                          (Some [facts] facts)
+                          (_ (zeroed own/Facts)))
+                      value (child body node 0)
+                      base (place body value)]
+                  (when (.affine facts)
+                    (match (get (.slots work) base)
+                      (Some [slot]
+                            (if (!= (.type node)
+                                    (.type (get (.owners plan) (cast i64 slot))))
+                                (when (glue-reaches? model
+                                                     properties
+                                                     body
+                                                     value)
+                                  (break
+                                    :try
+                                      (Err (ProjectionMove (.id frame)
+                                                           (.key (get (.owners plan)
+                                                                      (cast i64
+                                                                            slot)))))))
+                                (try! (access! plan
+                                               (mut work)
+                                               body
+                                               (.id frame)
+                                               1))))
+                      (_ (try! (consume-part! plan
+                                              work
+                                              model
+                                              properties
+                                              body
+                                              (.id frame)
+                                              value
+                                              facts)))))))
+              ; Moving out of a field or element place lent to a by-value operand.
+              (when (and (.reachable work)
+                         (or (= kind ir/FIELD) (= kind ir/INDEX))
+                         (= (.mode frame) 4)
+                         (ir/reference? model (.type node)))
+                (let [facts
+                        (match (get (.known properties)
+                                    (ir/pointee model (.type node)))
+                          (Some [facts] facts)
+                          (_ (zeroed own/Facts)))]
+                  (when (.affine facts)
+                    (try! (consume-part! plan
+                                         work
+                                         model
+                                         properties
+                                         body
+                                         (.id frame)
+                                         (.id frame)
+                                         facts)))))
+              (when (acquisition? kind)
+                (let [start (.saved (get (.stack work) position))]
+                  (when (.reachable work)
+                    (for i (range start (len (.active work)))
+                      (let [owner
+                              (get (.active work)
+                                   (- (- (len (.active work)) 1) (- i start)))]
+                        (when (< (cast i64 owner) (len (.states work)))
+                          (break :try (Err (Invalid (.id frame)))))
+                        (when (!= (p/udiv (.key (get (.owners plan)
+                                                     (cast i64 owner)))
+                                          4294967296)
+                                  3)
+                          (push! (mut (.cleanups plan))
+                                 (Cleanup
+                                   :node (.id frame)
+                                   :owner owner
+                                   :before false))))))
+                  (loop (when (<= (len (.active work)) start) (break))
+                    (pop! (mut (.active work))))))
+              ; Discarding an affine value consumes and destroys that result. The
+              ; forwarding nodes delegate to their tail/selected branch, so each
+              ; path receives one cleanup before enclosing lexical owners leave.
+              (when (and (.reachable work)
+                         (= (.mode frame) 3)
+                         (or (= kind ir/CALL)
+                             (= kind ir/INDIRECT-CALL)
+                             (= kind ir/STRUCT)
+                             (= kind ir/SUM)
+                             (= kind ir/ARRAY)
+                             (= kind ir/ZEROED)))
+                (match (get (.known properties) (.type node))
+                  (Some [facts]
+                        (when (.drop facts)
+                          (let [slot (cast u32 (len (.owners plan)))]
+                            (push! (mut (.owners plan))
+                                   (Owner
+                                     :key (declarations/key 2 (.id frame))
+                                     :type (.type node)
+                                     :drop true))
+                            (push! (mut (.cleanups plan))
+                                   (Cleanup
+                                     :node (.id frame)
+                                     :owner slot
+                                     :before false)))))
+                  (_ 0)))
+              (when (and (.reachable work)
+                         (= kind ir/BORROW)
+                         (or (= (.payload node) 1)
+                             (= (.payload node) 3)
+                             (= (.payload node) 4))
+                         (not (or (= (.mode frame) 4) (= (.mode frame) 5)))
+                         (not (contains? (.slots work)
+                                         (declarations/key 0 (.id frame))))
+                         (not (contains? (.scrutinees work) (.id frame))))
+                (let [value (child body node 0)
+                      type
+                        (if (= (.payload node) 4)
+                            (ir/pointee model (.type node))
+                            (.type (get (.nodes body) (cast i64 value))))
+                      facts
+                        (match (get (.known properties) type)
+                          (Some [facts] facts)
+                          (_ (zeroed own/Facts)))]
+                  (when (and (.drop facts)
+                             (not (contains? (.slots work) (place body value))))
+                    (try! (temporary! (mut plan)
+                                      (mut work)
+                                      model
+                                      body
+                                      position
+                                      (.id frame)
+                                      type)))))
+              (when (and (.reachable work) (= kind ir/STORE))
+                (let [target (child body node 0)
+                      type (.type (get (.nodes body) (cast i64 target)))
+                      value-type (ir/pointee model type)
+                      facts
+                        (match (get (.known properties) value-type)
+                          (Some [facts] facts)
+                          (_ (zeroed own/Facts)))]
+                  ; Raw pointers never own the destination. A mutable reference to
+                  ; a whole local can reinitialize it, including after a move.
+                  (when (and (ir/reference? model type) (.affine facts))
+                    (match (get (.slots work) (place body target))
+                      (Some [slot]
+                            (when (!= value-type
+                                      (.type (get (.owners plan)
+                                                  (cast i64 slot))))
+                              (break :try (Err (Assignment (.id frame)))))
+                            (cleanup! (mut plan)
+                                      (mut work)
+                                      (.id frame)
+                                      slot
+                                      true)
+                            (set! (mut (.states work)) (cast i64 slot) (: 1 u8)))
+                      ; Assigning a field or element of an owner replaces a live
+                      ; part: once the new value is computed, the old one drops,
+                      ; unless no glue would have destroyed it.
+                      ; Through a mutable reference, likewise: the referent is live.
+                      (_ (match (get (.slots work)
+                                     (projection-root body target))
+                           (Some [slot]
+                                 (when (!= (get (.states work) (cast i64 slot))
+                                           1)
+                                   (break
+                                     :try
+                                       (Err (Moved (.id frame)
+                                                   (.key (get (.owners plan)
+                                                              (cast i64 slot))))))))
+                           (_ 0))
+                         (when (and (.drop facts)
+                                    (glue-reaches? model properties body target))
+                           (let [owner (cast u32 (len (.owners plan)))]
+                             (push! (mut (.owners plan))
+                                    (Owner
+                                      :key (declarations/key 2 target)
+                                      :type value-type
+                                      :drop true))
+                             (push! (mut (.cleanups plan))
+                                    (Cleanup
+                                      :node (.id frame)
+                                      :owner owner
+                                      :before true)))))))))
+              (when (and (.reachable work)
+                         (or (= kind ir/BREAK) (= kind ir/CONTINUE)))
+                (let [control
+                        (match (get (.controls work) (.payload node))
+                          (Some [control] control)
+                          (_ (break :try (Err (Invalid (.id frame))))))]
+                  (leave! (mut plan)
+                          (mut work)
+                          (.id frame)
+                          (cast i64 (.owners control)))
+                  (when (or (= kind ir/CONTINUE) (not (.block control)))
+                    (try! (same! plan work (.entry control) (.id frame) 3)))
+                  (when (= kind ir/BREAK)
+                    (if (.exits control)
+                        (try! (same! plan
+                                     work
+                                     (.exit control)
+                                     (.id frame)
+                                     (if (.block control) (: 2 u32) (: 3 u32))))
+                        (do
+                          (save! (mut work) (.exit control))
+                          (set! (mut (.controls work))
+                                (.payload node)
+                                (Control
+                                  :entry (.entry control)
+                                  :exit (.exit control)
+                                  :owners (.owners control)
+                                  :exits true
+                                  :block (.block control))))))
+                  (set! (.reachable work) false)))
+              (when (= kind ir/LET)
+                (match (get (.wild work) (.id frame))
+                  (Some [slot]
+                        (when (.reachable work)
+                          (cleanup! (mut plan)
+                                    (mut work)
+                                    (.id frame)
+                                    slot
+                                    false)
+                          (set! (mut (.states work)) (cast i64 slot) (: 0 u8)))
+                        (when (and (> (len (.active work)) 0)
+                                   (= (get (.active work)
+                                           (- (len (.active work)) 1))
+                                      slot))
+                          (pop! (mut (.active work)))))
+                  (_ 0)))
+              (when (= kind ir/LET)
+                (for i (range 0 (- (cast i64 (.count node)) 1))
+                  (let [initializer
+                          (child body
+                                 node
+                                 (cast u32 (- (- (cast i64 (.count node)) 2) i)))]
+                    (match (get (.slots work) (declarations/key 0 initializer))
+                      (Some [slot]
+                            (when (.reachable work)
+                              (cleanup! (mut plan)
+                                        (mut work)
+                                        (.id frame)
+                                        slot
+                                        false)
+                              (set! (mut (.states work))
+                                    (cast i64 slot)
+                                    (: 0 u8)))
+                            (when (and (> (len (.active work)) 0)
+                                       (= (get (.active work)
+                                               (- (len (.active work)) 1))
+                                          slot))
+                              (pop! (mut (.active work)))))
+                      (_ 0)))))
+              (when (= kind ir/LOOP)
+                (let [control
+                        (match (get (.controls work) (.payload node))
+                          (Some [control] control)
+                          (_ (break :try (Err (Invalid (.id frame))))))]
+                  (when (.reachable work)
+                    (try! (same! plan work (.entry control) (.id frame) 3)))
+                  (set! (.reachable work) (.exits control))
+                  (when (.exits control) (restore! (mut work) (.exit control)))
+                  (trim! (mut work) (.entry control))
+                  (remove! (mut (.controls work)) (.payload node))))
+              (when (and (.reachable work) (ir/bottom? model (.type node)))
+                (set! (.reachable work) false))
+              (pop! (mut (.stack work)))))))
+    (when (.reachable work)
+      (for i (range 0 (len (.states work)))
+        (cleanup! (mut plan)
+                  (mut work)
+                  (.root body)
+                  (cast u32 (- (- (len (.states work)) 1) i))
+                  false)))
+    (Ok true)))
+
+(defn plan! [(properties (mut own/Table))
+             (model (mut types/Table))
+             (metadata traits/Context)
+             (source fields/Table)
+             (bound (mut fields/Instances))
+             (parameters kinds/Table)
+             (sigs signatures/Table)
+             (sig signatures/Signature)
+             (escapes Escapes)
+             (body (mut ir/Body))] (-> (Result Plan Error))
+  (if (!= (ir/machine-body body) 0)
+      (Ok (Plan
+            :owners (ArrayList::new [Owner] (.alc (.nodes model)))
+            :cleanups (ArrayList::new [Cleanup] (.alc (.nodes model)))))
+      (let [a (.alc (.nodes model))
+            (mut plan)
+              (Plan
+                :owners (ArrayList::new [Owner] a)
+                :cleanups (ArrayList::new [Cleanup] a))
+            (mut work)
+              (Work
+                :slots (HashMap::new-scalar [u64 u32] a)
+                :states (ArrayList::new [u8] a)
+                :snapshots (ArrayList::new [u8] a)
+                :active (ArrayList::new [u32] a)
+                :transfers (HashMap::new-scalar [u32 u32] a)
+                :controls (HashMap::new-scalar [u32 Control] a)
+                :stack (ArrayList::new [Frame] a)
+                :effects (ArrayList::new [u64] a)
+                :reachable true
+                :scoped (> (len (.targets body)) 1)
+                :scrutinees (HashMap::new-scalar [u32 u32] a)
+                :wild (HashMap::new-scalar [u32 u32] a)
+                :takes (.calls escapes)
+                :take (.take escapes)
+                :cleanups (.cleanups escapes))
+            (mut initializers) (HashMap::new-scalar [u32 bool] a)
+            result
+              (try
+                (for i (range 0 (cast i64 (.count sig)))
+                  (let [type
+                          (.type (get (.parameters sigs)
+                                      (+ (cast i64 (.start sig)) i)))
+                        facts
+                          (try! (match (own/get! (mut properties)
+                                                 (mut model)
+                                                 metadata
+                                                 source
+                                                 (mut bound)
+                                                 parameters
+                                                 type)
+                                  (Ok [facts] (Ok [own/Facts Error] facts))
+                                  (Err [error]
+                                       (Err [own/Facts Error] (Types error)))))]
+                    (remember! (mut plan)
+                               (mut work)
+                               (declarations/key 1 (cast u32 i))
+                               type
+                               (if (.forget escapes)
+                                   (let [(mut kept) facts]
+                                     (set! (.drop kept) false)
+                                     kept)
+                                   facts)
+                               true)))
+                ; Owned-match payloads are owners before the initializers that may
+                ; move them are classified.
+                (for id (range 1 (len (.nodes body)))
+                  (let [node (get (.nodes body) id)
+                        scrutinee
+                          (if (= (.kind node) ir/MATCH)
+                              (child body node 0)
+                              (: 0 u32))
+                        value (get (.nodes body) (cast i64 scrutinee))]
+                    (when (and (!= scrutinee 0)
+                               (= (.kind value) ir/BORROW)
+                               (or (= (.payload value) 1)
+                                   (= (.payload value) 3))
+                               (= (.count value) 1))
+                      (let [whole
+                              (.type (get (.nodes body)
+                                          (cast i64 (child body value 0))))
+                            facts
+                              (try! (match (own/get! (mut properties)
+                                                     (mut model)
+                                                     metadata
+                                                     source
+                                                     (mut bound)
+                                                     parameters
+                                                     whole)
+                                      (Ok [facts] (Ok [own/Facts Error] facts))
+                                      (Err [error]
+                                           (Err [own/Facts Error] (Types error)))))]
+                        (when (.affine facts)
+                          (set! (mut (.scrutinees work))
+                                scrutinee
+                                (cast u32 id))
+                          (for a (range 1 (cast i64 (.count node)))
+                            (let [arm
+                                    (get (.nodes body)
+                                         (cast i64
+                                               (child body node (cast u32 a))))
+                                  count (arm-owners body arm)]
+                              (if (= (get (.operands body)
+                                          (+ (cast i64 (.payload node)) (- a 1)))
+                                     4294967295)
+                                  (do
+                                    (set! (mut (.wild work))
+                                          (child body node (cast u32 a))
+                                          (cast u32 (len (.owners plan))))
+                                    (remember! (mut plan)
+                                               (mut work)
+                                               (declarations/key 2 scrutinee)
+                                               whole
+                                               facts
+                                               false))
+                                  (for i (range 0 (cast i64 count))
+                                    (let [payload (child body arm (cast u32 i))
+                                          type
+                                            (ir/pointee model
+                                                        (.type (get (.nodes body)
+                                                                    (cast i64
+                                                                          payload))))
+                                          field
+                                            (try! (match (own/get! (mut properties)
+                                                                   (mut model)
+                                                                   metadata
+                                                                   source
+                                                                   (mut bound)
+                                                                   parameters
+                                                                   type)
+                                                    (Ok [facts]
+                                                        (Ok [own/Facts Error]
+                                                            facts))
+                                                    (Err [error]
+                                                         (Err [own/Facts Error]
+                                                              (Types error)))))]
+                                      (remember! (mut plan)
+                                                 (mut work)
+                                                 (declarations/key 0 payload)
+                                                 type
+                                                 field
+                                                 false)))))))))))
+                (for node (.nodes body)
+                  (when (= (.kind node) ir/LET)
+                    (for i (range 0 (- (cast i64 (.count node)) 1))
+                      (set! (mut initializers)
+                            (child body node (cast u32 i))
+                            true))))
+                (for id (range 1 (len (.nodes body)))
+                  (when (contains? initializers (cast u32 id))
+                    (let [node (get (.nodes body) id)
+                          owned (owned-initializer model body (cast u32 id))
+                          origin
+                            (if (and (= (.kind node) ir/BORROW)
+                                     (= (.payload node) 0))
+                                (child body node 0)
+                                (: 0 u32))
+                          transfer
+                            (and (= owned 0)
+                                 (!= origin 0)
+                                 (not (explicit-loan? body origin))
+                                 (contains? (.slots work) (place body origin)))
+                          type
+                            (if (!= owned 0)
+                                owned
+                                (if transfer
+                                    (ir/pointee model (.type node))
+                                    (.type node)))
+                          facts
+                            (try! (match (own/get! (mut properties)
+                                                   (mut model)
+                                                   metadata
+                                                   source
+                                                   (mut bound)
+                                                   parameters
+                                                   type)
+                                    (Ok [facts] (Ok [own/Facts Error] facts))
+                                    (Err [error]
+                                         (Err [own/Facts Error] (Types error)))))]
+                      (when (and transfer (.affine facts))
+                        (set! (mut (.transfers work)) (cast u32 id) type))
+                      (remember! (mut plan)
+                                 (mut work)
+                                 (declarations/key 0 (cast u32 id))
+                                 type
+                                 facts
+                                 false))))
+                (for id (range 1 (len (.nodes body)))
+                  (let [node (get (.nodes body) id)
+                        type (.type node)]
+                    (when (or (ir/inferring? (.kind node))
+                              (= (.kind node) ir/GENERIC-CALL)
+                              (ir/retry-call? (.kind node))
+                              (= (.kind node) ir/CODE-CALL))
+                      (break :try (Err (Invalid (cast u32 id)))))
+                    (when (= (.kind node) ir/FUNCTION-ADDRESS)
+                      (let [called
+                              (match (get (.functions sigs) (.payload node))
+                                (Some [called] called)
+                                (_ (break :try (Err (Invalid (cast u32 id))))))]
+                        (when (!= (len (types/arguments model type))
+                                  (+ (cast i64 (.count called)) 2))
+                          (break :try (Err (Invalid (cast u32 id)))))
+                        (for i (range 0 (cast i64 (.count called)))
+                          (let [declared
+                                  (.type (get (.parameters sigs)
+                                              (+ (cast i64 (.start called)) i)))
+                                desired
+                                  (get (types/arguments model type) (+ i 1))]
+                            (when (and (ir/reference? model desired)
+                                       (not (ir/reference? model declared)))
+                              (match (own/get! (mut properties)
+                                               (mut model)
+                                               metadata
+                                               source
+                                               (mut bound)
+                                               parameters
+                                               declared)
+                                (Err [error] (break :try (Err (Types error))))
+                                (Ok [facts]
+                                    (when (.affine facts)
+                                      (break
+                                        :try
+                                          (Err (BorrowedAddress (cast u32 id))))))))))))
+                    (when (ir/reference? model type)
+                      (match (own/get! (mut properties)
+                                       (mut model)
+                                       metadata
+                                       source
+                                       (mut bound)
+                                       parameters
+                                       (ir/pointee model type))
+                        (Ok [_] 0)
+                        (Err [error] (break :try (Err (Types error))))))
+                    (match (own/get! (mut properties)
+                                     (mut model)
+                                     metadata
+                                     source
+                                     (mut bound)
+                                     parameters
+                                     type)
+                      (Ok [_] 0)
+                      (Err [error] (break :try (Err (Types error)))))))
+                (try! (check! (mut plan)
+                              (mut work)
+                              model
+                              properties
+                              sigs
+                              (.result sig)
+                              body))
+                (materialize! model (mut body) (mut plan) (.transfers work)))]
+        (free! (mut initializers))
+        (free! (mut (.slots work)))
+        (free! (mut (.states work)))
+        (free! (mut (.snapshots work)))
+        (free! (mut (.active work)))
+        (free! (mut (.transfers work)))
+        (free! (mut (.controls work)))
+        (free! (mut (.stack work)))
+        (free! (mut (.effects work)))
+        (free! (mut (.scrutinees work)))
+        (free! (mut (.wild work)))
+        (match result
+          (Ok [_] (Ok plan))
+          (Err [error] (free-plan! (mut plan)) (Err error))))))

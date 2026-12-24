@@ -1,0 +1,250 @@
+(module rewrite.tests.llvm_types)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [from-cstr])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern LLVMPrintTypeToString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetTypeKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(defn type-id [(table (mut types/Table))
+               (kind u32)
+               (identity u64)
+               (args (slice u32))] (-> u32)
+  (match (types/intern! (mut table) kind identity args)
+    (Err [_] (do (assert false) 0))
+    (Ok [id] id)))
+
+(defn lower [(state (mut llvm/Lowerer)) (id u32)] (-> (ptr i8))
+  (match (llvm/get! (mut state) id)
+    (Err [_] (do (assert false) (p/cast (ptr i8) 0)))
+    (Ok [type] type)))
+
+(defn printed [(type (ptr i8)) (expected (slice u8))] (-> void)
+  (let [text (LLVMPrintTypeToString type)]
+    (assert-eq (from-cstr text) expected)
+    (LLVMDisposeMessage text)))
+
+(defn init [(state (mut llvm/Lowerer)) (model (ptr types/Table))] (-> void)
+  (match (llvm/init! (mut state) model (malloc-allocator))
+    (Err [_] (assert false))
+    (Ok [_] 0)))
+
+(deftest real-llvm-scalar-pointer-and-aggregate-types
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        signed (type-id (mut model) k/SIGNED 7 [])
+        unsigned (type-id (mut model) k/UNSIGNED 7 [])
+        float (type-id (mut model) k/FLOAT 32 [])
+        double (type-id (mut model) k/FLOAT 64 [])
+        boolean (type-id (mut model) k/BOOL 0 [])
+        void (type-id (mut model) k/VOID 0 [])
+        four (type-id (mut model) k/INTEGER-CONSTANT 4 [])
+        pointer (type-id (mut model) k/POINTER 0 [signed])
+        array (type-id (mut model) k/ARRAY 0 [signed four])
+        vector (type-id (mut model) k/VECTOR 0 [float four])
+        slice (type-id (mut model) k/SLICE 0 [unsigned])]
+    (init (mut state) (mut model))
+    (printed (lower (mut state) signed) "i7")
+    (assert (= (lower (mut state) signed) (lower (mut state) unsigned)))
+    (assert (!= signed unsigned))
+    (printed (lower (mut state) float) "float")
+    (printed (lower (mut state) double) "double")
+    (printed (lower (mut state) boolean) "i1")
+    (printed (lower (mut state) void) "void")
+    (printed (lower (mut state) pointer) "ptr")
+    (printed (lower (mut state) array) "[4 x i7]")
+    (printed (lower (mut state) vector) "<4 x float>")
+    (printed (lower (mut state) slice) "{ ptr, i64 }")
+    (assert-eq (LLVMGetTypeKind (lower (mut state) array)) 11)
+    (llvm/close! (mut state))
+    (llvm/close! (mut state))
+    (match (llvm/get! (mut state) signed)
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error (llvm/Closed [] (assert true)) (_ (assert false)))))
+    (let [(mut other) (types/new a)
+          same-id (type-id (mut other) k/SIGNED 32 [])]
+      (assert-eq same-id signed)
+      (init (mut state) (mut other))
+      (assert-eq (len (.cache state)) 0)
+      (printed (lower (mut state) same-id) "i32")
+      (llvm/close! (mut state))
+      (types/free-table! (mut other)))
+    (types/free-table! (mut model))))
+
+(deftest function-values-and-structural-signatures-are-distinct
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        cc (type-id (mut model) k/RESOLVED-CONVENTION 0 [])
+        i32 (type-id (mut model) k/SIGNED 32 [])
+        i64 (type-id (mut model) k/SIGNED 64 [])
+        pointer (type-id (mut model) k/POINTER 0 [i64])
+        function (type-id (mut model) k/FUNCTION 0 [cc i32 pointer i64])]
+    (init (mut state) (mut model))
+    (printed (lower (mut state) function) "ptr")
+    (match (llvm/raw-signature! (mut state) function)
+      (Err [_] (assert false))
+      (Ok [type]
+          (printed type "i64 (i32, ptr)")
+          (match (llvm/raw-signature! (mut state) function)
+            (Ok [again] (assert-eq again type))
+            (_ (assert false)))
+          (assert-eq (len (.function-types state)) 1)))
+    (llvm/close! (mut state))
+    (match (llvm/raw-signature! (mut state) function)
+      (Err [(llvm/Closed)] 0)
+      (_ (assert false)))
+    (types/free-table! (mut model))))
+
+(deftest unresolved-and-malformed-types-fail-before-llvm-construction
+  (for kind [k/UNRESOLVED-TYPE k/INFERENCE k/INFERENCE-SCOPE]
+    (let [a (malloc-allocator)
+          (mut model) (types/new a)
+          (mut state) (zeroed llvm/Lowerer)
+          unresolved (type-id (mut model) kind 42 [])
+          pointer (type-id (mut model) k/POINTER 0 [unresolved])
+          void (type-id (mut model) k/VOID 0 [])
+          zero (type-id (mut model) k/INTEGER-CONSTANT 0 [])
+          array (type-id (mut model) k/ARRAY 0 [void zero])
+          bad-width (type-id (mut model) k/SIGNED 0 [])
+          vector (type-id (mut model) k/VECTOR 0 [bad-width zero])]
+      (init (mut state) (mut model))
+      (match (llvm/get! (mut state) pointer)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (llvm/Unresolved [id] (assert-eq id unresolved))
+               (_ (assert false)))))
+      (for id [array bad-width vector]
+        (match (llvm/get! (mut state) id)
+          (Ok [_] (assert false))
+          (Err [_] (assert true))))
+      (assert-eq (p/cast u64 (get (.cache state) (cast i64 pointer))) 0)
+      (match (llvm/init! (mut state) (mut model) a)
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (llvm/AlreadyOpen [] (assert true))
+               (_ (assert false)))))
+      (llvm/close! (mut state))
+      (types/free-table! (mut model)))))
+
+(deftest growing-model-and-deep-aggregate-dependencies
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        integer (type-id (mut model) k/UNSIGNED 8 [])
+        one (type-id (mut model) k/INTEGER-CONSTANT 1 [])
+        (mut root) integer]
+    (init (mut state) (mut model))
+    (printed (lower (mut state) integer) "i8")
+    (for i (range 0 10000)
+      (set! root (type-id (mut model) k/ARRAY 0 [root one])))
+    (assert-eq (LLVMGetTypeKind (lower (mut state) root)) 11)
+    (assert-eq (len (.cache state)) (len (.nodes model)))
+    (printed (lower (mut state) integer) "i8")
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMAddFunction :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMConstInt :cc (cc/C) [(ptr i8) u64 i32] (-> (ptr i8)))
+
+(extern LLVMBuildRet :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMVerifyModule :cc (cc/C) [(ptr i8) i32 (ptr (ptr i8))] (-> i32))
+
+(deftest lowered-signature-builds-a-verifiable-llvm-function
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        cc (type-id (mut model) k/RESOLVED-CONVENTION 0 [])
+        integer (type-id (mut model) k/SIGNED 64 [])
+        function (type-id (mut model) k/FUNCTION 0 [cc integer])]
+    (init (mut state) (mut model))
+    (let [signature
+            (match (llvm/raw-signature! (mut state) function)
+              (Err [_] (do (assert false) (p/cast (ptr i8) 0)))
+              (Ok [type] type))
+          module
+            (LLVMModuleCreateWithNameInContext c"type-lowering"
+                                               (.context state))
+          answer (LLVMAddFunction module c"answer" signature)
+          entry (LLVMAppendBasicBlockInContext (.context state) answer c"entry")
+          builder (LLVMCreateBuilderInContext (.context state))
+          (mut message) (p/cast (ptr i8) 0)]
+      (LLVMPositionBuilderAtEnd builder entry)
+      (LLVMBuildRet builder (LLVMConstInt (lower (mut state) integer) 42 0))
+      (assert-eq (LLVMVerifyModule module 2 (mut message)) 0)
+      (when (!= (p/cast u64 message) 0) (LLVMDisposeMessage message))
+      (LLVMDisposeBuilder builder)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(deftest code-handles-lower-as-pointers-with-strict-canonical-shape
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        code (type-id (mut model) k/CODE 0 [])
+        bad-identity (type-id (mut model) k/CODE 1 [])
+        bad-arguments (type-id (mut model) k/CODE 0 [code])
+        builder (type-id (mut model) k/CODE-BUILDER 0 [])
+        bad-builder-id (type-id (mut model) k/CODE-BUILDER 1 [])
+        bad-builder-args (type-id (mut model) k/CODE-BUILDER 0 [code])]
+    (init (mut state) (p/cast (ptr types/Table) (mut model)))
+    (assert-eq (LLVMGetTypeKind (lower (mut state) code)) (: 12 u32))
+    (assert-eq (lower (mut state) builder) (lower (mut state) code))
+    (assert (!= builder code))
+    (for id [bad-identity bad-arguments bad-builder-id bad-builder-args]
+      (match (llvm/get! (mut state) id) (Ok [_] (assert false)) (Err [_] 0)))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(deftest dynamic-traits-have-distinct-type-identities-and-two-pointer-storage
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)
+        first (type-id (mut model) k/DYNAMIC-TRAIT 1 [])
+        second (type-id (mut model) k/DYNAMIC-TRAIT 2 [])
+        invalid (type-id (mut model) k/DYNAMIC-TRAIT 0 [])
+        malformed (type-id (mut model) k/DYNAMIC-TRAIT 1 [first])]
+    (init (mut state) (mut model))
+    (assert (!= first second))
+    (printed (lower (mut state) first) "{ ptr, ptr }")
+    (assert-eq (lower (mut state) first) (lower (mut state) second))
+    (for id [invalid malformed]
+      (match (llvm/get! (mut state) id)
+        (Err [(llvm/InvalidType [_])] 0)
+        (_ (assert false))))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))

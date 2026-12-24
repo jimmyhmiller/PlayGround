@@ -1,0 +1,476 @@
+(module rewrite.tests.types)
+(import "rewrite.types" :as types)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+(defn make-type [(table (mut types/Table))
+                 (kind u32)
+                 (identity u64)
+                 (args (slice u32))] (-> u32)
+  (match (types/intern! (mut table) kind identity args)
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(deftest canonical-keys-and-stable-ids
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        integer (make-type (mut table) 1 64 [])
+        pointer (make-type (mut table) 2 0 [integer])
+        (mut arguments) [integer pointer]
+        function (make-type (mut table) 3 1 arguments)]
+    (assert-eq (sizeof types/Node) 24)
+    (set! (mut arguments) 0 pointer)
+    (assert-eq (get (types/arguments table function) 0) integer)
+    (for i (range 0 5000) (make-type (mut table) 4 (cast u64 i) []))
+    (let [before (len (.nodes table))
+          argument-count (len (.arguments table))]
+      (assert-eq (make-type (mut table) 1 64 []) integer)
+      (assert-eq (make-type (mut table) 2 0 [integer]) pointer)
+      (assert-eq (make-type (mut table) 3 1 [integer pointer]) function)
+      (assert-eq (len (.nodes table)) before)
+      (assert-eq (len (.arguments table)) argument-count))
+    (assert (!= (make-type (mut table) 3 2 [integer pointer]) function))
+    (assert (!= (make-type (mut table) 3 1 [pointer integer]) function))
+    (assert (!= (make-type (mut table) 5 4294967296 [])
+                (make-type (mut table) 5 8589934592 [])))
+    (types/free-table! (mut table))))
+
+(deftest full-fingerprint-collisions-compare-structure
+  (let [(mut table) (types/new (malloc-allocator))
+        first (: 64 u64)
+        second
+          (p/ixor first
+                  (p/ixor (types/mix (: 14695981039346656037 u64) 1)
+                          (types/mix (: 14695981039346656037 u64) 2)))
+        left (make-type (mut table) 1 first [])
+        right (make-type (mut table) 2 second [])]
+    ; Construct an actual 64-bit fingerprint collision, not just a bucket clash.
+    (assert-eq (types/fingerprint 1 first []) (types/fingerprint 2 second []))
+    (assert (!= left right))
+    (assert-eq (len (.buckets table)) 1)
+    (assert-eq (make-type (mut table) 1 first []) left)
+    (assert-eq (make-type (mut table) 2 second []) right)
+    (types/free-table! (mut table))))
+
+(deftest borrowed-argument-slices-survive-pool-growth
+  (let [(mut table) (types/new (malloc-allocator))
+        leaf (make-type (mut table) 1 64 [])
+        (mut children) (ArrayList::new [u32] (malloc-allocator))]
+    (for i (range 0 64)
+      (push! (mut children) (make-type (mut table) 1 (cast u64 i) [])))
+    (let [original (make-type (mut table) 2 0 (slice children))
+          borrowed (types/arguments table original)]
+      (assert (> (+ (len (.arguments table)) (len borrowed))
+                 (cap (.arguments table))))
+      (let [copy (make-type (mut table) 2 1 borrowed)]
+        (assert (!= copy original))
+        (for i (range 0 64)
+          (assert-eq (get (types/arguments table copy) i) (get children i)))
+        (let [suffix (subslice (types/arguments table original) 7 63)
+              copied (make-type (mut table) 2 2 suffix)]
+          (for i (range 0 56)
+            (assert-eq (get (types/arguments table copied) i)
+                       (get children (+ i 7)))))
+        (assert-eq (len (types/arguments table original)) 64)))
+    (free! (mut children))
+    (types/free-table! (mut table))))
+
+(deftest parallel-specialization-reuses-unchanged-types
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        parameter-t (make-type (mut table) 10 4294967296 [])
+        parameter-u (make-type (mut table) 10 4294967297 [])
+        integer (make-type (mut table) 1 64 [])
+        pointer (make-type (mut table) 2 0 [parameter-t])
+        root (make-type (mut table) 3 0 [pointer parameter-u])
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (match (types/substitute! (mut table) root replacements)
+      (Err [_] (assert false))
+      (Ok [id] (assert-eq id root)))
+    (set! (mut replacements) parameter-t parameter-u)
+    (set! (mut replacements) parameter-u integer)
+    (let [expected-pointer (make-type (mut table) 2 0 [parameter-u])
+          expected (make-type (mut table) 3 0 [expected-pointer integer])
+          before (len (.nodes table))]
+      (match (types/substitute! (mut table) root replacements)
+        (Err [_] (assert false))
+        (Ok [id] (assert-eq id expected)))
+      (assert-eq (len (.nodes table)) before)
+      (assert-eq (get (types/arguments table root) 0) pointer))
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(deftest deep-specialization-uses-an-explicit-worklist
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        parameter (make-type (mut table) 10 1 [])
+        integer (make-type (mut table) 1 64 [])
+        (mut root) parameter
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (for i (range 0 10000) (set! root (make-type (mut table) 2 0 [root])))
+    (set! (mut replacements) parameter integer)
+    (match (types/substitute! (mut table) root replacements)
+      (Err [_] (assert false))
+      (Ok [id]
+          (let [(mut current) id]
+            (for i (range 0 10000)
+              (set! current (get (types/arguments table current) 0)))
+            (assert-eq current integer))))
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(deftest invalid-keys-do-not-publish-nodes
+  (let [(mut table) (types/new (malloc-allocator))]
+    (for child [(: 0 u32) (: 1 u32) (: 4294967295 u32)]
+      (match (types/intern! (mut table) 1 0 [child])
+        (Ok [_] (assert false))
+        (Err [_] (assert true))))
+    (match (types/intern! (mut table) 0 0 [])
+      (Ok [_] (assert false))
+      (Err [_] (assert true)))
+    (assert-eq (len (.nodes table)) 1)
+    (assert-eq (len (.arguments table)) 0)
+    (assert (types/fits? 4294967295 4294967295 0))
+    (assert (not (types/fits? 4294967296 0 0)))
+    (assert (not (types/fits? 1 4294967295 1)))
+    (types/free-table! (mut table))))
+
+(deftest invalid-substitutions-do-not-publish-types
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        leaf (make-type (mut table) 1 64 [])
+        root (make-type (mut table) 2 0 [leaf])
+        before (len (.nodes table))
+        before-args (len (.arguments table))
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (set! (mut replacements) leaf (cast u32 before))
+    (match (types/substitute! (mut table) root replacements)
+      (Ok [_] (assert false))
+      (Err [_] (assert true)))
+    (assert-eq (len (.nodes table)) before)
+    (assert-eq (len (.arguments table)) before-args)
+    (match (types/substitute! (mut table) 0 replacements)
+      (Ok [_] (assert false))
+      (Err [_] (assert true)))
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(deftest batch-substitution-shares-deep-and-wide-type-graphs
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        t (make-type (mut table) 19 1 [])
+        u (make-type (mut table) 19 2 [])
+        integer (make-type (mut table) 1 64 [])
+        (mut deep) t
+        (mut roots) (ArrayList::new [u32] a)
+        (mut children) (ArrayList::new [u32] a)
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (for i (range 0 10000) (set! deep (make-type (mut table) 10 0 [deep])))
+    (for i (range 0 10000) (push! (mut children) deep) (push! (mut roots) deep))
+    (let [wide (make-type (mut table) 16 0 (slice children))]
+      (push! (mut roots) wide)
+      (push! (mut roots) u)
+      ; Parallel substitution must leave the inserted U unchanged even though
+      ; another replacement maps U to an integer.
+      (set! (mut replacements) t u)
+      (set! (mut replacements) u integer)
+      (let [before (len (.nodes table))]
+        (match (types/substitute-many! (mut table) (slice roots) replacements)
+          (Err [_] (assert false))
+          (Ok [values]
+              (let [(mut output) values
+                    first (get output 0)]
+                (assert-eq (len output) 10002)
+                (for i (range 0 10000) (assert-eq (get output i) first))
+                (for child (types/arguments table (get output 10000))
+                  (assert-eq child first))
+                (assert-eq (get output 10001) integer)
+                (let [(mut leaf) first]
+                  (for i (range 0 10000)
+                    (set! leaf (get (types/arguments table leaf) 0)))
+                  (assert-eq leaf u))
+                (assert-eq (- (len (.nodes table)) before) 10001)
+                (let [canonical-count (len (.nodes table))]
+                  (match (types/substitute-many! (mut table)
+                                                 (slice roots)
+                                                 replacements)
+                    (Err [_] (assert false))
+                    (Ok [again]
+                        (let [(mut owned) again]
+                          (for i (range 0 (len output))
+                            (assert-eq (get output i) (get owned i)))
+                          (free! (mut owned)))))
+                  (assert-eq (len (.nodes table)) canonical-count))
+                (free! (mut output)))))))
+    (free! (mut children))
+    (free! (mut roots))
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(deftest batch-substitution-copies-borrowed-roots-before-pool-growth
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        t (make-type (mut table) 19 1 [])
+        integer (make-type (mut table) 1 64 [])
+        (mut roots) (ArrayList::new [u32] a)
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (for i (range 0 64)
+      (push! (mut roots) (make-type (mut table) 10 (cast u64 i) [t])))
+    (let [forest (make-type (mut table) 16 0 (slice roots))
+          before-capacity (cap (.arguments table))]
+      (set! (mut replacements) t integer)
+      (match (types/substitute-many! (mut table)
+                                     (types/arguments table forest)
+                                     replacements)
+        (Err [_] (assert false))
+        (Ok [values]
+            (let [(mut output) values]
+              (assert-eq (len output) 64)
+              (assert (> (cap (.arguments table)) before-capacity))
+              (for i (range 0 64)
+                (assert-eq (get output i)
+                           (make-type (mut table) 10 (cast u64 i) [integer]))
+                (assert-eq (get (types/arguments table (get roots i)) 0) t))
+              (free! (mut output))))))
+    (free! (mut roots))
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(deftest batch-substitution-validates-all-inputs-before-publishing
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        t (make-type (mut table) 19 1 [])
+        integer (make-type (mut table) 1 64 [])
+        root (make-type (mut table) 10 0 [t])
+        before (len (.nodes table))
+        before-args (len (.arguments table))
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (set! (mut replacements) t integer)
+    (match (types/substitute-many! (mut table) [root (: 0 u32)] replacements)
+      (Ok [values]
+          (let [(mut owned) values] (free! (mut owned)) (assert false)))
+      (Err [_] 0))
+    (assert-eq (len (.nodes table)) before)
+    (assert-eq (len (.arguments table)) before-args)
+    (match (types/substitute-many! (mut table) [] replacements)
+      (Err [_] (assert false))
+      (Ok [values]
+          (let [(mut owned) values]
+            (assert-eq (len owned) 0)
+            (free! (mut owned)))))
+    (set! (mut replacements) (: 0 u32) integer)
+    (match (types/substitute-many! (mut table) [] replacements)
+      (Ok [values]
+          (let [(mut owned) values] (free! (mut owned)) (assert false)))
+      (Err [_] 0))
+    (assert-eq (len (.nodes table)) before)
+    (assert-eq (len (.arguments table)) before-args)
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(import "rewrite.constant_values" :as values)
+(import "rewrite.type_kinds" :as k)
+
+(deftest published-value-atoms-preserve-signedness-and-never-truncate-wide-values
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut pool) (values/new a)
+        signed (make-type (mut model) k/SIGNED 8 [])
+        unsigned (make-type (mut model) k/UNSIGNED 8 [])
+        boolean (make-type (mut model) k/BOOL 0 [])
+        wide (make-type (mut model) k/UNSIGNED 128 [])]
+    (match (types/value-constant! (mut model) 1)
+      (Ok [(None)] 0)
+      (_ (assert false)))
+    (for owner [(: 1 u32) 2 3 4]
+      (let [value
+              (values/Value
+                :low (if (= owner 3) (: 1 u64) 255)
+                :high (if (= owner 4) (: 1 u64) 0)
+                :type
+                  (cond (= owner 1) signed
+                        (= owner 2) unsigned
+                        (= owner 3) boolean
+                        :else wide)
+                :flags 0)]
+        (match (values/publish! (mut pool) owner value)
+          (Ok [_] 0)
+          (_ (assert false)))))
+    (set! (.constants model) (p/cast (ptr values/Table) (mut pool)))
+    (let [negative
+            (match (types/value-constant! (mut model) 1)
+              (Ok [(Some [id])] id)
+              (_ (do (assert false) (: 0 u32))))
+          positive
+            (match (types/value-constant! (mut model) 2)
+              (Ok [(Some [id])] id)
+              (_ (do (assert false) (: 0 u32))))
+          truth
+            (match (types/value-constant! (mut model) 3)
+              (Ok [(Some [id])] id)
+              (_ (do (assert false) (: 0 u32))))]
+      (assert-eq (.identity (get (.nodes model) (cast i64 negative)))
+                 (p/cast u64 (: -1 i64)))
+      (assert-eq (.identity (get (.nodes model) (cast i64 positive)))
+                 (: 255 u64))
+      (assert-eq (.kind (get (.nodes model) (cast i64 truth)))
+                 k/BOOLEAN-CONSTANT)
+      (assert-eq negative
+                 (make-type (mut model)
+                            k/INTEGER-CONSTANT
+                            (p/cast u64 (: -1 i64))
+                            [])))
+    (match (types/value-constant! (mut model) 4)
+      (Ok [(None)] 0)
+      (_ (assert false)))
+    (match (types/value-constant! (mut model) 99)
+      (Ok [(None)] 0)
+      (_ (assert false)))
+    (set! (.constants model) (p/cast (ptr values/Table) 0))
+    (values/free-table! (mut pool))
+    (types/free-table! (mut model))))
+
+(deftest generic-pack-bindings-preserve-prefix-suffix-empty-and-canonical-values
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        integer (make-type (mut table) 1 64 [])
+        boolean (make-type (mut table) 4 0 [])
+        (mut first)
+          (match (types/pack-arguments! (mut table)
+                                        [integer boolean integer boolean]
+                                        1
+                                        1)
+            (Ok [values] values)
+            (_ (do (assert false) (ArrayList::new [u32] a))))
+        packed (get first 1)]
+    (assert-eq (len first) 3)
+    (assert-eq (get first 0) integer)
+    (assert-eq (get first 2) boolean)
+    (assert-eq (.kind (get (.nodes table) (cast i64 packed))) k/TYPE-PACK)
+    (assert-eq (len (types/arguments table packed)) 2)
+    (assert-eq (get (types/arguments table packed) 0) boolean)
+    (assert-eq (get (types/arguments table packed) 1) integer)
+    (let [(mut again)
+            (match (types/pack-arguments! (mut table) (slice first) 1 1)
+              (Ok [values] values)
+              (_ (do (assert false) (ArrayList::new [u32] a))))]
+      (assert-eq (get again 1) packed)
+      (free! (mut again)))
+    (let [(mut empty)
+            (match (types/pack-arguments! (mut table) [integer boolean] 1 1)
+              (Ok [values] values)
+              (_ (do (assert false) (ArrayList::new [u32] a))))]
+      (assert-eq (len empty) 3)
+      (assert-eq (get empty 0) integer)
+      (assert-eq (get empty 2) boolean)
+      (assert-eq (len (types/arguments table (get empty 1))) 0)
+      (let [(mut all)
+              (match (types/pack-arguments! (mut table) [] 0 0)
+                (Ok [values] values)
+                (_ (do (assert false) (ArrayList::new [u32] a))))]
+        (assert-eq (len all) 1)
+        (assert-eq (get all 0) (get empty 1))
+        (free! (mut all)))
+      (free! (mut empty)))
+    (let [before (len (.nodes table))]
+      (match (types/pack-arguments! (mut table) [integer] 1 1)
+        (Err [(types/PackArity [minimum actual])]
+             (assert-eq minimum (: 2 u32))
+             (assert-eq actual (: 1 u32)))
+        (_ (assert false)))
+      (match (types/pack-arguments! (mut table) [integer (: 0 u32)] 0 0)
+        (Err [(types/InvalidChild [id])] (assert-eq id (: 0 u32)))
+        (_ (assert false)))
+      (assert-eq (len (.nodes table)) before))
+    (free! (mut first))
+    (types/free-table! (mut table))))
+
+(deftest pack-expansion-is-explicit-and-splices-only-physical-type-sequences
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        cc (make-type (mut table) k/RESOLVED-CONVENTION 0 [])
+        integer (make-type (mut table) k/SIGNED 64 [])
+        boolean (make-type (mut table) k/BOOL 0 [])
+        parameter (make-type (mut table) k/PARAMETER 4294967296 [])
+        splice (make-type (mut table) k/PACK 0 [parameter])
+        function (make-type (mut table) k/FUNCTION 0 [cc splice integer])
+        pack (make-type (mut table) k/TYPE-PACK 0 [boolean integer])
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (set! (mut replacements) parameter pack)
+    (let [(mut plain)
+            (match (types/substitute-many! (mut table) [function] replacements)
+              (Ok [values] values)
+              (_ (do (assert false) (ArrayList::new [u32] a))))]
+      (assert-eq (len (types/arguments table (get plain 0))) 3)
+      (assert-eq (.kind (get (.nodes table)
+                             (cast i64
+                                   (get (types/arguments table (get plain 0)) 1))))
+                 k/PACK)
+      (free! (mut plain)))
+    (let [(mut expanded)
+            (match (types/expand-many! (mut table)
+                                       [function function splice]
+                                       replacements)
+              (Ok [values] values)
+              (_ (do (assert false) (ArrayList::new [u32] a))))
+          expected
+            (make-type (mut table) k/FUNCTION 0 [cc boolean integer integer])]
+      (assert-eq (get expanded 0) expected)
+      (assert-eq (get expanded 1) expected)
+      (assert-eq (get expanded 2) pack)
+      (free! (mut expanded)))
+    (let [empty (make-type (mut table) k/TYPE-PACK 0 [])]
+      (set! (mut replacements) parameter empty)
+      (let [(mut expanded)
+              (match (types/expand-many! (mut table) [function] replacements)
+                (Ok [values] values)
+                (_ (do (assert false) (ArrayList::new [u32] a))))]
+        (assert-eq (get expanded 0)
+                   (make-type (mut table) k/FUNCTION 0 [cc integer]))
+        (free! (mut expanded))))
+    (set! (mut replacements) parameter pack)
+    (let [pointer (make-type (mut table) k/POINTER 0 [splice])
+          result-pack (make-type (mut table) k/FUNCTION 0 [cc splice])]
+      (for root [pointer result-pack]
+        (let [before (len (.nodes table))]
+          (match (types/expand-many! (mut table) [root] replacements)
+            (Err [(types/PackPlacement [id])] (assert-eq id splice))
+            (_ (assert false)))
+          (assert-eq (len (.nodes table)) before))))
+    (free! (mut replacements))
+    (types/free-table! (mut table))))
+
+(deftest pack-binding-copies-borrowed-arguments-before-pool-growth
+  (let [a (malloc-allocator)
+        (mut table) (types/new a)
+        integer (make-type (mut table) k/SIGNED 64 [])
+        boolean (make-type (mut table) k/BOOL 0 [])
+        (mut input) (ArrayList::new [u32] a)]
+    (for i (range 0 5000)
+      (push! (mut input) (if (= (% i 2) 0) integer boolean)))
+    (let [root (make-type (mut table) k/APPLICATION 999 (slice input))
+          before (len (.arguments table))
+          (mut normalized)
+            (match (types/pack-arguments! (mut table)
+                                          (types/arguments table root)
+                                          1
+                                          1)
+              (Ok [values] values)
+              (_ (do (assert false) (ArrayList::new [u32] a))))
+          packed (get normalized 1)]
+      (assert (> (len (.arguments table)) before))
+      (assert-eq (len normalized) 3)
+      (assert-eq (get normalized 0) integer)
+      (assert-eq (get normalized 2) boolean)
+      (assert-eq (len (types/arguments table packed)) 4998)
+      (for i (range 0 4998)
+        (assert-eq (get (types/arguments table packed) i)
+                   (if (= (% i 2) 0) boolean integer)))
+      (for i (range 0 5000)
+        (assert-eq (get (types/arguments table root) i) (get input i)))
+      (free! (mut normalized)))
+    (free! (mut input))
+    (types/free-table! (mut table))))

@@ -1,0 +1,184 @@
+(module rewrite.native_sources)
+(import "rewrite.command_failure" :use [Failure failure])
+(import "rewrite.native_process" :as native)
+(import "rewrite.native_providers" :as providers)
+(import "rewrite.native_identity" :as identity)
+(import "rewrite.digest" :as digest)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf to-cstr from-cstr free-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.fs" :as fs)
+(import "coil.process" :as process)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern mkdtemp :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern rmdir :cc (cc/C) [(ptr i8)] (-> i32))
+
+(defn remove! [(a (dyn Allocator)) (path (slice u8))] (-> void)
+  (let [name (to-cstr a path)] (unlink name) (free-cstr a name)))
+
+(defn parents! [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Result bool Failure))
+  (block :parents
+    (for i (range 1 (+ (len path) 1))
+      (when (or (= i (len path)) (= (get path i) 47))
+        (let [part (subslice path 0 i)
+              name (to-cstr a part)]
+          (when (not (project/dir? name))
+            (match (fs/create-dir a part 493)
+              (Err [_]
+                   (when (not (project/dir? name))
+                     (free-cstr a name)
+                     (break
+                       :parents
+                         (Err (failure "cannot create native build directory")))))
+              (_ 0)))
+          (free-cstr a name))))
+    (Ok true)))
+
+; This is an ordered command identity, never a commutative fold. Objects are
+; rebuilt before publication; no prior artifact is accepted as fresh here.
+; All temporary storage belongs to the command arena.
+(defn object-path [(a (dyn Allocator))
+                   (source (slice u8))
+                   (includes (slice (slice u8)))
+                   (flags (slice (slice u8)))
+                   (deps (slice project/ManifestNativeDep))]
+  (-> (Option (slice u8)))
+  (let [(mut state) (zeroed digest/Sha256)
+        (mut packages) (ArrayList::new [(slice u8)] a)]
+    (for dep deps
+      (when (> (len (.pkg dep)) 0) (push! (mut packages) (.pkg dep))))
+    (digest/sha256-init! (mut state))
+    (let [ok
+            (and (identity/field! (mut state) "native-c-command-v1")
+                 (identity/field! (mut state) (project/cwd-slice a))
+                 (identity/field! (mut state) source)
+                 (identity/list! (mut state) "includes" includes)
+                 (identity/list! (mut state) "flags" flags)
+                 (identity/list! (mut state) "packages" (slice packages)))]
+      (free! (mut packages))
+      (if ok
+          (Some (project/sconcat3 a
+                                  ".coil/build/native/"
+                                  (digest/sha256-hex a (mut state))
+                                  "/source.o"))
+          (None)))))
+
+(defn compile! [(a (dyn Allocator))
+                (source (slice u8))
+                (includes (slice (slice u8)))
+                (flags (slice (slice u8)))
+                (deps (slice project/ManifestNativeDep))]
+  (-> (Result (slice u8) Failure))
+  (block
+    :compile
+      (let [object
+              (match (object-path a source includes flags deps)
+                (Some [path] path)
+                (_ (break
+                     :compile
+                       (Err (failure "native input identity is too large")))))
+            directory (subslice object 0 (- (len object) 9))
+            _parents
+              (match (parents! a directory)
+                (Err [error] (break :compile (Err error)))
+                (_ true))
+            template (to-cstr a (project/sconcat a directory "/.build-XXXXXX"))]
+        (when (or (= (p/cast u64 template) 0)
+                  (= (p/cast u64 (mkdtemp template)) 0))
+          (free-cstr a template)
+          (break
+            :compile
+              (Err (failure "cannot allocate private native build directory"))))
+        (let [temporary (from-cstr template)
+              staged (project/sconcat a temporary "/source.o")
+              depfile (project/sconcat a temporary "/source.d")
+              (mut command) (StrBuf::new a)]
+          (push-str! (mut command) "clang -MMD -MF ")
+          (providers/shell-quote! (mut command) depfile)
+          (push-str! (mut command) " -MT ")
+          (providers/shell-quote! (mut command) object)
+          (push-str! (mut command) " -c ")
+          (providers/shell-quote! (mut command) source)
+          (push-str! (mut command) " -o ")
+          (providers/shell-quote! (mut command) staged)
+          (for include includes
+            (push-str! (mut command) " -I")
+            (providers/shell-quote! (mut command) include))
+          ; Manifest C flag values are authored shell fragments in the public
+          ; protocol. Preserve that syntax; paths and package names remain data.
+          (for flag flags
+            (push-str! (mut command) " ")
+            (push-str! (mut command) flag))
+          (for dep deps
+            (when (> (len (.pkg dep)) 0)
+              (push-str! (mut command) " $(pkg-config --cflags ")
+              (providers/shell-quote! (mut command) (.pkg dep))
+              (push-str! (mut command) ")")))
+          (let [result
+                  (match (native/shell! a (str command))
+                    (Ok [(process/Exited [code])]
+                        (if (= code 0)
+                            (match (fs/rename-file a staged object)
+                              (Ok [_] (Ok [(slice u8) Failure] object))
+                              (_ (Err [(slice u8) Failure]
+                                      (failure "cannot publish native object"))))
+                            (Err [(slice u8) Failure]
+                                 (Failure
+                                   :message "C compiler failed"
+                                   :status code))))
+                    (Ok [(process/Signaled [signal])]
+                        (Err [(slice u8) Failure]
+                             (Failure
+                               :message "C compiler terminated by signal"
+                               :status (+ 128 signal))))
+                    (Err [_]
+                         (Err [(slice u8) Failure]
+                              (failure "cannot run C compiler"))))]
+            (free! (mut command))
+            (remove! a staged)
+            (remove! a depfile)
+            (rmdir template)
+            (free-cstr a template)
+            result)))))
+
+(defn prepare! [(a (dyn Allocator))
+                (sources (slice (slice u8)))
+                (includes (slice (slice u8)))
+                (flags (slice (slice u8)))
+                (deps (slice project/ManifestNativeDep))
+                (objects (mut (ArrayList (slice u8))))]
+  (-> (Result bool Failure))
+  (block :prepare
+    (for source sources
+      (match (compile! a source includes flags deps)
+        (Ok [object] (push! (mut objects) object))
+        (Err [error] (break :prepare (Err error)))))
+    (Ok true)))
+
+; Eager preparation does not activate a package's link inputs. They remain on
+; its manifest record until the loaded-module dependency closure selects it.
+(defn prepare-dependencies! [(a (dyn Allocator))
+                             (manifest (ptr project/Manifest))]
+  (-> (Result bool Failure))
+  (block :dependencies
+    (for package (load (.dep-packages manifest))
+      (let [link (.link package)
+            (mut objects) (load (.compiled-objects link))
+            result
+              (prepare! a
+                        (slice (load (.sources link)))
+                        (slice (load (.include-dirs link)))
+                        (slice (load (.ccflags link)))
+                        (slice (load (.native-deps link)))
+                        (mut objects))]
+        (store! (.compiled-objects link) objects)
+        (match result (Err [error] (break :dependencies (Err error))) (_ 0))))
+    (Ok true)))

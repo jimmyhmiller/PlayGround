@@ -1,0 +1,8 @@
+# Datalog: a .facts file read as a database type, its solver and explanations (hl.facts), and the relations they run on (hl.facts.rt).
+[package]
+name = "hl-facts"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }
+hl-syntax = { path = "../syntax" }

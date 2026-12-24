@@ -1,0 +1,953 @@
+(module rewrite.command_inputs)
+(import "rewrite.code_entry" :as code-entry)
+(import "rewrite.code_inputs" :as code-inputs)
+(import "rewrite.native_providers" :as providers)
+(import "rewrite.native_sources" :as native-sources)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.command_failure" :use [Failure failure])
+(import "coil.math" :use [min])
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.project_profiles" :as profiles)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.prebuilt_units" :as units)
+(import "rewrite.cli_format" :as format)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.target_platform" :as platform)
+(import "rewrite.names" :as names)
+(import "coil.compiler.stdlib_manifest" :as library)
+(import "coil.alloc" :as alloc :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [from-cstr to-cstr starts-with])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :as scratch)
+(import "coil.io" :use [stdin stderr read-some])
+(import "coil.str" :use [StrBuf])
+(import "rewrite.breaking_changes" :use [breaking-changes-in-source?])
+
+(extern chdir [(ptr i8)] (-> i32))
+
+(extern isatty [i32] (-> i32))
+
+(extern system [(ptr i8)] (-> i32))
+
+(extern access [(ptr i8) i32] (-> i32))
+
+; All storage belongs to the command arena. The command's executable is resolved
+; in the invocation directory before any project redirection changes cwd.
+(defstruct Inputs
+  [(args (ArrayList (ptr i8)))
+   (invocation (slice u8))
+   (manifest (ptr project/Manifest))
+   (project-manifest (ptr project/Manifest))
+   (entry (slice u8))
+   (code (Option code-inputs/Plan))
+   (explicit bool)
+   (project bool)
+   (roots (ArrayList (slice u8)))
+   (library-roots (ArrayList (slice u8)))
+   (extra (ArrayList (slice u8)))
+   (uses (ArrayList (slice u8)))
+   ; `coil lint --lint-param KEY=VALUE` specs, in command-line order: what
+   ; `(primitive/lint-param KEY DEFAULT)` answers in the checkers. Only lint sets them.
+   (lint-params (ArrayList (slice u8)))
+   (native-flags (ArrayList (slice u8)))
+   (native-objects (ArrayList (slice u8)))
+   (native (ptr native-links/Registry))
+   (exclusions (ArrayList (slice u8)))
+   (mappings (ArrayList project/ManifestMapping))
+   (workspace (slice u8))
+   (level u32)
+   ; --meta-opt=N: the -O level of metaprogram objects; -O when absent.
+   (meta-level u32)
+   (expansion-limit u32)
+   (checks bool)
+   ; 1 LLVM, 2 native arm64, 4 wasm, 5 x86-64 (cli_options/argv-backend)
+   (backend u32)
+   ; the --target triple, or empty for the host
+   (target (slice u8))
+   ; 0 none, 1 address, 2 thread, 3 memory, 4 undefined (--sanitize=, --debug-runtime)
+   (sanitizer u32)
+   ; -g / --debug or a debug profile: DWARF, which implies the native backend
+   (debug-info bool)
+   ; --wasm-side-module: the native wasm backend builds a side module
+   (wasm-side bool)
+   (toolchain (Option toolchain/Layout))
+   ; The prebuilt units registered for this command (`--unit`, COIL_UNITS).
+   (units (ptr (ArrayList units/PrebuiltUnit)))
+   ; This command configured the project's environment itself (not a parent).
+   (configured bool)])
+
+(defn arg [(argv (ptr (ptr i8))) (i i64)] (-> (slice u8))
+  (from-cstr (load (index argv i))))
+
+(defn positional [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (block :found
+    (let [(mut i) 2]
+      (while (< i (cast i64 argc))
+        (let [text (arg argv i)]
+          (when (= text "--") (break))
+          (when (not (io/is-flag? text)) (break :found i))
+          (set! i (+ i (if (options/flag-takes-value? text) 2 1))))))
+    0))
+
+;; `--meta-opt=N`, N one of 0..3.
+(defn meta-opt? [(text (slice u8))] (-> bool)
+  (and (= (len text) 12)
+       (starts-with text "--meta-opt=")
+       (>= (get text 11) 48)
+       (<= (get text 11) 51)))
+
+(defn known? [(text (slice u8))] (-> bool)
+  (or (options/flag-takes-value? text)
+      (and (> (len text) 2) (starts-with text "-l"))
+      (and (= (len text) 3)
+           (starts-with text "-O")
+           (>= (get text 2) 48)
+           (<= (get text 2) 51))
+      (= text "--lib")
+      (= text "--shared")
+      (= text "--release")
+      (= text "-g")
+      (= text "--debug")
+      (= text "--debug-checks")
+      (= text "--debug-runtime")
+      (= text "--quiet")
+      (= text "--timings")
+      (= text "--trace-macros")
+      (= text "--wasm-side-module")
+      (meta-opt? text)
+      (= text "--sanitize=address")
+      (= text "--sanitize=thread")
+      (= text "--sanitize=memory")
+      (= text "--sanitize=undefined")
+      (starts-with text "--wasm-stack-size=")))
+
+(defn validate-mode! [(a (dyn Allocator))
+                      (argc i32)
+                      (argv (ptr (ptr i8)))
+                      (code bool)]
+  (-> (Result bool (slice u8)))
+  (block :validation
+    (let [file (positional argc argv)
+          multi (or code (options/argv-has-flag? argc argv "--use"))
+          (mut i) 2]
+      (while (< i (cast i64 argc))
+        (let [text (arg argv i)]
+          (when (= text "--") (break))
+          (when (and (= text "--run-in") (!= (arg argv 1) "run"))
+            (break
+              :validation
+                (Err "--run-in is a `coil run` option: it names the directory the program starts in")))
+          (when (and (not code) (io/is-flag? text) (not (known? text)))
+            (break
+              :validation (Err (project/sconcat3 a "unknown flag '" text "'"))))
+          (when (and (not (io/is-flag? text)) (!= i file) (not multi))
+            (break
+              :validation
+                (Err (project/sconcat3 a "unexpected argument '" text "'"))))
+          (set! i (+ i (if (options/flag-takes-value? text) 2 1))))))
+    (Ok true)))
+
+(defn validate! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))]
+  (-> (Result bool (slice u8)))
+  (validate-mode! a argc argv false))
+
+; A parent freezes the namespace universe with COIL_NAMESPACE_ROOTS, including
+; an explicitly empty value. Formatting still inventories the project's files;
+; compiling a direct file without project configuration owns only its directory.
+(defn namespace-index [(a (dyn Allocator))
+                       (manifest (ptr project/Manifest))
+                       (entry (slice u8))
+                       (project-mode bool)]
+  (-> (ptr format/ProjectFiles))
+  (let [(mut roots) (ArrayList::new [(slice u8)] a)
+        inherited (options/getenv c"COIL_NAMESPACE_ROOTS")]
+    (if (!= (p/cast u64 inherited) 0)
+        (let [text (from-cstr inherited)
+              (mut start) 0]
+          (for end (range 0 (+ (len text) 1))
+            (when (or (= end (len text)) (= (get text end) 58))
+              (when (> end start)
+                (let [root (subslice text start end)]
+                  (when (project/dir? (to-cstr a root))
+                    (project/m-push-unique! (mut roots) root))))
+              (set! start (+ end 1)))))
+        (if project-mode
+            (for root (load (project/m-configured-roots a manifest))
+              (when (= (access (to-cstr a root) 0) 0)
+                (project/m-push-unique! (mut roots)
+                                        (if (project/dir? (to-cstr a root))
+                                            root
+                                            (toolchain/dirname root)))))
+            (when (and (> (len entry) 0) (!= (get entry 0) 60))
+              (push! (mut roots) (toolchain/dirname entry)))))
+    (let [index
+            (format/source-index a
+                                 manifest
+                                 (p/cast (ptr (ArrayList (slice u8)))
+                                         (mut roots)))]
+      (free! (mut roots))
+      index)))
+
+; A project check loads selected test roots in the same program as the entry.
+; A library additionally checks all of its sources even without importing them.
+(defn check-roots! [(a (dyn Allocator)) (config (mut Inputs))] (-> void)
+  (when (and (.project config) (not (.explicit config)))
+    (let [manifest (.manifest config)
+          (mut files) (ArrayList::new [(slice u8)] a)
+          exclusions (project/m-excludes-env a manifest)]
+      (when (= (len (.entry config)) 0)
+        (let [index (format/project-source-index a manifest)]
+          (for file (load (.paths index))
+            (project/m-push-unique! (mut files) file))))
+      (for suite (load (.suites manifest))
+        (when (.is-default suite)
+          (for root (load (.roots suite))
+            (let [(mut found) (ArrayList::new [(slice u8)] a)]
+              (if (project/dir? (to-cstr a root))
+                  (format/collect-directory! a (mut found) root exclusions "")
+                  (when (= (access (to-cstr a root) 0) 0)
+                    (push! (mut found) root)))
+              (for file found
+                (for suffix (load (.suffixes suite))
+                  (when (project/d-ends-with? file suffix)
+                    (project/m-push-unique! (mut files) file)
+                    (break))))))))
+      (for file files (project/m-push-unique! (mut (.extra config)) file))
+      (when (and (= (len (.entry config)) 0) (> (len (.extra config)) 0))
+        (set! (.entry config) (get (.extra config) 0))))))
+
+(defn enter! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))]
+  (-> (Result (ArrayList (ptr i8)) (slice u8)))
+  (let [at (positional argc argv)
+        directory
+          (and (> at 0)
+               (project/dir? (to-cstr a (arg argv at)))
+               (= (access (to-cstr a
+                                   (project/path-join a
+                                                      (arg argv at)
+                                                      "Coil.toml"))
+                          0)
+                  0))
+        named (if directory (arg argv at) ".")
+        target
+          (match (format/project-pointer a named)
+            (Some [path] (format/require-project-target! a named path) path)
+            (_ (if directory named "")))
+        invocation (project/cwd-slice a)
+        (mut result) (ArrayList::new [(ptr i8)] a)
+        (mut i) 0
+        (mut program) false]
+    (while (< i (cast i64 argc))
+      (let [text (arg argv i)]
+        (cond (and directory (= i at)) 0
+              (or (< i 2) program (= (len target) 0))
+                (push! (mut result) (load (index argv i)))
+              (= text "--")
+                (do
+                  (set! program true)
+                  (push! (mut result) (load (index argv i))))
+              (io/is-flag? text)
+                (do
+                  (push! (mut result) (load (index argv i)))
+                  (when (and (options/flag-takes-value? text)
+                             (< (+ i 1) (cast i64 argc)))
+                    (set! i (+ i 1))
+                    (let [value (arg argv i)]
+                      (push! (mut result)
+                             (to-cstr a
+                                      (if (or (= text "-o")
+                                              (= text "--test-roots-file")
+                                              (= text "--emit-header")
+                                              (= text "--run-in"))
+                                          (project/path-join a invocation value)
+                                          value))))))
+              (and (options/argv-has-flag? argc argv "--use") (!= i at))
+                (push! (mut result) (load (index argv i)))
+              :else
+                (push! (mut result)
+                       (to-cstr a (project/path-join a invocation text))))
+        (set! i (+ i 1))))
+    (push! (mut result) (p/cast (ptr i8) 0))
+    (if (and (> (len target) 0) (!= (chdir (to-cstr a target)) 0))
+        (Err "cannot enter project directory")
+        (Ok result))))
+
+(defn expansion-limit [] (-> u32)
+  (block
+    :limit
+      (let [value (options/getenv c"COIL_MACRO_EXPANSION_LIMIT")
+            (mut result) (: 0 u64)
+            (mut valid) true]
+        (when (= (p/cast u64 value) 0) (break :limit (: 4294967295 u32)))
+        (let [text (from-cstr value)]
+          (for byte text
+            (if (or (< byte 48) (> byte 57))
+                (set! valid false)
+                (set! result
+                      (min (: 4294967295 u64)
+                           (+ (* result 10) (cast u64 (- byte 48))))))))
+        (if (and valid (> result 0)) (cast u32 result) (: 4294967295 u32)))))
+
+; A configured parent owns the language universe. Otherwise the local project
+; manifest establishes it; a standalone file reads the ordinary environment.
+(defn apply-language! [(a (dyn Allocator))
+                       (manifest (ptr project/Manifest))
+                       (project-mode bool)] (-> bool)
+  (when (or (!= (p/cast u64 (options/getenv c"COIL_NAMESPACE_ROOTS")) 0)
+            (not project-mode))
+    (let [stdlib (options/getenv c"COIL_STDLIB")
+          profile (options/getenv c"COIL_STDLIB_PROFILE")
+          prelude (options/getenv c"COIL_PRELUDE")
+          providers (options/getenv c"COIL_CORE_PROVIDERS")
+          enabled (or (= (p/cast u64 stdlib) 0) (!= (from-cstr stdlib) "0"))
+          (mut names) (ArrayList::new [(slice u8)] a)]
+      (set! (.language-stdlib manifest) enabled)
+      (set! (.language-stdlib-profile manifest)
+            (if (= (p/cast u64 profile) 0)
+                (if enabled "full" "none")
+                (project/sconcat a (from-cstr profile) "")))
+      (set! (.language-prelude manifest)
+            (if (= (p/cast u64 prelude) 0)
+                ""
+                (project/sconcat a (from-cstr prelude) "")))
+      (when (!= (p/cast u64 providers) 0)
+        (let [text (from-cstr providers)
+              (mut start) 0]
+          (for end (range 0 (+ (len text) 1))
+            (when (or (= end (len text)) (= (get text end) 10))
+              (when (> end start)
+                (push! (mut names)
+                       (project/sconcat a (subslice text start end) "")))
+              (set! start (+ end 1))))))
+      (let [(mut previous) (load (.language-core-providers manifest))]
+        (free! (mut previous)))
+      (store! (.language-core-providers manifest) names)))
+  true)
+
+(defn workspace-description [(a (dyn Allocator))] (-> (slice u8))
+  (let [value (options/getenv c"COIL_WORKSPACE_PACKAGES")]
+    (if (= (p/cast u64 value) 0) "" (project/sconcat a (from-cstr value) ""))))
+
+; Freeze mappings from the published protocol, including explicitly empty
+; inherited values. The last '=' separates each namespace from its path.
+(defn configured-mappings [(a (dyn Allocator))]
+  (-> (Result (ArrayList project/ManifestMapping) (slice u8)))
+  (block
+    :mappings
+      (let [(mut result) (ArrayList::new [project/ManifestMapping] a)
+            pointer (options/getenv c"COIL_MODULE_MAP")]
+        (when (!= (p/cast u64 pointer) 0)
+          (let [text (from-cstr pointer)
+                (mut start) 0]
+            (for end (range 0 (+ (len text) 1))
+              (when (or (= end (len text)) (= (get text end) 10))
+                (let [line (subslice text start end)
+                      (mut eq) -1]
+                  (for i (range 0 (len line))
+                    (when (= (get line i) 61) (set! eq i)))
+                  (when (> eq 0)
+                    (let [name (project/sconcat a (subslice line 0 eq) "")
+                          path (subslice line (+ eq 1) (len line))]
+                      (match (project/m-realpath a path)
+                        (Some [canonical]
+                              (push! (mut result)
+                                     (project/ManifestMapping
+                                       :key name
+                                       :value canonical
+                                       :line 0)))
+                        (_ (break
+                             :mappings
+                               (Err (project/sconcat3 a
+                                                      "[modules] namespace '"
+                                                      name
+                                                      "' points to a file that does not exist"))))))))
+                (set! start (+ end 1))))))
+        (Ok result))))
+
+; Dependency translation units are prepared eagerly, while their object/link
+; arguments remain owned by that dependency until module activation selects it.
+(defn prepare-c! [(a (dyn Allocator)) (config (mut Inputs))]
+  (-> (Result bool Failure))
+  (block :native
+    (let [manifest (.manifest config)]
+      (match (native-sources/prepare! a
+                                      (slice (load (.sources manifest)))
+                                      (slice (load (.include-dirs manifest)))
+                                      (slice (load (.ccflags manifest)))
+                                      (slice (load (.native-deps manifest)))
+                                      (mut (.native-objects config)))
+        (Err [error] (break :native (Err error)))
+        (_ 0))
+      (match (native-sources/prepare-dependencies! a manifest)
+        (Err [error] (break :native (Err error)))
+        (_ 0)))
+    (Ok true)))
+
+;; ---------------------------------------------------------------- migrations
+;;
+;; Building an older project is often the first time a user learns that a source
+;; spelling became obsolete. The reference does a cheap reader-only pass over the
+;; project's files and offers the standard transactional fixer before compiling.
+;; No version stamp: the source itself is the evidence, and accepting runs the same
+;; `lint --fix` users can invoke directly.
+
+;;; Does FILE (the one file a `coil build FILE` names), or else any source file of
+;;; MANIFEST's project, use an obsolete spelling or a removed library name? Each
+;;; file is read and parsed in a scratch arena reset after it and closed before the
+;;; build starts, so the scan keeps nothing resident under the compile.
+(defn project-has-breaking-changes? [(manifest (ptr project/Manifest))
+                                     (file (slice u8))] (-> bool)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena
+          (scratch/ScratchArena::init-with-capacity (mut storage)
+                                                    (alloc/malloc-allocator)
+                                                    1048576)
+        s (allocator arena)
+        files
+          (if (> (len file) 0)
+              (let [one
+                      (box! s
+                            (ArrayList (slice u8))
+                            (ArrayList::new [(slice u8)] s))]
+                (push! one file)
+                one)
+              (format/project-source-files s
+                                           (format/project-source-index s
+                                                                        manifest)))
+        (mut found) false]
+    (for path (load files)
+      (let [mark (scratch/ScratchArena::mark arena)]
+        (when (breaking-changes-in-source? s
+                                           (project/read-file s
+                                                              (to-cstr s path)))
+          (set! found true)
+          (break))
+        (scratch/ScratchArena::reset-to! arena mark)))
+    (scratch/ScratchArena::close! arena)
+    found))
+
+(defn migration-answer-yes? [] (-> bool)
+  (let [(mut c) (: 0 u8)]
+    (match (read-some (stdin) (p/cast (ptr i8) (mut c)) 1)
+      (Ok [n] (and (> n 0) (or (= c #\y) (= c #\Y))))
+      (Err [_] false))))
+
+;;; The reference's `offer-breaking-change-fix`: point a build of a project that
+;;; uses obsolete syntax or removed library names at `coil lint --fix`. On a
+;;; terminal it asks, and an accepted migration runs SELF's `lint --fix` before the
+;;; build; one that fails stops the process with its status.
+(defn offer-breaking-change-fix! [(a (dyn Allocator))
+                                  (manifest (ptr project/Manifest))
+                                  (self (slice u8))
+                                  (file (slice u8))] (-> void)
+  (when (project-has-breaking-changes? manifest file)
+    (if (= (cast i64 (isatty 0)) 0)
+        (project/ps (stderr)
+                    "note: this project uses obsolete Coil syntax or removed library names; run `coil lint --fix` to migrate it\n")
+        (do
+          (project/ps (stderr)
+                      "This project uses obsolete Coil syntax or removed library names, with safe migrations. Run `coil lint --fix` now? [y/N] ")
+          (if (migration-answer-yes?)
+              (let [(mut cmd) (StrBuf::new a)]
+                (dependencies/m-shell-quoted! (mut cmd) self)
+                (push-str! (mut cmd) " lint --fix")
+                (let [rc
+                        (dependencies/wait-code (cast i64
+                                                      (system (to-cstr a
+                                                                       (str cmd)))))]
+                  (when (!= rc 0)
+                    (project/ps (stderr)
+                                "error: automatic migration failed; build stopped\n")
+                    (project/exit (cast i32 rc)))))
+              (project/ps (stderr) "Skipped migration; continuing build.\n"))))))
+
+;; Add the metaprogram NAMESPACE to the build once, as the reference's
+;; cli-use-add: the whole-program safety checks are the safe build mode, so the
+;; library's own checks come with them.
+(defn use-add! [(result (mut Inputs)) (namespace (slice u8))] (-> void)
+  (when (not (block :seen
+               (for use (.uses result)
+                 (when (= use namespace) (break :seen true)))
+               false))
+    (push! (mut (.uses result)) namespace)
+    (when (= namespace "coil.safety") (enable-debug-checks! (mut result)))))
+
+;; `--debug-checks` turns on the library-level safety checks and applies the
+;; bundled allocator and stack-return lints over the program.
+(defn enable-debug-checks! [(result (mut Inputs))] (-> void)
+  (set! (.checks result) true)
+  (use-add! (mut result) "coil.lint.allocator")
+  (use-add! (mut result) "coil.lint.stack-return"))
+
+(defn prepare! [(a (dyn Allocator))
+                (argc i32)
+                (argv (ptr (ptr i8)))
+                (scope (mut environment/Scope))]
+  (-> (Result Inputs Failure))
+  (block
+    :prepare
+      (let [invocation (project/cwd-slice a)
+            layout (toolchain/find a (arg argv 0))
+            args
+              (match (enter! a argc argv)
+                (Ok [args] args)
+                (Err [error] (break :prepare (Err (failure error)))))
+            count (cast i32 (- (len args) 1))
+            data (.data args)
+            file (positional count data)
+            _valid
+              (if (= (arg data 1) "check")
+                  (match (validate! a count data)
+                    (Ok [_] true)
+                    (Err [error] (break :prepare (Err (failure error)))))
+                  true)
+            _debug (options/apply-macro-debug-flags! a count data)
+            text (project/read-file a c"Coil.toml")
+            parsed (project/parse-manifest a text)
+            project-mode
+              (and (> (len text) 0)
+                   (environment/owns? a
+                                      parsed
+                                      (if (> file 0) (arg data file) "")))
+            inherited (environment/inherited?)
+            project-child (and project-mode inherited (= file 0))
+            configured-file (and inherited (> file 0))
+            ; Keep parsed metadata, but the configured parent owns settings.
+            manifest
+              (if (and project-mode (not configured-file))
+                  parsed
+                  (project/parse-manifest a ""))
+            _profile
+              (if configured-file
+                  0
+                  (profiles/m-select-profile! a count data manifest))
+            _environment
+              (if project-mode
+                  (if project-child
+                      (do (dependencies/prepare! a manifest) true)
+                      (match (environment/configure! (mut scope) manifest)
+                        (Ok [_] true)
+                        (Err [error] (break :prepare (Err (failure error))))))
+                  true)
+            _language
+              (if project-child true (apply-language! a manifest project-mode))
+            (mut level) (: 3 u32)
+            (mut result)
+              (Inputs :args
+                      args
+                      :invocation
+                      invocation
+                      :manifest
+                      manifest
+                      :project-manifest
+                      (if project-mode parsed manifest)
+                      :entry
+                      ""
+                      :code
+                      (None [code-inputs/Plan])
+                      :explicit
+                      (> file 0)
+                      :project
+                      project-mode
+                      :roots
+                      (ArrayList::new [(slice u8)] a)
+                      :library-roots
+                      (ArrayList::new [(slice u8)] a)
+                      :extra
+                      (ArrayList::new [(slice u8)] a)
+                      :uses
+                      (ArrayList::new [(slice u8)] a)
+                      :lint-params
+                      (ArrayList::new [(slice u8)] a)
+                      :native-flags
+                      (ArrayList::new [(slice u8)] a)
+                      :native-objects
+                      (ArrayList::new [(slice u8)] a)
+                      :native
+                      (p/cast (ptr native-links/Registry) 0)
+                      :exclusions
+                      (ArrayList::new [(slice u8)] a)
+                      :workspace
+                      (if project-child "" (workspace-description a))
+                      :mappings
+                      (if project-child
+                          (ArrayList::new [project/ManifestMapping] a)
+                          (match (configured-mappings a)
+                            (Ok [mappings] mappings)
+                            (Err [error] (break :prepare (Err (failure error))))))
+                      :level
+                      3
+                      :meta-level
+                      3
+                      :expansion-limit
+                      4294967295
+                      :checks
+                      (.debug-checks manifest)
+                      :target
+                      ""
+                      :sanitizer
+                      0
+                      ; -g asks for DWARF: the host's native backend (arm64), unless --backend
+                      ; names one (x64 writes DWARF too; a wasm module carries none)
+                      :backend
+                      (cast u32
+                            (options/argv-backend count
+                                                  data
+                                                  (if (or (.debug manifest)
+                                                          (options/argv-has-flag? count
+                                                                                  data
+                                                                                  "-g")
+                                                          (options/argv-has-flag? count
+                                                                                  data
+                                                                                  "--debug"))
+                                                      2
+                                                      1)))
+                      :debug-info
+                      (or (.debug manifest)
+                          (options/argv-has-flag? count data "-g")
+                          (options/argv-has-flag? count data "--debug"))
+                      :wasm-side
+                      (options/argv-has-flag? count data "--wasm-side-module")
+                      :toolchain
+                      layout
+                      :units
+                      (units/none)
+                      :configured
+                      (and project-mode (not project-child) (not inherited)))]
+        (when (and (= file 0) (= (len text) 0))
+          (break
+            :prepare
+              (Err (failure (if (= (arg data 1) "check")
+                                "no Coil.toml in the current directory"
+                                "no Coil.toml in the current directory (pass a <file> to build directly)")))))
+        (set! (.entry result) (if (> file 0) (arg data file) (.entry manifest)))
+        (when (and (= (len (.entry result)) 0)
+                   (= (access c"src/main.coil" 0) 0))
+          (set! (.entry result) "src/main.coil"))
+        (when (= (arg data 1) "run")
+          (match (code-entry/detect a (.entry result))
+            (Some [selection]
+                  (let [(mut plan)
+                          (code-inputs/parse-entry a
+                                                   count
+                                                   data
+                                                   (match selection
+                                                     (code-entry/Main [n] n)
+                                                     (_ 1))
+                                                   file)]
+                    (match selection
+                      (code-entry/Registered [entries reader]
+                                             (set! (.registrations plan)
+                                                   entries)
+                                             (set! (.reader plan) reader)
+                                             (match reader
+                                               (Some [provider]
+                                                     (push! (mut (.uses result))
+                                                            (.module provider)))
+                                               (_ 0))
+                                             (set! (.loaded plan) false))
+                      (code-entry/Invalid [message]
+                                          (break
+                                            :prepare (Err (failure message))))
+                      (_ 0))
+                    (set! (.code result) (Some plan))))
+            (_ 0)))
+        (match (validate-mode! a
+                               count
+                               data
+                               (match (.code result) (Some [_] true) (_ false)))
+          (Err [error] (break :prepare (Err (failure error))))
+          (_ 0))
+        (when (and (!= (arg data 1) "check") (not (.explicit result)))
+          (when (= (len (.entry result)) 0)
+            (break
+              :prepare
+                (Err (failure (project/sconcat3 a
+                                                (.name manifest)
+                                                " is a library package (no [package] entry and no src/main.coil): there is no program to "
+                                                (project/sconcat3 a
+                                                                  (arg data 1)
+                                                                  "; `coil check` checks it and `coil test` runs its tests"
+                                                                  ""))))))
+          (when (or (!= (access (to-cstr a (.entry result)) 0) 0)
+                    (project/dir? (to-cstr a (.entry result))))
+            (break
+              :prepare
+                (Err (failure (project/sconcat3 a
+                                                "Coil.toml: [package] entry '"
+                                                (.entry result)
+                                                "' is not a file; `entry` is a path relative to Coil.toml, such as \"src/main.coil\""))))))
+        ; A project build first points at the migration of obsolete source. A named
+        ; file is scanned alone, and only where the project applies to this process
+        ; (no parent configured it); a bare project build scans every source file.
+        (when (and (= (arg data 1) "build")
+                   project-mode
+                   (not (project/m-workspace? manifest))
+                   (or (= file 0) (not inherited)))
+          (offer-breaking-change-fix! a
+                                      manifest
+                                      (arg data 0)
+                                      (if (> file 0) (.entry result) "")))
+        ; An explicit-file check follows the reference's source-only path.
+        ; Project checks prepare a corpus; build/run prepare an entry command.
+        (when (and (or (not inherited) project-child)
+                   (or (!= (arg data 1) "check") (not (.explicit result))))
+          (match (providers/validate! a (slice (load (.native-deps manifest))))
+            (Err [error] (break :prepare (Err (failure error))))
+            (_ 0)))
+
+        (when (> (len (.optimization manifest)) 0)
+          (set! level (cast u32 (- (get (.optimization manifest) 0) (: 48 u8)))))
+        (let [(mut i) 2]
+          (while (< i (cast i64 count))
+            (let [value (arg data i)]
+              (when (= value "--") (break))
+              (when (and (= (len value) 3)
+                         (starts-with value "-O")
+                         (>= (get value 2) 48)
+                         (<= (get value 2) 51))
+                (set! level (cast u32 (- (get value 2) (: 48 u8)))))
+              (set! i (+ i (if (options/flag-takes-value? value) 2 1))))))
+        (for namespace (load (.metaprograms manifest))
+          (use-add! (mut result) namespace))
+        (let [(mut i) 2]
+          (while (< i (cast i64 count))
+            (let [value (arg data i)]
+              (when (= value "--") (break))
+              (when (= value "--use")
+                (use-add! (mut result) (arg data (+ i 1))))
+              (let [mode
+                      (cond (= value "--sanitize=address") 1
+                            (= value "--sanitize=thread") 2
+                            (= value "--sanitize=memory") 3
+                            (= value "--sanitize=undefined") 4
+                            (= value "--debug-runtime") 1
+                            :else 0)]
+                (when (!= mode 0)
+                  (when (and (!= (.sanitizer result) 0)
+                             (!= (.sanitizer result) (cast u32 mode)))
+                    (break
+                      :prepare
+                        (Err (failure (project/sconcat a
+                                                       "sanitizer modes cannot be combined; already selected one before --sanitize="
+                                                       (cond (= mode 1)
+                                                               "address"
+                                                             (= mode 2) "thread"
+                                                             (= mode 3) "memory"
+                                                             :else "undefined"))))))
+                  (set! (.sanitizer result) (cast u32 mode))))
+              ; --debug-runtime is the development profile: debug checks, their
+              ; lints, AddressSanitizer and the debug runtime together.
+              (when (= value "--debug-runtime")
+                (set! (.checks result) true)
+                (for namespace ["coil.lint.allocator"
+                                "coil.lint.stack-return"
+                                "coil.debug-runtime"]
+                  (project/m-push-unique! (mut (.uses result)) namespace)))
+              (when (= value "--debug-checks")
+                (enable-debug-checks! (mut result)))
+              (when (= value "--target")
+                (let [triple (arg data (+ i 1))]
+                  (match (platform/refusal a triple)
+                    (Some [message] (break :prepare (Err (failure message))))
+                    (_ 0))
+                  (set! (.target result) triple)))
+              (when (= value "--test-roots-file")
+                (let [text (project/read-file a (to-cstr a (arg data (+ i 1))))
+                      (mut start) 0]
+                  (for end (range 0 (len text))
+                    (when (= (get text end) 0)
+                      (when (> end start)
+                        (project/m-push-unique! (mut (.extra result))
+                                                (subslice text start end)))
+                      (set! start (+ end 1))))))
+              (when (and (match (.code result) (None [] true) (_ false))
+                         (not (io/is-flag? value))
+                         (!= i file))
+                (use-add! (mut result) value))
+              (set! i (+ i (if (options/flag-takes-value? value) 2 1))))))
+        (set! (.level result) level)
+        (set! (.meta-level result) level)
+        (let [(mut i) 2]
+          (while (< i (cast i64 count))
+            (let [value (arg data i)]
+              (when (= value "--") (break))
+              (when (meta-opt? value)
+                (set! (.meta-level result)
+                      (cast u32 (- (get value 11) (: 48 u8)))))
+              (set! i (+ i (if (options/flag-takes-value? value) 2 1))))))
+        (set! (.expansion-limit result) (expansion-limit))
+        ; Prebuilt units, once the project environment (and with it COIL_UNITS
+        ; for its prebuilt dependencies) is in place.
+        (set! (.units result)
+              (options/apply-unit-flags! a
+                                         count
+                                         data
+                                         (cast i64 (.backend result))))
+        ; A project wrapper prepares native inputs in its parent environment.
+        ; Only the compiler child receives the serialized local configuration.
+        (when project-child
+          (let [had-entry (> (len (.entry result)) 0)]
+            (when (= (arg data 1) "check") (check-roots! a (mut result)))
+            (when (and (= (arg data 1) "check") had-entry)
+              (match (providers/validate! a
+                                          (slice (load (.native-deps manifest))))
+                (Err [error] (break :prepare (Err (failure error))))
+                (_ 0))))
+          (match (prepare-c! a (mut result))
+            (Err [error] (break :prepare (Err error)))
+            (_ 0))
+          (when (> (len (.entry result)) 0)
+            (match (providers/flags! a
+                                     (.name manifest)
+                                     (slice (load (.native-deps manifest)))
+                                     (mut (.native-flags result)))
+              (Err [error] (break :prepare (Err (failure error))))
+              (_ 0)))
+          (match (environment/child! (mut scope) manifest)
+            (Err [error] (break :prepare (Err (failure error))))
+            (_ 0))
+          (apply-language! a manifest project-mode)
+          (free! (mut (.mappings result)))
+          (set! (.mappings result)
+                (match (configured-mappings a)
+                  (Ok [mappings] mappings)
+                  (Err [error] (break :prepare (Err (failure error))))))
+          (set! (.workspace result) (workspace-description a)))
+
+        (for value [".git" ".coil" ".worktrees" "build" "target"]
+          (push! (mut (.exclusions result)) value))
+        (let [index
+                (namespace-index a manifest (.entry result) (.project result))]
+          (for file (load (.paths index))
+            (push! (mut (.roots result)) file)))
+        (when (.language-stdlib manifest)
+          (match layout
+            (Some [paths]
+                  (push! (mut (.library-roots result)) (.libs paths))
+                  ; SDK directories also contain alternate implementations of
+                  ; the same namespace. The generated toolchain manifest owns
+                  ; which files are public providers; directory order cannot
+                  ; choose between (for example) native and Wasm shims.
+                  (let [(mut sdk) (ArrayList::new [(slice u8)] a)
+                        (mut symbols) (names/new a)
+                        (mut failed) (None [(slice u8)])]
+                    (format/collect-directory! a
+                                               (p/cast (ptr (ArrayList (slice u8)))
+                                                       (mut sdk))
+                                               (.sdk paths)
+                                               ""
+                                               "")
+                    (for file sdk
+                      (let [relative
+                              (subslice file
+                                        (+ (len (.sdk paths)) 1)
+                                        (len file))
+                            key (project/sconcat3 a "compiler/" relative "")]
+                        (when (library/sdk-manifest-file? key)
+                          (match (names/intern! (mut symbols) file)
+                            (Some [id]
+                                  (match (catalog/file-header (mut symbols)
+                                                              id
+                                                              4096)
+                                    (Ok [header]
+                                        (match (.namespace header)
+                                          (Some [name]
+                                                (let [namespace
+                                                        (names/spelling symbols
+                                                                        name)]
+                                                  ; Stdlib and the selected prelude already
+                                                  ; own their providers. The SDK's source
+                                                  ; copy of coil.core is not another root.
+                                                  (when (and (!= namespace
+                                                                 "coil.core")
+                                                             (= (len (library/stdlib-file-for-namespace namespace))
+                                                                0)
+                                                             (= (library/sdk-file-for-namespace namespace)
+                                                                key))
+                                                    (push! (mut (.library-roots result))
+                                                           file))))
+                                          (_ 0)))
+                                    (Err [error]
+                                         (match error
+                                           (catalog/Header [diag]
+                                                           (alloc/free [u8]
+                                                                       a
+                                                                       (.msg diag)))
+                                           (_ 0))
+                                         (set! failed
+                                               (Some (project/sconcat3 a
+                                                                       "cannot index compiler SDK source '"
+                                                                       file
+                                                                       "'"))))))
+                            (_ (set! failed
+                                     (Some "compiler SDK namespace storage exhausted")))))))
+                    (names/free-names! (mut symbols))
+                    (free! (mut sdk))
+                    (match failed
+                      (Some [message] (break :prepare (Err (failure message))))
+                      (_ 0)))
+                  (push! (mut (.library-roots result)) (.prelude paths)))
+            (_ (break
+                 :prepare
+                   (Err (failure "cannot locate the compiler's standard library"))))))
+        (when (= (arg data 1) "check")
+          ; The executable entry is prepared after the project corpus. Library
+          ; corpora enter source checking directly and have no entry dispatch.
+          (when (and (not project-child)
+                     (.project result)
+                     (not (.explicit result))
+                     (> (len (.entry result)) 0))
+            (match (providers/validate! a
+                                        (slice (load (.native-deps manifest))))
+              (Err [error] (break :prepare (Err (failure error))))
+              (_ 0)))
+          (when (not project-child) (check-roots! a (mut result))))
+        (for file (.extra result)
+          (project/m-push-unique! (mut (.roots result)) file))
+        (when (and (not project-child)
+                   (not inherited)
+                   (or (!= (arg data 1) "check") (not (.explicit result))))
+          (match (prepare-c! a (mut result))
+            (Err [error] (break :prepare (Err error)))
+            (_ 0)))
+        (when (and (not project-child)
+                   (or (!= (arg data 1) "check") (not (.explicit result)))
+                   (> (len (.entry result)) 0))
+          (match (providers/flags! a
+                                   (.name manifest)
+                                   (slice (load (.native-deps manifest)))
+                                   (mut (.native-flags result)))
+            (Err [error] (break :prepare (Err (failure error))))
+            (_ 0)))
+        ; Source check does not consume dependency link tags. Native build
+        ; validates them even when -o /dev/null later selects semantic checking.
+        (when (!= (arg data 1) "check")
+          (when (> (len (load (.dep-packages manifest))) 0)
+            (set! (.native result)
+                  (box! a native-links/Registry (native-links/new a)))
+            (match (native-links/manifest! a (.native result) manifest)
+              (Err [error] (break :prepare (Err (failure error))))
+              (_ 0)))
+          (let [(mut i) 2]
+            (while (< i (cast i64 count))
+              (let [flag (arg data i)]
+                (when (= flag "--") (break))
+                (when (native-links/argument? flag)
+                  (when (= (p/cast u64 (.native result)) 0)
+                    (set! (.native result)
+                          (box! a native-links/Registry (native-links/new a))))
+                  (match (native-links/append! a
+                                               (.native result)
+                                               flag
+                                               (arg data (+ i 1)))
+                    (Err [error] (break :prepare (Err (failure error))))
+                    (_ 0)))
+                (set! i (+ i (if (options/flag-takes-value? flag) 2 1)))))))
+        (Ok result))))

@@ -1,0 +1,250 @@
+(module rewrite.tests.code_invocation)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "rewrite.pipeline_expand" :as host)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.code" :as code)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.reporting" :as cli)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest non-call-site-entry-uses-normal-staging-and-promotes-owned-results
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut source)
+            (from-source "(defn* helper [(x Code)] (-> Code) `(wrapped ~x))
+                          (defn* main [(x Code)] (-> Code) (helper x))")
+          owner
+            (declarations/lookup (.index source)
+                                 0
+                                 (names/find (.symbols source) "main"))
+          (mut machine) (zeroed target/Machine)
+          (mut storage) (sources/new a)
+          input
+            (match (sources/add! (mut storage)
+                                 a
+                                 "fragment.coil"
+                                 "(payload 42)"
+                                 (reader/default-reader-config))
+              (Ok [file] file)
+              (_ (assert false) (: 0 u32)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut storage)) a)
+          root
+            (match (code/admit! (mut context) input)
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          argument
+            (match (code/nth! (mut context) root 0)
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          (mut handler)
+            (match (host/create! (mut source))
+              (Ok [handler] handler)
+              (Err [error]
+                   (cli/expansion-error source error)
+                   (assert false)
+                   (zeroed host/Handler)))]
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (host/open! (mut handler)
+                         machine
+                         1000
+                         (p/cast (ptr retained/State) 0))
+        (Ok [_] 0)
+        (Err [error] (cli/expansion-error source error) (assert false)))
+      (let [argument
+              (match (copy/into! (mut context)
+                                 (mut (.context handler))
+                                 argument)
+                (Ok [value] value)
+                (_ (assert false) (p/cast (ptr i8) 0)))
+            answer
+              (match (host/invoke-entry! (mut handler)
+                                         owner
+                                         (sources/Site :file 0 :node 0)
+                                         [argument]
+                                         (p/cast (ptr runtime/Environment) 0))
+                (Ok [value] value)
+                (Err [error]
+                     (cli/expansion-error (load (.source handler)) error)
+                     (expand/free-error! a error)
+                     (assert false)
+                     (p/cast (ptr i8) 0)))
+            promoted
+              (match (copy/into! (mut (.context handler)) (mut context) answer)
+                (Ok [value] value)
+                (_ (assert false) (p/cast (ptr i8) 0)))]
+        (match (host/close! (mut handler)) (None [] 0) (_ (assert false)))
+        (host/release-source! handler)
+        (loader/free-session! (mut source))
+        (target/close! (mut machine))
+        (let [(mut document)
+                (match (material/materialize! (mut context) promoted a 1000)
+                  (Ok [document] document)
+                  (_ (assert false) (zeroed material/Document)))]
+          (assert-eq (slice (.source document)) "(wrapped (payload 42))")
+          (material/free-document! (mut document)))
+        (let [payload
+                (match (code/nth! (mut context) promoted 1)
+                  (Ok [value] value)
+                  (_ (assert false) (p/cast (ptr i8) 0)))
+              site
+                (match (code/origin-of context payload)
+                  (Ok [(Some [site])] site)
+                  (_ (assert false) (zeroed sources/Site)))]
+          (assert-eq (.file site) input)))
+      (code/close! (mut context))
+      (sources/free-store! (mut storage)))))
+
+(deftest entry-fault-restores-borrowed-environment-and-does-not-poison-the-next-call
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defprimitive fail :error)
+          (defn* stop [] (-> Code) (fail \"entry stopped\"))
+          (defn* main [] (-> Code) `42)")
+        stop
+          (declarations/lookup (.index source)
+                               0
+                               (names/find (.symbols source) "stop"))
+        main
+          (declarations/lookup (.index source)
+                               0
+                               (names/find (.symbols source) "main"))
+        site (sources/Site :file 0 :node 0)
+        (mut machine) (zeroed target/Machine)
+        (mut previous) (zeroed runtime/Environment)
+        (mut current) (zeroed runtime/Environment)
+        previous-pointer (p/cast (ptr runtime/Environment) (mut previous))
+        (mut handler)
+          (match (host/create! (mut source))
+            (Ok [handler] handler)
+            (_ (assert false) (zeroed host/Handler)))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (host/open! (mut handler)
+                       machine
+                       1000
+                       (p/cast (ptr retained/State) 0))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (set! (.environment (.engine (.state handler))) previous-pointer)
+    (match (host/invoke-entry! (mut handler)
+                               stop
+                               site
+                               []
+                               (p/cast (ptr runtime/Environment) (mut current)))
+      (Ok [_] (assert false))
+      (Err [error]
+           (match error
+             (expand/Invocation [_ (engine/Fault [fault])]
+                                (match (.cause fault)
+                                  (code/Reported [message]
+                                                 (assert-eq (.text message)
+                                                            "entry stopped"))
+                                  (_ (assert false))))
+             (_ (cli/expansion-error (load (.source handler)) error)
+                (assert false)))
+           (expand/free-error! a error)))
+    (assert-eq (.environment (.engine (.state handler))) previous-pointer)
+    (match (host/invoke-entry! (mut handler)
+                               main
+                               site
+                               []
+                               (p/cast (ptr runtime/Environment) 0))
+      (Ok [value]
+          (match (code/integer (.context handler) value)
+            (Ok [number] (assert-eq number 42))
+            (_ (assert false))))
+      (Err [error]
+           (cli/expansion-error (load (.source handler)) error)
+           (assert false)))
+    (assert-eq (.environment (.engine (.state handler))) previous-pointer)
+    (set! (.limit (.state handler)) (.calls (.state handler)))
+    (let [calls (.calls (.state handler))]
+      (match (host/invoke-entry! (mut handler)
+                                 main
+                                 site
+                                 []
+                                 (p/cast (ptr runtime/Environment) 0))
+        (Err [(expand/At [_ message])]
+             (assert-eq message "macro expansion limit exhausted"))
+        (_ (assert false)))
+      (assert-eq (.calls (.state handler)) calls))
+    (match (host/close! (mut handler)) (None [] 0) (_ (assert false)))
+    (host/release-source! handler)
+    (loader/free-session! (mut source))
+    (target/close! (mut machine))))
+
+(deftest reporting-continues-in-interpreted-and-native-entry-execution
+  (for native [false true]
+    (let [a (malloc-allocator)
+          (mut machine) (zeroed target/Machine)
+          ; A diagnostic primitive's value is Code, the integer 0, as the original's.
+          (mut source)
+            (from-source "(defprimitive at :code-nth) (defprimitive warn :warn) (defprimitive report :report)
+            (defprimitive add :iadd) (defprimitive same :icmp-eq) (defprimitive int :code-int)
+            (defn* main [(input Code)] (-> Code)
+              (let [node (at input 0) w (warn node \"warning\") r (report node \"reported\")]
+                (if (same (add (int w) (int r)) 0) `ok `bad)))")
+          owner
+            (declarations/lookup (.index source)
+                                 0
+                                 (names/find (.symbols source) "main"))
+          (mut handler)
+            (match (host/create! (mut source))
+              (Ok [handler] handler)
+              (_ (do (assert false) (zeroed host/Handler))))]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (host/open! (mut handler)
+                         machine
+                         1000
+                         (p/cast (ptr retained/State) 0))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (when native
+        (match (engine/address! (mut (.engine (.state handler))) owner)
+          (Ok [_] 0)
+          (Err [error] (engine/free-error! a error) (assert false))))
+      (let [input
+              (match (code/admit! (mut (.context handler)) 0)
+                (Ok [node] node)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))]
+        (match (host/invoke-entry! (mut handler)
+                                   owner
+                                   (sources/Site :file 0 :node 0)
+                                   [input]
+                                   (p/cast (ptr runtime/Environment) 0))
+          (Ok [value]
+              (match (code/text (.context handler) value)
+                (Ok [text] (assert-eq text "ok"))
+                (_ (assert false))))
+          (Err [error]
+               (cli/expansion-error (load (.source handler)) error)
+               (expand/free-error! a error)
+               (assert false))))
+      (assert-eq (contains? (.images (.engine (.state handler))) owner) native)
+      (assert-eq (contains? (.plans (.engine (.state handler))) owner)
+                 (not native))
+      (assert-eq (.errors (.diagnostics source)) (: 1 u64))
+      (assert-eq (len (.records (.diagnostics source))) 2)
+      (assert-eq (.failed (.invocation handler)) (: 0 u64))
+      (match (host/close! (mut handler)) (None [] 0) (_ (assert false)))
+      (host/release-source! handler)
+      (assert-eq (len (.records (.diagnostics source))) 2)
+      (assert-eq (.references (.diagnostics source)) (: 1 u64))
+      (loader/free-session! (mut source))
+      (target/close! (mut machine)))))

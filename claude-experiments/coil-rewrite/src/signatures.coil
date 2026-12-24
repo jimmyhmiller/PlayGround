@@ -1,0 +1,1373 @@
+(module rewrite.signatures)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.parameter_kinds" :as scope)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.reader" :as r)
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+; Parameters share one pool. Source/body sites borrow the declaration file.
+; Convention is a canonical key (zero means implicit C); type IDs share the model.
+; Parameter flags: 1 positional-only, 2 pack, 4 instantiated bare-T aggregate copy.
+; Signature flags: 1 macro-variadic,
+; 2 nonempty generics, 4 foreign declaration, 8 C varargs. Linker-symbol sites
+; are sparse side metadata, without enlarging every signature record.
+(defstruct Parameter [(name u32) (type u32) (site u32) (flags u32)])
+
+(defstruct Signature
+  [(start u32)
+   (count u32)
+   (generics u32)
+   (result u32)
+   (return-site u32)
+   (body u32)
+   (convention u32)
+   (flags u32)])
+
+(const COPY-VALUE (: 4 u32))
+
+(defn copy-value? [(parameter Parameter)] (-> bool)
+  (!= (p/iand (.flags parameter) COPY-VALUE) 0))
+
+(const FOREIGN (: 4 u32))
+
+(const VARIADIC (: 8 u32))
+
+; A (comptime E) expression's own signature: E sees its function's generic
+; binders, but runs once, before any specialization gives them values.
+(const COMPTIME (: 64 u32))
+
+(defn foreign? [(sig Signature)] (-> bool)
+  (!= (p/iand (.flags sig) FOREIGN) 0))
+
+(defn c-variadic? [(sig Signature)] (-> bool)
+  (= (.flags sig) (p/ior FOREIGN VARIADIC)))
+
+(defn accepts-count? [(sig Signature) (count u32)] (-> bool)
+  (if (c-variadic? sig) (>= count (.count sig)) (= count (.count sig))))
+
+(defn direct? [(sig Signature)] (-> bool)
+  (or (= (.flags sig) 0) (= (.flags sig) FOREIGN) (c-variadic? sig)))
+
+; These foreign scalar shapes have the same direct LLVM/C ABI on the native
+; targets currently registered. Narrow scalars carry target-specific extension
+; contracts in lowering; i128, references and aggregates need ABI coercion.
+(defn c-scalar? [(model types/Table) (id u32)] (-> bool)
+  (let [type (get (.nodes model) (cast i64 id))
+        kind (.kind type)]
+    (or (= kind k/POINTER)
+        (= kind k/FUNCTION)
+        (= kind k/CODE)
+        (= kind k/BOOL)
+        (= kind k/EXTERNREF)
+        (and (= kind k/FLOAT)
+             (or (= (.identity type) 32) (= (.identity type) 64)))
+        (and (or (= kind k/SIGNED) (= kind k/UNSIGNED))
+             (or (= (.identity type) 8)
+                 (= (.identity type) 16)
+                 (= (.identity type) 32)
+                 (= (.identity type) 64))))))
+
+; Fixed foreign arguments/results can carry concrete aggregates. Variadic
+; promotions retain the separate scalar contract in c-scalar?.
+(defn c-value? [(model types/Table) (id u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 id)))]
+    (or (c-scalar? model id)
+        (c-reference? model id)
+        (c-wide? model id)
+        (= kind k/NOMINAL)
+        (= kind k/APPLICATION)
+        (= kind k/ARRAY))))
+
+;; A 128-bit integer is a fixed foreign argument or result the reference passes
+;; as LLVM's own i128, which is the target C ABI's __int128.
+(defn c-wide? [(model types/Table) (id u32)] (-> bool)
+  (let [type (get (.nodes model) (cast i64 id))]
+    (and (or (= (.kind type) k/SIGNED) (= (.kind type) k/UNSIGNED))
+         (= (.identity type) 128))))
+
+;; A reference crosses the C boundary as the address it is: C sees a pointer,
+;; and a call lends its argument as it lends one to any reference parameter.
+(defn c-reference? [(model types/Table) (id u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 id)))]
+    (or (= kind k/REFERENCE) (= kind k/MUTABLE-REFERENCE))))
+
+(defn syntax-type? [(model types/Table) (type u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 type)))]
+    (or (= kind k/CODE) (= kind k/CODE-BUILDER))))
+
+; REJECTED holds a final build's functions whose signatures do not resolve:
+; each is that function's own diagnostic, reported where the checked program
+; reports its functions, while the rest of the program is still checked.
+(defstruct Table
+  [(functions (HashMap u32 Signature))
+   (parameters (ArrayList Parameter))
+   (linkers (HashMap u32 u32))
+   (pending (HashMap u32 Error))
+   (rejected (HashMap u32 Error))])
+
+(defn pack-position [(table Table) (sig Signature)] (-> (Option u32))
+  (block :position
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (!= (p/iand (.flags (get (.parameters table)
+                                     (+ (cast i64 (.start sig)) i)))
+                        (: 2 u32))
+                0)
+        (break :position (Some (cast u32 i)))))
+    (None [u32])))
+
+(defn accepts-template-count? [(table Table) (sig Signature) (count u32)]
+  (-> bool)
+  (let [(mut packs) (: 0 u32)]
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (!= (p/iand (.flags (get (.parameters table)
+                                     (+ (cast i64 (.start sig)) i)))
+                        (: 2 u32))
+                0)
+        (set! packs (+ packs 1))))
+    (if (= packs 1)
+        (>= (+ (cast u64 count) 1) (cast u64 (.count sig)))
+        (and (= packs 0) (accepts-count? sig count)))))
+
+(defn metaprogram? [(model types/Table) (table Table) (sig Signature)] (-> bool)
+  (let [(mut result) (syntax-type? model (.result sig))]
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (syntax-type? model
+                          (.type (get (.parameters table)
+                                      (+ (cast i64 (.start sig)) i))))
+        (set! result true)))
+    result))
+
+(defn code-macro? [(model types/Table) (table Table) (sig Signature)] (-> bool)
+  (and (or (= (.flags sig) 0) (and (= (.flags sig) 1) (> (.count sig) 0)))
+       (> (.result sig) 0)
+       (< (cast i64 (.result sig)) (len (.nodes model)))
+       (<= (+ (cast i64 (.start sig)) (cast i64 (.count sig)))
+           (len (.parameters table)))
+       (= (.kind (get (.nodes model) (cast i64 (.result sig)))) k/CODE)
+       (let [(mut result) true]
+         (for i (range 0 (cast i64 (.count sig)))
+           (let [id
+                   (.type (get (.parameters table)
+                               (+ (cast i64 (.start sig)) i)))]
+             (when (or (= id 0)
+                       (>= (cast i64 id) (len (.nodes model)))
+                       (!= (.kind (get (.nodes model) (cast i64 id))) k/CODE))
+               (set! result false)
+               (break))))
+         result)))
+
+;; An ambiguous reference to a macro at SITE names the first import's macro,
+;; as the reference resolves macros in their own namespace, by import order;
+;; 0 when no candidate is a macro.
+(defn macro-candidate [(model types/Table)
+                       (table Table)
+                       (env resolver/Environment)
+                       (module u32)
+                       (tree syntax/Tree)
+                       (src (slice u8))
+                       (site u32)
+                       (mask u32)] (-> u32)
+  (let [(mut candidates) (ArrayList::new [u32] (.alc (.parameters table)))
+        found
+          (block :found
+            (resolver/site-candidates! env
+                                       module
+                                       tree
+                                       src
+                                       site
+                                       mask
+                                       (mut candidates))
+            (for candidate candidates
+              (match (get (.functions table) candidate)
+                (Some [sig]
+                      (when (code-macro? model table sig)
+                        (break :found candidate)))
+                (_ 0)))
+            (: 0 u32))]
+    (free! (mut candidates))
+    found))
+
+(defn aggregate? [(model types/Table) (type u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 type)))]
+    (or (= kind k/NOMINAL) (= kind k/APPLICATION) (= kind k/ARRAY))))
+
+(defn abi-class-same? [(model types/Table) (left u32) (right u32)] (-> bool)
+  (let [a (.kind (get (.nodes model) (cast i64 left)))
+        b (.kind (get (.nodes model) (cast i64 right)))]
+    (or (= left right)
+        (and (or (= a k/SIGNED) (= a k/UNSIGNED))
+             (or (= b k/SIGNED) (= b k/UNSIGNED)))
+        (and (or (= a k/POINTER) (= a k/FUNCTION))
+             (or (= b k/POINTER) (= b k/FUNCTION))))))
+
+(defn interposer-valid? [(model types/Table)
+                         (sigs Table)
+                         (sig Signature)
+                         (foreign Signature)] (-> bool)
+  (block :valid
+    (when (or (c-variadic? foreign)
+              (!= (.count sig) (.count foreign))
+              (not (abi-class-same? model (.result sig) (.result foreign))))
+      (break :valid false))
+    (let [left (native-cc model sig)
+          right (native-cc model foreign)]
+      (when (match left
+              (Some [a] (match right (Some [b] (!= a b)) (_ true)))
+              (_ true))
+        (break :valid false)))
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [a (.type (get (.parameters sigs) (+ (cast i64 (.start sig)) i)))
+            b (.type (get (.parameters sigs) (+ (cast i64 (.start foreign)) i)))]
+        (when (or (aggregate? model a) (not (abi-class-same? model a b)))
+          (break :valid false))))
+    true))
+
+;; void and never: a result with no value. `abort` may return void in one
+;; declaration and never in another.
+(defn nothing-result? [(model types/Table) (type u32)] (-> bool)
+  (let [kind (.kind (get (.nodes model) (cast i64 type)))]
+    (or (= kind k/VOID) (= kind k/NEVER))))
+
+(defn convention-same? [(model types/Table) (left Signature) (right Signature)]
+  (-> bool)
+  (match (native-cc model left)
+    (Some [a] (match (native-cc model right) (Some [b] (= a b)) (_ false)))
+    (_ (and (match (native-cc model right) (Some [_] false) (_ true))
+            (!= (defined-convention model left) 0)
+            (= (defined-convention model left) (defined-convention model right))))))
+
+;; The reference's `extern-abi-compatible`.
+(defn extern-abi-compatible? [(model types/Table)
+                              (sigs Table)
+                              (left Signature)
+                              (right Signature)] (-> bool)
+  (block :same
+    (when (or (not (convention-same? model left right))
+              (!= (c-variadic? left) (c-variadic? right))
+              (!= (.count left) (.count right))
+              (not (or (and (nothing-result? model (.result left))
+                            (nothing-result? model (.result right)))
+                       (abi-class-same? model (.result left) (.result right)))))
+      (break :same false))
+    (for i (range 0 (cast i64 (.count left)))
+      (when (not (abi-class-same? model
+                                  (.type (get (.parameters sigs)
+                                              (+ (cast i64 (.start left)) i)))
+                                  (.type (get (.parameters sigs)
+                                              (+ (cast i64 (.start right)) i)))))
+        (break :same false)))
+    true))
+
+; A named native function may expose either its borrowed aggregate surface or
+; an explicitly requested C by-value surface. Foreign aggregate parameters are
+; already by value. These are source contracts, not equality of LLVM prototypes.
+(defn address-compatible? [(model types/Table)
+                           (table Table)
+                           (sig Signature)
+                           (type u32)] (-> bool)
+  (block :valid
+    (when (or (= type 0)
+              (>= (cast i64 type) (len (.nodes model)))
+              (c-variadic? sig)
+              (not (physical-call? model table sig))
+              (> (+ (cast i64 (.start sig)) (cast i64 (.count sig)))
+                 (len (.parameters table))))
+      (break :valid false))
+    (let [node (get (.nodes model) (cast i64 type))
+          args (types/arguments model type)]
+      (when (or (!= (.kind node) k/FUNCTION)
+                (!= (.identity node) 0)
+                (!= (len args) (+ (cast i64 (.count sig)) 2))
+                (!= (get args (- (len args) 1)) (.result sig)))
+        (break :valid false))
+      (let [cc (get (.nodes model) (cast i64 (get args 0)))]
+        (when (or (!= (.kind cc) k/RESOLVED-CONVENTION)
+                  (match (native-cc model sig)
+                    (Some [id] (!= (.identity cc) (cast u64 id)))
+                    (_ true)))
+          (break :valid false))
+        (for i (range 0 (cast i64 (.count sig)))
+          (let [parameter
+                  (get (.parameters table) (+ (cast i64 (.start sig)) i))
+                declared (.type parameter)
+                desired (get args (+ i 1))
+                kind (.kind (get (.nodes model) (cast i64 declared)))
+                aggregate
+                  (or (aggregate? model declared) (= kind k/DYNAMIC-TRAIT))]
+            (when (if (and aggregate (not (foreign? sig)))
+                      (not (or (and (= desired declared) (= (.identity cc) 0))
+                               (and (not (copy-value? parameter))
+                                    (= (.kind (get (.nodes model)
+                                                   (cast i64 desired)))
+                                       k/REFERENCE)
+                                    (= (get (types/arguments model desired) 0)
+                                       declared))))
+                      (!= desired declared))
+              (break :valid false)))))
+      true)))
+
+; Ordinary metaprogram calls use the declared physical Code parameters.
+(defn physical-call? [(model types/Table) (table Table) (sig Signature)]
+  (-> bool)
+  (or (direct? sig) (code-macro? model table sig)))
+
+; A variadic macro still has a fixed native signature: its last Code parameter
+; receives one packed list. C varargs and generic packs use different ABIs.
+(defn macro-variadic? [(sig Signature)] (-> bool)
+  (= (.flags sig) 1))
+
+(defn macro-minimum [(sig Signature)] (-> u32)
+  (if (macro-variadic? sig) (- (.count sig) 1) (.count sig)))
+
+(defsum Error
+  (Source [(diag r/Diag)])
+  (Scope [(error scope/BuildError)])
+  (Resolution [(owner u32) (site u32) (error resolver/Error)])
+  (Storage [(error types/Error)]))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :functions (HashMap::new-scalar [u32 Signature] a)
+    :parameters (ArrayList::new [Parameter] a)
+    :linkers (HashMap::new-scalar [u32 u32] a)
+    :pending (HashMap::new-scalar [u32 Error] a)
+    :rejected (HashMap::new-scalar [u32 Error] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.functions table)))
+  (free! (mut (.parameters table)))
+  (free! (mut (.linkers table)))
+  (free! (mut (.pending table)))
+  (free! (mut (.rejected table))))
+
+;; A signature error that belongs to its own function: it names a type or
+;; convention its declaration writes, and the function cannot be called, but
+;; every other declaration still resolves.
+(defn function-error? [(error Error)] (-> bool)
+  (match error (Storage [_] false) (_ true)))
+
+(defn first-rejected [(table Table)] (-> (Option Error))
+  (let [(mut owner) (: 4294967295 u32)]
+    (for key (.rejected table) (when (< key owner) (set! owner key)))
+    (get (.rejected table) owner)))
+
+(defn symbol? [(tree syntax/Tree) (src (slice u8)) (node u32) (text (slice u8))]
+  (-> bool)
+  (and (!= node 0)
+       (syntax/symbol? (s/at tree node))
+       (= (s/symbol-name tree src node) text)))
+
+(defn type! [(model (mut types/Table))
+             (symbols (mut names/Names))
+             (env resolver/Environment)
+             (owner u32)
+             (tree syntax/Tree)
+             (src (slice u8))
+             (ctx reader/Context)
+             (site u32)] (-> (Result u32 Error))
+  (match (reader/parse! (mut model) (mut symbols) tree src ctx site)
+    (Err [diag] (Err (Source diag)))
+    (Ok [written]
+        (let [(mut current) env]
+          (set! (.symbols current) symbols)
+          (match (resolver/resolve-names! (mut model) current written)
+            (Ok [id] (Ok id))
+            (Err [error] (Err (Resolution owner site error))))))))
+
+; Retain unresolved custom names/constructor-like values as written keys.
+; Native constructor values resolve with the same lexical context as types.
+(defn convention! [(model (mut types/Table))
+                   (symbols (mut names/Names))
+                   (env resolver/Environment)
+                   (owner u32)
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (ctx reader/Context)
+                   (site u32)] (-> (Result u32 Error))
+  (if (= site 0)
+      (Ok 0)
+      (match (reader/convention! (mut model) (mut symbols) tree src ctx site)
+        (Err [diag] (Err (Source diag)))
+        (Ok [written]
+            (let [(mut current) env]
+              (set! (.symbols current) symbols)
+              (match (resolver/resolve-names! (mut model) current written)
+                (Ok [id] (Ok id))
+                (Err [error] (Err (Resolution owner site error)))))))))
+
+;; The defcc a signature's convention names, or 0 for a native convention. Its
+;; body is compiled for the C convention; calls reach it by its registers.
+(defn defined-convention [(model types/Table) (sig Signature)] (-> u32)
+  (if (or (= (.convention sig) 0)
+          (>= (cast i64 (.convention sig)) (len (.nodes model))))
+      0
+      (let [node (get (.nodes model) (cast i64 (.convention sig)))]
+        (if (and (= (.kind node) k/RESOLVED-CONVENTION)
+                 (= (.count node) 0)
+                 (>= (.identity node) (: 4294967296 u64)))
+            (cast u32 (- (.identity node) (: 4294967296 u64)))
+            0))))
+
+(defn native-id? [(id u64)] (-> bool)
+  (or (= id 0) (= id 8) (= id 9) (= id 18) (= id 20)))
+
+(defn native-cc [(model types/Table) (sig Signature)] (-> (Option u32))
+  (if (= (.convention sig) 0)
+      (Some (: 0 u32))
+      (if (>= (cast i64 (.convention sig)) (len (.nodes model)))
+          (None)
+          (let [node (get (.nodes model) (cast i64 (.convention sig)))]
+            (if (and (= (.kind node) k/RESOLVED-CONVENTION)
+                     (= (.count node) 0)
+                     (native-id? (.identity node)))
+                (Some (cast u32 (.identity node)))
+                (None))))))
+
+; Internal append operation: build! discards its entire output table on failure.
+; Body expressions and declaration annotations are retained, not evaluated here.
+;; A parameter type that holds `never` or `void` where only a return type
+;; may: the reference's validate-type message, or "" for none.
+(defn return-only-problem [(model types/Table) (root u32)] (-> (slice u8))
+  (let [(mut pending) (ArrayList::new [u32] (.alc (.nodes model)))
+        (mut problem) ""]
+    (push! (mut pending) root)
+    (loop (when (= (len pending) 0) (break))
+      (let [type (get pending (- (len pending) 1))
+            _pop (pop! (mut pending))
+            kind (.kind (get (.nodes model) (cast i64 type)))
+            arguments (types/arguments model type)]
+        (cond (= kind k/NEVER)
+                (do
+                  (set! problem "'never' is only valid as a return type")
+                  (break))
+              (= kind k/VOID)
+                (do
+                  (set! problem "'void' is only valid as a return type")
+                  (break))
+              ; [convention, parameters..., return]: a function may return either.
+              (= kind k/FUNCTION)
+                (let [count (len arguments)
+                      result (get arguments (- count 1))
+                      result-kind (.kind (get (.nodes model) (cast i64 result)))]
+                  (when (not (or (= result-kind k/NEVER) (= result-kind k/VOID)))
+                    (push! (mut pending) result))
+                  (for i (range 0 (- count 2))
+                    (push! (mut pending) (get arguments (- (- count 2) i)))))
+              :else
+                (for i (range 0 (len arguments))
+                  (push! (mut pending)
+                         (get arguments (- (- (len arguments) 1) i)))))))
+    (free! (mut pending))
+    problem))
+
+;; A function as diagnostics name it: qualified, except the executable entry's
+;; own `main`.
+(defn function-name! [(out (mut StrBuf))
+                      (env resolver/Environment)
+                      (symbols names/Names)
+                      (owner u32)] (-> void)
+  (let [decl (get (.declarations (.index env)) (cast i64 owner))
+        spelling (names/spelling symbols (.name decl))
+        entry
+          (and (= (.kind decl) 1)
+               (= spelling "main")
+               (block :root
+                 (for file (.contexts (.graph env))
+                   (match (get (.contexts (.graph env)) file)
+                     (Some [context]
+                           (when (and (.root context)
+                                      (= (.module context) (.module decl)))
+                             (break :root true)))
+                     (_ 0)))
+                 false))]
+    (when (not entry)
+      (push-str! (mut out)
+                 (modules/definition-name (.graph env)
+                                          symbols
+                                          (.store env)
+                                          (.module decl)
+                                          (.file decl)))
+      (push-str! (mut out) "."))
+    (push-str! (mut out) spelling)))
+
+(defn append! [(table (mut Table))
+               (model (mut types/Table))
+               (symbols (mut names/Names))
+               (env resolver/Environment)
+               (variables (mut scopes/Scope))
+               (spelling (mut StrBuf))
+               (owner u32)
+               (decl declarations/Declaration)
+               (tree syntax/Tree)
+               (src (slice u8))
+               (word-bits u32)]
+  (-> (Result Signature Error))
+  (try (let [header
+               (match (headers/scoped (.store env) tree src (.index env) owner)
+                 (Ok [header] header)
+                 (Err [diag] (break :try (Err (Source diag)))))
+             binder-file
+               (match (headers/binder-file (.index env) owner)
+                 (Some [file] file)
+                 (_ (break
+                      :try
+                        (Err (Source (s/diagnostic tree
+                                                   (.file decl)
+                                                   (.node decl)
+                                                   "generic binder owner is unavailable"))))))
+             binder-source (get (.files (.store env)) (cast i64 binder-file))
+             binder-tree
+               (match (.tree binder-source)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (Source (r/mk-diag-src (cast i64 binder-file)
+                                                    0
+                                                    0
+                                                    "generic binder source is unavailable"))))))
+             _scope
+               (match (scope/bind-scope! (mut model)
+                                         (mut variables)
+                                         binder-tree
+                                         (slice (.bytes binder-source))
+                                         binder-file
+                                         owner
+                                         (.parameters header))
+                 (Ok [_] 0)
+                 (Err [error] (break :try (Err (Scope error)))))
+             vector (.body header)
+             ctx
+               (reader/Context
+                 :module (.module decl)
+                 :file (.file decl)
+                 :word-bits word-bits
+                 :variables variables)
+             start (len (.parameters table))
+             head (.first (s/at tree (.node decl)))
+             ; :cc names the convention only as the first option after the
+             ; name; anywhere else it is an ordinary annotation.
+             convention
+               (let [at
+                       (s/next tree
+                               (if (or (= (.kind decl) 15) (= (.kind decl) 17))
+                                   head
+                                   (s/next tree head)))]
+                 (if (and (!= (.kind decl) 15)
+                          (!= at 0)
+                          (= (.tag (s/at tree at)) 10)
+                          (= (s/symbol-name tree src at) "cc"))
+                     (s/next tree at)
+                     (: 0 u32)))
+             (mut flags) (if (> (.arity header) 0) (: 2 u32) (: 0 u32))]
+         (when (or (= vector 0) (!= (.tag (s/at tree vector)) 6))
+           (break
+             :try
+               (Err (Source (s/diagnostic tree
+                                          (.file decl)
+                                          (.node decl)
+                                          "defn: expected parameter vector")))))
+         (let [(mut parameter) (.first (s/at tree vector))]
+           (loop (when (= parameter 0) (break))
+             (if (symbol? tree src parameter "&")
+                 (set! flags (p/ior flags (: 1 u32)))
+                 (let [node (s/at tree parameter)
+                       first (if (= (.tag node) 5) (.first node) 0)
+                       second (s/next tree first)
+                       third (s/next tree second)
+                       positional
+                         (and (!= third 0)
+                              (= (s/next tree third) 0)
+                              (= (.tag (s/at tree first)) 10)
+                              (= (s/symbol-name tree src first) "positional"))
+                       ; A destructuring pattern is coil.binding's positional
+                       ; parameter until its defn normalizes it.
+                       pattern
+                         (and (!= first 0)
+                              (not positional)
+                              (or (= (.tag (s/at tree first)) 5)
+                                  (= (.tag (s/at tree first)) 6)))
+                       name (if positional second first)
+                       type-site (if positional third second)]
+                   (when (and (not pattern)
+                              (or (= name 0)
+                                  (not (syntax/symbol? (s/at tree name)))))
+                     (break
+                       :try
+                         (Err (Source (s/diagnostic tree
+                                                    (.file decl)
+                                                    parameter
+                                                    "parameter must name a symbol")))))
+                   (when (= type-site 0)
+                     (break
+                       :try
+                         (Err (Source (s/diagnostic tree
+                                                    (.file decl)
+                                                    parameter
+                                                    "param missing type")))))
+                   (let [type
+                           (try! (type! (mut model)
+                                        (mut symbols)
+                                        env
+                                        owner
+                                        tree
+                                        src
+                                        ctx
+                                        type-site))
+                         source-name
+                           (if pattern "pattern" (s/symbol-name tree src name))
+                         packed
+                           (= (.kind (get (.nodes model) (cast i64 type)))
+                              k/PACK)
+                         problem (return-only-problem (load model) type)]
+                     (when (!= (len problem) 0)
+                       (let [(mut text) (StrBuf::new (.alc (.nodes model)))]
+                         (push-str! (mut text) "function '")
+                         (function-name! (mut text) env (load symbols) owner)
+                         (push-str! (mut text) "' param '")
+                         (push-str! (mut text) source-name)
+                         (push-str! (mut text) "': ")
+                         (push-str! (mut text) problem)
+                         (break
+                           :try
+                             (Err (Source (s/plain-diagnostic tree
+                                                              (.file decl)
+                                                              (.node decl)
+                                                              (str text)))))))
+                     (when packed
+                       (let [ellipsis (s/next tree parameter)]
+                         (when (not (symbol? tree src ellipsis "..."))
+                           (break
+                             :try
+                               (Err (Source (s/diagnostic tree
+                                                          (.file decl)
+                                                          parameter
+                                                          "a pack-typed parameter must be followed by ...")))))
+                         (set! parameter ellipsis)
+                         (clear! (mut (.bytes spelling)))
+                         (push-str! (mut spelling) source-name)
+                         (push-str! (mut spelling) "...")))
+                     (when (>= (len (.parameters table)) 4294967295)
+                       (break
+                         :try
+                           (Err (Source (s/diagnostic tree
+                                                      (.file decl)
+                                                      name
+                                                      "signature parameters exceed 32-bit storage")))))
+                     (let [id
+                             (match (names/intern! (mut symbols)
+                                                   (if packed
+                                                       (str spelling)
+                                                       source-name))
+                               (Some [id] id)
+                               (None []
+                                     (break
+                                       :try
+                                         (Err (Source (s/diagnostic tree
+                                                                    (.file decl)
+                                                                    name
+                                                                    "signature names exceed 32-bit storage"))))))]
+                       (push! (mut (.parameters table))
+                              (Parameter
+                                :name id
+                                :type type
+                                :site name
+                                :flags
+                                  (+ (if (or positional pattern) (: 1 u32) 0)
+                                     (if packed (: 2 u32) 0))))))))
+             (set! parameter (s/next tree parameter))))
+         (let [returns (s/next tree vector)
+               arrow
+                 (if (and (!= returns 0) (= (.tag (s/at tree returns)) 5))
+                     (.first (s/at tree returns))
+                     0)
+               site (s/next tree arrow)]
+           (when (not (symbol? tree src arrow "->"))
+             (break
+               :try
+                 (Err (Source (s/diagnostic tree
+                                            (.file decl)
+                                            (.node decl)
+                                            "defn: expected (-> type) after params")))))
+           (when (= site 0)
+             (break
+               :try
+                 (Err (Source (s/diagnostic tree
+                                            (.file decl)
+                                            returns
+                                            "(-> ) missing type")))))
+           (let [result
+                   (try! (type! (mut model)
+                                (mut symbols)
+                                env
+                                owner
+                                tree
+                                src
+                                ctx
+                                site))]
+             (Ok (Signature
+                   :start (cast u32 start)
+                   :count (cast u32 (- (len (.parameters table)) start))
+                   :generics (.parameters header)
+                   :result result
+                   :return-site site
+                   :body (if (= (.kind decl) 15) 0 (s/next tree returns))
+                   :convention
+                     (try! (convention! (mut model)
+                                        (mut symbols)
+                                        env
+                                        owner
+                                        tree
+                                        src
+                                        ctx
+                                        convention))
+                   :flags flags)))))))
+
+; `(declare NAME [params] (-> R))` is a function another unit defines, under
+; this module's Coil ABI: one definition to link, so no type parameters, and
+; no body, as the reference parser requires of a declaration.
+(defn declared [(tree syntax/Tree)
+                (src (slice u8))
+                (a (dyn Allocator))
+                (env resolver/Environment)
+                (decl declarations/Declaration)
+                (sig Signature)] (-> (Result Signature Error))
+  (let [name (names/spelling (.symbols env) (.name decl))]
+    (cond (!= (p/iand (.flags sig) (: 2 u32)) 0)
+            (Err (Source (s/diagnostic tree
+                                       (.file decl)
+                                       (.node decl)
+                                       (declared-message a
+                                                         name
+                                                         "': a declared function cannot be generic; a generic is instantiated wherever it is used, so there is no single definition to link"))))
+          (!= (.body sig) 0)
+            (Err (Source (s/diagnostic tree
+                                       (.file decl)
+                                       (.node decl)
+                                       (declared-message a
+                                                         name
+                                                         "': a declaration has no body; use defn to define the function here"))))
+          :else (Ok sig))))
+
+(defn declared-message [(a (dyn Allocator)) (name (slice u8)) (rest (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "declare '")
+    (push-str! (mut out) name)
+    (push-str! (mut out) rest)
+    (str out)))
+
+; Foreign parameter types have no binders. Linker aliases borrow decoded
+; string sites in the source tree; the common signature record stays 32 bytes.
+(defn extern! [(table (mut Table))
+               (model (mut types/Table))
+               (symbols (mut names/Names))
+               (env resolver/Environment)
+               (variables scopes/Scope)
+               (owner u32)
+               (decl declarations/Declaration)
+               (tree syntax/Tree)
+               (src (slice u8))
+               (word-bits u32)]
+  (-> (Result Signature Error))
+  (try (let [(mut cursor)
+               (s/next tree (s/next tree (.first (s/at tree (.node decl)))))
+             (mut convention) (: 0 u32)
+             (mut linker) (: 0 u32)
+             (mut flags) FOREIGN
+             start (len (.parameters table))
+             ctx
+               (reader/Context
+                 :module (.module decl)
+                 :file (.file decl)
+                 :word-bits word-bits
+                 :variables variables)]
+         (loop (when (or (= cursor 0) (!= (.tag (s/at tree cursor)) 10))
+                 (break))
+           (let [value (s/next tree cursor)
+                 option (s/symbol-name tree src cursor)]
+             (when (= value 0)
+               (break
+                 :try
+                   (Err (Source (s/diagnostic tree
+                                              (.file decl)
+                                              cursor
+                                              "extern: option missing value")))))
+             (cond (= option "cc")
+                     (do
+                       (when (!= convention 0)
+                         (break
+                           :try
+                             (Err (Source (s/diagnostic tree
+                                                        (.file decl)
+                                                        cursor
+                                                        "extern: duplicate :cc")))))
+                       (when (not (or (syntax/symbol? (s/at tree value))
+                                      (and (= (.tag (s/at tree value)) 5)
+                                           (syntax/symbol? (s/at tree
+                                                                 (.first (s/at tree
+                                                                               value))))
+                                           (= (s/next tree
+                                                      (.first (s/at tree value)))
+                                              0))))
+                         (break
+                           :try
+                             (Err (Source (s/plain-diagnostic tree
+                                                              (.file decl)
+                                                              value
+                                                              "extern :cc: a calling convention is a coil.cc.NativeCc value, such as (cc/C), or the name of a defcc")))))
+                       (set! convention value))
+                   (= option "as")
+                     (do
+                       (when (!= linker 0)
+                         (break
+                           :try
+                             (Err (Source (s/diagnostic tree
+                                                        (.file decl)
+                                                        cursor
+                                                        "extern: duplicate :as")))))
+                       (when (!= (.tag (s/at tree value)) 2)
+                         (break
+                           :try
+                             (Err (Source (s/diagnostic tree
+                                                        (.file decl)
+                                                        value
+                                                        "extern: :as expects a linker-symbol string")))))
+                       (let [text (s/symbol-name tree src value)
+                             (mut invalid) (= (len text) 0)]
+                         (for byte text (when (= byte 0) (set! invalid true)))
+                         (when invalid
+                           (break
+                             :try
+                               (Err (Source (s/diagnostic tree
+                                                          (.file decl)
+                                                          value
+                                                          "linker symbol must be nonempty and contain no NUL byte"))))))
+                       (set! linker value))
+                   :else
+                     (break
+                       :try
+                         (Err (Source (s/diagnostic tree
+                                                    (.file decl)
+                                                    cursor
+                                                    "extern: expected :cc or :as")))))
+             (set! cursor (s/next tree value))))
+         (when (or (= cursor 0) (!= (.tag (s/at tree cursor)) 6))
+           (break
+             :try
+               (Err (Source (s/diagnostic tree
+                                          (.file decl)
+                                          (.node decl)
+                                          "extern: expected parameter type vector")))))
+         (let [(mut parameter) (.first (s/at tree cursor))]
+           (loop (when (= parameter 0) (break))
+             (if (symbol? tree src parameter "...")
+                 (do
+                   (when (!= (s/next tree parameter) 0)
+                     (break
+                       :try
+                         (Err (Source (s/diagnostic tree
+                                                    (.file decl)
+                                                    parameter
+                                                    "extern: ... must be the final parameter")))))
+                   (set! flags (p/ior flags VARIADIC)))
+                 (let [type
+                         (try! (type! (mut model)
+                                      (mut symbols)
+                                      env
+                                      owner
+                                      tree
+                                      src
+                                      ctx
+                                      parameter))]
+                   (when (>= (len (.parameters table)) 4294967295)
+                     (break :try (Err (Storage (types/Limit)))))
+                   (push! (mut (.parameters table))
+                          (Parameter
+                            :name 0
+                            :type type
+                            :site parameter
+                            :flags 0))))
+             (set! parameter (s/next tree parameter))))
+         (let [returns (s/next tree cursor)
+               arrow
+                 (if (= (.tag (s/at tree returns)) 5)
+                     (.first (s/at tree returns))
+                     0)
+               site (s/next tree arrow)]
+           (when (or (not (symbol? tree src arrow "->"))
+                     (= site 0)
+                     (!= (s/next tree site) 0)
+                     (!= (s/next tree returns) 0))
+             (break
+               :try
+                 (Err (Source (s/diagnostic tree
+                                            (.file decl)
+                                            (.node decl)
+                                            "extern: expected one (-> type) and no body")))))
+           (let [result
+                   (try! (type! (mut model)
+                                (mut symbols)
+                                env
+                                owner
+                                tree
+                                src
+                                ctx
+                                site))]
+             ; A parameter may not be `void` or `never`, as validate-type says
+             ; over the signature's span.
+             (for i (range start (len (.parameters table)))
+               (let [problem
+                       (return-only-problem (load model)
+                                            (.type (get (.parameters table) i)))]
+                 (when (> (len problem) 0)
+                   (break
+                     :try
+                       (Err (Source (s/plain-span-diagnostic tree
+                                                             (.file decl)
+                                                             cursor
+                                                             site
+                                                             problem)))))))
+             (when (!= linker 0) (set! (mut (.linkers table)) owner linker))
+             (Ok (Signature
+                   :start (cast u32 start)
+                   :count (cast u32 (- (len (.parameters table)) start))
+                   :generics 0
+                   :result result
+                   :return-site site
+                   :body 0
+                   :convention
+                     (try! (convention! (mut model)
+                                        (mut symbols)
+                                        env
+                                        owner
+                                        tree
+                                        src
+                                        ctx
+                                        convention))
+                   :flags flags)))))))
+
+; Name resolution retains one representative of repeated foreign declarations.
+; Validate every declaration's complete resolved source contract before publishing
+; its signature, including unused declarations and incremental staging additions.
+(defn extern-link-text [(table Table) (env resolver/Environment) (owner u32)]
+  (-> (slice u8))
+  (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+    (match (get (.linkers table) owner)
+      (None [] (names/spelling (.symbols env) (.name decl)))
+      (Some [site]
+            (let [file (get (.files (.store env)) (cast i64 (.file decl)))]
+              (match (.tree file)
+                (Some [tree] (s/symbol-name tree (slice (.bytes file)) site))
+                (_ "")))))))
+
+(defn extern-contract-same? [(table Table)
+                             (model types/Table)
+                             (env resolver/Environment)
+                             (owner u32)
+                             (sig Signature)
+                             (other u32)
+                             (prior Signature)] (-> bool)
+  (block :compare
+    (when (or (!= (.count sig) (.count prior))
+              (!= (.flags sig) (.flags prior))
+              (!= (.result sig) (.result prior))
+              (!= (extern-link-text table env owner)
+                  (extern-link-text table env other)))
+      (break :compare false))
+    (let [left (native-cc model sig)
+          right (native-cc model prior)]
+      (when (match left
+              (Some [left]
+                    (match right (Some [right] (!= left right)) (_ true)))
+              (_ (!= (.convention sig) (.convention prior))))
+        (break :compare false)))
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (!= (.type (get (.parameters table) (+ (cast i64 (.start sig)) i)))
+                (.type (get (.parameters table) (+ (cast i64 (.start prior)) i))))
+        (break :compare false)))
+    true))
+
+(defn extern-contract! [(table Table)
+                        (model types/Table)
+                        (env resolver/Environment)
+                        (owner u32)
+                        (sig Signature)]
+  (-> (Result bool Error))
+  (block :check
+    (let [decl (get (.declarations (.index env)) (cast i64 owner))
+          (mut other)
+            (declarations/lookup (.index env) (.module decl) (.name decl))]
+      (loop (when (= other 0) (break))
+        (let [entry (get (.declarations (.index env)) (cast i64 other))]
+          (when (and (!= other owner) (= (.kind entry) 3))
+            (match (get (.functions table) other)
+              (Some [prior]
+                    (when (not (extern-contract-same? table
+                                                      model
+                                                      env
+                                                      owner
+                                                      sig
+                                                      other
+                                                      prior))
+                      ; The reference merges one module's declarations of a name
+                      ; before any is located, so the conflict has no span.
+                      (let [(mut out) (StrBuf::new (.alc (.parameters table)))]
+                        (format! (mut out)
+                                 "extern '{}.{}' declared with conflicting signatures"
+                                 (modules/definition-name (.graph env)
+                                                          (.symbols env)
+                                                          (.store env)
+                                                          (.module decl)
+                                                          (.file decl))
+                                 (names/spelling (.symbols env) (.name decl)))
+                        (break
+                          :check
+                            (Err (Source (r/mk-diag-src -1 -1 -1 (str out))))))))
+              (_ 0)))
+          (set! other (.next entry)))))
+    (Ok true)))
+
+;; Declarations of one C symbol in different modules must share its register
+;; classes, as the reference's extern-abi-compatible requires: each module's
+;; calls are built against its own declaration, so integer widths may differ,
+;; and pointers and function pointers are one class, but no callee can satisfy
+;; two arities, variadicities, conventions or classes of argument.
+(defn extern-classes-same? [(table Table)
+                            (model types/Table)
+                            (sig Signature)
+                            (prior Signature)] (-> bool)
+  (block :compare
+    (when (or (!= (.count sig) (.count prior)) (!= (.flags sig) (.flags prior)))
+      (break :compare false))
+    (let [left (native-cc model sig)
+          right (native-cc model prior)]
+      (when (match left
+              (Some [left]
+                    (match right (Some [right] (!= left right)) (_ true)))
+              (_ (!= (.convention sig) (.convention prior))))
+        (break :compare false)))
+    (let [a (.kind (get (.nodes model) (cast i64 (.result sig))))
+          b (.kind (get (.nodes model) (cast i64 (.result prior))))]
+      (when (not (or (and (or (= a k/VOID) (= a k/NEVER))
+                          (or (= b k/VOID) (= b k/NEVER)))
+                     (abi-class-same? model (.result sig) (.result prior))))
+        (break :compare false)))
+    (for i (range 0 (cast i64 (.count sig)))
+      (when (not (abi-class-same? model
+                                  (.type (get (.parameters table)
+                                              (+ (cast i64 (.start sig)) i)))
+                                  (.type (get (.parameters table)
+                                              (+ (cast i64 (.start prior)) i)))))
+        (break :compare false)))
+    true))
+
+; A staging signature can wait for a declaration without becoming callable.
+; The diagnostic is retained until declaration addition retries it or use/final
+; validation requires completion. All partial parameter/linker writes roll back.
+(defn waiting? [(error Error)] (-> bool)
+  (match error
+    (Resolution [_ _ (resolver/Missing [_ _ _])] true)
+    (Scope [(scope/Resolution [_ _ (resolver/Missing [_ _ _])])] true)
+    (_ false)))
+
+(defn pending-error [(table Table)] (-> (Option Error))
+  (let [(mut owner) (: 4294967295 u32)]
+    (for key (.pending table) (when (< key owner) (set! owner key)))
+    (get (.pending table) owner)))
+
+; Schema types are parsed at declaration time, but nominal resolution is
+; deferred until an annotation is used, including unknown unused value types.
+(defn annotation-type! [(model (mut types/Table))
+                        (symbols (mut names/Names))
+                        (env resolver/Environment)
+                        (variables (mut scopes/Scope))
+                        (owner u32)
+                        (word-bits u32)
+                        (resolve bool)]
+  (-> (Result u32 Error))
+  (scopes/reset! (mut variables))
+  (try (let [decl (get (.declarations (.index env)) (cast i64 owner))
+             file (get (.files (.store env)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (Source (r/mk-diag-src (cast i64 (.file decl))
+                                                    0
+                                                    0
+                                                    "annotation source unavailable"))))))
+             key (s/next tree (.first (s/at tree (.node decl))))
+             site (s/next tree key)
+             ctx
+               (reader/Context
+                 :module (.module decl)
+                 :file (.file decl)
+                 :word-bits word-bits
+                 :variables (load variables))]
+         (match (reader/parse! (mut model)
+                               (mut symbols)
+                               tree
+                               (slice (.bytes file))
+                               ctx
+                               site)
+           (Ok [type]
+               (if resolve
+                   (let [(mut current) env]
+                     (set! (.symbols current) (load symbols))
+                     (match (resolver/resolve-names! (mut model) current type)
+                       (Ok [resolved] (Ok resolved))
+                       (Err [error] (Err (Resolution owner site error)))))
+                   (Ok type)))
+           (Err [diag] (Err (Source diag)))))))
+
+(defn load! [(table (mut Table))
+             (model (mut types/Table))
+             (symbols (mut names/Names))
+             (env resolver/Environment)
+             (variables (mut scopes/Scope))
+             (spelling (mut StrBuf))
+             (owner u32)
+             (word-bits u32)
+             (staging bool)] (-> (Result bool Error))
+  (try
+    (when (contains? (.functions table) owner) (break :try (Ok true)))
+    (let [decl (get (.declarations (.index env)) (cast i64 owner))]
+      (when (= (.kind decl) 10)
+        (break
+          :try
+            (match (annotation-type! (mut model)
+                                     (mut symbols)
+                                     env
+                                     (mut variables)
+                                     owner
+                                     word-bits
+                                     false)
+              (Ok [_] (Ok true))
+              (Err [error] (Err error)))))
+      (when (not (or (= (.kind decl) 1)
+                     (= (.kind decl) 2)
+                     (= (.kind decl) 3)
+                     (= (.kind decl) 15)
+                     (= (.kind decl) 17)))
+        (break :try (Ok true)))
+      (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+            start (len (.parameters table))
+            linker (get (.linkers table) owner)
+            parsed
+              (match (.tree file)
+                (None []
+                      (Err [Signature Error]
+                           (Source (r/mk-diag-src (cast i64 (.file decl))
+                                                  0
+                                                  0
+                                                  "function source syntax is unavailable"))))
+                (Some [tree]
+                      (if (= (.kind decl) 3)
+                          (do
+                            (scopes/reset! (mut variables))
+                            (extern! (mut table)
+                                     (mut model)
+                                     (mut symbols)
+                                     env
+                                     (load variables)
+                                     owner
+                                     decl
+                                     tree
+                                     (slice (.bytes file))
+                                     word-bits))
+                          (match (append! (mut table)
+                                          (mut model)
+                                          (mut symbols)
+                                          env
+                                          (mut variables)
+                                          (mut spelling)
+                                          owner
+                                          decl
+                                          tree
+                                          (slice (.bytes file))
+                                          word-bits)
+                            (Ok [sig]
+                                (if (= (.kind decl) 2)
+                                    (declared tree
+                                              (slice (.bytes file))
+                                              (.alc (.parameters table))
+                                              env
+                                              decl
+                                              sig)
+                                    (Ok sig)))
+                            (Err [error] (Err error))))))
+            result
+              (match parsed
+                (Ok [sig]
+                    (if (= (.kind decl) 3)
+                        (let [(mut current) env]
+                          (set! (.symbols current) (load symbols))
+                          (match (extern-contract! (load table)
+                                                   (load model)
+                                                   current
+                                                   owner
+                                                   sig)
+                            (Err [error] (Err [Signature Error] error))
+                            (_ (Ok [Signature Error] sig))))
+                        (Ok [Signature Error] sig)))
+                (Err [error] (Err [Signature Error] error)))]
+        (match result
+          (Ok [sig]
+              (set! (mut (.functions table)) owner sig)
+              (remove! (mut (.pending table)) owner)
+              (remove! (mut (.rejected table)) owner)
+              (Ok true))
+          (Err [error]
+               (loop (when (<= (len (.parameters table)) start) (break))
+                 (pop! (mut (.parameters table))))
+               (match linker
+                 (Some [site] (set! (mut (.linkers table)) owner site))
+                 (_ (remove! (mut (.linkers table)) owner)))
+               (cond (and staging (waiting? error))
+                       (do (set! (mut (.pending table)) owner error) (Ok false))
+                     ; Staging reaches only what a macro needs; the final
+                     ; build reports this function's error with the rest.
+                     (function-error? error)
+                       (do
+                         (set! (mut (.rejected table)) owner error)
+                         (Ok false))
+                     :else (Err error))))))))
+
+(defn extend-mode! [(table (mut Table))
+                    (model (mut types/Table))
+                    (symbols (mut names/Names))
+                    (env resolver/Environment)
+                    (start i64)
+                    (word-bits u32)
+                    (staging bool)] (-> (Result bool Error))
+  (let [a (.alc (.nodes model))
+        (mut variables) (scopes/new a)
+        (mut spelling) (StrBuf::new a)
+        (mut retry) (ArrayList::new [u32] a)
+        (mut failure) (None [Error])]
+    ; Snapshot keys before successful retries remove pending entries.
+    (for owner (.pending table) (push! (mut retry) owner))
+    (for owner (.rejected table) (push! (mut retry) owner))
+    (for owner retry
+      (match (load! (mut table)
+                    (mut model)
+                    (mut symbols)
+                    env
+                    (mut variables)
+                    (mut spelling)
+                    owner
+                    word-bits
+                    staging)
+        (Err [error] (set! failure (Some error)) (break))
+        (_ 0)))
+    (for owner (range start (len (.declarations (.index env))))
+      (when (match failure (Some [_] true) (_ false)) (break))
+      (match (load! (mut table)
+                    (mut model)
+                    (mut symbols)
+                    env
+                    (mut variables)
+                    (mut spelling)
+                    (cast u32 owner)
+                    word-bits
+                    staging)
+        (Err [error] (set! failure (Some error)))
+        (_ 0)))
+    (scopes/free-scope! (mut variables))
+    (free! (mut spelling))
+    (free! (mut retry))
+    (match failure (Some [error] (Err error)) (_ (Ok true)))))
+
+(defn build-mode! [(model (mut types/Table))
+                   (symbols (mut names/Names))
+                   (env resolver/Environment)
+                   (word-bits u32)
+                   (staging bool)] (-> (Result Table Error))
+  (let [(mut table) (new (.alc (.nodes model)))]
+    (match (extend-mode! (mut table)
+                         (mut model)
+                         (mut symbols)
+                         env
+                         1
+                         word-bits
+                         staging)
+      (Ok [_] (Ok table))
+      (Err [error] (free-table! (mut table)) (Err error)))))
+
+(defn build! [(model (mut types/Table))
+              (symbols (mut names/Names))
+              (env resolver/Environment)
+              (word-bits u32)] (-> (Result Table Error))
+  (build-mode! (mut model) (mut symbols) env word-bits false))
+
+; At the final phase boundary, apply published value atoms to signatures read
+; before constant evaluation. Publish all updates together; source sites, generic
+; binders and physical parameter flags retain their original identities.
+(defn resolve-values! [(sigs (mut Table)) (model (mut types/Table))]
+  (-> (Result bool types/Error))
+  (let [a (.alc (.parameters sigs))
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)
+        (mut roots) (ArrayList::new [u32] a)
+        (mut owners) (ArrayList::new [u32] a)
+        result
+          (try
+            (let [limit (len (.nodes model))]
+              (for i (range 1 limit)
+                (let [node (get (.nodes model) i)]
+                  (when (and (= (.kind node) k/CONSTANT-REFERENCE)
+                             (= (.count node) 0)
+                             (<= (.identity node) 4294967295))
+                    (match (try! (types/value-constant! (mut model)
+                                                        (cast u32
+                                                              (.identity node))))
+                      (Some [value]
+                            (set! (mut replacements) (cast u32 i) value))
+                      (_ 0))))))
+            (when (= (len replacements) 0)
+              (break :try (Ok [bool types/Error] false)))
+            (for parameter (.parameters sigs)
+              (push! (mut roots) (.type parameter)))
+            (for owner (.functions sigs)
+              (match (get (.functions sigs) owner)
+                (Some [sig]
+                      (push! (mut owners) owner)
+                      (push! (mut roots) (.result sig)))
+                (_ 0)))
+            (let [(mut resolved)
+                    (try! (types/substitute-many! (mut model)
+                                                  (slice roots)
+                                                  replacements))]
+              (for i (range 0 (len (.parameters sigs)))
+                (set! (.type (elem (mut (.parameters sigs)) i))
+                      (get resolved i)))
+              (for i (range 0 (len owners))
+                (let [owner (get owners i)
+                      (mut sig)
+                        (match (get (.functions sigs) owner)
+                          (Some [sig] sig)
+                          (_ (zeroed Signature)))]
+                  (set! (.result sig)
+                        (get resolved (+ (len (.parameters sigs)) i)))
+                  (set! (mut (.functions sigs)) owner sig)))
+              (free! (mut resolved))
+              (Ok [bool types/Error] true)))]
+    (free! (mut replacements))
+    (free! (mut roots))
+    (free! (mut owners))
+    result))

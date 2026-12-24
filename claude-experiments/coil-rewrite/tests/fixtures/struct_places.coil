@@ -1,0 +1,80 @@
+(defprimitive allocate :alloc-stack)
+
+(defprimitive field :field)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive at :index)
+
+(defprimitive same :icmp-eq)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defstruct Inner [(value i64)])
+
+(defstruct Outer
+  [(pad u8) (inner Inner) (link (ptr Inner)) (items (array i64 2))])
+
+(defstruct Box [T] [(value T)])
+
+(defn read [(p (ref Outer))] (-> i64)
+  (.value (.inner p)))
+
+(defn write [(p (mut Outer))] (-> i64)
+  (set! (.value (.inner p)) 42)
+  0)
+
+(defn box-put [T] [(p (ptr (Box T))) (value T)] (-> i64)
+  (put (field p value) value))
+
+(defn box-get [T] [(p (ptr (Box T)))] (-> T)
+  (fetch (field p value)))
+
+(defn first [(x i64) (y i64)] (-> i64)
+  x)
+
+(defn change [(p (ptr Outer))] (-> i64)
+  (set! (.value (.inner p)) 42)
+  0)
+
+(defn see [(x (ref i64)) (y i64)] (-> i64)
+  (fetch x))
+
+(defn once [(p (ptr Outer))] (-> (ptr Outer))
+  (puts c"base")
+  p)
+
+(defn main [] (-> i64)
+  (let [p (allocate Outer)
+        b (allocate (Box i64))
+        (mut held) p
+        boxes (allocate (array (Box i64) 2))
+        ba (allocate (Box (array i64 2)))]
+    (put (field (field p inner) value) 1)
+    (put (field p link) (field p inner))
+    (set! (.value (.link p)) 40)
+    (write p)
+    (put (at (field p items) 1) 42)
+    (box-put [i64] b 42)
+    (set! (.value (at boxes 1)) 42)
+    (box-put [(array i64 2)] ba [20 42])
+    (set! (.value (.inner p)) 1)
+    (let [captured (first (.value (.inner p)) (change p))
+          reset (do (set! (.value (.inner p)) 1) 0)
+          observed (see (.value (.inner p)) (change p))]
+      (if (and (same captured 1)
+               (same reset 0)
+               (same observed 42)
+               (same (read p) 42)
+               (same (.value (.inner held)) 42)
+               (same (fetch (at (field p items) 1)) 42)
+               (same (box-get [i64] b) 42)
+               (same (.value (.inner (once p))) 42)
+               (same (.value (at (at boxes 0) 1)) 42)
+               (same (let [snapshot (box-get [(array i64 2)] ba)]
+                       (fetch (at snapshot 1)))
+                     42))
+          42
+          1))))

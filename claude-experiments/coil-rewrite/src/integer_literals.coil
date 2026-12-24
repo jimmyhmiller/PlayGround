@@ -1,0 +1,128 @@
+(module rewrite.integer_literals)
+(import "coil.primitive" :as p)
+
+; Reader integers remain signed i64; wider spellings retain their symbol/Code
+; identity. Expression checking parses their magnitude without host overflow.
+(defstruct Literal [(low u64) (high u64) (negative bool) (radix bool)])
+
+(defstruct Bits [(low u64) (high u64) (negative bool)])
+
+(defn parse [(text (slice u8))] (-> (Option Literal))
+  (block
+    :parse
+      (let [n (len text)
+            negative (and (> n 0) (= (get text 0) 45))
+            start (if (and (> n 0) (or negative (= (get text 0) 43))) 1 0)
+            prefix
+              (and (>= (- n start) 2)
+                   (= (get text start) 48)
+                   (let [c (get text (+ start 1))]
+                     (or (= c 120)
+                         (= c 88)
+                         (= c 111)
+                         (= c 79)
+                         (= c 98)
+                         (= c 66))))
+            radix
+              (if prefix
+                  (let [c (get text (+ start 1))]
+                    (cond (or (= c 120) (= c 88)) (: 16 u64)
+                          (or (= c 111) (= c 79)) (: 8 u64)
+                          :else (: 2 u64)))
+                  (: 10 u64))
+            digits (if prefix (+ start 2) start)
+            (mut limbs) (zeroed (array u64 4))
+            (mut last-digit) false]
+        (when (>= digits n) (break :parse (None)))
+        (for i (range digits n)
+          (let [c (get text i)
+                d
+                  (cond (and (>= c 48) (<= c 57)) (- (cast i64 c) 48)
+                        (and (>= c 97) (<= c 102)) (- (cast i64 c) 87)
+                        (and (>= c 65) (<= c 70)) (- (cast i64 c) 55)
+                        :else -1)]
+            (cond (= c 95)
+                    (when (or (not last-digit) (= (+ i 1) n))
+                      (break :parse (None)))
+                  (or (< d 0) (>= (cast u64 d) radix)) (break :parse (None))
+                  :else
+                    (let [(mut carry) (cast u64 d)]
+                      (for k (range 0 4)
+                        (let [value (+ (* (get limbs k) radix) carry)]
+                          (set! (mut limbs) k (p/iand value (: 4294967295 u64)))
+                          (set! carry (p/ishr value 32))))
+                      (when (!= carry 0) (break :parse (None)))))
+            (set! last-digit (!= c 95))))
+        (Some (Literal
+                :low (p/ior (get limbs 0) (p/ishl (get limbs 1) 32))
+                :high (p/ior (get limbs 2) (p/ishl (get limbs 3) 32))
+                :negative negative
+                :radix prefix)))))
+
+(defn below-power? [(low u64) (high u64) (bits u64)] (-> bool)
+  (cond (>= bits 128) true
+        (= bits 64) (= high 0)
+        (< bits 64) (and (= high 0) (< low (p/ishl (: 1 u64) bits)))
+        :else (< high (p/ishl (: 1 u64) (- bits 64)))))
+
+(defn power? [(low u64) (high u64) (bits u64)] (-> bool)
+  (cond (>= bits 128) false
+        (< bits 64) (and (= high 0) (= low (p/ishl (: 1 u64) bits)))
+        :else (and (= low 0) (= high (p/ishl (: 1 u64) (- bits 64))))))
+
+(defn fits? [(literal Literal) (bits u64) (signed bool)] (-> bool)
+  (and (> bits 0)
+       (<= bits 65535)
+       (cond (and (.radix literal) (not (.negative literal)))
+               (below-power? (.low literal) (.high literal) bits)
+             (.negative literal)
+               (and signed
+                    (or (below-power? (.low literal) (.high literal) (- bits 1))
+                        (power? (.low literal) (.high literal) (- bits 1))))
+             :else
+               (below-power? (.low literal)
+                             (.high literal)
+                             (if signed (- bits 1) bits)))))
+
+(defn encode [(literal Literal)] (-> Bits)
+  (Bits
+    :low
+      (if (.negative literal) (p/isub (: 0 u64) (.low literal)) (.low literal))
+    :high
+      (if (.negative literal)
+          (p/iadd (p/ixor (.high literal) (p/cast u64 (: -1 i64)))
+                  (if (= (.low literal) 0) (: 1 u64) (: 0 u64)))
+          (.high literal))
+    :negative (.negative literal)))
+
+(defn valid-bits? [(value Bits) (bits u64) (signed bool)] (-> bool)
+  (let [magnitude
+          (encode (Literal
+                    :low (.low value)
+                    :high (.high value)
+                    :negative (.negative value)
+                    :radix true))]
+    (fits? (Literal
+             :low (.low magnitude)
+             :high (.high magnitude)
+             :negative (.negative value)
+             :radix true)
+           bits
+           signed)))
+
+; Reader-sized runtime literals are signed words interpreted in their context.
+; Every word fits widths >=64; constant-kind validation remains separate.
+(defn word-fits? [(bits u64) (signed bool) (value i64)] (-> bool)
+  (and (> bits 0)
+       (<= bits 65535)
+       (or (>= bits 64)
+           (fits? (Literal
+                    :low
+                      (if (< value 0)
+                          (p/isub (: 0 u64) (p/cast u64 value))
+                          (p/cast u64 value))
+                    :high 0
+                    :negative (< value 0)
+                    :radix false)
+                  bits
+                  signed))))

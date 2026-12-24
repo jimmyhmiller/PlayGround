@@ -1,0 +1,51 @@
+(module rewrite.tests.code_fragments)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.code_inputs" :as inputs)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.reporting" :as cli)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest registered-raw-fragments-are-not-module-forests-or-pattern-programs
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(defn* identity [(x Code)] (-> Code) x)
+                        (defn* main [] (-> i64) (identity 42))")
+        raw "(unbound symbol) (match arbitrary ((Incomplete [x]) x))"
+        file
+          (match (sources/add! (mut (.store source))
+                               a
+                               "raw.coil"
+                               raw
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (assert false) (: 0 u32)))
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (expand/session! (mut source) machine 1000)
+      (Ok [calls] (assert (> calls 0)))
+      (Err [error]
+           (cli/expansion-error source error)
+           (expand/free-error! a error)
+           (assert false)))
+    (assert-eq (slice (.bytes (get (.files (.store source)) (cast i64 file))))
+               raw)
+    (let [(mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          fragment
+            (match (inputs/argument! (mut context) file)
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))]
+      (match (code/count! (mut context) fragment)
+        (Ok [count] (assert-eq count 2))
+        (_ (assert false)))
+      (code/close! (mut context)))
+    (target/close! (mut machine))
+    (loader/free-session! (mut source))))

@@ -1,0 +1,96 @@
+(module rewrite.tests.code_output)
+(import "rewrite.code_output" :as output)
+(import "rewrite.code_inputs" :as inputs)
+(import "rewrite.code" :as code)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(defstruct Case [(source (slice u8)) (expected (slice u8))])
+
+(deftest generator-output-splices-nested-program-bundles-and-keeps-other-forms
+  (for case [(Case :source "(do)" :expected "")
+             (Case
+               :source "(do (module generated) (do (defn main [] (-> i64) 42)))"
+               :expected "(module generated)\n(defn main [] (-> i64) 42)")
+             (Case
+               :source "(do one (do two (do three)) [do 4])"
+               :expected "one\ntwo\nthree\n[do 4]")
+             (Case :source "42" :expected "42")
+             (Case
+               :source "(ordinary (do stays-nested))"
+               :expected "(ordinary (do stays-nested))")]
+    (let [a (malloc-allocator)
+          (mut store) (sources/new a)
+          file
+            (match (sources/add! (mut store)
+                                 a
+                                 "generator.coil"
+                                 (.source case)
+                                 (reader/default-reader-config))
+              (Ok [file] file)
+              (_ (assert false) (: 0 u32)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [root] root)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          value
+            (match (code/nth! (mut context) root 0)
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          forms
+            (match (output/forms! (mut context) value 1000)
+              (Ok [value] value)
+              (_ (assert false) (p/cast (ptr i8) 0)))
+          (mut document)
+            (match (material/materialize-forms! (mut context) forms a 1000)
+              (Ok [doc] doc)
+              (_ (assert false) (zeroed material/Document)))]
+      (assert-eq (slice (.source document)) (.expected case))
+      (material/free-document! (mut document))
+      (code/close! (mut context))
+      (sources/free-store! (mut store)))))
+
+(deftest fragment-wrapper-is-unlocated-and-children-retain-their-registered-source
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "fragment.coil"
+                               "\n  hello 42"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (assert false) (: 0 u32)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        value
+          (match (inputs/argument! (mut context) file)
+            (Ok [value] value)
+            (_ (assert false) (p/cast (ptr i8) 0)))
+        child
+          (match (code/nth! (mut context) value 0)
+            (Ok [value] value)
+            (_ (assert false) (p/cast (ptr i8) 0)))]
+    (match (code/origin-of context value) (Ok [(None [])] 0) (_ (assert false)))
+    (match (code/origin-of context child)
+      (Ok [(Some [site])]
+          (assert-eq (.file site) file)
+          (let [node
+                  (match (sources/node store site)
+                    (Some [node] node)
+                    (_ (assert false) (zeroed syntax/Node)))]
+            (match (sources/location store file (cast i64 (.lo node)))
+              (Some [location]
+                    (assert-eq (.line location) (: 2 u32))
+                    (assert-eq (.column location) (: 3 u32)))
+              (_ (assert false)))))
+      (_ (assert false)))
+    (match (output/forms! (mut context) value 0)
+      (Err [(code/Capacity)] 0)
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))

@@ -1,0 +1,180 @@
+(module rewrite.llvm_machine)
+(import "rewrite.machine_code" :as machine)
+(import "rewrite.bodies" :as ir)
+(import "coil.str" :use [StrBuf format! from-cstr starts-with])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetEnumAttributeKindForName :cc (cc/C) [(ptr i8) u64] (-> u32))
+
+(extern LLVMGetEnumAttributeAtIndex :cc (cc/C) [(ptr i8) u32 u32] (-> (ptr i8)))
+
+(extern LLVMCreateEnumAttribute :cc (cc/C) [(ptr i8) u32 u64] (-> (ptr i8)))
+
+(extern LLVMAddAttributeAtIndex :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMVoidTypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMFunctionType
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMGetInlineAsm
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) usize (ptr i8) usize i32 i32 i32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildUnreachable :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(defn compatible? [(module (ptr i8)) (arch u32)] (-> bool)
+  (let [triple (from-cstr (LLVMGetTarget module))]
+    (cond (= arch 1) (starts-with triple "x86_64-")
+          (= arch 2)
+            (or (starts-with triple "aarch64-") (starts-with triple "arm64-"))
+          (= arch 3) (starts-with triple "riscv32-")
+          :else false)))
+
+(defn inlining? [(function (ptr i8))] (-> bool)
+  (and (!= (p/cast u64 function) 0)
+       (or (!= (p/cast u64
+                       (LLVMGetEnumAttributeAtIndex function
+                                                    (: 4294967295 u32)
+                                                    (LLVMGetEnumAttributeKindForName c"alwaysinline"
+                                                                                     12)))
+               0)
+           (!= (p/cast u64
+                       (LLVMGetEnumAttributeAtIndex function
+                                                    (: 4294967295 u32)
+                                                    (LLVMGetEnumAttributeKindForName c"inlinehint"
+                                                                                     10)))
+               0))))
+
+;; Machine-code bytes as assembler directives: x86_64 as `.byte` values, and
+;; one `.inst` (AArch64) or `.insn` (RISC-V) per instruction, its little-endian
+;; bytes written most significant digit first.
+(defn hex-digit [(value u8)] (-> u8)
+  (if (< value 10) (+ value 48) (+ value 87)))
+
+(defn directives! [(out (mut StrBuf)) (arch u32) (bytes (slice u8))] (-> void)
+  (if (= arch 1)
+      (do
+        (push-str! (mut out) ".byte ")
+        (for i (range 0 (len bytes))
+          (when (> i 0) (push-str! (mut out) ","))
+          (format! (mut out) "{}" (cast u32 (get bytes i)))))
+      (let [(mut at) (: 0 i64)]
+        (loop (when (>= at (len bytes)) (break))
+          (let [low (get bytes at)
+                size
+                  (if (= arch 2)
+                      (: 4 i64)
+                      (cond (!= (p/iand low 3) 3) 2
+                            (!= (p/iand low 31) 31) 4
+                            :else 0))]
+            (when (or (= size 0) (> (+ at size) (len bytes))) (break))
+            (when (> at 0) (push-str! (mut out) "\n\t"))
+            (push-str! (mut out) (if (= arch 2) ".inst 0x" ".insn 0x"))
+            (let [(mut k) (- size 1)]
+              (loop (when (< k 0) (break))
+                (let [byte (get bytes (+ at k))]
+                  (push! (mut (.bytes out)) (hex-digit (p/ishr byte 4)))
+                  (push! (mut (.bytes out)) (hex-digit (p/iand byte 15))))
+                (set! k (- k 1))))
+            (set! at (+ at size)))))))
+
+(defn emit! [(context (ptr i8))
+             (function (ptr i8))
+             (body ir/Body)
+             (node ir/Node)
+             (returns bool)] (-> void)
+  (let [arch (get (.operands body) (cast i64 (.payload node)))
+        size (get (.operands body) (+ (cast i64 (.payload node)) 1))
+        (mut text) (StrBuf::new (.alc (.nodes body)))
+        (mut at) (: 0 u32)]
+    (if (= arch 1)
+        (do
+          (push-str! (mut text) ".byte ")
+          (for i (range 0 (cast i64 size))
+            (when (> i 0) (push-str! (mut text) ","))
+            (format! (mut text)
+                     "{}"
+                     (cast u32
+                           (machine/byte (.operands body)
+                                         (.payload node)
+                                         (cast u32 i))))))
+        (loop (when (= at size) (break))
+          (let [n
+                  (machine/instruction-size (.operands body)
+                                            (.payload node)
+                                            arch
+                                            at
+                                            size)
+                (mut word) (: 0 u64)]
+            (for i (range 0 (cast i64 n))
+              (set! word
+                    (p/ior word
+                           (p/ishl (cast u64
+                                         (machine/byte (.operands body)
+                                                       (.payload node)
+                                                       (+ at (cast u32 i))))
+                                   (cast u64 (* i 8))))))
+            (format! (mut text)
+                     "{} {}\n\t"
+                     (if (= arch 2) ".inst" ".insn")
+                     word)
+            (set! at (+ at n)))))
+    (when returns (push-str! (mut text) "\n\tret"))
+    (for name ["naked" "noinline"]
+      (LLVMAddAttributeAtIndex function
+                               (: 4294967295 u32)
+                               (LLVMCreateEnumAttribute context
+                                                        (LLVMGetEnumAttributeKindForName (p/cast (ptr i8)
+                                                                                                 (data name))
+                                                                                         (cast u64
+                                                                                               (len name)))
+                                                        0)))
+    (let [builder (LLVMCreateBuilderInContext context)
+          entry (LLVMAppendBasicBlockInContext context function c"entry")
+          type
+            (LLVMFunctionType (LLVMVoidTypeInContext context)
+                              (p/cast (ptr (ptr i8)) 0)
+                              0
+                              0)
+          assembly
+            (LLVMGetInlineAsm type
+                              (p/cast (ptr i8) (data (str text)))
+                              (cast usize (len (str text)))
+                              c"~{memory}"
+                              9
+                              1
+                              0
+                              0
+                              0)]
+      (LLVMPositionBuilderAtEnd builder entry)
+      (LLVMBuildCall2 builder type assembly (p/cast (ptr (ptr i8)) 0) 0 c"")
+      (LLVMBuildUnreachable builder)
+      (LLVMDisposeBuilder builder))
+    (free! (mut text))))

@@ -1,0 +1,562 @@
+(module rewrite.llvm_target)
+(import "rewrite.llvm_sanitize" :as sanitize)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.str" :use [from-cstr to-cstr free-cstr starts-with])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "rewrite.trace" :as trace)
+(import "coil.scratch" :as scratch)
+(import "coil.cc" :as cc)
+
+(extern LLVMInitializeAArch64TargetInfo :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeAArch64Target :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeAArch64TargetMC :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeAArch64AsmParser :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeX86AsmParser :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeAArch64AsmPrinter :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeX86TargetInfo :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeX86Target :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeX86TargetMC :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeX86AsmPrinter :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeRISCVTargetInfo :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeRISCVTarget :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeRISCVTargetMC :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeRISCVAsmPrinter :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeRISCVAsmParser :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeWebAssemblyTargetInfo :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeWebAssemblyTarget :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeWebAssemblyTargetMC :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeWebAssemblyAsmPrinter :cc (cc/C) [] (-> void))
+
+(extern LLVMInitializeWebAssemblyAsmParser :cc (cc/C) [] (-> void))
+
+(extern LLVMCreateMessage :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetDefaultTargetTriple :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMGetHostCPUName :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMGetHostCPUFeatures :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMGetTargetFromTriple
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMCreateTargetMachine
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8) i32 i32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeTargetMachine :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMCreateTargetDataLayout :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeTargetData :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMSetModuleDataLayout :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMSetTarget :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMPointerSize :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMVerifyModule :cc (cc/C) [(ptr i8) i32 (ptr (ptr i8))] (-> i32))
+
+(extern LLVMCreatePassBuilderOptions :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMDisposePassBuilderOptions :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMRunPasses
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGetErrorMessage :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeErrorMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMTargetMachineEmitToMemoryBuffer
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) i32 (ptr (ptr i8)) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMGetBufferStart :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetBufferSize :cc (cc/C) [(ptr i8)] (-> usize))
+
+(extern LLVMDisposeMemoryBuffer :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMGetFirstFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFunctionCallConv :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMCountBasicBlocks :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetFirstBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsACallInst :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsAInvokeInst :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsACallBrInst :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetInstructionCallConv :cc (cc/C) [(ptr i8)] (-> u32))
+
+; Error text is allocator-owned; phase is static. No LLVM message escapes its
+; allocator's disposal API. A successful object buffer is LLVM-owned.
+(defstruct Error [(phase (slice u8)) (message (slice u8))])
+
+(defn error [(a (dyn Allocator)) (phase (slice u8)) (message (slice u8))]
+  (-> Error)
+  (Error :phase phase :message (r/cat2 a message "")))
+
+(defn free-error! [(a (dyn Allocator)) (error Error)] (-> void)
+  (alloc/free [u8] a (.message error)))
+
+(defn null [] (-> (ptr i8))
+  (p/cast (ptr i8) 0))
+
+(defn present? [(value (ptr i8))] (-> bool)
+  (!= (p/cast u64 value) 0))
+
+(defn llvm-error [(a (dyn Allocator)) (phase (slice u8)) (message (ptr i8))]
+  (-> Error)
+  (let [result
+          (error a
+                 phase
+                 (if (present? message)
+                     (from-cstr message)
+                     "LLVM returned no diagnostic"))]
+    (when (present? message) (LLVMDisposeMessage message))
+    result))
+
+;; backend: 1 LLVM (the default), 2 native arm64, 4 native wasm64, 5 native x86-64.
+;; HANDLE, LAYOUT and TRIPLE describe the machine the program is produced for.
+;; The HOST fields describe the machine running this compiler: code that runs
+;; inside the compiler (macros, generators, compile-time evaluation) is compiled
+;; for it. A native build has one machine, and the host fields borrow it.
+;; QUESTION is the triple `(target-arch)` and `(target-os)` answer for.
+;; DEBUG is -g: DWARF for the native backend.
+;; META-LEVEL is --meta-opt, the -O level of metaprogram objects only (default: follow -O).
+;; WASM-SIDE is --wasm-side-module: the native wasm backend's shared-memory module.
+(defstruct Machine
+  [(handle (ptr i8))
+   (layout (ptr i8))
+   (triple (ptr i8))
+   (level u32)
+   (checks bool)
+   (backend u32)
+   (debug bool)
+   (meta-level u32)
+   (host-handle (ptr i8))
+   (host-layout (ptr i8))
+   (host-triple (ptr i8))
+   (question (ptr i8))
+   (cross bool)
+   (sanitizer u32)
+   (wasm-side bool)])
+
+(defn close! [(machine (mut Machine))] (-> void)
+  (when (.cross machine)
+    (when (present? (.host-layout machine))
+      (LLVMDisposeTargetData (.host-layout machine)))
+    (when (present? (.host-handle machine))
+      (LLVMDisposeTargetMachine (.host-handle machine)))
+    (when (present? (.host-triple machine))
+      (LLVMDisposeMessage (.host-triple machine))))
+  (when (present? (.layout machine)) (LLVMDisposeTargetData (.layout machine)))
+  (when (present? (.handle machine))
+    (LLVMDisposeTargetMachine (.handle machine)))
+  (when (present? (.triple machine)) (LLVMDisposeMessage (.triple machine)))
+  (set! machine (zeroed Machine)))
+
+(defn open-native! [(machine (mut Machine)) (a (dyn Allocator)) (level u32)]
+  (-> (Result bool Error))
+  (cond (present? (.handle machine))
+          (Err (error a "target" "target machine is already open"))
+        (> level 3)
+          (Err (error a "target" "optimization level must be 0, 1, 2 or 3"))
+        :else
+          (let [triple (LLVMGetDefaultTargetTriple)
+                text (from-cstr triple)
+                supported
+                  (cond (or (starts-with text "arm64-")
+                            (starts-with text "aarch64-"))
+                          (do
+                            (LLVMInitializeAArch64TargetInfo)
+                            (LLVMInitializeAArch64Target)
+                            (LLVMInitializeAArch64TargetMC)
+                            (LLVMInitializeAArch64AsmPrinter)
+                            (LLVMInitializeAArch64AsmParser)
+                            true)
+                        (or (starts-with text "x86_64-")
+                            (starts-with text "i386-"))
+                          (do
+                            (LLVMInitializeX86TargetInfo)
+                            (LLVMInitializeX86Target)
+                            (LLVMInitializeX86TargetMC)
+                            (LLVMInitializeX86AsmPrinter)
+                            (LLVMInitializeX86AsmParser)
+                            true)
+                        :else false)
+                (mut target) (null)
+                (mut message) (null)]
+            (if (not supported)
+                (let [failure
+                        (error a
+                               "target"
+                               "native architecture is not registered")]
+                  (LLVMDisposeMessage triple)
+                  (Err failure))
+                (if (!= (LLVMGetTargetFromTriple triple
+                                                 (mut target)
+                                                 (mut message))
+                        0)
+                    (let [failure (llvm-error a "target" message)]
+                      (LLVMDisposeMessage triple)
+                      (Err failure))
+                    (let [cpu (LLVMGetHostCPUName)
+                          features (LLVMGetHostCPUFeatures)
+                          handle
+                            (LLVMCreateTargetMachine target
+                                                     triple
+                                                     cpu
+                                                     features
+                                                     (cast i32 level)
+                                                     2
+                                                     0)]
+                      (LLVMDisposeMessage cpu)
+                      (LLVMDisposeMessage features)
+                      (if (not (present? handle))
+                          (do
+                            (LLVMDisposeMessage triple)
+                            (Err (error a
+                                        "target"
+                                        "cannot create native target machine")))
+                          (let [layout (LLVMCreateTargetDataLayout handle)]
+                            (set! machine
+                                  (Machine
+                                    :handle handle
+                                    :layout layout
+                                    :triple triple
+                                    :level level
+                                    :checks false
+                                    :backend 1
+                                    :debug false
+                                    :meta-level level
+                                    :host-handle handle
+                                    :host-layout layout
+                                    :host-triple triple
+                                    :question triple
+                                    :cross false
+                                    :sanitizer 0
+                                    :wasm-side false))
+                            (Ok true)))))))))
+
+;; Do target questions answer for a different platform from the one the
+;; compiler runs on? Only then do the program and the code that runs inside the
+;; compiler need separate expansions.
+(defn cross-question? [(machine Machine)] (-> bool)
+  (and (present? (.question machine))
+       (present? (.host-triple machine))
+       (!= (from-cstr (.question machine)) (from-cstr (.host-triple machine)))))
+
+;; MACHINE with target questions answering for the host.
+(defn host-question [(machine Machine)] (-> Machine)
+  (let [(mut view) machine] (set! (.question view) (.host-triple machine)) view))
+
+;; The view of MACHINE that compiles code running inside the compiler: the host's
+;; target machine and layout, still answering target questions for QUESTION.
+(defn host [(machine Machine)] (-> Machine)
+  (let [(mut view) machine]
+    (set! (.handle view) (.host-handle machine))
+    (set! (.layout view) (.host-layout machine))
+    (set! (.triple view) (.host-triple machine))
+    (set! (.cross view) false)
+    (set! (.backend view) 1)
+    (set! (.debug view) false)
+    (set! (.sanitizer view) 0)
+    ; --meta-opt: the level of code that runs inside the compiler
+    (set! (.level view) (.meta-level machine))
+    view))
+
+(defn initialize-targets! [] (-> void)
+  (LLVMInitializeAArch64TargetInfo)
+  (LLVMInitializeAArch64Target)
+  (LLVMInitializeAArch64TargetMC)
+  (LLVMInitializeAArch64AsmPrinter)
+  (LLVMInitializeAArch64AsmParser)
+  (LLVMInitializeX86TargetInfo)
+  (LLVMInitializeX86Target)
+  (LLVMInitializeX86TargetMC)
+  (LLVMInitializeX86AsmPrinter)
+  (LLVMInitializeX86AsmParser)
+  (LLVMInitializeRISCVTargetInfo)
+  (LLVMInitializeRISCVTarget)
+  (LLVMInitializeRISCVTargetMC)
+  (LLVMInitializeRISCVAsmPrinter)
+  (LLVMInitializeRISCVAsmParser)
+  (LLVMInitializeWebAssemblyTargetInfo)
+  (LLVMInitializeWebAssemblyTarget)
+  (LLVMInitializeWebAssemblyTargetMC)
+  (LLVMInitializeWebAssemblyAsmPrinter)
+  (LLVMInitializeWebAssemblyAsmParser))
+
+(defn has? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (None [] false)))
+
+;; A bare-metal triple: `aarch64-unknown-none`, `riscv32-unknown-none-elf`.
+(defn freestanding? [(triple (slice u8))] (-> bool)
+  (has? triple "-none"))
+
+;; The CPU, subtarget features and relocation model the original compiler gives
+;; a cross target's machine: generic CPUs, RV32IMC, strict alignment on bare-metal
+;; aarch64 (its MMU starts off, where every unaligned access faults), tail calls
+;; on WebAssembly, and static relocation on RISC-V.
+(defn cross-cpu [(triple (slice u8))] (-> (ptr i8))
+  (if (has? triple "riscv32") c"generic-rv32" c"generic"))
+
+(defn cross-features [(triple (slice u8))] (-> (ptr i8))
+  (cond (has? triple "riscv32") c"+m,+c"
+        (and (starts-with triple "aarch64") (freestanding? triple))
+          c"+strict-align"
+        (starts-with triple "wasm") c"+tail-call"
+        :else c""))
+
+(defn cross-reloc [(triple (slice u8))] (-> i32)
+  (if (has? triple "riscv32") 1 2))
+
+;; Open the machine for --target TRIPLE (empty: the host). A cross machine also
+;; opens the host's, for the code that runs inside the compiler.
+(defn open-target! [(machine (mut Machine))
+                    (a (dyn Allocator))
+                    (level u32)
+                    (requested (slice u8))] (-> (Result bool Error))
+  (match (open-native! (mut machine) a level)
+    (Err [error] (Err error))
+    (Ok [_]
+        (if (or (= (len requested) 0)
+                (= requested (from-cstr (.triple machine))))
+            (Ok true)
+            (let [text (to-cstr a requested)]
+              (initialize-targets!)
+              (let [triple (LLVMCreateMessage text)
+                    (mut found) (null)
+                    (mut message) (null)]
+                (free-cstr a text)
+                (if (!= (LLVMGetTargetFromTriple triple
+                                                 (mut found)
+                                                 (mut message))
+                        0)
+                    (let [failure (llvm-error a "target" message)]
+                      (LLVMDisposeMessage triple)
+                      (close! (mut machine))
+                      (Err failure))
+                    (let [spelled (from-cstr triple)
+                          handle
+                            (LLVMCreateTargetMachine found
+                                                     triple
+                                                     (cross-cpu spelled)
+                                                     (cross-features spelled)
+                                                     (cast i32 level)
+                                                     (cross-reloc spelled)
+                                                     0)]
+                      (if (not (present? handle))
+                          (do
+                            (LLVMDisposeMessage triple)
+                            (close! (mut machine))
+                            (Err (error a
+                                        "target"
+                                        "cannot create the target machine")))
+                          (do
+                            (set! (.host-handle machine) (.handle machine))
+                            (set! (.host-layout machine) (.layout machine))
+                            (set! (.host-triple machine) (.triple machine))
+                            (set! (.handle machine) handle)
+                            (set! (.layout machine)
+                                  (LLVMCreateTargetDataLayout handle))
+                            (set! (.triple machine) triple)
+                            (set! (.question machine) triple)
+                            (set! (.cross machine) true)
+                            (Ok true)))))))))))
+
+(defn word-bits [(machine Machine)] (-> u32)
+  (* (LLVMPointerSize (.layout machine)) (: 8 u32)))
+
+(defn configure! [(machine Machine) (module (ptr i8))] (-> void)
+  (LLVMSetTarget module (.triple machine))
+  (LLVMSetModuleDataLayout module (.layout machine)))
+
+(defn verify! [(a (dyn Allocator)) (module (ptr i8))] (-> (Result bool Error))
+  (let [(mut message) (null)
+        status (LLVMVerifyModule module 2 (mut message))]
+    (if (!= status 0)
+        (Err (llvm-error a "verify" message))
+        (do (when (present? message) (LLVMDisposeMessage message)) (Ok true)))))
+
+; The module must be configured before target-dependent lowering/optimization.
+; Run the LLVM default pipeline at the requested level, including level zero.
+; AArch64 lowering has no Cold ABI assignment function. Check surviving IR
+; after optimization, so inlined/deleted Cold code does not cause a false error.
+; The walk allocates no storage and also covers indirect calls without a Cold
+; function declaration. Returning an error avoids LLVM's fatal backend exit.
+(defn conventions-supported-on? [(triple (slice u8)) (module (ptr i8))]
+  (-> bool)
+  (if (not (or (starts-with triple "arm64-") (starts-with triple "aarch64-")))
+      true
+      (block :scan
+        (let [(mut function) (LLVMGetFirstFunction module)]
+          (loop (when (not (present? function)) (break))
+            (when (and (> (LLVMCountBasicBlocks function) 0)
+                       (= (LLVMGetFunctionCallConv function) 9))
+              (break :scan false))
+            (let [(mut block) (LLVMGetFirstBasicBlock function)]
+              (loop (when (not (present? block)) (break))
+                (let [(mut instruction) (LLVMGetFirstInstruction block)]
+                  (loop (when (not (present? instruction)) (break))
+                    (when (and (or (present? (LLVMIsACallInst instruction))
+                                   (present? (LLVMIsAInvokeInst instruction))
+                                   (present? (LLVMIsACallBrInst instruction)))
+                               (= (LLVMGetInstructionCallConv instruction) 9))
+                      (break :scan false))
+                    (set! instruction (LLVMGetNextInstruction instruction))))
+                (set! block (LLVMGetNextBasicBlock block))))
+            (set! function (LLVMGetNextFunction function))))
+        true)))
+
+(defn conventions-supported? [(machine Machine) (module (ptr i8))] (-> bool)
+  (conventions-supported-on? (from-cstr (.triple machine)) module))
+
+(defn prepare! [(machine Machine) (a (dyn Allocator)) (module (ptr i8))]
+  (-> (Result bool Error))
+  (if (not (present? (.handle machine)))
+      (Err (error a "target" "target machine is closed"))
+      (match (verify! a module)
+        (Err [failure] (Err failure))
+        (Ok [_]
+            (sanitize/mark-functions! module (.sanitizer machine))
+            (let [options (LLVMCreatePassBuilderOptions)
+                  pipeline
+                    (sanitize/pipeline (.sanitizer machine) (.level machine))
+                  span
+                    (trace/span-begin "llvm.optimize"
+                                      (p/cast (ptr scratch/ScratchArena) 0))
+                  failure
+                    (LLVMRunPasses module pipeline (.handle machine) options)
+                  _span (trace/span-end span)]
+              (LLVMDisposePassBuilderOptions options)
+              (if (present? failure)
+                  (let [message (LLVMGetErrorMessage failure)
+                        result (error a "optimize" (from-cstr message))]
+                    (LLVMDisposeErrorMessage message)
+                    (Err result))
+                  (match (verify! a module)
+                    (Err [failure] (Err failure))
+                    (Ok [_]
+                        (if (not (conventions-supported? machine module))
+                            (Err (error a
+                                        "object"
+                                        "the Cold calling convention is unsupported by the AArch64 backend"))
+                            (Ok true))))))))))
+
+(defn object! [(machine Machine) (a (dyn Allocator)) (module (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (match (prepare! machine a module)
+    (Err [failure] (Err failure))
+    (Ok [_]
+        (let [(mut message) (null)
+              (mut buffer) (null)
+              span
+                (trace/span-begin "llvm.codegen"
+                                  (p/cast (ptr scratch/ScratchArena) 0))
+              status
+                (LLVMTargetMachineEmitToMemoryBuffer (.handle machine)
+                                                     module
+                                                     1
+                                                     (mut message)
+                                                     (mut buffer))
+              _span (trace/span-end span)]
+          (if (!= status 0)
+              (Err (llvm-error a "object" message))
+              (do
+                (when (present? message) (LLVMDisposeMessage message))
+                (Ok buffer)))))))
+
+(defn bytes [(buffer (ptr i8))] (-> (slice u8))
+  (slice::new [u8]
+              (p/cast (ptr u8) (LLVMGetBufferStart buffer))
+              (cast i64 (LLVMGetBufferSize buffer))))
+
+; Serialized modules own their memory independently of the module/context.
+; These are verified pre-optimization artifacts for a downstream LLVM backend.
+(defsum Output (ObjectOutput) (IROutput) (BitcodeOutput))
+
+(extern LLVMPrintModuleToString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMCreateMemoryBufferWithMemoryRangeCopy
+        :cc
+        (cc/C)
+        [(ptr i8) usize (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMWriteBitcodeToMemoryBuffer :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn output! [(machine Machine)
+               (a (dyn Allocator))
+               (module (ptr i8))
+               (kind Output)]
+  (-> (Result (ptr i8) Error))
+  (match kind
+    (ObjectOutput [] (object! machine a module))
+    (_ (if (not (present? (.handle machine)))
+           (Err (error a "target" "target machine is closed"))
+           (match (verify! a module)
+             (Err [failure] (Err failure))
+             (Ok [_]
+                 (let [buffer
+                         (match kind
+                           (IROutput []
+                                     (let [text (LLVMPrintModuleToString module)
+                                           buffer
+                                             (LLVMCreateMemoryBufferWithMemoryRangeCopy text
+                                                                                        (cast usize
+                                                                                              (len (from-cstr text)))
+                                                                                        c"coil.ir")]
+                                       (LLVMDisposeMessage text)
+                                       buffer))
+                           (_ (LLVMWriteBitcodeToMemoryBuffer module)))]
+                   (if (present? buffer)
+                       (Ok buffer)
+                       (Err (error a "serialize" "cannot serialize LLVM module"))))))))))

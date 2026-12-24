@@ -1,0 +1,224 @@
+; One `coil lint` analysis: the front end `coil check` runs (read, load, expand,
+; checkers, typecheck), over files read through the transaction's overlay, with
+; its diagnostics sink kept for the driver afterwards: the warnings the checkers
+; reported and the fixes they proposed. A quiet analysis (a --fix round) prints
+; nothing; the report pass prints what `coil check` would.
+(module rewrite.lint_analysis)
+(import "rewrite.native_readers" :as readers)
+(import "rewrite.reporting"
+        :use
+        [reported-errors? failure compile-error expansion-error])
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.loader" :as loader)
+(import "rewrite.files" :as files)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.cli_options" :as options)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.io" :use [stderr])
+(import "coil.str" :use [to-cstr free-cstr])
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+
+(extern dup [i32] (-> i32))
+
+;;; What one analysis leaves: whether the program compiled with every checker run,
+;;; and its diagnostics sink (retained for the caller, who releases it; null when
+;;; nothing was reported).
+(defstruct Analysis [(ok bool) (sink (ptr diagnostics/Sink))])
+
+(defn release! [(analysis Analysis)] (-> void)
+  (when (!= (p/cast u64 (.sink analysis)) 0)
+    (diagnostics/release! (.sink analysis))))
+
+(defn warnings [(analysis Analysis)] (-> i64)
+  (if (= (p/cast u64 (.sink analysis)) 0)
+      0
+      (let [(mut n) 0]
+        (for record (.records (load (.sink analysis)))
+          (unless (.error record) (set! n (+ n 1))))
+        n)))
+
+(defn errors [(analysis Analysis)] (-> u64)
+  (if (= (p/cast u64 (.sink analysis)) 0) 0 (.errors (load (.sink analysis)))))
+
+; ---- quiet ----------------------------------------------------------------------
+; A fixpoint round's analysis is quiet: the report pass prints what still fails.
+; Every report an analysis makes goes to the standard error stream, so a quiet one
+; points that stream at /dev/null for its duration and back afterwards.
+(defstruct Quiet [(saved i32)])
+
+(defn quiet-begin! [] (-> Quiet)
+  (let [saved (dup 2)
+        null (os/open c"/dev/null" 1)]
+    (when (or (< saved 0) (< null 0))
+      (panic "lint: cannot redirect the standard error stream for a quiet analysis"))
+    (when (< (os/dup2 null 2) 0)
+      (panic "lint: cannot redirect the standard error stream for a quiet analysis"))
+    (os/close null)
+    (Quiet :saved saved)))
+
+(defn quiet-end! [(quiet Quiet)] (-> void)
+  (when (< (os/dup2 (.saved quiet) 2) 0)
+    (panic "lint: cannot restore the standard error stream"))
+  (os/close (.saved quiet)))
+
+; ---- the front end -----------------------------------------------------------------
+; The same preparation main's prepare-input! makes for `coil check`.
+(defn prepare-input! [(config inputs/Inputs)
+                      (session (mut loader/Session))
+                      (machine target/Machine)
+                      (prepared (mut compiler/Prepared))
+                      (reader-state (ptr readers/State))] (-> (Option u32))
+  (let [a (.alc (.files (.store session)))
+        (mut failed) false
+        (mut entry) (: 0 u32)]
+    (when (and (!= (cast u64 (.native config)) 0)
+               (> (len (.entries (.native config))) 0))
+      (set! (.packages session) (native-links/state (.native config))))
+    (for root (.library-roots config)
+      (when failed (break))
+      (match (loader/discover-library! (mut session)
+                                       root
+                                       (slice (.exclusions config)))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (when (not failed)
+      (match (loader/configure-workspace! (mut session) (.workspace config))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (for mapping (.mappings config)
+      (when failed (break))
+      (match (loader/map-source! (mut session) (.key mapping) (.value mapping))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (for root (.roots config)
+      (when failed (break))
+      (match (if (catalog/coil-file? root)
+                 (loader/discover! (mut session)
+                                   root
+                                   (slice (.exclusions config)))
+                 (loader/discover-guest! (mut session) root))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (when (not failed)
+      (when (not (readers/initialize! (mut reader-state) (mut session) machine))
+        (readers/report! reader-state)
+        (set! failed true)))
+    (when (not failed)
+      (match (loader/run-language-roots! (mut session)
+                                         (.entry config)
+                                         (loader/Language
+                                           :prelude
+                                             (if (> (len (.language-prelude (.manifest config)))
+                                                    0)
+                                                 (.language-prelude (.manifest config))
+                                                 "coil.core")
+                                           :bundled
+                                             (.language-stdlib (.manifest config))
+                                           :hermetic
+                                             (= (.language-stdlib-profile (.manifest config))
+                                                "hermetic")
+                                           :providers
+                                             (slice (load (.language-core-providers (.manifest config)))))
+                                         (slice (.extra config))
+                                         (readers/uses (load reader-state)
+                                                       (slice (.uses config))))
+        (Ok [file] (set! entry file))
+        (Err [error] (failure session error) (set! failed true))))
+    (when (not failed)
+      (match (expand/session-prepared! (mut session)
+                                       machine
+                                       (.expansion-limit config)
+                                       (cast (ptr retained/State) 0)
+                                       (mut prepared))
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (expansion-error session error)
+             (expand/free-error! a error)
+             (set! failed true))
+        (_ 0)))
+    (if failed (None [u32]) (Some entry))))
+
+;;; Analyse CONFIG's program as `coil check` does, reading OVERLAY's texts in place
+;;; of their files. QUIET prints nothing. The sink comes back retained.
+(defn analyze! [(config inputs/Inputs)
+                (overlay (ptr files/Overlay))
+                (quiet bool)] (-> Analysis)
+  (let [muted (if quiet (Some (quiet-begin!)) (None [Quiet]))
+        a (malloc-allocator)
+        (mut session) (loader/new-lazy a)
+        (mut machine) (zeroed target/Machine)
+        (mut prepared) (compiler/new-prepared session)
+        (mut reader-state) (readers/new config)
+        (mut failed) false
+        (mut entry) (: 0 u32)]
+    (loader/overlay! (mut session) overlay)
+    (set! (.lint-params session) (slice (.lint-params config)))
+    (set! (.retain-checked prepared) false)
+    (match (target/open-native! (mut machine) a (.level config))
+      (Err [error]
+           (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+           (target/free-error! a error)
+           (set! failed true))
+      (_ 0))
+    (set! (.checks machine) (.checks config))
+    (set! (.meta-level machine) (.meta-level config))
+    (set! (.backend machine) (.backend config))
+    (set! (.debug machine) (.debug-info config))
+    (when (not failed)
+      (match (prepare-input! config
+                             (mut session)
+                             machine
+                             (mut prepared)
+                             (cast (ptr readers/State) (mut reader-state)))
+        (Some [file] (set! entry file))
+        (_ (set! failed true))))
+    (diagnostics/flush! (.diagnostics session))
+    (when (not failed)
+      (match (compiler/ensure-prepared! (mut prepared) (mut session) machine)
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (compile-error session error)
+             (compiler/free-error! a error)
+             (set! failed true))
+        (_ 0)))
+    (when (not failed)
+      (match (compiler/run-prepared-purpose! (mut prepared)
+                                             (mut session)
+                                             entry
+                                             machine
+                                             (zeroed jit/Session)
+                                             0
+                                             false
+                                             false
+                                             (target/ObjectOutput)
+                                             (compiler/SemanticValidation))
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (compile-error session error)
+             (compiler/free-error! a error)
+             (set! failed true))
+        (Ok [_] 0)))
+    (diagnostics/flush! (.diagnostics session))
+    (when (reported-errors? session)
+      (when (not failed)
+        (fmt (stderr)
+             "error: compilation failed: checker reported error(s) above\n"))
+      (set! failed true))
+    (let [sink (.diagnostics session)]
+      (when (!= (p/cast u64 sink) 0)
+        (when (not (diagnostics/retain! sink))
+          (panic "lint: the diagnostics sink cannot be retained")))
+      (compiler/close-prepared! (mut prepared))
+      (loader/free-session! (mut session))
+      (when (not (readers/close! (mut reader-state))) (set! failed true))
+      (target/close! (mut machine))
+      (match muted (Some [q] (quiet-end! q)) (None [] 0))
+      (Analysis :ok (not failed) :sink sink))))

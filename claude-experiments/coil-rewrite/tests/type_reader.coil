@@ -1,0 +1,223 @@
+(module rewrite.tests.type_reader)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.names" :as names)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+
+(defstruct World
+  [(table types/Table)
+   (symbols names/Names)
+   (context reader/Context)
+   (bindings (HashMap u32 u32))])
+
+(defn world [] (-> World)
+  (let [a (malloc-allocator)]
+    (World
+      :table (types/new a)
+      :symbols (names/new a)
+      :bindings (HashMap::new-scalar [u32 u32] a)
+      :context
+        (reader/Context
+          :module 1
+          :file 7
+          :word-bits 64
+          :variables (scopes/new a)))))
+
+(defn free-world! [(world (mut World))] (-> void)
+  (types/free-table! (mut (.table world)))
+  (names/free-names! (mut (.symbols world)))
+  (scopes/free-scope! (mut (.variables (.context world))))
+  (free! (mut (.bindings world))))
+
+; Fixture binders and parsed types share one source tree, as in production.
+(defn result [(world (mut World)) (text (slice u8))] (-> (Result u32 r/Diag))
+  (let [a (malloc-allocator)
+        (mut source) (StrBuf::new a)]
+    (for name (.bindings world)
+      (push-str! (mut source) (names/spelling (.symbols world) name))
+      (push-str! (mut source) " "))
+    (push-str! (mut source) text)
+    (let [src (str source)
+          output
+            (match (syntax/read-source a a src (r/default-reader-config))
+              (Err [diag] (Err [u32 r/Diag] diag))
+              (Ok [tree]
+                  (let [(mut root) (.first (get (.nodes tree) 0))
+                        (mut owned) tree]
+                    (scopes/reset! (mut (.variables (.context world))))
+                    (for name (.bindings world)
+                      (let [type
+                              (match (get (.bindings world) name)
+                                (Some [id] id)
+                                (_ (: 0 u32)))]
+                        (assert (scopes/bind! (mut (.variables (.context world)))
+                                              tree
+                                              src
+                                              root
+                                              0
+                                              type
+                                              0))
+                        (set! root (.next (get (.nodes tree) (cast i64 root))))))
+                    (let [output
+                            (reader/parse! (mut (.table world))
+                                           (mut (.symbols world))
+                                           tree
+                                           src
+                                           (.context world)
+                                           root)]
+                      (scopes/reset! (mut (.variables (.context world))))
+                      (syntax/free-tree! (mut owned))
+                      output))))]
+      (free! (mut source))
+      output)))
+
+(defn parse [(world (mut World)) (text (slice u8))] (-> u32)
+  (match (result (mut world) text)
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn kind [(world World) (id u32)] (-> u32)
+  (.kind (get (.nodes (.table world)) (cast i64 id))))
+
+(deftest primitive-target-and-constant-semantics
+  (let [(mut w) (world)]
+    (assert-eq (parse (mut w) "isize") (parse (mut w) "i64"))
+    (assert-eq (parse (mut w) "usize") (parse (mut w) "u64"))
+    (set! (.word-bits (.context w)) 32)
+    (assert-eq (parse (mut w) "isize") (parse (mut w) "i32"))
+    (assert-eq (parse (mut w) "usize") (parse (mut w) "u32"))
+    (assert-eq (parse (mut w) "(ptr)") (parse (mut w) "(ptr i64)"))
+    (assert-eq (parse (mut w) "i0007") (parse (mut w) "i7"))
+    (assert-eq (kind w (parse (mut w) "i65535")) k/SIGNED)
+    (assert-eq (kind w (parse (mut w) "i65536")) k/UNRESOLVED-TYPE)
+    (assert-eq (kind w (parse (mut w) "i0")) k/UNRESOLVED-TYPE)
+    (assert-eq (kind w (parse (mut w) "Code")) k/CODE)
+    (assert-eq (kind w (parse (mut w) "CodeBuilder")) k/CODE-BUILDER)
+    (assert-eq (kind w (parse (mut w) "externref")) k/EXTERNREF)
+    (assert-eq (parse (mut w) "(const :meters)") (parse (mut w) ":meters"))
+    (assert-eq (parse (mut w) "(const true)") (parse (mut w) "true"))
+    (assert (!= (parse (mut w) "true") (parse (mut w) "1")))
+    (assert-eq (.identity (get (.nodes (.table w))
+                               (cast i64 (parse (mut w) "-1"))))
+               (: 18446744073709551615 u64))
+    (free-world! (mut w))))
+
+(deftest compound-types-and-written-conventions
+  (let [(mut w) (world)
+        function (parse (mut w) "(fnptr (cc/C) [i64 (ptr u8)] void)")
+        written-name (parse (mut w) "(fnptr cc/C [i64 (ptr u8)] void)")]
+    (assert-eq (kind w function) k/FUNCTION)
+    (assert (!= function written-name))
+    (assert-eq (len (types/arguments (.table w) function)) 4)
+    (assert-eq (kind w (get (types/arguments (.table w) function) 0))
+               k/WRITTEN-CONVENTION-VALUE)
+    (assert-eq (kind w (get (types/arguments (.table w) written-name) 0))
+               k/WRITTEN-CONVENTION-NAME)
+    (assert-eq (parse (mut w) "(mask 4)") (parse (mut w) "(vec bool 4)"))
+    (assert-eq (kind w (parse (mut w) "(array i8 0)")) k/ARRAY)
+    (assert (!= (parse (mut w) "(ref i64)") (parse (mut w) "(mut i64)")))
+    (assert-eq (parse (mut w) "Thing") (parse (mut w) "(struct Thing)"))
+    (assert-eq (kind w (parse (mut w) "(Option (array u7 0))"))
+               k/UNRESOLVED-APPLICATION)
+    (assert-eq (kind w (parse (mut w) "(dyn Trait)")) k/DYNAMIC)
+    (assert-eq (kind w (parse (mut w) "Ts...")) k/PACK)
+    (let [first (parse (mut w) "Thing")]
+      (set! (.module (.context w)) 2)
+      (assert (!= first (parse (mut w) "Thing"))))
+    (free-world! (mut w))))
+
+(deftest parsed-generic-types-specialize-to-concrete-types
+  (let [a (malloc-allocator)
+        (mut w) (world)
+        t-name
+          (match (names/intern! (mut (.symbols w)) "T")
+            (Some [id] id)
+            (None [] 0))
+        n-name
+          (match (names/intern! (mut (.symbols w)) "N")
+            (Some [id] id)
+            (None [] 0))
+        t
+          (match (types/intern! (mut (.table w)) k/PARAMETER 4294967296 [])
+            (Ok [id] id)
+            (Err [_] 0))
+        n
+          (match (types/intern! (mut (.table w)) k/PARAMETER 4294967297 [])
+            (Ok [id] id)
+            (Err [_] 0))
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)]
+    (set! (mut (.bindings w)) t-name t)
+    (set! (mut (.bindings w)) n-name n)
+    (let [generic (parse (mut w) "(array (ptr T) N)")
+          integer (parse (mut w) "i64")
+          four (parse (mut w) "4")
+          expected (parse (mut w) "(array (ptr i64) 4)")]
+      (set! (mut replacements) t integer)
+      (set! (mut replacements) n four)
+      (match (types/substitute! (mut (.table w)) generic replacements)
+        (Err [_] (assert false))
+        (Ok [id] (assert-eq id expected))))
+    (free! (mut replacements))
+    (free-world! (mut w))))
+
+(deftest type-errors-preserve-source-and-left-to-right-order
+  (let [(mut w) (world)]
+    (for text ["(array)"
+               "(array i64)"
+               "(vec bool 0)"
+               "(mask 0)"
+               "(ref)"
+               "(const 1 2)"
+               "(fnptr cc/C 42)"
+               "(fnptr cc/C [])"
+               "(struct 42)"]
+      (match (result (mut w) text)
+        (Ok [_] (assert false))
+        (Err [diag]
+             (assert-eq (.source diag) 7)
+             (assert (>= (.lo diag) 0))
+             (assert (> (.hi diag) (.lo diag))))))
+    (match (result (mut w) "(array [] -1)")
+      (Ok [_] (assert false))
+      (Err [diag]
+           (assert-eq (.msg diag) "unsupported type syntax")
+           (assert-eq (.lo diag) 7)))
+    (match (result (mut w) "(fnptr 1)")
+      (Ok [_] (assert false))
+      (Err [diag]
+           (assert-eq (.lo diag) 7)
+           (assert-eq (.msg diag)
+                      "fnptr type: a calling convention is a coil.cc.NativeCc value, such as (cc/C), or the name of a defcc")))
+    (let [name
+            (match (names/intern! (mut (.symbols w)) "Bad")
+              (Some [id] id)
+              (None [] 0))]
+      (set! (mut (.bindings w)) name 0)
+      (match (result (mut w) "(Bad i64)")
+        (Ok [_] (assert false))
+        (Err [diag]
+             (assert-eq (.msg diag)
+                        "generic parameter has an invalid type identity"))))
+    (free-world! (mut w))))
+
+(deftest deeply-nested-type-syntax-does-not-use-native-recursion
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)
+        (mut w) (world)]
+    (for i (range 0 10000) (push-str! (mut text) "(ptr "))
+    (push-str! (mut text) "i64")
+    (for i (range 0 10000) (push-str! (mut text) ")"))
+    (let [(mut id) (parse (mut w) (str text))]
+      (for i (range 0 10000)
+        (assert-eq (kind w id) k/POINTER)
+        (set! id (get (types/arguments (.table w) id) 0)))
+      (assert-eq id (parse (mut w) "i64")))
+    (free! (mut text))
+    (free-world! (mut w))))

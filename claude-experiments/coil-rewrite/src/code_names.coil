@@ -1,0 +1,256 @@
+(module rewrite.code_names)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :as alloc)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Native transport: Code=0, signed i64=1, borrowed byte slice=2.
+(defstruct Part [(value u64) (length i64) (kind u64)])
+
+(defstruct Sink [(bytes (ptr u8)) (size i64)])
+
+(defstruct Frame [(node (ptr i8)) (cursor code/Cursor) (child i64)])
+
+(defn append! [(sink (mut Sink)) (text (slice u8))]
+  (-> (Result bool code/Error))
+  (try
+    (when (> (+ (.size sink) (len text)) 4294967295)
+      (break :try (Err (code/Capacity))))
+    (when (!= (p/cast u64 (.bytes sink)) 0)
+      (for i (range 0 (len text))
+        (store! (p/index (.bytes sink) (+ (.size sink) i)) (get text i))))
+    (set! (.size sink) (+ (.size sink) (len text)))
+    (Ok true)))
+
+(defn decimal! [(sink (mut Sink)) (number i64)] (-> (Result bool code/Error))
+  (try (let [(mut digits) (zeroed (array u8 20))
+             (mut count) 0
+             (mut magnitude)
+               (if (< number 0)
+                   (p/isub (: 0 u64) (p/cast u64 number))
+                   (cast u64 number))]
+         (loop (set! (mut digits)
+                     count
+                     (cast u8 (+ (p/urem magnitude (: 10 u64)) 48)))
+           (set! count (+ count 1))
+           (set! magnitude (p/udiv magnitude (: 10 u64)))
+           (when (= magnitude 0) (break)))
+         (when (< number 0) (try! (append! (mut sink) "-")))
+         (loop (when (= count 0) (break))
+           (set! count (- count 1))
+           (try! (append! (mut sink)
+                          (slice::new [u8]
+                                      (p/index (p/cast (ptr u8) (mut digits))
+                                               count)
+                                      1))))
+         (Ok true))))
+
+; Explicit cursor frames keep nested generic type names off the native stack.
+(defn mangle! [(context (mut code/Context))
+               (root (ptr i8))
+               (sink (mut Sink))
+               (frames (mut (ArrayList Frame)))
+               (active (mut (HashMap u64 bool)))] (-> (Result bool code/Error))
+  (try (let [(mut current) root]
+         (loop (let [tag (try! (code/tag context current))]
+                 (cond (code/list? tag)
+                         (do
+                           (when (contains? active (p/cast u64 current))
+                             (break
+                               :try
+                                 (Err (code/Cyclic (try! (code/origin-of context
+                                                                         current))))))
+                           (let [(mut cursor)
+                                   (try! (code/cursor (mut context) current))
+                                 head
+                                   (match (code/next! context (mut cursor))
+                                     (Some [head] head)
+                                     (_ (break
+                                          :try
+                                            (Err (code/Expected (try! (code/origin-of context
+                                                                                      current)))))))
+                                 begin (.size sink)]
+                             (when (not (code/symbol? (try! (code/tag context
+                                                                      head))))
+                               (break
+                                 :try
+                                   (Err (code/Expected (try! (code/origin-of context
+                                                                             head))))))
+                             (try! (append! (mut sink)
+                                            (try! (code/text context head))))
+                             (match (code/next! context (mut cursor))
+                               (Some [child]
+                                     (try! (append! (mut sink) "__"))
+                                     (set! (mut active)
+                                           (p/cast u64 current)
+                                           true)
+                                     (push! (mut frames)
+                                            (Frame
+                                              :node current
+                                              :cursor cursor
+                                              :child (.size sink)))
+                                     (set! current child)
+                                     (continue))
+                               (_ 0))
+                             (when (= begin (.size sink))
+                               (break
+                                 :try
+                                   (Err (code/Expected (try! (code/origin-of context
+                                                                             current))))))))
+                       (or (code/symbol? tag) (= tag 2) (= tag 10))
+                         (do
+                           (when (and (= tag 10) (> (len frames) 0))
+                             (try! (append! (mut sink) "kw_")))
+                           (try! (append! (mut sink)
+                                          (try! (code/text context current)))))
+                       (= tag 8)
+                         (try! (decimal! (mut sink)
+                                         (try! (code/integer context current))))
+                       :else
+                         (break
+                           :try
+                             (Err (code/Expected (try! (code/origin-of context
+                                                                       current)))))))
+           (loop (when (= (len frames) 0) (break :try (Ok true)))
+             (let [frame (elem (mut frames) (- (len frames) 1))]
+               (when (= (.size sink) (.child frame))
+                 (break
+                   :try
+                     (Err (code/Expected (try! (code/origin-of context current))))))
+               (match (code/next! context (mut (.cursor frame)))
+                 (Some [child]
+                       (try! (append! (mut sink) "__"))
+                       (set! (.child frame) (.size sink))
+                       (set! current child)
+                       (break))
+                 (_ 0))
+               (remove! (mut active) (p/cast u64 (.node frame)))
+               (pop! (mut frames))))))))
+
+;; A refusal worded as the original's code-symbol/str part diagnostics.
+(defn refused [(context (ref code/Context)) (text (slice u8))] (-> code/Error)
+  (match (code/message! (.alc (.regions context)) text)
+    (Some [message] (code/Reported message))
+    (_ (code/Capacity))))
+
+;; A Code part: its text, an integer's decimal, or an instantiation's mangling.
+(defn code-part! [(context (mut code/Context))
+                  (node (ptr i8))
+                  (sink (mut Sink))
+                  (frames (mut (ArrayList Frame)))
+                  (active (mut (HashMap u64 bool)))]
+  (-> (Result bool code/Error))
+  (try (let [tag (try! (code/tag context node))]
+         (cond (code/list? tag)
+                 (match (mangle! (mut context)
+                                 node
+                                 (mut sink)
+                                 (mut frames)
+                                 (mut active))
+                   (Err [(code/Expected [_])]
+                        (Err (refused context
+                                      "comptime: code-symbol/str part is not a nameable type (expected a symbol, string, int, or instantiation (Gen …))")))
+                   (Err [error] (Err error))
+                   (Ok [value] (Ok value)))
+               (or (code/symbol? tag) (= tag 2) (= tag 10) (= tag 8))
+                 (mangle! (mut context)
+                          node
+                          (mut sink)
+                          (mut frames)
+                          (mut active))
+               (= tag 9)
+                 (Err (refused context
+                               "comptime: code-symbol/str part must be a symbol, keyword, string, int or instantiation, got a float"))
+               (= tag 3)
+                 (let [a (.alc (.regions context))
+                       (mut text) (StrBuf::new a)]
+                   (push-str! (mut text)
+                              "comptime: code-symbol/str part must be a symbol, keyword, string, int or instantiation, got the C string c\"")
+                   (push-str! (mut text) (try! (code/text context node)))
+                   (push-str! (mut text) "\"")
+                   (let [error (refused context (str text))]
+                     (free! (mut text))
+                     (Err error)))
+               :else
+                 (Err (refused context
+                               "comptime: code-symbol/str part must be a symbol, keyword, string, int or instantiation, got another kind of Code"))))))
+
+(defn write! [(context (mut code/Context))
+              (parts (slice Part))
+              (sink (mut Sink))
+              (frames (mut (ArrayList Frame)))
+              (active (mut (HashMap u64 bool)))] (-> (Result bool code/Error))
+  (try
+    (for part parts
+      (cond (= (.kind part) 0)
+              (try! (code-part! (mut context)
+                                (p/cast (ptr i8) (.value part))
+                                (mut sink)
+                                (mut frames)
+                                (mut active)))
+            (= (.kind part) 1)
+              (try! (decimal! (mut sink) (p/cast i64 (.value part))))
+            (= (.kind part) 2)
+              (do
+                (when (or (< (.length part) 0)
+                          (> (.length part) 4294967295)
+                          (and (> (.length part) 0) (= (.value part) 0)))
+                  (break :try (Err (code/InvalidOperation))))
+                (try! (append! (mut sink)
+                               (slice::new [u8]
+                                           (p/cast (ptr u8) (.value part))
+                                           (.length part)))))
+            :else (break :try (Err (code/InvalidOperation)))))
+    (Ok true)))
+
+(defn build! [(context (mut code/Context))
+              (parts (slice Part))
+              (frames (mut (ArrayList Frame)))
+              (active (mut (HashMap u64 bool)))]
+  (-> (Result (slice u8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (let [(mut sink) (Sink :bytes (p/cast (ptr u8) 0) :size 0)]
+      (try! (write! (mut context) parts (mut sink) (mut frames) (mut active)))
+      (let [size (.size sink)
+            arena
+              (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+            bytes
+              (match (alloc/alloc [u8] (allocator arena) size)
+                (Some [bytes] (data bytes))
+                (_ (break :try (Err (code/Capacity)))))]
+        (set! (.bytes sink) bytes)
+        (set! (.size sink) 0)
+        (try! (write! (mut context) parts (mut sink) (mut frames) (mut active)))
+        (Ok (slice::new [u8] bytes size))))))
+
+; Two linear passes allocate exactly the final byte length, with no temporary
+; full-name buffer or repeated concatenation of prefixes.
+(defn text! [(context (mut code/Context)) (parts (slice Part))]
+  (-> (Result (slice u8) code/Error))
+  (let [a (.alc (.regions context))
+        (mut frames) (ArrayList::new [Frame] a)
+        (mut active) (HashMap::new-scalar [u64 bool] a)
+        result (build! (mut context) parts (mut frames) (mut active))]
+    (free! (mut frames))
+    (free! (mut active))
+    result))
+
+; Newly generated, unlocated nodes already carry implicit datum identity.
+; Retain the owned text from text! without another byte copy or metadata entry.
+(defn symbol! [(context (mut code/Context)) (name (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (let [keyword (and (> (len name) 0) (= (get name 0) (: 58 u8)))
+        text (if keyword (subslice name 1 (len name)) name)]
+    (code/publish! (mut context)
+                   (None [sources/Site])
+                   (if keyword 10 1)
+                   (p/cast u64 (data text))
+                   (cast u32 (len text)))))

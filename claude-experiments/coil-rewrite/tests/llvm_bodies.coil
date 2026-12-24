@@ -1,0 +1,3472 @@
+(module rewrite.tests.llvm_bodies)
+(import "rewrite.constant_eval" :as constant-eval)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.constant_values" :as constants)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_scalar_abi" :as scalar-abi)
+(import "rewrite.llvm_exports" :as exports)
+(import "rewrite.llvm_c_abi" :as c-abi)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.syntax" :as syntax)
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.specialization_bodies" :as instance-bodies)
+(import "rewrite.parameter_kinds" :as parameter-kinds)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.str"
+        :use
+        [from-cstr StrBuf format! to-cstr free-cstr starts-with])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern LLVMGetFirstBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetAlignment :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetFirstGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetInstructionOpcode :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMVerifyModule :cc (cc/C) [(ptr i8) i32 (ptr (ptr i8))] (-> i32))
+
+(extern LLVMPrintModuleToString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPrintModuleToFile
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(defn verify! [(module (ptr i8))] (-> void)
+  (let [(mut message) (p/cast (ptr i8) 0)]
+    (assert-eq (LLVMVerifyModule module 2 (mut message)) 0)
+    (when (!= (p/cast u64 message) 0) (LLVMDisposeMessage message))))
+
+(defn signatures [(model (mut types/Table)) (s (mut loader/Session))]
+  (-> signatures/Table)
+  (match (signatures/build! (mut model) (mut (.symbols s)) (environment s) 64)
+    (Ok [table] table)
+    (Err [_] (do (assert false) (zeroed signatures/Table)))))
+
+(defn body [(model (mut types/Table))
+            (s (mut loader/Session))
+            (signatures signatures/Table)] (-> bodies/Body)
+  (match (bodies/check! (mut model)
+                        (mut (.symbols s))
+                        (environment s)
+                        signatures
+                        (declarations/lookup (.index s)
+                                             0
+                                             (names/find (.symbols s) "main"))
+                        64)
+    (Ok [body] body)
+    (Err [_] (do (assert false) (zeroed bodies/Body)))))
+
+(defn init! [(state (mut llvm/Lowerer)) (model (ptr types/Table))] (-> void)
+  (match (llvm/init! (mut state) model (malloc-allocator))
+    (Ok [_] 0)
+    (Err [_] (assert false))))
+
+(defn contains? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (None [] false)))
+
+(defn program! [(state (mut llvm/Lowerer))
+                (module (ptr i8))
+                (model (mut types/Table))
+                (s (mut loader/Session))
+                (signatures signatures/Table)] (-> void)
+  (let [a (malloc-allocator)
+        (mut functions) (emit/new-functions a module)]
+    (set! (.abi-target functions) (emit/LLVMGetModuleDataLayout module))
+    (for owner (.functions signatures)
+      (let [decl (get (.declarations (.index s)) (cast i64 owner))
+            name (to-cstr a (names/spelling (.symbols s) (.name decl)))]
+        (assert (!= (p/cast u64 name) 0))
+        (match (emit/declare! (mut state) (mut functions) signatures owner name)
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (free-cstr a name)))
+    (for owner (.functions signatures)
+      (when (match (get (.functions signatures) owner)
+              (Some [sig] (signatures/foreign? sig))
+              (None [] false))
+        (continue))
+      (let [decl (get (.declarations (.index s)) (cast i64 owner))
+            name (to-cstr a (names/spelling (.symbols s) (.name decl)))
+            (mut checked)
+              (match (bodies/check! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    signatures
+                                    owner
+                                    64)
+                (Ok [body] body)
+                (Err [_] (do (assert false) (zeroed bodies/Body))))]
+        (assert (!= (p/cast u64 name) 0))
+        (match (emit/emit-with-functions! (mut state)
+                                          module
+                                          signatures
+                                          checked
+                                          name
+                                          (mut functions))
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (bodies/free-body! (mut checked))
+        (free-cstr a name)))
+    (emit/free-functions! (mut functions))))
+
+(deftest source-conditionals-lower-to-real-control-flow-and-phi-nodes
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(flag i64) (value i64)] (-> i64)
+                                 (if flag (let [chosen (if value value 7)] chosen) 42))")
+        (mut model) (types/new a)
+        (mut signatures) (signatures (mut model) (mut s))
+        (mut body) (body (mut model) (mut s) signatures)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"body-branches"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module signatures body c"choose")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (verify! module)
+      (let [printed (LLVMPrintModuleToString module)
+            text (from-cstr printed)]
+        (assert (contains? text "icmp ne i64"))
+        (assert (contains? text "phi i64"))
+        (assert (contains? text "br i1"))
+        (LLVMDisposeMessage printed))
+      (match (emit/emit! (mut state) module signatures body c"choose")
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error (emit/Duplicate [] (assert true)) (_ (assert false)))))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest void-branches-and-source-main-verify-and-export-ir
+  (let [a (malloc-allocator)
+        native
+          (match (fs/read-file a "tests/fixtures/bodies/main.coil")
+            (Ok [bytes] bytes)
+            (Err [_] (do (assert false) "")))]
+    (match (fs/create-dir a "build" 493)
+      (Ok [_] 0)
+      (Err [error]
+           (match error
+             (io/Errno [number] (assert-eq number 17))
+             (_ (assert false)))))
+    (for source ["(defn main [(flag bool)] (-> void) (if flag 1 true))" native]
+      (let [a (malloc-allocator)
+            (mut s) (from-source source)
+            (mut model) (types/new a)
+            (mut signatures) (signatures (mut model) (mut s))
+            (mut body) (body (mut model) (mut s) signatures)
+            (mut state) (zeroed llvm/Lowerer)]
+        (init! (mut state) (mut model))
+        (let [module
+                (LLVMModuleCreateWithNameInContext c"body-main"
+                                                   (.context state))]
+          (program! (mut state) module (mut model) (mut s) signatures)
+          (verify! module)
+          (when (= source native)
+            (let [(mut message) (p/cast (ptr i8) 0)]
+              (assert-eq (LLVMPrintModuleToFile module
+                                                c"build/body-main.ll"
+                                                (mut message))
+                         0)
+              (when (!= (p/cast u64 message) 0) (LLVMDisposeMessage message))))
+          (LLVMDisposeModule module))
+        (llvm/close! (mut state))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s))))
+    (alloc/free [u8] a native)))
+
+(deftest malformed-body-is-rejected-before-module-mutation
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> i32) 42)")
+        (mut model) (types/new a)
+        (mut signatures) (signatures (mut model) (mut s))
+        (mut body) (body (mut model) (mut s) signatures)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    ; An operand reused in two regions is outside this tree IR's contract.
+    (set! (.count (elem (mut (.nodes body)) (cast i64 (.root body)))) 2)
+    (push! (mut (.operands body)) (: 1 u32))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"body-invalid" (.context state))]
+      (match (emit/emit! (mut state) module signatures body c"main")
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error (emit/Invalid [_] (assert true)) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest deep-source-body-lowers-without-native-recursion
+  (for prefix ["(do " "(let [x true] "]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) "(defn main [] (-> bool) ")
+      (for _ (range 0 10000) (push-str! (mut text) prefix))
+      (push-str! (mut text) (if (= prefix "(do ") "true" "x"))
+      (for _ (range 0 10000) (push-str! (mut text) ")"))
+      (push-str! (mut text) ")")
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut signatures) (signatures (mut model) (mut s))
+            (mut body) (body (mut model) (mut s) signatures)
+            (mut state) (zeroed llvm/Lowerer)]
+        (init! (mut state) (mut model))
+        (let [module
+                (LLVMModuleCreateWithNameInContext c"body-deep"
+                                                   (.context state))]
+          (match (emit/emit! (mut state) module signatures body c"main")
+            (Ok [_] 0)
+            (Err [_] (assert false)))
+          (verify! module)
+          (LLVMDisposeModule module))
+        (llvm/close! (mut state))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest local-reads-cannot-escape-their-declaring-branch
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(flag bool)] (-> i64)
+          (if flag (let [x 7] x) (let [y 42] y)))")
+        (mut model) (types/new a)
+        (mut signatures) (signatures (mut model) (mut s))
+        (mut body) (body (mut model) (mut s) signatures)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut left-definition) (: 0 u32)
+        (mut right-read) (: 0 u32)]
+    (for i (range 1 (len (.nodes body)))
+      (let [node (get (.nodes body) i)]
+        (when (= (.kind node) bodies/LOCAL)
+          (if (= left-definition 0)
+              (set! left-definition (.payload node))
+              (set! right-read (cast u32 i))))))
+    (assert (!= right-read 0))
+    (set! (.payload (elem (mut (.nodes body)) (cast i64 right-read)))
+          left-definition)
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"body-scope-invalid"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module signatures body c"main")
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (emit/Invalid [id] (assert-eq id right-read))
+               (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut body))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest forward-mutual-and-void-calls-use-declared-prototypes
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [] (-> i32) (do (effect) (left false)))
+          (defn left [(ready bool)] (-> i32) (if ready 42 (right true)))
+          (defn right [(ready bool)] (-> i32) (if ready 42 (left true)))
+          (defn effect [] (-> void))")
+        (mut model) (types/new a)
+        (mut signatures) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"body-calls" (.context state))]
+      (program! (mut state) module (mut model) (mut s) signatures)
+      (verify! module)
+      (let [printed (LLVMPrintModuleToString module)
+            text (from-cstr printed)]
+        (assert (contains? text "call void @effect()"))
+        (assert (contains? text "call i32 @left"))
+        (assert (contains? text "call i32 @right"))
+        (LLVMDisposeMessage printed))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest missing-callee-does-not-add-a-partial-caller
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [] (-> i32) (other)) (defn other [] (-> i32) 42)")
+        (mut model) (types/new a)
+        (mut signatures) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) signatures)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"body-callee-missing"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module signatures checked c"main")
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (emit/MissingCallee [_] (assert true))
+               (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest a-wrong-registered-prototype-is-rejected-before-caller-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [] (-> i32) (other 42))
+          (defn other [(value i32)] (-> i32) value) (defn wrong [] (-> i32) 0)")
+        (mut model) (types/new a)
+        (mut signatures) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) signatures)
+        (mut state) (zeroed llvm/Lowerer)
+        other
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "other"))
+        wrong
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "wrong"))]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"body-prototype-invalid"
+                                               (.context state))
+          (mut functions) (emit/new-functions a module)
+          wrong-function
+            (match (emit/declare! (mut state)
+                                  (mut functions)
+                                  signatures
+                                  wrong
+                                  c"wrong")
+              (Ok [function] function)
+              (Err [_] (do (assert false) (p/cast (ptr i8) 0))))]
+      (set! (mut (.handles functions)) other wrong-function)
+      (match (emit/emit-with-functions! (mut state)
+                                        module
+                                        signatures
+                                        checked
+                                        c"main"
+                                        (mut functions))
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error (emit/Invalid [_] (assert true)) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut signatures))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest deeply-nested-call-arguments-use-explicit-stacks
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text)
+               "(defn ident [(value i32)] (-> i32) value) (defn main [] (-> i32) ")
+    (for _ (range 0 10000) (push-str! (mut text) "(ident "))
+    (push-str! (mut text) "42")
+    (for _ (range 0 10000) (push-str! (mut text) ")"))
+    (push-str! (mut text) ")")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut signatures) (signatures (mut model) (mut s))
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"body-call-depth"
+                                                 (.context state))]
+        (program! (mut state) module (mut model) (mut s) signatures)
+        (verify! module)
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (signatures/free-table! (mut signatures))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest floating-literals-lower-with-contextual-rounding-and-negative-zero
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [] (-> f32) (choose false -0.0 1.000000059604644775390625))
+          (defn choose [(flag bool) (left f32) (right f32)] (-> f32) (if flag left right))
+          (defn wide [] (-> f64) 1.000000059604644775390625)
+          (defn inferred [] (-> f64) (let [x 1.25] x))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (p/cast (ptr types/Table) (mut model)))
+    (let [module (LLVMModuleCreateWithNameInContext c"floats" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "float -0.000000e+00"))
+        (assert (contains? text "float 1.000000e+00"))
+        (assert (contains? text "define double @wide"))
+        (assert (contains? text "0x3FF0000010000000"))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest floating-literal-rejects-a-nonfloat-payload-before-emission
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> f64) 1.0)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        invalid
+          (match (types/intern! (mut model) k/INTEGER-CONSTANT 0 [])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))]
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/FLOAT)
+        (set! (.payload (elem (mut (.nodes checked)) i)) invalid)))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-float"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest deep-ascriptions-check-and-lower-with-explicit-stacks
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(defn main [] (-> i32) ")
+    (for _ (range 0 10000) (push-str! (mut text) "(: "))
+    (push-str! (mut text) "42")
+    (for _ (range 0 10000) (push-str! (mut text) " i32)"))
+    (push-str! (mut text) ")")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut checked) (body (mut model) (mut s) sigs)
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"deep-ascriptions"
+                                                 (.context state))]
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              ir (from-cstr message)]
+          (assert (contains? ir "ret i32 42"))
+          (LLVMDisposeMessage message))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut checked))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest scalar-casts-select-signedness-width-and-pointer-instructions
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive convert :cast)
+          (defn main [(x i7)] (-> i64) (convert i64 x))
+          (defn unsigned [(x u7)] (-> i64) (convert i64 x))
+          (defn truncate [(x i64)] (-> u7) (convert u7 x))
+          (defn signed-float [(x i64)] (-> f64) (convert f64 x))
+          (defn unsigned-float [(x u64)] (-> f64) (convert f64 x))
+          (defn float-signed [(x f64)] (-> i64) (convert i64 x))
+          (defn float-unsigned [(x f64)] (-> u64) (convert u64 x))
+          (defn float-wide [(x f32)] (-> f64) (convert f64 x))
+          (defn float-narrow [(x f64)] (-> f32) (convert f32 x))
+          (defn to-pointer [(x u64)] (-> (ptr i8)) (convert (ptr i8) x))
+          (defn from-pointer [(x (ptr i8))] (-> u64) (convert u64 x))
+          (defn pointer [(x (ptr i8))] (-> (ptr f64)) (convert (ptr f64) x))
+          (defn same-width [(x i32)] (-> u32) (convert u32 x))
+          (defn literal [] (-> u8) (convert u8 256))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module (LLVMModuleCreateWithNameInContext c"casts" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["sext i7"
+                   "zext i7"
+                   "trunc i64"
+                   "sitofp i64"
+                   "uitofp i64"
+                   "fptosi double"
+                   "fptoui double"
+                   "fpext float"
+                   "fptrunc double"
+                   "inttoptr i64"
+                   "ptrtoint ptr"
+                   "ret ptr %0"
+                   "ret i32 %0"
+                   "ret i8 0"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest invalid-cast-pairs-are-rejected-before-native-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive convert :cast)
+          (defn main [(x f64)] (-> i64) (convert i64 x))
+          (defn pointer [(p (ptr i8))] (-> void) (do))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut pointer) (: 0 u32)]
+    (for parameter (.parameters sigs)
+      (when (= (.kind (get (.nodes model) (cast i64 (.type parameter))))
+               k/POINTER)
+        (set! pointer (.type parameter))))
+    (assert (!= pointer 0))
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/CAST)
+        (set! (.type (elem (mut (.nodes checked)) i)) pointer)))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-cast" (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest numeric-primitives-emit-width-signedness-and-ordered-comparisons
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (for opcode ["iadd"
+                 "isub"
+                 "imul"
+                 "idiv"
+                 "irem"
+                 "udiv"
+                 "urem"
+                 "iand"
+                 "ior"
+                 "ixor"
+                 "ishl"
+                 "ishr"
+                 "icmp-lt"
+                 "icmp-le"
+                 "icmp-gt"
+                 "icmp-ge"
+                 "icmp-eq"
+                 "icmp-ne"]
+      (format! (mut text) "(defprimitive {} :{}) " opcode opcode)
+      (for type ["i32" "u32" "f64"]
+        (when (or (!= type "f64")
+                  (or (= opcode "iadd")
+                      (= opcode "isub")
+                      (= opcode "imul")
+                      (= opcode "idiv")
+                      (= opcode "irem")
+                      (contains? opcode "icmp")))
+          (format! (mut text)
+                   "(defn {}-{} [(x {}) (y {})] (-> {}) ({} x y)) "
+                   opcode
+                   type
+                   type
+                   type
+                   (if (contains? opcode "icmp") "bool" type)
+                   opcode))))
+    (push-str! (mut text)
+               "(defn narrow-literal [] (-> i7) (iadd 63 1))
+      (defn adapted [(x i7)] (-> i7) (iadd (iadd 1 2) x))
+      (defprimitive fp :fdiv) (defprimitive different :fcmp-ne)
+      (defn nan-comparison [] (-> bool) (different (fp 0.0 0.0) (fp 0.0 0.0))) ")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"numeric-ops"
+                                                 (.context state))]
+        (program! (mut state) module (mut model) (mut s) sigs)
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              ir (from-cstr message)]
+          (for instruction ["add i32"
+                            "sub i32"
+                            "mul i32"
+                            "sdiv i32"
+                            "udiv i32"
+                            "srem i32"
+                            "urem i32"
+                            "and i32"
+                            "or i32"
+                            "xor i32"
+                            "shl i32"
+                            "ashr i32"
+                            "lshr i32"
+                            "fadd double"
+                            "fsub double"
+                            "fmul double"
+                            "fdiv double"
+                            "frem double"
+                            "icmp slt"
+                            "icmp ult"
+                            "icmp sle"
+                            "icmp ule"
+                            "icmp sgt"
+                            "icmp ugt"
+                            "icmp sge"
+                            "icmp uge"
+                            "icmp eq"
+                            "icmp ne"
+                            "fcmp olt"
+                            "fcmp ole"
+                            "fcmp ogt"
+                            "fcmp oge"
+                            "fcmp oeq"
+                            "fcmp one"
+                            "ret i7 -64"
+                            "add i7 3"
+                            "ret i1 false"]
+            (assert (contains? ir instruction)))
+          (LLVMDisposeMessage message))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest deep-literal-arithmetic-checks-and-lowers-without-native-recursion
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(defprimitive add :iadd) (defn main [] (-> i64) ")
+    (for _ (range 0 10000) (push-str! (mut text) "(add 1 "))
+    (push-str! (mut text) "0")
+    (for _ (range 0 10000) (push-str! (mut text) ")"))
+    (push-str! (mut text) ")")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut checked) (body (mut model) (mut s) sigs)
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"deep-arithmetic"
+                                                 (.context state))]
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)]
+          (assert (contains? (from-cstr message) "ret i64 10000"))
+          (LLVMDisposeMessage message))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut checked))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest invalid-numeric-opcodes-are-rejected-before-native-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive add :iadd) (defn main [(x i64)] (-> i64) (add x 1))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/BINARY)
+        (set! (.payload (elem (mut (.nodes checked)) i)) (: 4294967295 u32))))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-numeric"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest logical-forms-reuse-conditional-control-flow-and-phi-values
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(flag bool) (value i32)] (-> bool)
+          (and flag (or value false true) (not value)))
+          (defn single [(value i32)] (-> i32) (or value))
+          (defn unit [] (-> void) (and true 42))
+          (defn empty-and [] (-> bool) (and))
+          (defn empty-or [] (-> bool) (or))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module (LLVMModuleCreateWithNameInContext c"logic" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["phi i1"
+                   "icmp ne i32"
+                   "br i1"
+                   "ret i32 %0"
+                   "ret void"
+                   "ret i1 true"
+                   "ret i1 false"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest wide-logical-control-flow-verifies-without-native-recursion
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(defn main [(flag bool)] (-> bool) (and ")
+    (for _ (range 0 2000) (push-str! (mut text) "flag "))
+    (push-str! (mut text) "true))")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut checked) (body (mut model) (mut s) sigs)
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"wide-logic" (.context state))]
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (verify! module)
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut checked))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest unary-integer-primitives-use-overloaded-intrinsics-and-defined-zero
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (for opcode ["inot" "clz" "ctz" "popcount" "bswap"]
+      (format! (mut text) "(defprimitive {} :{}) " opcode opcode)
+      (for type ["i7" "u8" "i16" "u32" "i48" "u128"]
+        (when (or (!= opcode "bswap") (!= type "i7"))
+          (format! (mut text)
+                   "(defn {}-{} [(x {})] (-> {}) ({} x)) "
+                   opcode
+                   type
+                   type
+                   type
+                   opcode))))
+    (push-str! (mut text)
+               "(defn zero-leading [] (-> i64) (clz 0)) (defn zero-trailing [] (-> i64) (ctz 0))")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module (LLVMModuleCreateWithNameInContext c"unary" (.context state))]
+        (program! (mut state) module (mut model) (mut s) sigs)
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              text (from-cstr message)]
+          (for part ["xor i7"
+                     "llvm.ctlz.i7"
+                     "llvm.cttz.i7"
+                     "llvm.ctpop.i7"
+                     "llvm.bswap.i16"
+                     "llvm.bswap.i48"
+                     "llvm.bswap.i128"
+                     "ret i8 %0"
+                     "i64 0, i1 false"]
+            (assert (contains? text part)))
+          (assert (not (contains? text "llvm.bswap.i8(")))
+          (LLVMDisposeMessage message))
+        (let [intrinsic (emit/LLVMGetNamedFunction module c"llvm.ctlz.i7")]
+          (assert (!= (p/cast u64 intrinsic) 0))
+          (assert-eq (emit/LLVMCountParams intrinsic) 2))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest invalid-unary-opcodes-are-rejected-before-native-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive count :clz) (defn main [(x i7)] (-> i7) (count x))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    ; A byte swap on i7 is illegal even though its operand is an integer.
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/UNARY)
+        (set! (.payload (elem (mut (.nodes checked)) i)) (: 4 u32))))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-unary"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest integer-specials-use-width-and-signedness-correct-llvm
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (for opcode ["rotl"
+                 "rotr"
+                 "mulhi"
+                 "iadd-overflow?"
+                 "isub-overflow?"
+                 "imul-overflow?"]
+      (format! (mut text) "(defprimitive {} :{}) " opcode opcode)
+      (for type ["i7" "u8" "i64" "u128"]
+        (format! (mut text)
+                 "(defn {}-{} [(x {}) (y {})] (-> {}) ({} x y)) "
+                 opcode
+                 type
+                 type
+                 type
+                 (if (contains? opcode "overflow") "bool" type)
+                 opcode)))
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"integer-specials"
+                                                 (.context state))]
+        (program! (mut state) module (mut model) (mut s) sigs)
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              text (from-cstr message)]
+          (for part ["llvm.fshl.i7"
+                     "llvm.fshr.i128"
+                     "llvm.sadd.with.overflow.i7"
+                     "llvm.uadd.with.overflow.i8"
+                     "llvm.ssub.with.overflow.i64"
+                     "llvm.usub.with.overflow.i128"
+                     "llvm.smul.with.overflow.i64"
+                     "llvm.umul.with.overflow.i128"
+                     "sext i7"
+                     "zext i128"
+                     "mul i14"
+                     "mul i256"
+                     "lshr i256"
+                     "trunc i14"
+                     "extractvalue { i7, i1 }"
+                     "ret i1"]
+            (assert (contains? text part)))
+          (LLVMDisposeMessage message))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest overflow-result-type-is-validated-before-native-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive add :iadd) (defn main [(x i64)] (-> i64) (add x 1))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/BINARY)
+        (set! (.payload (elem (mut (.nodes checked)) i)) (: 35 u32))))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-overflow"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest scalar-memory-loads-stores-and-allocations-verify
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+          (defprimitive fetch :load) (defprimitive put :store!)
+          (defn main [] (-> i7) (let [p (allocate i7)] (put p 42) (fetch p)))
+          (defn readonly [(p (ref f64))] (-> f64) (fetch p))
+          (defn writable [(p (mut bool))] (-> i64) (put p true))
+          (defn pointer [] (-> (ptr i32)) (let [cell (allocate (ptr i32)) value (allocate i32)]
+            (put cell value) (fetch cell)))
+          (defn branch [(flag bool)] (-> i32) (let [p (if flag (allocate i32) (allocate i32))]
+            (put p 42) (fetch p)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"scalar-memory"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["alloca i7"
+                   "alloca ptr"
+                   "store i7 42"
+                   "load i7"
+                   "load double, ptr %0, align 1"
+                   "store i1 true, ptr %0, align 1"
+                   "store ptr"
+                   "load ptr"
+                   "align 1"
+                   "ret i64 0"
+                   "phi ptr"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest readonly-store-ir-is-rejected-before-native-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive put :store!) (defn main [(p (ptr i32))] (-> i64) (put p 42))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        target (bodies/pointee model (.type (get (.parameters sigs) 0)))
+        readonly
+          (match (types/intern! (mut model) k/REFERENCE 0 [target])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))]
+    (set! (.type (elem (mut (.parameters sigs)) 0)) readonly)
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/PARAMETER)
+        (set! (.type (elem (mut (.nodes checked)) i)) readonly)))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"readonly-store"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest implicit-reference-reads-and-borrow-spills-verify
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(flag (ref bool))] (-> i32) (if flag (read 42) (read 43)))
+          (defn read [(value (ref i32))] (-> i32) value)
+          (defn forward [(value (mut i32))] (-> i32) (write (mut value)))
+          (defn write [(value (mut i32))] (-> i32) value)
+          (defn ref-result [(value (ref i32))] (-> (ref i32)) value)
+          (defn compound [(flag bool)] (-> i32) (read (if flag 42 43)))
+          (defn read-bool [(value (ref bool))] (-> bool) value)
+          (defn compound-bool [] (-> bool) (read-bool (not false)))
+          (defn joined [(flag bool) (a (ref i32)) (b (mut i32))] (-> i32)
+            (let [value (if flag a b)] value))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"reference-values"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["alloca i32"
+                   "load i1"
+                   "store i32 42"
+                   "store i32 43"
+                   "phi i32"
+                   "call i32 @write(ptr"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (let [function (emit/LLVMGetNamedFunction module c"main")
+            first
+              (emit/LLVMGetFirstInstruction (emit/LLVMGetEntryBasicBlock function))]
+        (assert-eq (LLVMGetInstructionOpcode first) (: 26 u32)))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest mutable-local-slots-and-aliases-verify
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(flag bool)] (-> i64)
+          (let [(mut value) 1 (mut alias) (mut value)]
+            (if flag (set! alias 42) (set! value 43)) value))
+          (defn branch [(flag bool)] (-> i64) (if flag (let [(mut x) 1] (set! x 42) x) 0))
+          (defn boolean [] (-> bool) (let [(mut x) false] (set! x true) x))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"mutable-locals"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["alloca i64"
+                   "store i64 42"
+                   "store i64 43"
+                   "load i64"
+                   "alloca i1"
+                   "store i1 true"
+                   "load i1"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (let [function (emit/LLVMGetNamedFunction module c"branch")
+            first
+              (emit/LLVMGetFirstInstruction (emit/LLVMGetEntryBasicBlock function))]
+        (assert-eq (LLVMGetInstructionOpcode first) (: 26 u32)))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest numeric-primitive-dispatch-precedes-core-parser-heads
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive and :iadd) (defprimitive or :iadd)
+          (defprimitive not :popcount) (defprimitive if :iadd)
+          (defprimitive do :iadd) (defprimitive mut :popcount)
+          (defprimitive block* :iadd) (defprimitive loop :iadd) (defprimitive break :iadd) (defprimitive continue :popcount)
+          (defn control-primitives [] (-> i64) (block* (loop (break 1 39) (continue 1)) 1))
+          (defn main [] (-> i64) (and (if 1 40) (mut 1)))
+          (defn operations [] (-> i64) (do (or 1 40) (not 1)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"primitive-priority"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "llvm.ctpop.i64"))
+        (assert (contains? text "add i64"))
+        (assert (not (contains? text "br i1")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest nonreturning-calls-terminate-paths-and-conditional-joins
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive add :iadd) (defprimitive same :icmp-eq)
+          (defn stop [] (-> never) (stop))
+          (defn main [(flag bool)] (-> i64) (if flag (stop) 42))
+          (defn reversed [(flag bool)] (-> i64) (if flag 42 (stop)))
+          (defn neither [(flag bool)] (-> never) (if flag (stop) (stop)))
+          (defn consume [(x i64) (y i64)] (-> i64) x)
+          (defn late [] (-> i64) 99)
+          (defn arguments [] (-> i64) (consume (stop) (late)))
+          (defn condition [] (-> i64) (if (consume (stop) 1) 42 43))
+          (defn sequence [] (-> i64) (do (stop) (late)))
+          (defn binding [] (-> i64) (let [x (stop)] 42))
+          (defn ascribed [] (-> i64) (: (stop) i64))
+          (defn arithmetic [] (-> i64) (add (stop) 1))
+          (defn comparison [] (-> bool) (same (stop) (stop)))
+          (defn unit [(flag bool)] (-> void) (if flag (stop) (do)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"nonreturning" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "noreturn"))
+        (assert (contains? text "unreachable"))
+        (assert (not (contains? text "call i64 @late")))
+        (assert (not (contains? text "call i64 @consume")))
+        (assert (not (contains? text "phi i64")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest loops-have-typed-exits-backedges-and-lexical-targets
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive add :iadd) (defprimitive less :icmp-lt)
+          (defn main [] (-> i64) (let [(mut x) 0]
+            (loop :outer (if (less x 42) (set! x (add x 1)) (break :outer x)))))
+          (defn skip [] (-> i64) (let [(mut x) 0]
+            (loop (set! x (add x 1)) (if (less x 42) (continue) (break x)))))
+          (defn shadow [] (-> i64) (loop :x (loop :x (break :x 1)) (break :x 42)))
+          (defn leave-outer [] (-> i64) (loop :x (loop (break :x 42))))
+          (defn narrow [] (-> i7) (loop (break 63)))
+          (defn floating [(flag bool)] (-> f32) (loop (if flag (break 1.5) (break 2.5))))
+          (defn boolean [(flag bool)] (-> bool) (loop (if flag (break true) (break false))))
+          (defn pointer [(p (ptr i32))] (-> (ptr i32)) (loop (break p)))
+          (defn bare [] (-> i64) (loop (break)))
+          (defn unit [] (-> void) (loop (break)))
+          (defn spin [] (-> never) (loop (continue)))
+          (defn expected-spin [] (-> i32) (loop 42))
+          (defn inferred [(flag bool)] (-> i64)
+            (let [result (loop (if flag (break 42) (break 43)))] result))
+          (defn place-join [(flag bool) (x (mut i64))] (-> i64)
+            (let [result (loop (if flag (break x) (break 42)))] result))
+          (defn place-only [(flag bool) (x (mut i64)) (y (mut i64))] (-> i64)
+            (let [result (loop (if flag (break x) (break y)))] result))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module (LLVMModuleCreateWithNameInContext c"loops" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["loop.body"
+                   "loop.exit"
+                   "loop.value = phi i64"
+                   "phi ptr"
+                   "phi float"
+                   "phi i7"
+                   "phi i1"
+                   "exit.value = load i64"
+                   "unreachable"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest control-edges-cannot-reach-a-sibling-loop
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [] (-> i64) (: (loop (break)) i64) (loop (break 42)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (for i (range 1 (len (.nodes checked)))
+      (when (and (= (.kind (get (.nodes checked) i)) bodies/BREAK)
+                 (= (.payload (get (.nodes checked) i)) 2))
+        (set! (.payload (elem (mut (.nodes checked)) i)) 1)))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-loop-scope"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest deeply-nested-loop-exits-lower-without-native-recursion
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) "(defn main [] (-> i64) (loop :outer ")
+    (for _ (range 0 1000) (push-str! (mut text) "(loop "))
+    (push-str! (mut text) "(break :outer 42)")
+    (for _ (range 0 1000) (push-str! (mut text) ")"))
+    (push-str! (mut text) "))")
+    (let [(mut s) (from-source (str text))
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut checked) (body (mut model) (mut s) sigs)
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"deep-loops" (.context state))]
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (verify! module)
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut checked))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))
+    (free! (mut text))))
+
+(deftest invalid-loop-result-keys-reject-before-forward-control-edge-inspection
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> i64) (loop (break 42)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (set! (.type (elem (mut (.nodes checked))
+                       (cast i64 (get (.targets checked) 1))))
+          (: 4294967295 u32))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-loop-type"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest blocks-normalize-to-typed-one-pass-loop-exits
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive add :iadd) (defprimitive less :icmp-lt)
+          (defn main [(flag bool)] (-> i64) (block* :b (if flag (break :b 42) (do)) 43))
+          (defn empty [] (-> void) (block* :b))
+          (defn inferred [(flag bool) (x (mut i64))] (-> i64)
+            (let [result (block* :b (if flag (break :b x) (do)) 42)] result))
+          (defn skip-block [] (-> i64) (loop (block* :b (break 42))))
+          (defn shadow [] (-> i64) (block* :b (block* :b (break :b 1)) (break :b 42)))
+          (defn restart [] (-> i64) (let [(mut n) 0]
+            (block* :b (set! n (add n 1)) (if (less n 42) (continue :b) (break :b n)))))
+          (defn continue-outer [] (-> i64) (let [(mut n) 0]
+            (loop :outer (set! n (add n 1))
+              (block* :b (if (less n 42) (continue) (break n))))))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module (LLVMModuleCreateWithNameInContext c"blocks" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "phi i64"))
+        (assert (contains? text "exit.value = load i64"))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest foreign-call-signature-keys-reject-before-caller-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(extern raw [i32] (-> i32)) (defn main [] (-> i32) (raw 42))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        owner (declarations/lookup (.index s) 0 (names/find (.symbols s) "raw"))
+        original
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))
+        parameter (get (.parameters sigs) (cast i64 (.start original)))
+        fields [false true]]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-foreign-signature"
+                                               (.context state))
+          (mut functions) (emit/new-functions a module)]
+      (match (emit/declare! (mut state) (mut functions) sigs owner c"raw")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (for result fields
+        (for invalid [(: 0 u32) (: 4294967295 u32)]
+          (let [(mut forged) original]
+            (if result
+                (set! (.result forged) invalid)
+                (set! (.type (elem (mut (.parameters sigs))
+                                   (cast i64 (.start original))))
+                      invalid))
+            (set! (mut (.functions sigs)) owner forged)
+            (match (emit/emit-with-functions! (mut state)
+                                              module
+                                              sigs
+                                              checked
+                                              c"main"
+                                              (mut functions))
+              (Ok [_] (assert false))
+              (Err [error]
+                   (match error (emit/Signature [] 0) (_ (assert false)))))
+            (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main"))
+                       0)
+            (set! (mut (.parameters sigs))
+                  (cast i64 (.start original))
+                  parameter)
+            (set! (mut (.functions sigs)) owner original))))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest strings-and-cstrings-lower-static-bytes-and-slice-value-flow
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(flag bool)] (-> (slice u8))
+            (let [text (if flag \"a\\0b\" \"é\")] (forward text)))
+          (defn forward [(value (slice u8))] (-> (slice u8)) value)
+          (defn cvalue [] (-> (ptr i8)) c\"a\\0b\")
+          (defn empty [] (-> (slice u8)) \"\")
+          (defn joined [(flag bool)] (-> (slice u8)) (loop (if flag (break \"left\") (break \"right\"))))
+          (defn stop [] (-> never) (stop))
+          (defn never-argument [] (-> (slice u8)) (forward (stop)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"text-values" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["private constant [4 x i8] c\"a\\00b\\00\""
+                   "i64 3"
+                   "i64 2"
+                   "phi { ptr, i64 }"
+                   "call { ptr, i64 } @forward"
+                   "{ ptr, i64 }"
+                   "i64 0"]
+          (assert (contains? text part)))
+        (assert (not (contains? text "unnamed_addr")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest invalid-literal-ranges-reject-before-adding-functions-or-globals
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> (ptr i8)) c\"text\")")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        ranges (.texts checked)
+        (mut forged) (ArrayList::new [syntax/TextRange] a)]
+    (push! (mut forged) (syntax/TextRange :offset 4294967295 :size 4294967295))
+    (set! (.texts checked) (slice forged))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-text" (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (assert-eq (p/cast u64 (LLVMGetFirstGlobal module)) 0)
+      (set! (.texts checked) ranges)
+      (for i (range 1 (len (.nodes checked)))
+        (when (= (.kind (get (.nodes checked) i)) bodies/CSTRING)
+          (set! (.payload (elem (mut (.nodes checked)) i)) 4294967295)))
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (assert-eq (p/cast u64 (LLVMGetFirstGlobal module)) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (free! (mut forged))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest emitted-literal-constants-own-their-decoded-bytes
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> (ptr i8)) c\"abc\")")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut bytes) (ArrayList::new [u8] a)]
+    (for byte [(: 97 u8) (: 98 u8) (: 99 u8)] (push! (mut bytes) byte))
+    (set! (.bytes checked) (slice bytes))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"literal-copy" (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (for i (range 0 (len bytes)) (set! (mut bytes) i (: 120 u8)))
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "c\"abc\\00\""))
+        (assert (not (contains? text "c\"xxx\\00\"")))
+        (LLVMDisposeMessage message))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (free! (mut bytes))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest terminated-paths-do-not-materialize-later-literal-globals
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn stop [] (-> never) (stop))
+          (defn main [] (-> i64) (stop) c\"unused\" \"also unused\" 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"unreachable-literals"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (assert-eq (p/cast u64 (LLVMGetFirstGlobal module)) 0)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest llvm-ir-helpers-share-across-bodies-and-preserve-pointer-operands
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir)
+          (defn main [] (-> i64) (let [(mut v) 42]
+            (raw i64 [v] \"%n = load i64, $t0 $0\nret i64 %n\")))
+          (defn other [(p (ptr i64))] (-> i64)
+            (raw i64 [p] \"%n = load i64, $t0 $0\nret i64 %n\"))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"source-templates"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (assert (!= (p/cast u64
+                          (emit/LLVMGetNamedFunction module c"__coil_llvm_ir_0"))
+                  0))
+      (assert-eq (p/cast u64
+                         (emit/LLVMGetNamedFunction module c"__coil_llvm_ir_1"))
+                 0)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "call i64 @__coil_llvm_ir_0(ptr"))
+        (assert (contains? text "load i64, ptr %0"))
+        (assert (contains? text "alwaysinline"))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest llvm-ir-parse-errors-retain-source-sites-and-owned-diagnostics
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir)
+          (defn main [] (-> i64) (raw i64 [] \"ret i64 %missing\"))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"template-error"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error]
+             (match error
+               (emit/Template [site diagnostic]
+                              (assert (!= site 0))
+                              (assert-eq (.phase diagnostic) "llvm-ir parse")
+                              (assert (contains? (.message diagnostic)
+                                                 "missing")))
+               (_ (assert false)))
+             (emit/free-error! a error)))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest llvm-ir-stops-before-helper-creation-after-nonreturning-operands
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir)
+          (defn stop [] (-> never) (stop))
+          (defn main [] (-> i64) (raw i64 [(stop) c\"not evaluated\"] \"invalid IR is unreachable\"))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"terminated-template"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (assert-eq (p/cast u64
+                         (emit/LLVMGetNamedFunction module c"__coil_llvm_ir_0"))
+                 0)
+      (assert-eq (p/cast u64 (LLVMGetFirstGlobal module)) 0)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest llvm-ir-invalid-template-ranges-reject-before-module-mutation
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir)
+          (defn main [] (-> i64) (raw i64 [] \"ret i64 42\"))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        ranges (.texts checked)
+        (mut forged) (ArrayList::new [syntax/TextRange] a)]
+    (push! (mut forged) (syntax/TextRange :offset 4294967295 :size 4294967295))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"bad-template-range"
+                                               (.context state))]
+      (set! (.texts checked) (slice forged))
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (set! (.texts checked) ranges)
+      (for i (range 1 (len (.nodes checked)))
+        (when (= (.kind (get (.nodes checked) i)) bodies/LLVM-IR)
+          (set! (.payload (elem (mut (.nodes checked)) i)) 4294967295)))
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (assert-eq (p/cast u64
+                         (emit/LLVMGetNamedFunction module c"__coil_llvm_ir_0"))
+                 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (free! (mut forged))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest slice-and-vector-memory-operations-verify-with-byte-alignment
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive fetch :load) (defprimitive put :store!)
+          (defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+          (defn read [(s (ref (slice u8)))] (-> (slice u8)) s)
+          (defn main [(s (slice u8)) (v (vec i32 2))] (-> (slice u8))
+            (let [(mut value) s (mut copy) value alias (mut value)
+                  p (allocate (slice u8)) q (allocate (vec i32 2)) (mut vector) v]
+              (put p s) (put q v) (set! value (fetch p)) (set! vector (fetch q))
+              (read alias) copy))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"descriptor-vector-places"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [function (emit/LLVMGetNamedFunction module c"main")
+            (mut block) (LLVMGetFirstBasicBlock function)
+            (mut memory) 0]
+        (loop (when (= (p/cast u64 block) 0) (break))
+          (let [(mut instruction) (emit/LLVMGetFirstInstruction block)]
+            (loop (when (= (p/cast u64 instruction) 0) (break))
+              (let [opcode (LLVMGetInstructionOpcode instruction)]
+                (when (or (= opcode 27) (= opcode 28))
+                  (set! memory (+ memory 1))
+                  (assert-eq (LLVMGetAlignment instruction) (: 1 u32))))
+              (set! instruction (LLVMGetNextInstruction instruction))))
+          (set! block (LLVMGetNextBasicBlock block)))
+        (assert (>= memory 8)))
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["alloca { ptr, i64 }"
+                   "alloca <2 x i32>"
+                   "store { ptr, i64 }"
+                   "store <2 x i32>"
+                   "load { ptr, i64 }, ptr"
+                   "load <2 x i32>, ptr"
+                   "align 1"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest forged-readonly-descriptor-stores-reject-before-native-mutation
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive put :store!)
+          (defn main [(p (mut (slice u8)))] (-> i64) (put p \"x\"))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        owner (.owner checked)
+        sig
+          (match (get (.functions sigs) owner)
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))
+        old (.type (get (.parameters sigs) (cast i64 (.start sig))))
+        readonly
+          (match (types/intern! (mut model)
+                                k/REFERENCE
+                                0
+                                [(bodies/pointee model old)])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))
+        (mut state) (zeroed llvm/Lowerer)]
+    (set! (.type (elem (mut (.parameters sigs)) (cast i64 (.start sig))))
+          readonly)
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/PARAMETER)
+        (set! (.type (elem (mut (.nodes checked)) i)) readonly)))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"readonly-descriptor"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest mutable-descriptor-loop-slots-live-in-entry-with-live-path-initialization
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(n i64)] (-> (slice u8))
+          (loop (let [(mut value) (if n \"a\" \"b\")] (break value))))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"loop-descriptor-slots"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (verify! module)
+      (let [function (emit/LLVMGetNamedFunction module c"main")
+            entry (emit/LLVMGetEntryBasicBlock function)
+            (mut block) (LLVMGetFirstBasicBlock function)
+            (mut slots) 0
+            (mut stores) 0]
+        (loop (when (= (p/cast u64 block) 0) (break))
+          (let [(mut instruction) (emit/LLVMGetFirstInstruction block)]
+            (loop (when (= (p/cast u64 instruction) 0) (break))
+              (let [opcode (LLVMGetInstructionOpcode instruction)]
+                (when (= opcode 26)
+                  (set! slots (+ slots 1))
+                  (assert-eq (p/cast usize block) (p/cast usize entry)))
+                (when (= opcode 28)
+                  (set! stores (+ stores 1))
+                  (assert (!= (p/cast usize block) (p/cast usize entry)))))
+              (set! instruction (LLVMGetNextInstruction instruction))))
+          (set! block (LLVMGetNextBasicBlock block)))
+        (assert-eq slots 1)
+        (assert-eq stores 1))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest terminating-store-values-stop-before-writing-descriptors-or-vectors
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive put :store!)
+          (defn stop [] (-> never) (stop))
+          (defn main [(p (ptr (slice u8)))] (-> i64) (put p (stop)))
+          (defn vector-store [(p (mut (vec i32 2)))] (-> i64) (set! p (stop)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"terminated-stores"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "call void @stop()"))
+        (assert (not (contains? text "store { ptr, i64 }")))
+        (assert (not (contains? text "store <2 x i32>")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+;; A borrowed array parameter is an address. A result takes the C ABI's way:
+;; two words in registers, three through a hidden result pointer.
+(deftest array-parameters-are-addresses-and-results-take-the-c-abi
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir)
+          (defn make [] (-> (array i64 2)) (raw (array i64 2) [] \"ret $ret [i64 40, i64 2]\"))
+          (defn identity [(a (array i64 2))] (-> (array i64 2)) a)
+          (defn three [(a (array i64 3))] (-> (array i64 3)) a)
+          (defn main [] (-> (array i64 2))
+            (let [a (make) view a (mut copy) a] (set! copy (identity a)) (three [1 2 3]) view))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"array-parameters"
+                                               (.context state))]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (for part ["define [2 x i64] @identity(ptr"
+                   "call [2 x i64] @identity(ptr"
+                   "load [2 x i64], ptr"
+                   "store [2 x i64]"
+                   "alloca [2 x i64]"
+                   "define void @three(ptr sret([3 x i64])"
+                   "call void @three(ptr sret([3 x i64])"
+                   "abi.ret.coerce"]
+          (assert (contains? text part)))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest forged-array-parameters-cannot-become-values-or-mutable-places
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(a (array i64 2))] (-> (array i64 2)) a)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        sig
+          (match (get (.functions sigs) (.owner checked))
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))
+        array (.type (get (.parameters sigs) (cast i64 (.start sig))))
+        writable
+          (match (types/intern! (mut model) k/MUTABLE-REFERENCE 0 [array])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"forged-array-parameter"
+                                               (.context state))]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      (for forged [array writable]
+        (for i (range 1 (len (.nodes checked)))
+          (when (= (.kind (get (.nodes checked) i)) bodies/PARAMETER)
+            (set! (.type (elem (mut (.nodes checked)) i)) forged)))
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] (assert false))
+          (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+        (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest nested-and-zero-length-arrays-check-and-lower-as-places
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive raw :llvm-ir)
+          (defprimitive allocate [T] (-> (ptr T)) :alloc-stack) (defprimitive put :store!)
+          (defn identity [(a (array (array i64 2) 2))] (-> (array (array i64 2) 2))
+            (let [(mut copy) a] copy))
+          (defn zero [(a (array i64 0))] (-> (array i64 0)) a)
+          (defn main [] (-> (array (array i64 2) 2))
+            (let [nested (raw (array (array i64 2) 2) [] \"ret $ret zeroinitializer\")
+                  empty (raw (array i64 0) [] \"ret $ret zeroinitializer\")
+                  pointer (allocate (array i64 0))]
+              (put pointer empty) (zero empty) (identity nested)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"nested-arrays"
+                                               (.context state))]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest array-literals-use-one-constant-base-and-only-dynamic-insertions
+  (for dynamic ["" "(x i64)"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(defn main [{}] (-> (array i64 3)) [1 {} 3])"
+               dynamic
+               (if (= dynamic "") "2" "x"))
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut sigs) (signatures (mut model) (mut s))
+            (mut checked) (body (mut model) (mut s) sigs)
+            (mut state) (zeroed llvm/Lowerer)]
+        (init! (mut state) (mut model))
+        (let [module
+                (LLVMModuleCreateWithNameInContext c"literal-construction"
+                                                   (.context state))]
+          (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+          (match (emit/emit! (mut state) module sigs checked c"main")
+            (Ok [_] 0)
+            (Err [_] (assert false)))
+          (verify! module)
+          (let [function (emit/LLVMGetNamedFunction module c"main")
+                (mut instruction)
+                  (emit/LLVMGetFirstInstruction (emit/LLVMGetEntryBasicBlock function))
+                (mut insertions) 0]
+            (loop (when (= (p/cast u64 instruction) 0) (break))
+              (when (= (LLVMGetInstructionOpcode instruction) 54)
+                (set! insertions (+ insertions 1)))
+              (set! instruction (LLVMGetNextInstruction instruction)))
+            (assert-eq insertions (if (= dynamic "") 0 1)))
+          (LLVMDisposeModule module))
+        (llvm/close! (mut state))
+        (bodies/free-body! (mut checked))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))
+
+(deftest array-slice-load-borrows-do-not-emit-array-copies
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive fetch :load)
+          (defn main [(p (ptr (array i64 2)))] (-> (slice i64)) (fetch p))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"literal-borrow"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (not (contains? text "load [2 x i64]")))
+        (assert (not (contains? text "alloca")))
+        (assert (contains? text "i64 2"))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest array-literal-extents-are-validated-before-module-mutation
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [] (-> i64) [40 2] 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (for i (range 1 (len (.nodes checked)))
+      (let [node (get (.nodes checked) i)]
+        (when (= (.kind node) bodies/ARRAY)
+          (let [element (get (types/arguments model (.type node)) 0)
+                extent
+                  (match (types/intern! (mut model) k/INTEGER-CONSTANT 3 [])
+                    (Ok [id] id)
+                    (Err [_] (do (assert false) 0)))
+                wrong
+                  (match (types/intern! (mut model) k/ARRAY 0 [element extent])
+                    (Ok [id] id)
+                    (Err [_] (do (assert false) 0)))]
+            (set! (.type (elem (mut (.nodes checked)) i)) wrong)))))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"forged-literal"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest terminating-literal-elements-suppress-construction-and-later-globals
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn stop [] (-> never) (stop))
+          (defn main [] (-> i64) (: [(stop) (do c\"unused\" 2)] (array i64 2)) 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"terminated-literal"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (assert-eq (p/cast u64 (LLVMGetFirstGlobal module)) 0)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest index-addresses-use-typed-unchecked-geps-and-held-pointer-loads
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive at :index)
+          (defn element [(p (ptr i64)) (n i64)] (-> (ptr i64)) (at p n))
+          (defn cell [(p (ptr (ref i64)))] (-> (ptr (ref i64))) (at p 1))
+          (defn main [(p (ref (ptr i64))) (a (mut (array i64 2)))] (-> i64)
+            (set! (at a 0) 40) (at p 0) (at a 1))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"index-addresses"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "getelementptr i64, ptr"))
+        (assert (contains? text "getelementptr ptr, ptr"))
+        (assert (contains? text "load ptr, ptr %0"))
+        (assert (contains? text "getelementptr [2 x i64], ptr"))
+        (assert (not (contains? text "getelementptr inbounds")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest forged-index-modes-and-result-permissions-reject-before-module-mutation
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive at :index)
+          (defn main [(p (ptr (array i64 2)))] (-> (ptr i64)) (at p 1))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-index-schema"
+                                               (.context state))]
+      (for i (range 1 (len (.nodes checked)))
+        (let [original (get (.nodes checked) i)]
+          (when (= (.kind original) bodies/INDEX)
+            (let [readonly
+                    (match (types/intern! (mut model)
+                                          k/REFERENCE
+                                          0
+                                          [(bodies/pointee model
+                                                           (.type original))])
+                      (Ok [id] id)
+                      (Err [_] (do (assert false) 0)))]
+              (for mode [0 1 2]
+                (let [(mut forged) original]
+                  (cond (= mode 0) (set! (.payload forged) 2)
+                        (= mode 1) (set! (.payload forged) 0)
+                        :else (set! (.type forged) readonly))
+                  (set! (mut (.nodes checked)) i forged)
+                  (match (emit/emit! (mut state) module sigs checked c"main")
+                    (Ok [_] (assert false))
+                    (Err [error]
+                         (match error (emit/Invalid [_] 0) (_ (assert false)))))
+                  (assert-eq (p/cast u64
+                                     (emit/LLVMGetNamedFunction module c"main"))
+                             0)))
+              (set! (mut (.nodes checked)) i original)))))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest terminating-index-values-stop-before-address-construction
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive at :index)
+          (defn stop [] (-> never) (stop))
+          (defn main [(p (ptr i64))] (-> (ptr i64)) (at p (stop)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"terminated-index"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (not (contains? text "getelementptr")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest specialized-generic-index-mode-keeps-whole-array-stride
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive at :index)
+          (defn main [T] [(p (ptr T))] (-> (ptr T)) (at p 1))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols s))
+                                         (environment s)
+                                         64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed parameter-kinds/Table))))
+        (mut registry) (instances/new a)
+        integer
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))
+        extent
+          (match (types/intern! (mut model) k/INTEGER-CONSTANT 2 [])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))
+        array
+          (match (types/intern! (mut model) k/ARRAY 0 [integer extent])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))
+        id
+          (match (instances/request! (mut registry)
+                                     (mut model)
+                                     sigs
+                                     parameters
+                                     (environment s)
+                                     (.owner checked)
+                                     [array])
+            (Ok [request]
+                (match request
+                  (instances/Ready [id] id)
+                  (_ (do (assert false) 0))))
+            (Err [_] (do (assert false) 0)))
+        (mut state) (zeroed llvm/Lowerer)]
+    ; Bind the checked source template through the real instance registry. Source
+    ; call discovery remains unfinished; template index mode must survive binding.
+    (match (instance-bodies/bind! (mut registry)
+                                  (mut model)
+                                  sigs
+                                  parameters
+                                  (environment s)
+                                  id
+                                  (mut checked))
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"generic-index-stride"
+                                               (.context state))]
+      (match (emit/emit! (mut state)
+                         module
+                         (.signatures registry)
+                         checked
+                         c"main")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "getelementptr [2 x i64], ptr %0, i64 1"))
+        (assert (not (contains? text "i64 0, i64 1")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (instances/free-table! (mut registry))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest instance-bodies-rebind-direct-callees-into-the-instance-namespace
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn plain [] (-> i64) 42)
+          (defn main [T] [(p (ptr T))] (-> i64) (plain))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        source-owner (.owner checked)
+        (mut parameters)
+          (match (parameter-kinds/build! (mut model)
+                                         (mut (.symbols s))
+                                         (environment s)
+                                         64)
+            (Ok [table] table)
+            (Err [_] (do (assert false) (zeroed parameter-kinds/Table))))
+        (mut registry) (instances/new a)
+        integer
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (Err [_] (do (assert false) 0)))
+        id
+          (match (instances/request! (mut registry)
+                                     (mut model)
+                                     sigs
+                                     parameters
+                                     (environment s)
+                                     source-owner
+                                     [integer])
+            (Ok [request]
+                (match request
+                  (instances/Ready [id] id)
+                  (_ (do (assert false) 0))))
+            (Err [_] (do (assert false) 0)))
+        (mut state) (zeroed llvm/Lowerer)]
+    (assert (!= id source-owner))
+    (match (instance-bodies/bind! (mut registry)
+                                  (mut model)
+                                  sigs
+                                  parameters
+                                  (environment s)
+                                  id
+                                  (mut checked))
+      (Ok [_] 0)
+      (Err [_] (assert false)))
+    (assert-eq (len (.instances registry)) 3)
+    (let [callee (get (.instances registry) 2)]
+      (for node (.nodes checked)
+        (when (= (.kind node) bodies/CALL)
+          (assert-eq (.payload node) 2)
+          (assert (!= (.payload node) (.owner callee)))))
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"instance-calls"
+                                                 (.context state))
+            (mut functions) (emit/new-functions a module)]
+        (match (emit/declare! (mut state)
+                              (mut functions)
+                              (.signatures registry)
+                              id
+                              c"instance")
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (match (emit/declare! (mut state)
+                              (mut functions)
+                              (.signatures registry)
+                              2
+                              c"callee")
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (match (emit/emit-with-functions! (mut state)
+                                          module
+                                          (.signatures registry)
+                                          checked
+                                          c"instance"
+                                          (mut functions))
+          (Ok [_] 0)
+          (Err [_] (assert false)))
+        (match (bodies/check! (mut model)
+                              (mut (.symbols s))
+                              (environment s)
+                              sigs
+                              (.owner callee)
+                              64)
+          (Err [_] (assert false))
+          (Ok [source-body]
+              (let [(mut bound) source-body]
+                (match (instance-bodies/bind! (mut registry)
+                                              (mut model)
+                                              sigs
+                                              parameters
+                                              (environment s)
+                                              2
+                                              (mut bound))
+                  (Ok [_] 0)
+                  (Err [_] (assert false)))
+                (match (emit/emit-with-functions! (mut state)
+                                                  module
+                                                  (.signatures registry)
+                                                  bound
+                                                  c"callee"
+                                                  (mut functions))
+                  (Ok [_] 0)
+                  (Err [_] (assert false)))
+                (bodies/free-body! (mut bound)))))
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              text (from-cstr message)]
+          (assert (contains? text "call i64 @callee()"))
+          (LLVMDisposeMessage message))
+        (emit/free-functions! (mut functions))
+        (LLVMDisposeModule module)))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (instances/free-table! (mut registry))
+    (parameter-kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest invalid-array-value-parameter-metadata-rejects-before-native-mutation
+  (let [a (malloc-allocator)
+        (mut s) (from-source "(defn main [(x i64)] (-> i64) x)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        sig
+          (match (get (.functions sigs) (.owner checked))
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))
+        original (get (.parameters sigs) (cast i64 (.start sig)))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"bad-array-value-mode"
+                                               (.context state))]
+      (for type [(.type original) (: 0 u32) (: 4294967295 u32)]
+        (set! (.type (elem (mut (.parameters sigs)) (cast i64 (.start sig))))
+              type)
+        (set! (.flags (elem (mut (.parameters sigs)) (cast i64 (.start sig))))
+              signatures/COPY-VALUE)
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] (assert false))
+          (Err [error] (match error (emit/Signature [] 0) (_ (assert false)))))
+        (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest borrowed-array-operands-cannot-bypass-value-parameter-copying
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn consume [(x (array i64 2))] (-> i64) 42)
+          (defn main [(x (array i64 2))] (-> i64) (consume x))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        callee
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "consume"))
+        sig
+          (match (get (.functions sigs) callee)
+            (Some [sig] sig)
+            (None [] (zeroed signatures/Signature)))
+        (mut state) (zeroed llvm/Lowerer)]
+    (set! (.flags (elem (mut (.parameters sigs)) (cast i64 (.start sig))))
+          signatures/COPY-VALUE)
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"array-copy-bypass"
+                                               (.context state))
+          (mut functions) (emit/new-functions a module)]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      (set! (.abi-target functions) (emit/LLVMGetModuleDataLayout module))
+      (match (emit/declare! (mut state) (mut functions) sigs callee c"consume")
+        (Ok [_] 0)
+        (Err [_] (assert false)))
+      (match (emit/emit-with-functions! (mut state)
+                                        module
+                                        sigs
+                                        checked
+                                        c"main"
+                                        (mut functions))
+        (Ok [_] (assert false))
+        (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest inline-policies-attach-the-corresponding-llvm-function-attribute
+  (let [a (malloc-allocator)
+        (mut model) (types/new a)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"inline-policies"
+                                               (.context state))
+          (mut source) (from-source "(defn main [] (-> i64) 42)")
+          (mut sigs) (signatures (mut model) (mut source))
+          (mut functions) (emit/new-functions a module)
+          owner
+            (declarations/lookup (.index source)
+                                 0
+                                 (names/find (.symbols source) "main"))]
+      (for policy [(: 1 u32) 2 3]
+        (let [name
+                (cond (= policy 1) c"always"
+                      (= policy 2) c"hint"
+                      :else c"never")
+              function
+                (match (emit/declare! (mut state)
+                                      (mut functions)
+                                      sigs
+                                      owner
+                                      name)
+                  (Ok [function] function)
+                  (_ (do (assert false) (p/cast (ptr i8) 0))))]
+          (emit/inline-policy! (.context state) function policy)
+          (for candidate [(: 1 u32) 2 3]
+            (let [attr
+                    (cond (= candidate 1) "alwaysinline"
+                          (= candidate 2) "inlinehint"
+                          :else "noinline")
+                  kind
+                    (emit/LLVMGetEnumAttributeKindForName (p/cast (ptr i8)
+                                                                  (data attr))
+                                                          (cast u64 (len attr)))]
+              (assert-eq (!= (p/cast u64
+                                     (emit/LLVMGetEnumAttributeAtIndex function
+                                                                       (: 4294967295
+                                                                          u32)
+                                                                       kind))
+                             0)
+                         (= policy candidate))))
+          (remove! (mut (.handles functions)) owner)))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (signatures/free-table! (mut sigs))
+      (loader/free-session! (mut source))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (types/free-table! (mut model))))
+
+(deftest malformed-published-constant-references-reject-before-native-mutation
+  (let [a (malloc-allocator)
+        (mut source) (from-source "(defn main [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut source))
+        (mut checked) (body (mut model) (mut source) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut pool) (constants/new a)
+        literal
+          (get (.operands checked)
+               (cast i64
+                     (.start (get (.nodes checked) (cast i64 (.root checked))))))
+        original (get (.nodes checked) (cast i64 literal))
+        value
+          (constants/Value
+            :low 42
+            :high 0
+            :type (.type original)
+            :flags 0)
+        id
+          (match (constants/publish! (mut pool) 1 value)
+            (Ok [id] id)
+            (_ (do (assert false) (: 0 u32))))]
+    (set! (.constants model) (p/cast (ptr constants/Table) (mut pool)))
+    (init! (mut state) (mut model))
+    (for scenario (range 0 9)
+      (set! (mut (.entries pool)) id value)
+      (set! (.constants model) (p/cast (ptr constants/Table) (mut pool)))
+      (let [(mut forged) original
+            (mut bad) value]
+        (set! (.kind forged) bodies/CONSTANT)
+        (set! (.payload forged) id)
+        (cond (= scenario 0) (set! (.payload forged) 0)
+              (= scenario 1) (set! (.payload forged) (: 4294967295 u32))
+              (= scenario 2) (set! (.high bad) 1)
+              (= scenario 3) (set! (.type bad) 0)
+              (= scenario 4)
+                (set! (.constants model) (p/cast (ptr constants/Table) 0))
+              (= scenario 5) (set! (.flags bad) constants/BYTES)
+              (= scenario 6) (set! (.flags bad) 4)
+              (= scenario 7) (set! (.flags bad) 8)
+              :else
+                (set! bad
+                      (match (constants/store-bytes! (mut pool)
+                                                     (.type original)
+                                                     "*")
+                        (Ok [value] value)
+                        (_ (do (assert false) value)))))
+        (set! (mut (.entries pool)) id bad)
+        (set! (mut (.nodes checked)) (cast i64 literal) forged))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"invalid-published-constant"
+                                                 (.context state))]
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] (assert false))
+          (Err [error] (match error (emit/Invalid [_] 0) (_ (assert false)))))
+        (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main"))
+                   (: 0 u64))
+        (assert-eq (p/cast u64 (LLVMGetFirstGlobal module)) (: 0 u64))
+        (verify! module)
+        (LLVMDisposeModule module)))
+    (llvm/close! (mut state))
+    (constants/free-table! (mut pool))
+    (set! (.constants model) (p/cast (ptr constants/Table) 0))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))
+
+(deftest dynamic-stack-byte-allocations-stay-in-the-current-block-and-align-to-sixteen
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive bytes :alloc-stack-bytes)
+          (defn main [(n u64)] (-> (ptr u8)) (loop (break (bytes n))))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"dynamic-stack-bytes"
+                                               (.context state))
+          function
+            (match (emit/emit! (mut state) module sigs checked c"main")
+              (Ok [function] function)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          entry (LLVMGetFirstBasicBlock function)
+          (mut block) entry
+          (mut allocations) 0]
+      (verify! module)
+      (loop (when (= (p/cast u64 block) 0) (break))
+        (let [(mut instruction) (emit/LLVMGetFirstInstruction block)]
+          (loop (when (= (p/cast u64 instruction) 0) (break))
+            (when (= (LLVMGetInstructionOpcode instruction) 26)
+              (set! allocations (+ allocations 1))
+              (assert (!= block entry))
+              (assert-eq (LLVMGetAlignment instruction) (: 16 u32)))
+            (set! instruction (LLVMGetNextInstruction instruction))))
+        (set! block (LLVMGetNextBasicBlock block)))
+      (assert-eq allocations 1)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "alloca i8, i64"))
+        (assert (not (contains? text "stackrestore")))
+        (assert (not (contains? text "stacksave")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest dynamic-stack-byte-ir-rejects-invalid-counts-before-function-publication
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive bytes :alloc-stack-bytes)
+          (defn main [] (-> (ptr u8)) (bytes (: 17 u64)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        signed
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (for node (.nodes checked)
+      (when (= (.kind node) bodies/ALLOC)
+        (let [count (get (.operands checked) (cast i64 (.start node)))]
+          (set! (.type (elem (mut (.nodes checked)) (cast i64 count))) signed))))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-stack-count"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Err [(emit/Invalid [_])] 0)
+        (_ (assert false)))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest dynamic-stack-addresses-prevent-musttail-retiring-the-caller-frame
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive bytes :alloc-stack-bytes)
+          (defprimitive convert :cast) (defprimitive put :store!) (defprimitive fetch :load)
+          (defn consume [(p (ptr u64))] (-> u64) (fetch p))
+          (defn main [(count (ptr u64))] (-> u64)
+            (let [p (convert (ptr u64) (bytes (fetch count)))] (put p (: 42 u64)) (consume p)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"dynamic-stack-tail"
+                                               (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "alloca i8, i64"))
+        (assert (not (contains? text "musttail")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest static-storage-is-a-writable-zero-initialized-global-with-stable-site-identity
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive cell :alloc-static)
+          (defn main [] (-> (ptr (array i64 3))) (loop (break (cell (array i64 3)))))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"static-storage"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "@rewrite.static."))
+        (assert (contains? text "internal global [3 x i64] zeroinitializer"))
+        (assert (not (contains? text "alloca")))
+        (assert (not (contains? text "store ")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest static-addresses-permit-tail-calls-without-retaining-a-stack-frame
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive cell :alloc-static) (defprimitive fetch :load)
+          (defn consume [(p (ptr u64))] (-> u64) (fetch p))
+          (defn main [(ignored (ptr u64))] (-> u64) (consume (cell u64)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"static-tail" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "musttail call"))
+        (assert (not (contains? text "alloca")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest heap-storage-uses-llvm-allocation-and-is-safe-for-tail-call-arguments
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive heap :alloc-heap) (defprimitive release :free)
+          (defn consume [(p (ptr u64))] (-> u64) (release p) (: 42 u64))
+          (defn main [(ignored (ptr u64))] (-> u64) (consume (heap u64)))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"heap-tail" (.context state))]
+      (program! (mut state) module (mut model) (mut s) sigs)
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "@malloc("))
+        (assert (contains? text "@free("))
+        (assert (contains? text "musttail call"))
+        (assert (not (contains? text "alloca")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(extern LLVMGetVolatile :cc (cc/C) [(ptr i8)] (-> i32))
+
+(deftest volatile-accesses-keep-explicit-types-and-survive-optimization-when-discarded
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive read :volatile-load) (defprimitive write :volatile-store!)
+          (defn main [(p (ptr u8))] (-> i64) (write p (: 1 u16)) (read u32 p) (read i64 p) 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut machine) (zeroed target/Machine)]
+    (init! (mut state) (mut model))
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"volatile-memory"
+                                               (.context state))]
+      (target/configure! machine module)
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (target/prepare! machine a module)
+        (Ok [_] 0)
+        (Err [error] (target/free-error! a error) (assert false)))
+      (verify! module)
+      (let [function (emit/LLVMGetNamedFunction module c"main")
+            (mut block) (LLVMGetFirstBasicBlock function)
+            (mut accesses) 0]
+        (loop (when (= (p/cast u64 block) 0) (break))
+          (let [(mut instruction) (emit/LLVMGetFirstInstruction block)]
+            (loop (when (= (p/cast u64 instruction) 0) (break))
+              (let [op (LLVMGetInstructionOpcode instruction)]
+                (when (or (= op 27) (= op 28))
+                  (assert-eq (LLVMGetVolatile instruction) 1)
+                  (set! accesses (+ accesses 1))))
+              (set! instruction (LLVMGetNextInstruction instruction))))
+          (set! block (LLVMGetNextBasicBlock block)))
+        (assert-eq accesses 3))
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "store volatile i16"))
+        (assert (contains? text "load volatile i32"))
+        (assert (contains? text "load volatile i64"))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (target/close! (mut machine))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest owning-place-joins-cannot-claim-borrowed-input-storage
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defn main [(x (mut i64))] (-> (mut i64)) (mut x))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut borrow) (: 0 u32)]
+    (for i (range 1 (len (.nodes checked)))
+      (let [node (get (.nodes checked) i)]
+        (when (and (= (.kind node) bodies/BORROW) (= (.payload node) 2))
+          (set! borrow (cast u32 i)))))
+    (assert (!= borrow 0))
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"invalid-owning-place"
+                                               (.context state))]
+      (set! (.payload (elem (mut (.nodes checked)) (cast i64 borrow))) 4)
+      (match (emit/emit! (mut state) module sigs checked c"ref.test")
+        (Err [(emit/Invalid [_])] 0)
+        (_ (assert false)))
+      (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"ref.test")) 0)
+      (set! (.payload (elem (mut (.nodes checked)) (cast i64 borrow))) 2)
+      (match (emit/emit! (mut state) module sigs checked c"ref.test")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(extern LLVMGetMetadata :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(deftest alias-accesses-tag-only-explicit-memory-with-type-based-aliasing
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive read :alias-load) (defprimitive write :alias-store!)
+          (defprimitive fetch :load) (defprimitive put :store!) (defn main [(p (ptr u8))] (-> i64) (write p (: 1 u16)) (read u32 p) (read i64 p) (read i16 p) (read u8 p) (read bool p) (read f32 p) (read f64 p) (read (ptr i64) p) (put p (: 0 u8)) (fetch p) 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut machine) (zeroed target/Machine)]
+    (init! (mut state) (mut model))
+    (match (target/open-native! (mut machine) a 2)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"volatile-memory"
+                                               (.context state))]
+      (target/configure! machine module)
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (verify! module)
+      (let [function (emit/LLVMGetNamedFunction module c"main")
+            (mut block) (LLVMGetFirstBasicBlock function)
+            (mut accesses) 0
+            (mut tagged) 0]
+        (loop (when (= (p/cast u64 block) 0) (break))
+          (let [(mut instruction) (emit/LLVMGetFirstInstruction block)]
+            (loop (when (= (p/cast u64 instruction) 0) (break))
+              (let [op (LLVMGetInstructionOpcode instruction)]
+                (when (or (= op 27) (= op 28))
+                  (assert-eq (LLVMGetVolatile instruction) 0)
+                  (when (!= (p/cast u64
+                                    (LLVMGetMetadata instruction
+                                                     (emit/LLVMGetMDKindIDInContext (.context state)
+                                                                                    (data "tbaa")
+                                                                                    4)))
+                            0)
+                    (set! tagged (+ tagged 1)))
+                  (set! accesses (+ accesses 1))))
+              (set! instruction (LLVMGetNextInstruction instruction))))
+          (set! block (LLVMGetNextBasicBlock block)))
+        (assert-eq accesses 11)
+        (assert-eq tagged 9))
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "store i16"))
+        (assert (contains? text "load i32"))
+        (assert (contains? text "load i64"))
+        (assert (contains? text "Coil explicit type aliasing"))
+        (assert (contains? text "integer16"))
+        (assert (contains? text "integer32"))
+        (assert (contains? text "integer64"))
+        (assert (contains? text "boolean"))
+        (assert (contains? text "float32"))
+        (assert (contains? text "float64"))
+        (assert (contains? text "any pointer"))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (target/close! (mut machine))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest fences-retain-system-scope-sequential-consistency-after-optimization
+  (for level [(: 0 u32) 2]
+    (let [a (malloc-allocator)
+          (mut s)
+            (from-source "(defprimitive barrier :fence!) (defn main [] (-> i64) (barrier) 42)")
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut checked) (body (mut model) (mut s) sigs)
+          (mut state) (zeroed llvm/Lowerer)
+          (mut machine) (zeroed target/Machine)]
+      (init! (mut state) (mut model))
+      (match (target/open-native! (mut machine) a level)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [module (LLVMModuleCreateWithNameInContext c"fence" (.context state))]
+        (target/configure! machine module)
+        (match (emit/emit! (mut state) module sigs checked c"main")
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (target/prepare! machine a module)
+          (Ok [_] 0)
+          (Err [error] (target/free-error! a error) (assert false)))
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              text (from-cstr message)]
+          (assert (contains? text "fence seq_cst"))
+          (assert (not (contains? text "syncscope")))
+          (LLVMDisposeMessage message))
+        (LLVMDisposeModule module))
+      (target/close! (mut machine))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut checked))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest linker-addresses-reuse-typed-globals-and-promote-only-external-byte-declarations
+  (for mode (range 0 3)
+    (let [a (malloc-allocator)
+          (mut s)
+            (from-source "(defprimitive symbol :linker-address) (defn main [] (-> (ptr u8)) (symbol \"shared.data\"))")
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut checked) (body (mut model) (mut s) sigs)
+          (mut state) (zeroed llvm/Lowerer)]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"linker-symbols"
+                                                 (.context state))
+            integer (llvm/LLVMIntTypeInContext (.context state) 64)
+            existing
+              (if (= mode 1)
+                  (emit/null)
+                  (emit/LLVMAddGlobal module integer c"shared.data"))]
+        (when (!= mode 1)
+          (emit/LLVMSetInitializer existing (emit/LLVMConstInt integer 42 0)))
+        (match (emit/emit! (mut state) module sigs checked c"probe")
+          (Ok [_] 0)
+          (_ (assert false)))
+        (if (= mode 0)
+            (assert-eq (emit/LLVMGetNamedGlobal module c"shared.data") existing)
+            (let [parameters [integer]
+                  prototype
+                    (llvm/LLVMFunctionType integer
+                                           (data (: parameters (slice (ptr i8))))
+                                           1
+                                           0)]
+              (match (emit/new-function! (.context state)
+                                         module
+                                         c"shared.data"
+                                         prototype)
+                (Ok [function]
+                    (assert-eq mode 1)
+                    (assert-eq (p/cast u64
+                                       (emit/LLVMGetNamedGlobal module
+                                                                c"shared.data"))
+                               0)
+                    (assert-eq (emit/LLVMGetNamedFunction module c"shared.data")
+                               function))
+                (Err [(emit/Duplicate)]
+                     (assert-eq mode 2)
+                     (assert-eq (emit/LLVMGetNamedGlobal module c"shared.data")
+                                existing))
+                (_ (assert false)))))
+        (verify! module)
+        (let [message (LLVMPrintModuleToString module)
+              text (from-cstr message)]
+          (assert (contains? text "ret ptr @shared.data"))
+          (assert (not (contains? text "@shared.data.1")))
+          (LLVMDisposeMessage message))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut checked))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest malformed-linker-name-metadata-rejects-before-changing-the-module
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive symbol :linker-address) (defn main [] (-> (ptr u8)) (symbol raw.name))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)
+        (mut id) (: 0 u32)]
+    (for i (range 1 (len (.nodes checked)))
+      (when (= (.kind (get (.nodes checked) i)) bodies/LINKER-ADDRESS)
+        (set! id (cast u32 i))))
+    (assert (!= id 0))
+    (init! (mut state) (mut model))
+    (let [node (get (.nodes checked) (cast i64 id))
+          start (cast i64 (.payload node))
+          size (get (.operands checked) start)
+          first (get (.operands checked) (+ start 1))
+          module
+            (LLVMModuleCreateWithNameInContext c"invalid-linker"
+                                               (.context state))]
+      (for mode (range 0 3)
+        (if (= mode 0)
+            (set! (mut (.operands checked)) start (: 0 u32))
+            (if (= mode 1)
+                (set! (mut (.operands checked)) start (: 4294967295 u32))
+                (set! (mut (.operands checked))
+                      (+ start 1)
+                      (p/iand first (: 4294967040 u32)))))
+        (match (emit/emit! (mut state) module sigs checked c"probe")
+          (Err [(emit/Invalid [_])] 0)
+          (_ (assert false)))
+        (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"probe")) 0)
+        (assert-eq (p/cast u64 (emit/LLVMGetNamedGlobal module c"raw.name")) 0)
+        (set! (mut (.operands checked)) start size)
+        (set! (mut (.operands checked)) (+ start 1) first))
+      (match (emit/emit! (mut state) module sigs checked c"probe")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (verify! module)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest initialized-static-arrays-are-global-constants-without-runtime-stores
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive cell :alloc-static)
+          (defn main [] (-> (ptr (array i64 3))) (cell (array i64 3) [1 2 42]))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut checked) (body (mut model) (mut s) sigs)
+        (mut state) (zeroed llvm/Lowerer)]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"initialized-static"
+                                               (.context state))]
+      (match (emit/emit! (mut state) module sigs checked c"main")
+        (Ok [_] 0)
+        (_ (assert false)))
+      (verify! module)
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text
+                           "internal global [3 x i64] [i64 1, i64 2, i64 42]"))
+        (assert (not (contains? text "alloca")))
+        (assert (not (contains? text "store ")))
+        (LLVMDisposeMessage message))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (bodies/free-body! (mut checked))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest malformed-wide-integer-metadata-rejects-before-module-mutation
+  (for damage (range 0 4)
+    (let [a (malloc-allocator)
+          (mut s) (from-source "(defn main [] (-> u65) 18446744073709551616)")
+          (mut model) (types/new a)
+          (mut signatures) (signatures (mut model) (mut s))
+          (mut body) (body (mut model) (mut s) signatures)
+          (mut state) (zeroed llvm/Lowerer)
+          (mut literal) (: 0 u32)]
+      (for i (range 1 (len (.nodes body)))
+        (when (= (.kind (get (.nodes body) i)) bodies/WIDE-INTEGER)
+          (set! literal (cast u32 i))
+          (break)))
+      (assert (!= literal 0))
+      (let [node (elem (mut (.nodes body)) (cast i64 literal))
+            at (cast i64 (.payload node))]
+        (cond (= damage 0)
+                (set! (.payload node) (cast u32 (len (.operands body))))
+              (= damage 1) (set! (mut (.operands body)) (+ at 4) (: 2 u32))
+              (= damage 2) (set! (mut (.operands body)) (+ at 3) (: 1 u32))
+              :else (set! (mut (.operands body)) (+ at 4) (: 1 u32))))
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"wide-invalid"
+                                                 (.context state))]
+        (match (emit/emit! (mut state) module signatures body c"main")
+          (Err [(emit/Invalid [_])] 0)
+          (_ (assert false)))
+        (assert-eq (p/cast u64 (emit/LLVMGetNamedFunction module c"main")) 0)
+        (verify! module)
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (bodies/free-body! (mut body))
+      (signatures/free-table! (mut signatures))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(deftest wide-literal-constant-folding-preserves-words-without-opening-llvm
+  (let [programs
+          ["(defn main [] (-> u64) 18446744073709551615)"
+           "(defn main [] (-> u128) 340282366920938463463374607431768211455)"
+           "(defn main [] (-> i65) -18446744073709551616)"]]
+    (for i (range 0 3)
+      (let [a (malloc-allocator)
+            (mut s) (from-source (get programs i))
+            (mut model) (types/new a)
+            (mut signatures) (signatures (mut model) (mut s))
+            (mut body) (body (mut model) (mut s) signatures)]
+        (match (constant-eval/literal model body)
+          (Some [value]
+                (assert-eq (.low value)
+                           (if (= i 2) (: 0 u64) (p/cast u64 (: -1 i64))))
+                (assert-eq (.high value)
+                           (cond (= i 0) (: 0 u64)
+                                 (= i 1) (p/cast u64 (: -1 i64))
+                                 :else (: 1 u64)))
+                (assert-eq (.type value)
+                           (.type (get (.nodes body) (cast i64 (.root body))))))
+          (_ (assert false)))
+        (bodies/free-body! (mut body))
+        (signatures/free-table! (mut signatures))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s))))))
+
+(deftest narrow-c-extension-contracts-follow-target-abi-on-functions-and-calls
+  (let [triples
+          [c"arm64-apple-macosx14.0.0"
+           c"aarch64-unknown-linux-gnu"
+           c"x86_64-unknown-linux-gnu"
+           c"riscv32-unknown-linux-gnu"
+           c"x86_64-pc-windows-msvc"]]
+    (for i (range 0 5)
+      (let [a (malloc-allocator)
+            (mut s)
+              (from-source "(extern small [i8 u16 bool] (-> i16)) (defn main [(x i8) (y u16) (z bool)] (-> i16) (small x y z))")
+            (mut model) (types/new a)
+            (mut sigs) (signatures (mut model) (mut s))
+            (mut state) (zeroed llvm/Lowerer)]
+        (init! (mut state) (mut model))
+        (let [module
+                (LLVMModuleCreateWithNameInContext c"narrow-abi"
+                                                   (.context state))]
+          (target/LLVMSetTarget module (get triples i))
+          (program! (mut state) module (mut model) (mut s) sigs)
+          (verify! module)
+          (let [printed (LLVMPrintModuleToString module)
+                text (from-cstr printed)]
+            (cond (= i 1)
+                    (do
+                      (assert (not (contains? text "signext")))
+                      (assert (not (contains? text "zeroext"))))
+                  (= i 4)
+                    (do
+                      (assert (not (contains? text "signext")))
+                      (assert (contains? text
+                                         "declare i16 @small(i8, i16, i1 zeroext)")))
+                  :else
+                    (do
+                      (assert (contains? text
+                                         "declare signext i16 @small(i8 signext, i16 zeroext, i1 zeroext)"))
+                      (assert (contains? text
+                                         "call signext i16 @small(i8 signext"))
+                      (assert (contains? text
+                                         "define signext i16 @main(i8 signext"))))
+            (LLVMDisposeMessage printed))
+          (LLVMDisposeModule module))
+        (llvm/close! (mut state))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s))))))
+
+(deftest narrow-linker-aliases-share-the-first-declaration-contract
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(extern one :as \"tiny\" [u16] (-> u16)) (extern two :as \"tiny\" [i16] (-> i16))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)
+        one (declarations/lookup (.index s) 0 (names/find (.symbols s) "one"))
+        two (declarations/lookup (.index s) 0 (names/find (.symbols s) "two"))]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"narrow-alias" (.context state))
+          (mut functions) (emit/new-functions a module)]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      ; u16 and i16 are one register class: as two C declarations of one
+      ; symbol, the second shares the first's declaration, whose zeroext
+      ; contract stays; its own calls carry its own signext contract.
+      (let [function
+              (match (emit/declare! (mut state)
+                                    (mut functions)
+                                    sigs
+                                    one
+                                    c"tiny")
+                (Ok [function] function)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            before (LLVMPrintModuleToString module)]
+        (match (emit/declare! (mut state) (mut functions) sigs two c"tiny")
+          (Ok [other] (assert-eq other function))
+          (_ (assert false)))
+        (match (get (.handles functions) two)
+          (Some [handle] (assert-eq handle function))
+          (_ (assert false)))
+        (match (get (.c-aliases functions) two)
+          (Some [alias] (assert-eq (.canonical alias) one))
+          (_ (assert false)))
+        (assert (emit/alias-valid! (mut state) functions sigs two function))
+        (let [after (LLVMPrintModuleToString module)]
+          (assert-eq (from-cstr before) (from-cstr after))
+          (LLVMDisposeMessage after))
+        (LLVMDisposeMessage before))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest wasm-linker-aliases-must-agree-on-exact-types
+  (for source ["(extern one :as \"abs\" [i32] (-> i32)) (extern two :as \"abs\" [i64] (-> i64))"
+               "(extern one :as \"tiny\" [u16] (-> u16)) (extern two :as \"tiny\" [i16] (-> i16))"]
+    (let [a (malloc-allocator)
+          (mut s) (from-source source)
+          (mut model) (types/new a)
+          (mut sigs) (signatures (mut model) (mut s))
+          (mut state) (zeroed llvm/Lowerer)
+          one (declarations/lookup (.index s) 0 (names/find (.symbols s) "one"))
+          two (declarations/lookup (.index s) 0 (names/find (.symbols s) "two"))
+          widths (starts-with source "(extern one :as \"abs\"")]
+      (init! (mut state) (mut model))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"wasm-alias" (.context state))
+            (mut functions) (emit/new-functions a module)
+            name (if widths c"abs" c"tiny")]
+        (target/LLVMSetTarget module c"wasm32-unknown-unknown")
+        (let [function
+                (match (emit/declare! (mut state) (mut functions) sigs one name)
+                  (Ok [function] function)
+                  (_ (do (assert false) (p/cast (ptr i8) 0))))]
+          ; Integer widths that change the LLVM type are a conflict on wasm,
+          ; which types each import; i16 and u16 are one LLVM type.
+          (match (emit/declare! (mut state) (mut functions) sigs two name)
+            (Ok [other] (assert (not widths)) (assert-eq other function))
+            (Err [error]
+                 (match error
+                   (emit/ForeignType [prior later have want]
+                                     (assert widths)
+                                     (assert-eq prior one)
+                                     (assert-eq later two)
+                                     (assert-eq (str have) "i32 (i32)")
+                                     (assert-eq (str want) "i64 (i64)"))
+                   (_ (assert false)))
+                 (emit/free-error! a error))))
+        (verify! module)
+        (emit/free-functions! (mut functions))
+        (LLVMDisposeModule module))
+      (llvm/close! (mut state))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))
+
+(extern LLVMRemoveEnumAttributeAtIndex :cc (cc/C) [(ptr i8) u32 u32] (-> void))
+
+(deftest interposed-caller-aliases-validate-the-canonical-declaration-attributes-and-convention
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(extern one :as \"tiny\" [u16] (-> u16)) (extern two :as \"tiny\" [i32] (-> i32))")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)
+        one (declarations/lookup (.index s) 0 (names/find (.symbols s) "one"))
+        two (declarations/lookup (.index s) 0 (names/find (.symbols s) "two"))]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"interposed-view"
+                                               (.context state))
+          td
+            (layout/LLVMCreateTargetData c"e-p:64:64-i64:64-i128:128-n32:64-S128")
+          (mut functions) (emit/new-functions a module)]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      (set! (.abi-target functions) td)
+      (let [function
+              (match (emit/declare! (mut state)
+                                    (mut functions)
+                                    sigs
+                                    one
+                                    c"tiny")
+                (Ok [function] function)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))]
+        ; Before an export defines the symbol, a caller of another width
+        ; aliases the declaration already there (llvm_exports turns it into a
+        ; view of the definition when one replaces that declaration).
+        (match (emit/declare-interposed! (mut state)
+                                         (mut functions)
+                                         sigs
+                                         two
+                                         c"tiny")
+          (Ok [other] (assert-eq other function))
+          (_ (assert false)))
+        (assert (emit/alias-valid! (mut state) functions sigs two function))
+        (emit/LLVMSetFunctionCallConv function 8)
+        (assert (not (emit/alias-valid! (mut state) functions sigs two function)))
+        (emit/LLVMSetFunctionCallConv function 0)
+        (assert (emit/alias-valid! (mut state) functions sigs two function))
+        (LLVMRemoveEnumAttributeAtIndex function
+                                        0
+                                        (scalar-abi/extension-kind 2))
+        (assert (not (emit/alias-valid! (mut state) functions sigs two function)))
+        (match (get (.functions sigs) one)
+          (Some [sig]
+                (scalar-abi/scalar-attributes! state
+                                               module
+                                               function
+                                               sigs
+                                               sig
+                                               false))
+          (_ (assert false)))
+        (assert (emit/alias-valid! (mut state) functions sigs two function)))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (layout/LLVMDisposeTargetData td)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest interposition-preserves-every-handle-at-the-registry-resize-threshold
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(extern old :as \"pub\" [] (-> i32)) (extern d1 [] (-> void)) (extern d2 [] (-> void)) (extern d3 [] (-> void)) (extern d4 [] (-> void)) (defn answer [] (-> i64) 42)")
+        (mut model) (types/new a)
+        (mut sigs) (signatures (mut model) (mut s))
+        (mut state) (zeroed llvm/Lowerer)
+        old-id
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "old"))
+        answer
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "answer"))]
+    (init! (mut state) (mut model))
+    (let [module
+            (LLVMModuleCreateWithNameInContext c"interpose-resize"
+                                               (.context state))
+          td
+            (layout/LLVMCreateTargetData c"e-p:64:64-i64:64-i128:128-n32:64-S128")
+          (mut functions) (emit/new-functions a module)]
+      (target/LLVMSetTarget module c"arm64-apple-macosx14.0.0")
+      (set! (.abi-target functions) td)
+      (let [old
+              (match (emit/declare! (mut state)
+                                    (mut functions)
+                                    sigs
+                                    old-id
+                                    c"pub")
+                (Ok [function] function)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))]
+        (for name ["d1" "d2" "d3" "d4"]
+          (let [id
+                  (declarations/lookup (.index s)
+                                       0
+                                       (names/find (.symbols s) name))
+                cname (to-cstr a name)]
+            (match (emit/declare! (mut state) (mut functions) sigs id cname)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (free-cstr a cname)))
+        (assert-eq (len (.handles functions)) 5)
+        (assert-eq (.cap (.handles functions)) 8)
+        (let [sig
+                (match (get (.functions sigs) answer)
+                  (Some [sig] sig)
+                  (_ (do (assert false) (zeroed signatures/Signature))))]
+          (match (emit/prototype! (mut state) sigs sig)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (let [(mut plan)
+                  (match (c-abi/cached-plan! state td module sigs sig)
+                    (Ok [plan] plan)
+                    (_ (do (assert false) (zeroed c-abi/Plan))))
+                function
+                  (match (exports/interpose! (mut state)
+                                             (mut functions)
+                                             sigs
+                                             sig
+                                             old
+                                             c"pub"
+                                             plan)
+                    (Ok [function] function)
+                    (Err [_]
+                         (c-abi/close! (mut plan))
+                         (assert false)
+                         (p/cast (ptr i8) 0)))]
+            (assert-eq (len (.handles functions)) 5)
+            (match (get (.handles functions) old-id)
+              (Some [handle] (assert-eq handle function))
+              (_ (assert false)))
+            (assert (emit/view-valid! (mut state)
+                                      functions
+                                      sigs
+                                      old-id
+                                      function))
+            (for name ["d1" "d2" "d3" "d4"]
+              (let [id
+                      (declarations/lookup (.index s)
+                                           0
+                                           (names/find (.symbols s) name))
+                    cname (to-cstr a name)]
+                (match (get (.handles functions) id)
+                  (Some [handle]
+                        (assert-eq handle
+                                   (emit/LLVMGetNamedFunction module cname)))
+                  (_ (assert false)))
+                (free-cstr a cname))))))
+      (verify! module)
+      (emit/free-functions! (mut functions))
+      (layout/LLVMDisposeTargetData td)
+      (LLVMDisposeModule module))
+    (llvm/close! (mut state))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))

@@ -1,0 +1,189 @@
+(module rewrite.tests.reader_hygiene)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.source_reader" :as reader)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.session_snapshot" :as snapshot)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.program_projection" :as projection)
+(import "rewrite.code" :as code)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+
+(defn fixture [] (-> loader/Session)
+  (let [(mut source)
+          (from-source "(module dep) (export answer) (defn answer [] (-> i64) 42)
+      (module other) (export answer) (defn answer [] (-> i64) 7)
+      (module consumer) (import \"other\" :as privateAlias) (defn main [] (-> i64) 0)")
+        file
+          (match (sources/add! (mut (.store source))
+                               (malloc-allocator)
+                               "producer-imports.coil"
+                               "(import \"dep\" :as privateAlias) (import \"absent\" :as unavailable)"
+                               (r/default-reader-config))
+            (Ok [file] file)
+            (_ (assert false) 0))
+        tree
+          (match (.tree (get (.files (.store source)) (cast i64 file)))
+            (Some [tree] tree)
+            (_ (assert false) (zeroed syntax/Tree)))
+        first (.first (get (.nodes tree) 0))
+        second (.next (get (.nodes tree) (cast i64 first)))]
+    (match (loader/install-reader-contexts! (mut source)
+                                            [(reader/Context
+                                               :name "producer"
+                                               :bundled false
+                                               :imports
+                                                 [(sources/Site
+                                                    :file file
+                                                    :node first)
+                                                  (sources/Site
+                                                    :file file
+                                                    :node second)])])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (.table source)
+      (Some [table]
+            (let [(mut table) table] (bindings/free-table! (mut table))))
+      (_ 0))
+    (match (bindings/build (malloc-allocator)
+                           (mut (.symbols source))
+                           (.graph source)
+                           (.store source))
+      (Ok [table] (set! (.table source) (Some table)))
+      (_ (assert false)))
+    source))
+
+(defn check-context [(source loader/Session)] (-> void)
+  (let [env (environment source)
+        consumer
+          (modules/lookup (.graph source)
+                          (names/find (.symbols source) "consumer"))
+        dep
+          (modules/lookup (.graph source) (names/find (.symbols source) "dep"))
+        other
+          (modules/lookup (.graph source)
+                          (names/find (.symbols source) "other"))
+        member (names/find (.symbols source) "answer")
+        expected (declarations/lookup (.index source) dep member)]
+    (assert (!= expected 0))
+    (assert-eq (modules/lookup (.graph source)
+                               (names/find (.symbols source) "producer"))
+               0)
+    (assert-eq (modules/lookup (.graph source)
+                               (names/find (.symbols source) "absent"))
+               0)
+    (assert-eq (.first (resolver/lookup-identity env
+                                                 consumer
+                                                 "privateAlias/answer"
+                                                 71
+                                                 "producer"
+                                                 false
+                                                 2))
+               expected)
+    (assert-eq (.first (resolver/lookup-text env
+                                             consumer
+                                             "privateAlias/answer"
+                                             2))
+               (declarations/lookup (.index source) other member))
+    (assert-eq (.first (resolver/lookup-identity env
+                                                 consumer
+                                                 "unavailable/answer"
+                                                 71
+                                                 "producer"
+                                                 false
+                                                 2))
+               0)))
+
+(deftest lexical-imports-survive-snapshots-in-either-close-order
+  (for source-first [false true]
+    (let [(mut source) (fixture)
+          (mut fork)
+            (match (snapshot/fork! (mut source))
+              (Ok [fork] fork)
+              (_ (assert false) (loader/new (malloc-allocator))))]
+      (check-context source)
+      (check-context fork)
+      (if source-first
+          (do
+            (loader/free-session! (mut source))
+            (check-context fork)
+            (loader/free-session! (mut fork)))
+          (do
+            (loader/free-session! (mut fork))
+            (check-context source)
+            (loader/free-session! (mut source)))))))
+
+(deftest program-projection-retains-lexical-context-without-emitting-it
+  (let [(mut source) (fixture)
+        a (malloc-allocator)
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        root
+          (match (program/encode! (mut context) (mut source))
+            (Ok [root] root)
+            (_ (assert false) (p/cast (ptr i8) 0)))
+        candidate
+          (match (projection/prepare! (mut source) (mut context) root)
+            (Ok [candidate] candidate)
+            (_ (assert false) (zeroed projection/Candidate)))]
+    (assert-eq (len (.forms (.graph candidate))) (len (.forms (.graph source))))
+    (code/close! (mut context))
+    (projection/commit! (mut source) candidate)
+    (check-context source)
+    (loader/free-session! (mut source))))
+
+(deftest owned-source-entry-uses-the-ordinary-loader-pipeline
+  (let [a (malloc-allocator)
+        (mut source) (loader/new a)
+        file
+          (match (sources/add! (mut (.store source))
+                               a
+                               "<read setup>"
+                               "(module inline) (defn main [] (-> i64) 42)"
+                               (r/default-reader-config))
+            (Ok [file] file)
+            (_ (assert false) 0))]
+    (match (loader/run-language-source! (mut source)
+                                        file
+                                        (loader/Language
+                                          :prelude ""
+                                          :bundled false
+                                          :hermetic false
+                                          :providers []))
+      (Ok [entry] (assert-eq entry file))
+      (_ (assert false)))
+    (assert (.started source))
+    (assert (!= (modules/lookup (.graph source)
+                                (names/find (.symbols source) "inline"))
+                0))
+    (loader/free-session! (mut source))))
+
+(deftest metadata-does-not-satisfy-later-real-module-admission
+  (let [(mut graph) (modules/new (malloc-allocator))
+        (mut symbols) (names/new (malloc-allocator))
+        name
+          (match (names/intern! (mut symbols) "producer")
+            (Some [name] name)
+            (_ (assert false) 0))
+        metadata
+          (match (modules/reserve-hygiene! (mut graph) name)
+            (Some [module] module)
+            (_ (assert false) 0))]
+    (assert-eq (modules/lookup graph name) 0)
+    (let [actual
+            (match (modules/register! (mut graph) name)
+              (Some [module] module)
+              (_ (assert false) 0))]
+      (assert (!= actual metadata))
+      (assert-eq (modules/lookup graph name) actual)
+      (assert-eq (modules/lookup-definition-context graph name) (Some actual)))
+    (modules/free-graph! (mut graph))
+    (names/free-names! (mut symbols))))

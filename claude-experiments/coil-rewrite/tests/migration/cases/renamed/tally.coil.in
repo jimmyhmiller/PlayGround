@@ -1,0 +1,13 @@
+(module renamed.tally)
+(import "coil.hashmap" :as hm)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn total [(m (mut (hm/HashMap i64 i64)))] (-> i64)
+  (let [(mut seen) (hm/hm-new [i64 i64] (malloc-allocator) (hm/i64-keyops))
+        (mut sum) 0]
+    (hm/hm-for [k v m]
+      (unless (hm/hm-contains? [i64 i64] seen k)
+        (hm/hm-put! (mut seen) k 1)
+        (set! sum (+ sum v))))
+    (hm/hm-free! (mut seen))
+    sum))

@@ -1,0 +1,7 @@
+(const MODE :fast)
+
+(defn pick [(k Keyword)] (-> i64)
+  (if (= k :fast) 1 2))
+
+(defn main [] (-> i64)
+  (+ (pick MODE) (pick :slow)))

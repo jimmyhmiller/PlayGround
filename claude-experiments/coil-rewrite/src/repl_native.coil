@@ -1,0 +1,216 @@
+(module rewrite.repl_native)
+(import "rewrite.loader" :as loader)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.reporting" :use [compile-error])
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.types" :as types)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format! to-cstr free-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.io" :use [stderr])
+(import "rewrite.names" :as names)
+(import "rewrite.repl_storage" :as storage)
+(import "coil.str" :use [starts-with])
+
+(extern LLVMGetFirstGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextGlobal :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetValueName2 :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(extern LLVMSetInitializer :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) i32] (-> void))
+
+; Every candidate that reaches native code is one image: a JITDylib of the
+; session's LLJIT. Images are never unloaded while the session lives, since
+; accepted state (a Var's current implementation, a closure handed to a static)
+; can point into any of them.
+;
+; STORAGE maps each storage name (see rewrite.repl_storage) to the address
+; the first image defining it gave it; ADDRESSES is indexed by name ID.
+; PENDING lists the names the image being linked defines.
+(defstruct State
+  [(owner jit/Session)
+   (images (ArrayList jit/Session))
+   (next u64)
+   (storage names/Names)
+   (addresses (ArrayList u64))
+   (pending (ArrayList u32))
+   (current jit/Session)
+   (failure (Option (slice u8)))])
+
+(defn new [(a (dyn Allocator))] (-> State)
+  (let [(mut addresses) (ArrayList::new [u64] a)]
+    (push! (mut addresses) 0)
+    (State
+      :owner (zeroed jit/Session)
+      :images (ArrayList::new [jit/Session] a)
+      :next 0
+      :storage (names/new a)
+      :addresses addresses
+      :pending (ArrayList::new [u32] a)
+      :current (zeroed jit/Session)
+      :failure (None [(slice u8)]))))
+
+(defn open! [(state (mut State)) (a (dyn Allocator))]
+  (-> (Result bool target/Error))
+  (jit/open-native! (mut (.owner state)) a 0))
+
+(defn close! [(state (mut State))] (-> void)
+  (let [a (.alc (.images state))]
+    (for i (range 0 (len (.images state)))
+      (match (jit/close! (elem (mut (.images state)) i) a)
+        (Err [error] (target/free-error! a error))
+        (_ 0)))
+    (clear! (mut (.images state)))
+    (names/free-names! (mut (.storage state)))
+    (set! (.storage state) (names/new a))
+    (clear! (mut (.addresses state)))
+    (push! (mut (.addresses state)) 0)
+    (clear! (mut (.pending state)))
+    (match (jit/close! (mut (.owner state)) a)
+      (Err [error] (target/free-error! a error))
+      (_ 0))))
+
+(defn type-text! [(out (mut StrBuf))
+                  (model types/Table)
+                  (env resolver/Environment)
+                  (type u32)] (-> (Result bool (slice u8)))
+  (match (type-text/write! (mut out) model env type)
+    (Ok [_] (Ok true))
+    (Err [_] (Err "the REPL cannot spell the expression's type"))))
+
+; The image's module, before optimization. Storage an earlier image defined
+; becomes an external declaration bound to that image's address; storage this
+; image introduces stays a definition, recorded once the image is materialized.
+(defn link! [(raw (ptr i8)) (module (ptr i8)) (context (ptr i8))] (-> i64)
+  (let [state (p/cast (ptr State) raw)
+        a (.alc (.images state))
+        (mut global) (LLVMGetFirstGlobal module)
+        (mut status) (: 0 i64)]
+    (clear! (mut (.pending state)))
+    (loop (when (or (= (p/cast u64 global) 0) (!= status 0)) (break))
+      (let [(mut size) (: 0 usize)
+            raw-name (LLVMGetValueName2 global (mut size))
+            name (slice::new (p/cast (ptr u8) raw-name) (cast i64 size))]
+        (when (starts-with name (storage/prefix))
+          (let [known (names/find (.storage state) name)]
+            (if (!= known 0)
+                (let [address (get (.addresses state) (cast i64 known))
+                      label (to-cstr a name)]
+                  (LLVMSetInitializer global (p/cast (ptr i8) 0))
+                  (LLVMSetLinkage global 0)
+                  (match (jit/bind! (.current state) a label address false)
+                    (Err [error]
+                         (set! (.failure state) (Some (.message error)))
+                         (set! status 1))
+                    (_ 0))
+                  (free-cstr a label))
+                (match (names/intern! (mut (.storage state)) name)
+                  (Some [id]
+                        (while (<= (len (.addresses state)) (cast i64 id))
+                          (push! (mut (.addresses state)) 0))
+                        (push! (mut (.pending state)) id))
+                  (_ (set! (.failure state)
+                           (Some "REPL storage names exhausted"))
+                     (set! status 1)))))))
+      (set! global (LLVMGetNextGlobal global)))
+    status))
+
+; Addresses of the storage the materialized image defined.
+(defn record! [(state (mut State)) (image jit/Session)]
+  (-> (Result bool target/Error))
+  (let [a (.alc (.images state))
+        (mut failure) (None [target/Error])]
+    (for id (.pending state)
+      (let [label (to-cstr a (names/spelling (.storage state) id))]
+        (match (jit/lookup! image a label)
+          (Ok [address] (set! (mut (.addresses state)) (cast i64 id) address))
+          (Err [error] (set! failure (Some error))))
+        (free-cstr a label))
+      (match failure (Some [_] (break)) (_ 0)))
+    (clear! (mut (.pending state)))
+    (match failure (Some [error] (Err error)) (_ (Ok true)))))
+
+; Compile OWNER's native closure into a new image and run it.
+(defn run! [(state (mut State))
+            (prepared (mut compiler/Prepared))
+            (source (mut loader/Session))
+            (file u32)
+            (machine target/Machine)
+            (owner u32)] (-> (Result i64 bool))
+  (let [a (.alc (.images state))
+        (mut image) (zeroed jit/Session)
+        (mut name) (StrBuf::new a)]
+    (format! (mut name) "coil.repl.image.{}" (.next state))
+    (set! (.next state) (+ (.next state) 1))
+    (let [label (to-cstr a (str name))
+          opened (jit/open-child! (mut image) (.owner state) a label)]
+      (free-cstr a label)
+      (free! (mut name))
+      (match opened
+        (Err [error] (target/free-error! a error) (Err false))
+        (Ok [_]
+            (set! (.repl image) (p/cast (ptr i8) (mut state)))
+            (set! (.current state) image)
+            (set! (.failure state) (None [(slice u8)]))
+            (set! (.link image) (p/fnptr-of link!))
+            (match (compiler/run-prepared-purpose! (mut prepared)
+                                                   (mut source)
+                                                   file
+                                                   machine
+                                                   image
+                                                   owner
+                                                   false
+                                                   false
+                                                   (target/ObjectOutput)
+                                                   (compiler/NativeEmission))
+              (Err [error]
+                   (diagnostics/flush! (.diagnostics source))
+                   (match (.failure state)
+                     (Some [message] (fmt (stderr) "error: {}\n" message))
+                     (_ 0))
+                   (compile-error source error)
+                   (compiler/free-error! a error)
+                   (match (jit/close! (mut image) a)
+                     (Err [closing] (target/free-error! a closing))
+                     (_ 0))
+                   (Err false))
+              (Ok [_]
+                  (match (jit/lookup! image a c"main")
+                    (Err [error]
+                         (fmt (stderr)
+                              "{}: {}\n"
+                              (.phase error)
+                              (.message error))
+                         (target/free-error! a error)
+                         (match (jit/close! (mut image) a)
+                           (Err [closing] (target/free-error! a closing))
+                           (_ 0))
+                         (Err false))
+                    (Ok [address]
+                        (match (record! (mut state) image)
+                          (Err [error]
+                               (fmt (stderr)
+                                    "{}: {}\n"
+                                    (.phase error)
+                                    (.message error))
+                               (target/free-error! a error))
+                          (_ 0))
+                        (push! (mut (.images state)) image)
+                        (Ok (cast i64
+                                  (p/call-ptr (p/cast (fnptr (cc/C)
+                                                             [i32
+                                                              (ptr (ptr i8))]
+                                                             i32)
+                                                      (p/cast (ptr i8) address))
+                                              0
+                                              (p/cast (ptr (ptr i8)) 0)))))))))))))

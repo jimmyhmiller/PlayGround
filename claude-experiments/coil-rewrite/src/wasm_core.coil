@@ -1,0 +1,1432 @@
+(module rewrite.wasm_core)
+(import "rewrite.a64_core" :as a64core)
+(import "rewrite.native_bytes" :as bytes)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.constant_values" :as constants)
+(import "rewrite.scalar_ops" :as ops)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.loader" :as loader)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.bindings" :as bindings)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.mem" :use [bits->f64])
+(import "coil.primitive" :as p)
+(import "coil.io" :use [stderr])
+(import "coil.cc" :as cc)
+
+; The native WebAssembly (memory64) backend, ported from the original
+; compiler's codegen_wasm. It consumes the same checked, ownership-planned IR
+; as the arm64 backend and writes a FINAL, instantiable wasm64 module: no LLVM,
+; no linker, no finalizer.
+;
+; Code model, as the original's (correctness over code quality):
+;  - every value lives in a SHADOW-STACK slot in linear memory, addressed from
+;    the frame base (a local set in the prologue), or is a compile-time
+;    location (an immediate, a frame or data address, a function-table slot).
+;    A scalar slot holds 8 bytes, canonical: sign- or zero-extended from its
+;    width; a float is its bit pattern (an f32's in the low 32 bits). An
+;    aggregate occupies a slot of its natural size and moves by memory.copy.
+;  - a mutable i64 global is the shadow-stack pointer. The prologue moves it
+;    down by the frame size and keeps the result as the frame base; a dynamic
+;    allocation moves it further; the epilogue resets it from the frame base.
+;  - values are computed on the wasm operand stack and stored to slots; every
+;    node's lowering leaves the operand stack as it found it.
+;  - control flow uses structured blocks: a conditional is if/else/end, a match
+;    a block per arm inside an exit block, a loop block(exit) loop(header).
+;    Branch depths come from a running control-nesting depth.
+;  - CALLING CONVENTION: the C ABI of the LLVM wasm backend for every function,
+;    so imports, host callbacks and Coil functions mix behind function
+;    pointers: scalars as i32/i64/f32/f64, a single-element struct as its
+;    scalar, an empty aggregate not at all, any other memory value by pointer
+;    (byval) and an aggregate result through a leading pointer (sret).
+;  - function pointers are slots of one funcref table64; slot 0 is null.
+
+(defstruct Error [(message (slice u8))])
+
+; ---------------------------------------------------------------- locations
+(const NONE (: 0 u32))
+
+(const IMM (: 1 u32))  ; value: the bits of a scalar
+
+(const SLOT (: 2 u32))  ; value: frame offset holding the value's bytes
+
+(const FRAME (: 3 u32))  ; value: the pointer frame base + offset
+
+(const DADDR (: 4 u32))  ; value: the pointer to data offset
+
+(const INDIRECT (: 5 u32))  ; value: frame offset holding the address of a memory value
+
+(const DATA (: 6 u32))  ; value: a memory value at data offset
+
+(const FUNC (: 7 u32))  ; value: a function pointer (its table slot)
+
+(const NAMED (: 8 u32))  ; value: the pointer to named static storage (index)
+
+(defstruct Loc [(kind u32) (value i64)])
+
+(defn loc [(kind u32) (value i64)] (-> Loc)
+  (Loc :kind kind :value value))
+
+(defn none [] (-> Loc)
+  (Loc :kind NONE :value 0))
+
+; ---------------------------------------------------------------- classes
+(const VOID-CLASS (: 0 u32))
+
+(const X-CLASS (: 1 u32))  ; an integer of at most 64 bits, bool, a pointer
+
+(const F-CLASS (: 2 u32))  ; f32/f64
+
+(const MEM-CLASS (: 3 u32))  ; bytes in memory: aggregates, slices, vectors
+
+; ---------------------------------------------------------------- memory map
+(const PAGES (: 256 u64))  ; 256 * 64 KiB = 16 MiB linear memory
+
+(const STACK-TOP (: 16777216 i64))  ; the shadow stack grows down from here
+
+(const DATA-BASE (: 1024 i64))  ; static data from here (low null region reserved)
+
+; the host's heap begins at 8 MiB (src/tooling/wasm-host)
+(const DATA-LIMIT (: 8388608 i64))
+
+; ---------------------------------------------------------------- unit
+; A direct call (CALL-FIX: a 5-byte padded uleb function index for ordinal
+; TARGET) or a named static's address (ADDR-FIX: a 10-byte padded sleb), patched
+; once every import and every named static is known.
+(const CALL-FIX (: 1 u32))
+
+(const ADDR-FIX (: 2 u32))
+
+; a call of import TARGET: imports are numbered once the reachable ones are known
+(const IMPORT-FIX (: 3 u32))
+
+; the function's own frame size (a 10-byte padded sleb), known once its body is
+; emitted; patched when the function is assembled
+(const FRAME-FIX (: 4 u32))
+
+(defstruct Fixup [(at u64) (kind u32) (target u32)])
+
+; A defined function, by ordinal: its code is the code-section entry. REFS are
+; the functions its code (and the data it lays out) takes the address of, as
+; table-slot keys (its calls are its fixups); REFUSED is why the backend cannot compile it, reported only when the
+; module's roots reach it, as the original compiles only what main reaches.
+(defstruct Function
+  [(instance u32)
+   (typeidx u32)
+   (code (ArrayList u8))
+   (fixups (ArrayList Fixup))
+   (defined bool)
+   (refs (ArrayList u64))
+   (refused (Option (slice u8)))
+   ; its code uses the function table: a function pointer or call_indirect
+   (table bool)])
+
+; One env.<name> function import. KEYS are the machine types of its C
+; declaration, which every declaration of the symbol must share.
+(defstruct Import
+  [(name (slice u8)) (typeidx u32) (keys (ArrayList u64)) (variadic bool)])
+
+; A named static `(alloc-static T :as "sym")`; offset -1 until its site is seen.
+(defstruct Named [(name (slice u8)) (offset i64)])
+
+; A data word holding a named static's address.
+(defstruct Pending [(at u64) (named u32)])
+
+; An export-c definition: its C symbol and the instance defining it.
+(defstruct Export [(name (slice u8)) (instance u32)])
+
+; An interned string literal in the data segment.
+(defstruct Text [(offset u64) (size u64)])
+
+(defstruct Unit
+  [(a (dyn Allocator))
+   (functions (ArrayList Function))
+   (ordinals (HashMap u32 u32))
+   ; destructor glue, by type -> ordinal
+   (glue (HashMap u32 u32))
+   (glue-queue (ArrayList u32))
+   ; user Drop implementation instance by type, published before glue emission
+   (drops (HashMap u32 u32))
+   (imports (ArrayList Import))
+   (types (ArrayList (ArrayList u8)))
+   (data (ArrayList u8))
+   (texts (ArrayList Text))
+   ; constant objects, by object id -> data offset, and the function addresses
+   ; each holds (a span of object-refs: start << 32 | count)
+   (objects (HashMap u32 i64))
+   (object-spans (HashMap u32 u64))
+   (object-refs (ArrayList u64))
+   (named (ArrayList Named))
+   (pending (ArrayList Pending))
+   ; function-table slots from 1: (kind << 32) | index, kind 0 a defined
+   ; function's ordinal, 1 an import
+   (slots (ArrayList u64))
+   (slot-of (HashMap u64 u32))
+   ; link names of foreign instances
+   (foreign (HashMap u32 (slice u8)))
+   ; per instance: its qualified name for diagnostics
+   (names (HashMap u32 (slice u8)))
+   (entry i64)
+   (exports (ArrayList Export))
+   ; --wasm-side-module: memory, __memory_base and __stack_pointer are imported
+   ; (shared with the host), data addresses are __memory_base-relative, and the
+   ; export-c entries are the exports. relocs: data words holding a data
+   ; address, which a start function adds __memory_base to.
+   (side bool)
+   (relocs (ArrayList u64))
+   (owned (ArrayList (ArrayList u8)))
+   (session (ptr loader/Session))])
+
+(defn new-unit [(a (dyn Allocator))] (-> Unit)
+  (Unit
+    :a a
+    :functions (ArrayList::new [Function] a)
+    :ordinals (HashMap::new-scalar [u32 u32] a)
+    :glue (HashMap::new-scalar [u32 u32] a)
+    :glue-queue (ArrayList::new [u32] a)
+    :drops (HashMap::new-scalar [u32 u32] a)
+    :imports (ArrayList::new [Import] a)
+    :types (ArrayList::new [(ArrayList u8)] a)
+    :data (ArrayList::new [u8] a)
+    :texts (ArrayList::new [Text] a)
+    :objects (HashMap::new-scalar [u32 i64] a)
+    :object-spans (HashMap::new-scalar [u32 u64] a)
+    :object-refs (ArrayList::new [u64] a)
+    :named (ArrayList::new [Named] a)
+    :pending (ArrayList::new [Pending] a)
+    :slots (ArrayList::new [u64] a)
+    :slot-of (HashMap::new-scalar [u64 u32] a)
+    :foreign (HashMap::new-scalar [u32 (slice u8)] a)
+    :names (HashMap::new-scalar [u32 (slice u8)] a)
+    :entry -1
+    :exports (ArrayList::new [Export] a)
+    :side false
+    :relocs (ArrayList::new [u64] a)
+    :owned (ArrayList::new [(ArrayList u8)] a)
+    :session (p/cast (ptr loader/Session) 0)))
+
+(defn free-unit! [(unit (mut Unit))] (-> void)
+  (for i (range 0 (len (.functions unit)))
+    (let [entry (elem (mut (.functions unit)) i)]
+      (free! (mut (.code entry)))
+      (free! (mut (.fixups entry)))
+      (free! (mut (.refs entry)))))
+  (free! (mut (.functions unit)))
+  (free! (mut (.ordinals unit)))
+  (free! (mut (.glue unit)))
+  (free! (mut (.glue-queue unit)))
+  (free! (mut (.drops unit)))
+  (for i (range 0 (len (.imports unit)))
+    (free! (mut (.keys (elem (mut (.imports unit)) i)))))
+  (free! (mut (.imports unit)))
+  (for i (range 0 (len (.types unit)))
+    (free! (mut (elem (mut (.types unit)) i))))
+  (free! (mut (.types unit)))
+  (free! (mut (.data unit)))
+  (free! (mut (.texts unit)))
+  (free! (mut (.objects unit)))
+  (free! (mut (.object-spans unit)))
+  (free! (mut (.object-refs unit)))
+  (free! (mut (.named unit)))
+  (free! (mut (.pending unit)))
+  (free! (mut (.slots unit)))
+  (free! (mut (.slot-of unit)))
+  (free! (mut (.foreign unit)))
+  (free! (mut (.names unit)))
+  (free! (mut (.exports unit)))
+  (free! (mut (.relocs unit)))
+  (for i (range 0 (len (.owned unit)))
+    (free! (mut (elem (mut (.owned unit)) i))))
+  (free! (mut (.owned unit))))
+
+;; A copy of TEXT the unit keeps until it is freed.
+(defn own! [(unit (mut Unit)) (text (slice u8))] (-> (slice u8))
+  (let [(mut copy) (ArrayList::new [u8] (.a unit))]
+    (for c text (push! (mut copy) c))
+    (push! (mut (.owned unit)) copy)
+    (slice (get (.owned unit) (- (len (.owned unit)) 1)))))
+
+(defn attach-session! [(unit (mut Unit)) (session (ptr loader/Session))]
+  (-> void)
+  (set! (.session unit) session))
+
+(defn note-name! [(unit (mut Unit)) (instance u32) (name (slice u8))] (-> void)
+  (when (not (contains? (.names unit) instance))
+    (set! (mut (.names unit)) instance (own! (mut unit) name))))
+
+(defn name-function! [(unit (mut Unit)) (instance u32) (name (slice u8))]
+  (-> void)
+  (set! (mut (.names unit)) instance (own! (mut unit) name)))
+
+(defn declare-foreign! [(unit (mut Unit)) (instance u32) (name (slice u8))]
+  (-> void)
+  (set! (mut (.foreign unit)) instance (own! (mut unit) name)))
+
+(defn foreign? [(unit (ref Unit)) (instance u32)] (-> bool)
+  (contains? (.foreign unit) instance))
+
+(defn declare-drop! [(unit (mut Unit)) (type u32) (instance u32)] (-> void)
+  (set! (mut (.drops unit)) type instance))
+
+; The ordinal of an instance's defined function, reserved at first reference.
+(defn new-function! [(unit (mut Unit)) (instance u32)] (-> u32)
+  (let [ordinal (cast u32 (len (.functions unit)))]
+    (push! (mut (.functions unit))
+           (Function
+             :instance instance
+             :typeidx 0
+             :code (ArrayList::new [u8] (.a unit))
+             :fixups (ArrayList::new [Fixup] (.a unit))
+             :defined false
+             :refs (ArrayList::new [u64] (.a unit))
+             :refused (None [(slice u8)])
+             :table false))
+    ordinal))
+
+(defn function-ordinal! [(unit (mut Unit)) (instance u32)] (-> u32)
+  (match (get (.ordinals unit) instance)
+    (Some [ordinal] ordinal)
+    (_ (let [ordinal (new-function! (mut unit) instance)]
+         (set! (mut (.ordinals unit)) instance ordinal)
+         ordinal))))
+
+(defn glue-ordinal! [(unit (mut Unit)) (type u32)] (-> u32)
+  (match (get (.glue unit) type)
+    (Some [ordinal] ordinal)
+    (_ (let [ordinal (new-function! (mut unit) 0)]
+         (set! (mut (.glue unit)) type ordinal)
+         (push! (mut (.glue-queue unit)) type)
+         ordinal))))
+
+; The table slot of a defined function (kind 0) or an import (kind 1).
+(defn table-slot! [(unit (mut Unit)) (kind u64) (index u32)] (-> u32)
+  (let [key (| (<< kind 32) (cast u64 index))]
+    (match (get (.slot-of unit) key)
+      (Some [slot] slot)
+      (_ (push! (mut (.slots unit)) key)
+         (let [slot (cast u32 (len (.slots unit)))]
+           (set! (mut (.slot-of unit)) key slot)
+           slot)))))
+
+; The deduplicated function type index of a functype's bytes.
+(defn type-index! [(unit (mut Unit)) (functype (ArrayList u8))] (-> u32)
+  (let [(mut owned) functype]
+    (block :found
+      (for i (range 0 (len (.types unit)))
+        (let [candidate (get (.types unit) i)]
+          (when (= (slice candidate) (slice owned))
+            (free! (mut owned))
+            (break :found (cast u32 i)))))
+      (push! (mut (.types unit)) owned)
+      (cast u32 (- (len (.types unit)) 1)))))
+
+; ---------------------------------------------------------------- data
+(defn data-align! [(unit (mut Unit)) (alignment u64)] (-> void)
+  (bytes/align! (mut (.data unit)) alignment))
+
+;; A zeroed cell of SIZE bytes in the data segment; its offset.
+(defn data-cell! [(unit (mut Unit)) (size u64) (alignment u64)] (-> i64)
+  (data-align! (mut unit) (if (< alignment 1) 1 alignment))
+  (let [at (cast i64 (len (.data unit)))]
+    (bytes/zeros! (mut (.data unit)) size)
+    at))
+
+(defn put-bytes! [(unit (mut Unit)) (at u64) (value u64) (count u64)] (-> void)
+  (for i (range 0 (cast i64 count))
+    (set! (mut (.data unit))
+          (+ (cast i64 at) i)
+          (p/cast u8 (>> value (cast u64 (* i 8)))))))
+
+; A data word holding the address of data offset TARGET.
+; A side module's segment is placed at __memory_base, so the offset is written
+; and relocated at instantiation.
+(defn data-base [(unit (ref Unit))] (-> i64)
+  (if (.side unit) 0 DATA-BASE))
+
+(defn put-address! [(unit (mut Unit)) (at u64) (target i64)] (-> void)
+  (when (.side unit) (push! (mut (.relocs unit)) at))
+  (put-bytes! (mut unit) at (p/cast u64 (+ (data-base unit) target)) 8))
+
+;; An interned NUL-terminated string's data offset.
+(defn intern! [(unit (mut Unit)) (content (slice u8))] (-> i64)
+  (block :found
+    (for t (.texts unit)
+      (when (= (cast i64 (.size t)) (len content))
+        (when (= (subslice (slice (.data unit))
+                           (cast i64 (.offset t))
+                           (+ (cast i64 (.offset t)) (len content)))
+                 content)
+          (break :found (cast i64 (.offset t))))))
+    (let [at (cast i64 (len (.data unit)))]
+      (for c content (push! (mut (.data unit)) c))
+      (push! (mut (.data unit)) (: 0 u8))
+      (push! (mut (.texts unit))
+             (Text :offset (cast u64 at) :size (cast u64 (len content))))
+      at)))
+
+; The index of named static NAME, added on first reference.
+(defn named-index! [(unit (mut Unit)) (name (slice u8))] (-> u32)
+  (block :found
+    (for i (range 0 (len (.named unit)))
+      (when (= (.name (get (.named unit) i)) name) (break :found (cast u32 i))))
+    (push! (mut (.named unit)) (Named :name (own! (mut unit) name) :offset -1))
+    (cast u32 (- (len (.named unit)) 1))))
+
+; ---------------------------------------------------------------- functions
+(defstruct Frame
+  [(id u32)
+   (progress u32)
+   (a u32)
+   (b u32)
+   (slot i64)
+   (live bool)
+   (started bool)])
+
+(defn frame [(id u32)] (-> Frame)
+  (Frame
+    :id id
+    :progress 0
+    :a 0
+    :b 0
+    :slot -1
+    :live false
+    :started false))
+
+; exit / header: the control depth just inside the loop's block / loop
+(defstruct Loop [(exit u32) (header u32) (slot i64) (exits u32)])
+
+(defstruct Fn
+  [(unit (ptr Unit))
+   (view a64core/View)
+   (body ir/Body)
+   (sig signatures/Signature)
+   (instance u32)
+   (vals (ArrayList Loc))
+   (params (ArrayList Loc))
+   (frame i64)
+   (code (ArrayList u8))
+   (fixups (ArrayList Fixup))
+   ; the frame base's local, and the i64 locals declared after the parameters
+   (fp u32)
+   (locals u32)
+   (loops (ArrayList Loop))
+   (work (ArrayList Frame))
+   (terminated bool)
+   (depth u32)
+   (plan (ptr flow/Plan))
+   (heads (HashMap u64 u32))
+   (next (ArrayList u32))
+   (failure (Option (slice u8)))
+   (current u32)
+   ; self calls in tail position, and the depth of the entry loop they branch to
+   (tails (ArrayList u64))
+   (entry u32)
+   ; the functions this code takes the address of, as table-slot keys
+   (refs (ArrayList u64))
+   (table bool)])
+
+; ---------------------------------------------------------------- failures
+; The first failure of a function is kept; emission continues to a consistent
+; state and the caller reports it.
+(defn fail! [(f (mut Fn)) (message (slice u8))] (-> void)
+  (match (.failure f) (None [] (set! (.failure f) (Some message))) (_ 0)))
+
+(defn failed? [(f (ref Fn))] (-> bool)
+  (match (.failure f) (Some [_] true) (_ false)))
+
+(defn type-text! [(f (ref Fn)) (out (mut StrBuf)) (type u32)] (-> void)
+  (let [session (.session (load (.unit f)))]
+    (if (= (p/cast u64 session) 0)
+        (format! (mut out) "type #{}" type)
+        (let [s (load session)
+              env
+                (resolver/Environment
+                  :bindings
+                    (match (.table s)
+                      (Some [table] table)
+                      (None [] (zeroed bindings/Table)))
+                  :graph (.graph s)
+                  :store (.store s)
+                  :symbols (.symbols s)
+                  :index (.index (.view f)))]
+          (match (type-text/write! (mut out) (.model (.view f)) env type)
+            (Ok [_] 0)
+            (Err [_] (format! (mut out) "type #{}" type)))))))
+
+(defn instance-text! [(f (ref Fn)) (out (mut StrBuf)) (instance u32)] (-> void)
+  (match (get (.names (load (.unit f))) instance)
+    (Some [name] (push-str! (mut out) name))
+    (_ (if (= instance 0)
+           (push-str! (mut out) "compiler-generated code")
+           (format! (mut out) "instance {}" instance)))))
+
+; Where a failure happened: the node being lowered and the function.
+(defn context-text! [(f (ref Fn)) (out (mut StrBuf))] (-> void)
+  (let [id (.current f)]
+    (if (and (> id 0) (< (cast i64 id) (len (.nodes (.body f)))))
+        (let [n (node f id)]
+          (format! (mut out) " (at IR node {}, " id)
+          (push-str! (mut out) (a64core/ir-kind-name (.kind n)))
+          (when (!= (.type n) 0)
+            (push-str! (mut out) " of type ")
+            (type-text! f (mut out) (.type n)))
+          (push-str! (mut out) ","))
+        (push-str! (mut out) " ("))
+    (push-str! (mut out) " in ")
+    (instance-text! f (mut out) (.instance f))
+    (push-str! (mut out) ")")))
+
+(defn owned-message! [(f (mut Fn)) (text (mut StrBuf))] (-> (slice u8))
+  (let [unit (.unit f)
+        message (own! (mut unit) (str (load text)))]
+    (free! (mut text))
+    message))
+
+(defn internal! [(f (mut Fn)) (what (slice u8))] (-> void)
+  (let [(mut text) (StrBuf::new (.a (load (.unit f))))]
+    (format! (mut text) "internal: {}" what)
+    (context-text! f (mut text))
+    (fail! (mut f) (owned-message! (mut f) (mut text)))))
+
+(defn internal-type! [(f (mut Fn)) (what (slice u8)) (type u32)] (-> void)
+  (let [(mut text) (StrBuf::new (.a (load (.unit f))))]
+    (format! (mut text) "internal: {} " what)
+    (type-text! f (mut text) type)
+    (context-text! f (mut text))
+    (fail! (mut f) (owned-message! (mut f) (mut text)))))
+
+; A program construct this backend does not lower: what, then where.
+(defn unsupported! [(f (mut Fn)) (what (slice u8))] (-> void)
+  (let [(mut text) (StrBuf::new (.a (load (.unit f))))]
+    (push-str! (mut text) what)
+    (context-text! f (mut text))
+    (fail! (mut f) (owned-message! (mut f) (mut text)))))
+
+(defn concat-text [(f (mut Fn)) (prefix (slice u8)) (text (slice u8))]
+  (-> (slice u8))
+  (let [(mut buf) (StrBuf::new (.a (load (.unit f))))]
+    (push-str! (mut buf) prefix)
+    (push-str! (mut buf) text)
+    (owned-message! (mut f) (mut buf))))
+
+(defn loc-name [(kind u32)] (-> (slice u8))
+  (cond (= kind NONE) "no location"
+        (= kind IMM) "an immediate"
+        (= kind SLOT) "a frame slot"
+        (= kind FRAME) "a frame address"
+        (= kind DADDR) "a data address"
+        (= kind INDIRECT) "an address in a frame slot"
+        (= kind DATA) "constant data"
+        (= kind FUNC) "a function pointer"
+        (= kind NAMED) "a named static's address"
+        :else "an unknown location"))
+
+(defn missing-location! [(f (mut Fn)) (what (slice u8)) (value Loc)] (-> void)
+  (let [(mut text) (StrBuf::new (.a (load (.unit f))))]
+    (format! (mut text) "{} (it has {})" what (loc-name (.kind value)))
+    (let [described (owned-message! (mut f) (mut text))]
+      (internal! (mut f) described))))
+
+; ---------------------------------------------------------------- IR access
+(defn val [(f (ref Fn)) (id u32)] (-> Loc)
+  (get (.vals f) (cast i64 id)))
+
+(defn set-val! [(f (mut Fn)) (id u32) (value Loc)] (-> void)
+  (set! (mut (.vals f)) (cast i64 id) value))
+
+(defn node [(f (ref Fn)) (id u32)] (-> ir/Node)
+  (get (.nodes (.body f)) (cast i64 id)))
+
+(defn child [(f (ref Fn)) (n ir/Node) (i u32)] (-> u32)
+  (get (.operands (.body f)) (+ (cast i64 (.start n)) (cast i64 i))))
+
+(defn operand [(f (ref Fn)) (i u32)] (-> u32)
+  (get (.operands (.body f)) (cast i64 i)))
+
+(defn type-of [(f (ref Fn)) (id u32)] (-> u32)
+  (.type (node f id)))
+
+(defn text [(f (ref Fn)) (range-id u32)] (-> (slice u8))
+  (let [range (get (.texts (.body f)) (cast i64 range-id))]
+    (subslice (.bytes (.body f))
+              (cast i64 (.offset range))
+              (+ (cast i64 (.offset range)) (cast i64 (.size range))))))
+
+; ---------------------------------------------------------------- types
+(defn tnode [(f (ref Fn)) (type u32)] (-> types/Node)
+  (get (.nodes (.model (.view f))) (cast i64 type)))
+
+(defn targs [(f (ref Fn)) (type u32)] (-> (slice u32))
+  (types/arguments (.model (.view f)) type))
+
+(defn kind-of [(f (ref Fn)) (type u32)] (-> u32)
+  (.kind (tnode f type)))
+
+(defn pointee [(f (ref Fn)) (type u32)] (-> u32)
+  (ir/pointee (.model (.view f)) type))
+
+(defn integer-kind? [(kind u32)] (-> bool)
+  (or (= kind k/SIGNED) (= kind k/UNSIGNED)))
+
+(defn pointer-kind? [(kind u32)] (-> bool)
+  (or (= kind k/POINTER)
+      (= kind k/REFERENCE)
+      (= kind k/MUTABLE-REFERENCE)
+      (= kind k/FUNCTION)))
+
+(defn class-of [(f (ref Fn)) (type u32)] (-> u32)
+  (let [node (tnode f type)
+        kind (.kind node)]
+    (cond (or (= kind k/VOID) (= kind k/NEVER)) VOID-CLASS
+          (integer-kind? kind) (if (<= (.identity node) 64) X-CLASS MEM-CLASS)
+          (or (= kind k/BOOL)
+              (pointer-kind? kind)
+              (= kind k/CODE)
+              (= kind k/CODE-BUILDER)
+              (= kind k/EXTERNREF))
+            X-CLASS
+          (= kind k/FLOAT) F-CLASS
+          :else MEM-CLASS)))
+
+; integer width of an X-class type
+(defn bits-of [(f (ref Fn)) (type u32)] (-> u64)
+  (let [node (tnode f type)]
+    (cond (integer-kind? (.kind node)) (.identity node)
+          (= (.kind node) k/BOOL) 1
+          :else 64)))
+
+(defn signed-type? [(f (ref Fn)) (type u32)] (-> bool)
+  (= (kind-of f type) k/SIGNED))
+
+(defn f32? [(f (ref Fn)) (type u32)] (-> bool)
+  (= (.identity (tnode f type)) 32))
+
+(defn wide? [(f (ref Fn)) (type u32)] (-> bool)
+  (let [node (tnode f type)]
+    (and (integer-kind? (.kind node)) (> (.identity node) 64))))
+
+(defn never? [(f (ref Fn)) (type u32)] (-> bool)
+  (= (kind-of f type) k/NEVER))
+
+(defn valued? [(f (ref Fn)) (type u32)] (-> bool)
+  (!= (class-of f type) VOID-CLASS))
+
+(defn layout-of [(f (mut Fn)) (type u32)] (-> layout/Layout)
+  (let [view (.view f)
+        table (.layouts view)]
+    (match (layout/get! (mut table)
+                        (.source view)
+                        (.index view)
+                        (.parameters view)
+                        type)
+      (Ok [found] found)
+      (Err [_]
+           (internal-type! (mut f) "no native layout for" type)
+           (zeroed layout/Layout)))))
+
+(defn size-of [(f (mut Fn)) (type u32)] (-> u64)
+  (.size (layout-of (mut f) type)))
+
+(defn align-of [(f (mut Fn)) (type u32)] (-> u64)
+  (cast u64 (.alignment (layout-of (mut f) type))))
+
+; bytes an X- or F-class value occupies in memory
+(defn store-bytes [(f (mut Fn)) (type u32)] (-> u64)
+  (let [kind (kind-of f type)]
+    (cond (integer-kind? kind) (/ (+ (.identity (tnode f type)) 7) 8)
+          (= kind k/BOOL) 1
+          (= kind k/FLOAT) (/ (.identity (tnode f type)) 8)
+          :else 8)))
+
+; Byte offset of field `ordinal` of variant `variant` (0 for a struct).
+(defn field-offset [(f (mut Fn)) (type u32) (variant u32) (ordinal u32)]
+  (-> i64)
+  (let [record (layout-of (mut f) type)
+        view (.view f)
+        source (.source view)
+        owner (cast u32 (.identity (tnode f type)))]
+    (match (get (.definitions source) owner)
+      (Some [definition]
+            (let [first (get (.variants source) (cast i64 (.start definition)))
+                  selected
+                    (get (.variants source)
+                         (+ (cast i64 (.start definition)) (cast i64 variant)))
+                  position
+                    (+ (cast i64 (.start record))
+                       (cast i64 (- (.start selected) (.start first)))
+                       (cast i64 ordinal))
+                  table (.layouts view)]
+              (cast i64 (get (.offsets (load table)) position))))
+      (_ (internal-type! (mut f)
+                         "a field offset of a type with no nominal definition:"
+                         type)
+         0))))
+
+(defn bound-span [(f (ref Fn)) (type u32)] (-> fields/Span)
+  (let [table (.layouts (.view f))]
+    (match (get (.entries (.bound (load table))) type)
+      (Some [span] span)
+      (_ (zeroed fields/Span)))))
+
+(defn variant-types [(f (ref Fn)) (type u32) (variant u32)] (-> (slice u32))
+  (let [source (.source (.view f))
+        owner (cast u32 (.identity (tnode f type)))
+        table (.layouts (.view f))]
+    (match (get (.definitions source) owner)
+      (Some [definition]
+            (fields/bound-types (.bound (load table))
+                                (fields/variant-span source
+                                                     definition
+                                                     (bound-span f type)
+                                                     variant)))
+      (_ (subslice (slice (.types (.bound (load table)))) 0 0)))))
+
+(defn explicit-type? [(f (ref Fn)) (type u32)] (-> bool)
+  (and (ir/nominal? (.model (.view f)) type)
+       (fields/explicit? (.source (.view f))
+                         (cast u32 (.identity (tnode f type))))))
+
+; A nominal with more than one variant, or a named one: a tagged sum.
+(defn sum-type? [(f (ref Fn)) (type u32)] (-> bool)
+  (and (ir/nominal? (.model (.view f)) type)
+       (let [source (.source (.view f))]
+         (match (get (.definitions source)
+                     (cast u32 (.identity (tnode f type))))
+           (Some [definition]
+                 (or (!= (.count definition) 1)
+                     (!= (.name (get (.variants source)
+                                     (cast i64 (.start definition))))
+                         0)))
+           (_ false)))))
+
+; ---------------------------------------------------------------- slots
+(defn slot! [(f (mut Fn)) (size u64) (alignment u64)] (-> i64)
+  (let [al (cast i64 (if (< alignment 8) 8 alignment))
+        sz (cast i64 (* (/ (+ (if (< size 1) 1 size) 7) 8) 8))
+        off (* (/ (+ (.frame f) (- al 1)) al) al)]
+    (set! (.frame f) (+ off sz))
+    off))
+
+(defn slot-for! [(f (mut Fn)) (type u32)] (-> i64)
+  (if (= (class-of f type) MEM-CLASS)
+      (slot! (mut f) (size-of (mut f) type) (align-of (mut f) type))
+      (slot! (mut f) 8 8)))
+
+; A fresh i64 local.
+(defn scratch! [(f (mut Fn))] (-> u32)
+  (let [index (+ (.fp f) 1 (.locals f))]
+    (set! (.locals f) (+ (.locals f) 1))
+    index))
+
+; ---------------------------------------------------------------- instructions
+(defn op! [(f (mut Fn)) (byte u64)] (-> void)
+  (bytes/u8! (mut (.code f)) byte))
+
+(defn uleb! [(f (mut Fn)) (v u64)] (-> void)
+  (bytes/uleb! (mut (.code f)) v))
+
+(defn i64-const! [(f (mut Fn)) (v i64)] (-> void)
+  (op! (mut f) 0x42)
+  (bytes/sleb! (mut (.code f)) v))
+
+(defn i32-const! [(f (mut Fn)) (v i64)] (-> void)
+  (op! (mut f) 0x41)
+  (bytes/sleb! (mut (.code f)) v))
+
+(defn local-get! [(f (mut Fn)) (index u32)] (-> void)
+  (op! (mut f) 0x20)
+  (uleb! (mut f) (cast u64 index)))
+
+(defn local-set! [(f (mut Fn)) (index u32)] (-> void)
+  (op! (mut f) 0x21)
+  (uleb! (mut f) (cast u64 index)))
+
+(defn local-tee! [(f (mut Fn)) (index u32)] (-> void)
+  (op! (mut f) 0x22)
+  (uleb! (mut f) (cast u64 index)))
+
+; the shadow-stack pointer: global 0 standalone; in a side module the
+; imported __memory_base is global 0 and __stack_pointer global 1
+(defn sp-global [(unit (ref Unit))] (-> u64)
+  (if (.side unit) 1 0))
+
+(defn sp-get! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x23)
+  (uleb! (mut f) (sp-global (load (.unit f)))))
+
+(defn sp-set! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x24)
+  (uleb! (mut f) (sp-global (load (.unit f)))))
+
+(defn fp! [(f (mut Fn))] (-> void)
+  (local-get! (mut f) (.fp f)))
+
+(defn add! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x7C))
+
+(defn trap! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x00))
+
+(defn log2-bytes [(n u64)] (-> u64)
+  (cond (= n 1) 0 (= n 2) 1 (= n 4) 2 :else 3))
+
+; A load of n (1, 2, 4, 8) bytes at the address on the stack plus OFFSET, as an i64.
+(defn load! [(f (mut Fn)) (n u64) (signed bool) (offset u64)] (-> void)
+  (op! (mut f)
+       (cond (= n 1) (if signed 0x30 0x31)
+             (= n 2) (if signed 0x32 0x33)
+             (= n 4) (if signed 0x34 0x35)
+             :else 0x29))
+  (uleb! (mut f) (log2-bytes n))
+  (uleb! (mut f) offset))
+
+; A store of the i64 on the stack's low n bytes at [address + OFFSET].
+(defn mem-store! [(f (mut Fn)) (n u64) (offset u64)] (-> void)
+  (op! (mut f) (cond (= n 1) 0x3C (= n 2) 0x3D (= n 4) 0x3E :else 0x37))
+  (uleb! (mut f) (log2-bytes n))
+  (uleb! (mut f) offset))
+
+(defn memcopy! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0xFC)
+  (uleb! (mut f) 10)
+  (op! (mut f) 0)
+  (op! (mut f) 0))
+
+(defn memfill! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0xFC)
+  (uleb! (mut f) 11)
+  (op! (mut f) 0))
+
+; frame base + off
+(defn push-frame! [(f (mut Fn)) (off i64)] (-> void)
+  (fp! (mut f))
+  (when (!= off 0) (i64-const! (mut f) off) (add! (mut f))))
+
+; A data address: absolute standalone; __memory_base + off in a side module.
+(defn push-data! [(f (mut Fn)) (off i64)] (-> void)
+  (if (.side (load (.unit f)))
+      (do
+        (op! (mut f) 0x23)
+        (uleb! (mut f) 0)
+        (when (!= off 0) (i64-const! (mut f) off) (add! (mut f))))
+      (i64-const! (mut f) (+ DATA-BASE off))))
+
+; A named static's address: a padded constant patched when the module is built.
+(defn push-named! [(f (mut Fn)) (index u32)] (-> void)
+  (when (.side (load (.unit f))) (op! (mut f) 0x23) (uleb! (mut f) 0))
+  (op! (mut f) 0x42)
+  (push! (mut (.fixups f))
+         (Fixup
+           :at (cast u64 (len (.code f)))
+           :kind ADDR-FIX
+           :target index))
+  (for _ (range 0 9) (op! (mut f) 0x80))
+  (op! (mut f) 0)
+  (when (.side (load (.unit f))) (add! (mut f))))
+
+; A direct call of defined function ORDINAL, its index patched once imports are known.
+(defn call-ordinal! [(f (mut Fn)) (ordinal u32)] (-> void)
+  (op! (mut f) 0x10)
+  (push! (mut (.fixups f))
+         (Fixup
+           :at (cast u64 (len (.code f)))
+           :kind CALL-FIX
+           :target ordinal))
+  (for _ (range 0 4) (op! (mut f) 0x80))
+  (op! (mut f) 0))
+
+; $sp = frame base + frame size: the epilogue, which also releases every
+; alloc-stack-bytes block
+(defn release-frame! [(f (mut Fn))] (-> void)
+  (fp! (mut f))
+  (op! (mut f) 0x42)
+  (push! (mut (.fixups f))
+         (Fixup
+           :at (cast u64 (len (.code f)))
+           :kind FRAME-FIX
+           :target 0))
+  (for _ (range 0 9) (op! (mut f) 0x80))
+  (op! (mut f) 0)
+  (add! (mut f))
+  (sp-set! (mut f)))
+
+; return_call of defined function ORDINAL / of import INDEX
+(defn return-call-ordinal! [(f (mut Fn)) (ordinal u32)] (-> void)
+  (op! (mut f) 0x12)
+  (push! (mut (.fixups f))
+         (Fixup
+           :at (cast u64 (len (.code f)))
+           :kind CALL-FIX
+           :target ordinal))
+  (for _ (range 0 4) (op! (mut f) 0x80))
+  (op! (mut f) 0))
+
+(defn return-call-import! [(f (mut Fn)) (index u32)] (-> void)
+  (op! (mut f) 0x12)
+  (push! (mut (.fixups f))
+         (Fixup
+           :at (cast u64 (len (.code f)))
+           :kind IMPORT-FIX
+           :target index))
+  (for _ (range 0 4) (op! (mut f) 0x80))
+  (op! (mut f) 0))
+
+(defn call-import! [(f (mut Fn)) (index u32)] (-> void)
+  (op! (mut f) 0x10)
+  (push! (mut (.fixups f))
+         (Fixup
+           :at (cast u64 (len (.code f)))
+           :kind IMPORT-FIX
+           :target index))
+  (for _ (range 0 4) (op! (mut f) 0x80))
+  (op! (mut f) 0))
+
+; Structured control: the void block type.
+(defn block! [(f (mut Fn)) (opcode u64)] (-> void)
+  (op! (mut f) opcode)
+  (op! (mut f) 0x40)
+  (set! (.depth f) (+ (.depth f) 1)))
+
+(defn end! [(f (mut Fn))] (-> void)
+  (op! (mut f) 0x0B)
+  (set! (.depth f) (- (.depth f) 1)))
+
+; br / br_if to the construct opened at depth LEVEL
+(defn br! [(f (mut Fn)) (level u32)] (-> void)
+  (op! (mut f) 0x0C)
+  (uleb! (mut f) (cast u64 (- (.depth f) level))))
+
+(defn br-if! [(f (mut Fn)) (level u32)] (-> void)
+  (op! (mut f) 0x0D)
+  (uleb! (mut f) (cast u64 (- (.depth f) level))))
+
+; Canonicalize the i64 on the stack to BITS: sign- or zero-extended.
+(defn canon! [(f (mut Fn)) (bits u64) (signed bool)] (-> void)
+  (when (= bits 0)
+    (internal! (mut f) "an integer of zero bits reached canonicalization"))
+  (when (and (> bits 0) (< bits 64))
+    (if (and (not signed) (<= bits 32))
+        (if (= bits 32)
+            (do (op! (mut f) 0xA7) (op! (mut f) 0xAD))
+            (do
+              (i64-const! (mut f) (p/cast i64 (- (<< (: 1 u64) bits) 1)))
+              (op! (mut f) 0x83)))
+        (let [shift (p/cast i64 (- 64 bits))]
+          (i64-const! (mut f) shift)
+          (op! (mut f) 0x86)
+          (i64-const! (mut f) shift)
+          (op! (mut f) (if signed 0x87 0x88))))))
+
+(defn canon-value [(value u64) (bits u64) (signed bool)] (-> u64)
+  (if (>= bits 64)
+      value
+      (let [mask (- (<< (: 1 u64) bits) 1)
+            low (& value mask)]
+        (if (and signed (!= (& low (<< (: 1 u64) (- bits 1))) 0))
+            (| low (^ mask (: 18446744073709551615 u64)))
+            low))))
+
+; Zero-extend the canonical i64 on the stack from BITS.
+(defn zero-extend! [(f (mut Fn)) (bits u64)] (-> void)
+  (canon! (mut f) bits false))
+
+; ---------------------------------------------------------------- values
+; A scalar's canonical i64 (a float's bits) onto the stack.
+(defn push-x! [(f (mut Fn)) (value Loc)] (-> void)
+  (cond (or (= (.kind value) IMM) (= (.kind value) FUNC))
+          (i64-const! (mut f) (.value value))
+        (= (.kind value) SLOT)
+          (do (fp! (mut f)) (load! (mut f) 8 false (p/cast u64 (.value value))))
+        (= (.kind value) FRAME) (push-frame! (mut f) (.value value))
+        (= (.kind value) DADDR) (push-data! (mut f) (.value value))
+        (= (.kind value) NAMED) (push-named! (mut f) (cast u32 (.value value)))
+        :else
+          (missing-location! (mut f)
+                             "a scalar operand has no loadable location"
+                             value)))
+
+; The address of a memory value's bytes onto the stack.
+(defn push-addr! [(f (mut Fn)) (value Loc)] (-> void)
+  (cond (= (.kind value) SLOT) (push-frame! (mut f) (.value value))
+        (= (.kind value) INDIRECT)
+          (do (fp! (mut f)) (load! (mut f) 8 false (p/cast u64 (.value value))))
+        (= (.kind value) DATA) (push-data! (mut f) (.value value))
+        :else
+          (missing-location! (mut f)
+                             "a memory operand has no addressable storage"
+                             value)))
+
+; The base of an access at POINTER + DELTA onto the stack; the memarg offset.
+(defn base! [(f (mut Fn)) (pointer Loc) (delta i64)] (-> u64)
+  (cond (= (.kind pointer) FRAME)
+          (do (fp! (mut f)) (p/cast u64 (+ (.value pointer) delta)))
+        (and (= (.kind pointer) DADDR) (>= delta 0))
+          (do (push-data! (mut f) (.value pointer)) (p/cast u64 delta))
+        (>= delta 0) (do (push-x! (mut f) pointer) (p/cast u64 delta))
+        :else
+          (do
+            (push-x! (mut f) pointer)
+            (i64-const! (mut f) delta)
+            (add! (mut f))
+            0)))
+
+; POINTER + DELTA onto the stack.
+(defn push-at! [(f (mut Fn)) (pointer Loc) (delta i64)] (-> void)
+  (let [off (base! (mut f) pointer delta)]
+    (when (!= off 0) (i64-const! (mut f) (p/cast i64 off)) (add! (mut f)))))
+
+; The frame base, ready for a store into a fresh 8-byte slot; the slot.
+(defn begin-x! [(f (mut Fn))] (-> i64)
+  (let [slot (slot! (mut f) 8 8)] (fp! (mut f)) slot))
+
+(defn end-x! [(f (mut Fn)) (id u32) (slot i64)] (-> void)
+  (mem-store! (mut f) 8 (p/cast u64 slot))
+  (set-val! (mut f) id (loc SLOT slot)))
+
+; dst (pushed) <- src (pushed), size bytes
+(defn copy-bytes! [(f (mut Fn)) (size u64)] (-> void)
+  (i64-const! (mut f) (p/cast i64 size))
+  (memcopy! (mut f)))
+
+(defn zero-at! [(f (mut Fn)) (pointer Loc) (delta i64) (size u64)] (-> void)
+  (when (> size 0)
+    (push-at! (mut f) pointer delta)
+    (i32-const! (mut f) 0)
+    (i64-const! (mut f) (p/cast i64 size))
+    (memfill! (mut f))))
+
+(defn zero-slot! [(f (mut Fn)) (off i64) (size u64)] (-> void)
+  (zero-at! (mut f) (loc FRAME off) 0 size))
+
+; Store VALUE of TYPE at POINTER + DELTA with the type's own store size.
+(defn store-to! [(f (mut Fn)) (type u32) (value Loc) (pointer Loc) (delta i64)]
+  (-> void)
+  (let [class (class-of f type)]
+    (cond (= class VOID-CLASS) 0
+          (or (= class X-CLASS) (= class F-CLASS))
+            (let [n (store-bytes (mut f) type)]
+              (if (or (= n 1) (= n 2) (= n 4) (= n 8))
+                  (let [off (base! (mut f) pointer delta)]
+                    (push-x! (mut f) value)
+                    (mem-store! (mut f) n off))
+                  ; odd store sizes (u24, u40 ...) write exactly their bytes
+                  (let [(mut at) (: 0 u64)]
+                    (while (< at n)
+                      (let [left (- n at)
+                            chunk
+                              (cond (>= left 4) (: 4 u64) (>= left 2) 2 :else 1)
+                            off (base! (mut f) pointer (+ delta (cast i64 at)))]
+                        (push-x! (mut f) value)
+                        (when (> at 0)
+                          (i64-const! (mut f) (cast i64 (* at 8)))
+                          (op! (mut f) 0x88))
+                        (mem-store! (mut f) chunk off)
+                        (set! at (+ at chunk)))))))
+          :else
+            (let [size (size-of (mut f) type)]
+              (if (= (.kind value) NONE)
+                  (internal-type! (mut f)
+                                  "storing a value with no storage, of type"
+                                  type)
+                  (do
+                    (push-at! (mut f) pointer delta)
+                    (push-addr! (mut f) value)
+                    (copy-bytes! (mut f) size)))))))
+
+; The i64 of an X/F value of TYPE at POINTER + DELTA onto the stack, canonical.
+(defn push-loaded! [(f (mut Fn)) (type u32) (pointer Loc) (delta i64)] (-> void)
+  (let [n (store-bytes (mut f) type)
+        float (= (class-of f type) F-CLASS)
+        bits (if float 64 (bits-of f type))
+        signed (and (not float) (signed-type? f type))]
+    (if (or (= n 1) (= n 2) (= n 4) (= n 8))
+        (let [off (base! (mut f) pointer delta)] (load! (mut f) n signed off))
+        ; assemble an odd-sized integer from its bytes, high part first
+        (let [(mut at) n]
+          (i64-const! (mut f) 0)
+          (while (> at 0)
+            (let [chunk (cond (>= at 4) (: 4 u64) (>= at 2) 2 :else 1)
+                  start (- at chunk)]
+              (i64-const! (mut f) (cast i64 (* chunk 8)))
+              (op! (mut f) 0x86)
+              (let [off (base! (mut f) pointer (+ delta (cast i64 start)))]
+                (load! (mut f) chunk false off))
+              (op! (mut f) 0x84)
+              (set! at start)))))
+    (when (and (not float)
+               (not (or (= bits 8) (= bits 16) (= bits 32) (= bits 64))))
+      (canon! (mut f) bits signed))))
+
+; Load a value of TYPE at POINTER + DELTA into a fresh location.
+(defn load-from! [(f (mut Fn)) (type u32) (pointer Loc) (delta i64)] (-> Loc)
+  (let [class (class-of f type)]
+    (cond (= class VOID-CLASS) (none)
+          (or (= class X-CLASS) (= class F-CLASS))
+            (let [slot (slot! (mut f) 8 8)]
+              (fp! (mut f))
+              (push-loaded! (mut f) type pointer delta)
+              (mem-store! (mut f) 8 (p/cast u64 slot))
+              (loc SLOT slot))
+          :else
+            (let [size (size-of (mut f) type)
+                  slot (slot! (mut f) size (align-of (mut f) type))]
+              (push-frame! (mut f) slot)
+              (push-at! (mut f) pointer delta)
+              (copy-bytes! (mut f) size)
+              (loc SLOT slot)))))
+
+; Copy a value into the slot at frame offset OFF.
+(defn move-to-slot! [(f (mut Fn)) (type u32) (value Loc) (off i64)] (-> void)
+  (let [class (class-of f type)]
+    (cond (= class VOID-CLASS) 0
+          (or (= class X-CLASS) (= class F-CLASS))
+            (do
+              (fp! (mut f))
+              (push-x! (mut f) value)
+              (mem-store! (mut f) 8 (p/cast u64 off)))
+          :else
+            (do
+              (push-frame! (mut f) off)
+              (push-addr! (mut f) value)
+              (copy-bytes! (mut f) (size-of (mut f) type))))))
+
+; A value as addressable memory: memory values are their own storage; scalars
+; are spilled to a fresh slot. The address goes onto the stack.
+(defn spill-address! [(f (mut Fn)) (type u32) (value Loc) (fresh bool)]
+  (-> void)
+  (if (and (= (class-of f type) MEM-CLASS) (not fresh))
+      (push-addr! (mut f) value)
+      (let [off (slot-for! (mut f) type)]
+        (move-to-slot! (mut f) type value off)
+        (push-frame! (mut f) off))))
+
+; The pointer + delta as a location.
+(defn offset-pointer! [(f (mut Fn)) (id u32) (pointer Loc) (delta i64)]
+  (-> void)
+  (cond (= (.kind pointer) FRAME)
+          (set-val! (mut f) id (loc FRAME (+ (.value pointer) delta)))
+        (= (.kind pointer) DADDR)
+          (set-val! (mut f) id (loc DADDR (+ (.value pointer) delta)))
+        (= delta 0) (set-val! (mut f) id pointer)
+        :else
+          (let [slot (begin-x! (mut f))]
+            (push-x! (mut f) pointer)
+            (i64-const! (mut f) delta)
+            (add! (mut f))
+            (end-x! (mut f) id slot))))
+
+; ---------------------------------------------------------------- floats
+; The float of a value's bits onto the stack.
+(defn push-float! [(f (mut Fn)) (value Loc) (single bool)] (-> void)
+  (push-x! (mut f) value)
+  (if single (do (op! (mut f) 0xA7) (op! (mut f) 0xBE)) (op! (mut f) 0xBF)))
+
+; The float on the stack as its bits.
+(defn float-bits! [(f (mut Fn)) (single bool)] (-> void)
+  (if single (do (op! (mut f) 0xBC) (op! (mut f) 0xAD)) (op! (mut f) 0xBD)))
+
+(defn f32-bits [(value f64)] (-> u64)
+  (let [(mut narrow) (cast f32 value)]
+    (cast u64 (load (p/cast (ptr u32) (mut narrow))))))
+
+(defn float-bits [(f (ref Fn)) (type u32) (bits64 u64)] (-> u64)
+  (if (= (.identity (tnode f type)) 32)
+      (f32-bits (bits->f64 (p/cast i64 bits64)))
+      bits64))
+
+(defn integer-imm [(f (ref Fn)) (type u32) (value u64)] (-> Loc)
+  (loc IMM
+       (p/cast i64 (canon-value value (bits-of f type) (signed-type? f type)))))
+
+; ---------------------------------------------------------------- C ABI
+(const ABI-EMPTY (: 0 u32))
+
+(const ABI-SCALAR (: 1 u32))
+
+(const ABI-INDIRECT (: 2 u32))
+
+; How a value of a type travels: nothing, as the scalar TYPE (itself, or a
+; single-element struct's element), or by pointer.
+(defstruct Abi [(kind u32) (type u32)])
+
+; clang's single-element struct: the one scalar a type's data amounts to,
+; ignoring empty members and seeing through nested structs and one-element
+; arrays; 0 for a bit struct, a sum, a slice, or anything with more scalars.
+(defn single-element [(f (mut Fn)) (type u32)] (-> u32)
+  (let [class (class-of f type)
+        node (tnode f type)
+        model (.model (.view f))]
+    (cond (or (= class X-CLASS) (= class F-CLASS)) type
+          (= (.kind node) k/ARRAY)
+            (if (= (.identity (tnode f (get (targs f type) 1))) 1)
+                (single-element (mut f) (get (targs f type) 0))
+                0)
+          (and (ir/nominal? model type)
+               (not (sum-type? f type))
+               (not (contains? (.bits (.source (.view f)))
+                               (cast u32 (.identity node)))))
+            (let [members (variant-types f type 0)
+                  (mut found) (: 0 u32)
+                  (mut count) 0]
+              (for m members
+                (when (!= (size-of (mut f) m) 0)
+                  (set! count (+ count 1))
+                  (set! found (single-element (mut f) m))))
+              (if (= count 1) found 0))
+          :else 0)))
+
+(defn abi [(f (mut Fn)) (type u32)] (-> Abi)
+  (let [class (class-of f type)]
+    (cond (= class VOID-CLASS) (Abi :kind ABI-EMPTY :type type)
+          (!= class MEM-CLASS) (Abi :kind ABI-SCALAR :type type)
+          (= (size-of (mut f) type) 0) (Abi :kind ABI-EMPTY :type type)
+          :else
+            (let [single (single-element (mut f) type)]
+              (if (and (!= single 0)
+                       (= (size-of (mut f) single) (size-of (mut f) type)))
+                  (Abi :kind ABI-SCALAR :type single)
+                  (Abi :kind ABI-INDIRECT :type type))))))
+
+; The wasm value type carrying scalar TYPE: 0x7F i32, 0x7E i64, 0x7D f32, 0x7C f64.
+(defn valtype [(f (ref Fn)) (type u32)] (-> u64)
+  (let [kind (kind-of f type)]
+    (cond (= kind k/BOOL) 0x7F
+          (integer-kind? kind) (if (<= (bits-of f type) 32) 0x7F 0x7E)
+          (= kind k/FLOAT) (if (f32? f type) 0x7D 0x7C)
+          :else 0x7E)))
+
+; The canonical i64 of scalar TYPE on the stack as the C value the ABI passes.
+(defn canon->c! [(f (mut Fn)) (type u32)] (-> void)
+  (let [vt (valtype f type)]
+    (cond (= vt 0x7F) (op! (mut f) 0xA7)
+          (= vt 0x7D) (do (op! (mut f) 0xA7) (op! (mut f) 0xBE))
+          (= vt 0x7C) (op! (mut f) 0xBF)
+          :else 0)))
+
+; A C value of scalar TYPE on the stack as its canonical i64.
+(defn c->canon! [(f (mut Fn)) (type u32)] (-> void)
+  (let [vt (valtype f type)
+        kind (kind-of f type)]
+    (cond (= vt 0x7F)
+            (if (= kind k/BOOL)
+                (do
+                  (op! (mut f) 0xAD)
+                  (i64-const! (mut f) 1)
+                  (op! (mut f) 0x83))
+                (let [signed (signed-type? f type)]
+                  (op! (mut f) (if signed 0xAC 0xAD))
+                  (canon! (mut f) (bits-of f type) signed)))
+          (= vt 0x7D) (do (op! (mut f) 0xBC) (op! (mut f) 0xAD))
+          (= vt 0x7C) (op! (mut f) 0xBD)
+          :else 0)))
+
+; A function type's bytes: (sret?) params by class (variadic buffer?) -> result.
+(defn functype! [(f (mut Fn)) (params (slice u32)) (result u32) (variadic bool)]
+  (-> (ArrayList u8))
+  (let [(mut b) (ArrayList::new [u8] (.a (load (.unit f))))
+        (mut passed) (ArrayList::new [u8] (.a (load (.unit f))))
+        r (abi (mut f) result)
+        sret (and (= (.kind r) ABI-INDIRECT) (not (never? f result)))]
+    (when sret (push! (mut passed) (: 0x7E u8)))
+    (for t params
+      (let [c (abi (mut f) t)]
+        (cond (= (.kind c) ABI-SCALAR)
+                (push! (mut passed) (p/cast u8 (valtype f (.type c))))
+              (= (.kind c) ABI-INDIRECT) (push! (mut passed) (: 0x7E u8))
+              :else 0)))
+    (when variadic (push! (mut passed) (: 0x7E u8)))
+    (bytes/u8! (mut b) 0x60)
+    (bytes/uleb! (mut b) (cast u64 (len passed)))
+    (bytes/bytes! (mut b) (slice passed))
+    (if (and (= (.kind r) ABI-SCALAR) (not (never? f result)))
+        (do (bytes/uleb! (mut b) 1) (bytes/u8! (mut b) (valtype f (.type r))))
+        (bytes/uleb! (mut b) 0))
+    (free! (mut passed))
+    b))
+
+(defn type-index-of! [(f (mut Fn))
+                      (params (slice u32))
+                      (result u32)
+                      (variadic bool)] (-> u32)
+  (let [unit (.unit f)
+        bytes (functype! (mut f) params result variadic)]
+    (type-index! (mut unit) bytes)))
+
+; A signature's declared parameter types.
+(defn sig-params [(f (ref Fn))
+                  (sig signatures/Signature)
+                  (out (mut (ArrayList u32)))] (-> void)
+  (for i (range 0 (cast i64 (.count sig)))
+    (push! (mut out)
+           (.type (get (.parameters (.sigs (.view f)))
+                       (+ (cast i64 (.start sig)) i))))))
+
+(defn sig-of [(f (ref Fn)) (instance u32)] (-> signatures/Signature)
+  (match (get (.functions (.sigs (.view f))) instance)
+    (Some [sig] sig)
+    (_ (zeroed signatures/Signature))))
+
+(defn foreign-instance? [(f (ref Fn)) (instance u32)] (-> bool)
+  (signatures/foreign? (sig-of f instance)))
+
+;; The machine type key of a C declaration's type: two declarations of one C
+;; symbol must agree on it (pointers are one class; integers and floats by width).
+(const KEY-POINTER (: 0x100000000 u64))
+
+(const KEY-INT (: 0x200000000 u64))
+
+(const KEY-VOID (: 0x300000000 u64))
+
+(const KEY-FLOAT (: 0x400000000 u64))
+
+(const KEY-BOOL (: 0x500000000 u64))
+
+(defn abi-key [(f (ref Fn)) (type u32)] (-> u64)
+  (let [kind (kind-of f type)]
+    (cond (or (pointer-kind? kind) (= kind k/CODE) (= kind k/CODE-BUILDER))
+            KEY-POINTER
+          (integer-kind? kind) (| KEY-INT (bits-of f type))
+          (or (= kind k/VOID) (= kind k/NEVER)) KEY-VOID
+          (= kind k/FLOAT) (| KEY-FLOAT (.identity (tnode f type)))
+          (= kind k/BOOL) KEY-BOOL
+          :else (cast u64 type))))
+
+(defn same-keys? [(x (slice u64)) (y (slice u64))] (-> bool)
+  (and (= (len x) (len y))
+       (block :same
+         (for i (range 0 (len x))
+           (when (!= (get x i) (get y i)) (break :same false)))
+         true)))
+
+;; The import for C symbol NAME with machine-type KEYS (parameters, then the
+;; result) and function type FUNCTYPE; every declaration of one symbol must
+;; share its machine types, since wasm types each import. Takes KEYS and FUNCTYPE.
+(defn import-keyed! [(f (mut Fn))
+                     (name (slice u8))
+                     (keys (ArrayList u64))
+                     (functype (ArrayList u8))
+                     (variadic bool)] (-> u32)
+  (let [unit (.unit f)
+        (mut keys) keys
+        (mut functype) functype]
+    (block :found
+      (for i (range 0 (len (.imports (load unit))))
+        (let [existing (get (.imports (load unit)) i)]
+          (when (= (.name existing) name)
+            (when (or (not (same-keys? (slice (.keys existing)) (slice keys)))
+                      (!= (.variadic existing) variadic))
+              (fail! (mut f)
+                     (concat-text (mut f)
+                                  "C symbol declared twice with different signatures; wasm imports are typed per symbol, so one C symbol needs one signature: "
+                                  name)))
+            (free! (mut keys))
+            (free! (mut functype))
+            (break :found (cast u32 i)))))
+      (let [typeidx (type-index! (mut unit) functype)
+            owned (own! (mut unit) name)]
+        (push! (mut (.imports unit))
+               (Import
+                 :name owned
+                 :typeidx typeidx
+                 :keys keys
+                 :variadic variadic))
+        (cast u32 (- (len (.imports (load unit))) 1))))))
+
+(defn import! [(f (mut Fn))
+               (name (slice u8))
+               (params (slice u32))
+               (result u32)
+               (variadic bool)] (-> u32)
+  (let [a (.a (load (.unit f)))
+        (mut keys) (ArrayList::new [u64] a)]
+    (for t params (push! (mut keys) (abi-key f t)))
+    (push! (mut keys) (abi-key f result))
+    (import-keyed! (mut f)
+                   name
+                   keys
+                   (functype! (mut f) params result variadic)
+                   variadic)))
+
+;; A compiler-synthesized libc call's import (malloc, free, fmod, libm), typed
+;; exactly as the C function: KEYS and the wasm value types VALUES of its
+;; parameters, then its result (KEY-VOID and 0 for none).
+(defn libc-import! [(f (mut Fn))
+                    (name (slice u8))
+                    (keys (slice u64))
+                    (values (slice u8))] (-> u32)
+  (let [a (.a (load (.unit f)))
+        (mut owned) (ArrayList::new [u64] a)
+        (mut functype) (ArrayList::new [u8] a)
+        count (- (len values) 1)
+        result (get values count)]
+    (for key keys (push! (mut owned) key))
+    (bytes/u8! (mut functype) 0x60)
+    (bytes/uleb! (mut functype) (cast u64 count))
+    (for i (range 0 count) (push! (mut functype) (get values i)))
+    (if (= result 0)
+        (bytes/uleb! (mut functype) 0)
+        (do (bytes/uleb! (mut functype) 1) (push! (mut functype) result)))
+    (import-keyed! (mut f) name owned functype false)))
+
+;; The definition of an extern whose C symbol this program defines with
+;; export-c: a call runs it, as when C objects are linked; no import is made.
+(defn interposed [(f (ref Fn)) (instance u32)] (-> (Option u32))
+  (let [unit (.unit f)]
+    (match (get (.foreign (load unit)) instance)
+      (Some [name]
+            (block :found
+              (for e (.exports (load unit))
+                (when (= (.name e) name) (break :found (Some (.instance e)))))
+              (None [u32])))
+      (_ (None [u32])))))
+
+; The import behind a foreign instance.
+(defn foreign-import! [(f (mut Fn)) (instance u32)] (-> u32)
+  (let [unit (.unit f)
+        sig (sig-of f instance)
+        a (.a (load unit))
+        (mut params) (ArrayList::new [u32] a)]
+    (sig-params f sig (mut params))
+    (let [index
+            (match (get (.foreign (load unit)) instance)
+              (Some [name]
+                    (import! (mut f)
+                             name
+                             (slice params)
+                             (.result sig)
+                             (signatures/c-variadic? sig)))
+              (_ (internal! (mut f)
+                            "a call to a foreign function whose link name was never declared")
+                 0))]
+      (free! (mut params))
+      index)))
+
+; A function pointer's value: its table slot.
+(defn function-slot! [(f (mut Fn)) (instance u32)] (-> i64)
+  (set! (.table f) true)
+  (let [unit (.unit f)]
+    (if (foreign-instance? f instance)
+        (match (interposed f instance)
+          (Some [definition] (address-of! (mut f) definition))
+          (_ (let [index (foreign-import! (mut f) instance)]
+               (push! (mut (.refs f)) (| (<< (: 1 u64) 32) (cast u64 index)))
+               (cast i64 (table-slot! (mut unit) 1 index)))))
+        (address-of! (mut f) instance))))
+
+(defn address-of! [(f (mut Fn)) (instance u32)] (-> i64)
+  (let [unit (.unit f)
+        ordinal (function-ordinal! (mut unit) instance)]
+    (push! (mut (.refs f)) (cast u64 ordinal))
+    (cast i64 (table-slot! (mut unit) 0 ordinal))))

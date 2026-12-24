@@ -1,0 +1,469 @@
+(module rewrite.pattern_expand)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.pattern_leaf" :as leaf)
+(import "rewrite.pattern_bind" :as bind)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.code" :as code)
+(import "rewrite.code_provenance" :as provenance)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.code_program" :as program)
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+(defsum Error
+  (Pattern [(error syntax/Error)])
+  (Invocation [(error engine/Error)])
+  (At [(node (ptr i8)) (message (slice u8))]))
+
+(defn pattern-value [T] [(value (Result T syntax/Error))] (-> (Result T Error))
+  (match value (Ok [value] (Ok value)) (Err [error] (Err (Pattern error)))))
+
+(defn code-value [T] [(value (Result T code/Error))] (-> (Result T Error))
+  (match value
+    (Ok [value] (Ok value))
+    (Err [error] (Err (Pattern (syntax/Code error))))))
+
+; Plain flat variant matches retain the ordinary typed checker's fast path, as
+; in the reference: a match with a refutable arm is lowered whole, and an arm
+; whose payload pattern is structured gets coil.binding's arm-local prologue.
+; Quoted syntax is handled by the caller, which only asks about actual
+; expression positions.
+(defn symbol! [(context (ref code/Context)) (node (ptr i8))]
+  (-> (Result bool syntax/Error))
+  (match (syntax/tag! context node)
+    (Ok [tag] (Ok (code/symbol? tag)))
+    (Err [error] (Err error))))
+
+;; Can this payload pattern fail to match: a literal or a variant pattern,
+;; `(V [patterns...])` or `(V)`, at any depth?
+(defn refutable! [(context (mut code/Context)) (pattern (ptr i8))]
+  (-> (Result bool syntax/Error))
+  (try (let [tag (try! (syntax/tag! context pattern))]
+         ; A float payload is refutable, as in the reference, and lowering rejects it.
+         (when (or (syntax/literal? context pattern tag) (= tag 9))
+           (break :try (Ok true)))
+         (when (and (!= tag 5) (!= tag 6)) (break :try (Ok false)))
+         (let [n (try! (syntax/count! (mut context) pattern))]
+           (when (and (= tag 5)
+                      (>= n 1)
+                      (try! (symbol! context
+                                     (try! (syntax/at! (mut context) pattern 0))))
+                      (or (= n 1)
+                          (and (= n 2)
+                               (= (try! (syntax/tag! context
+                                                     (try! (syntax/at! (mut context)
+                                                                       pattern
+                                                                       1))))
+                                  6))))
+             (break :try (Ok true)))
+           (for i (range (if (= tag 5) 1 0) n)
+             (when (try! (refutable! (mut context)
+                                     (try! (syntax/at! (mut context) pattern i))))
+               (break :try (Ok true))))
+           (Ok false)))))
+
+;; Does any arm refute: a literal arm, `(0 ...)`, or a refutable payload
+;; pattern, `(V [(W [x])] ...)`, `(V [1] ...)`?
+(defn refutable-arm! [(context (mut code/Context)) (form (ptr i8)) (n i64)]
+  (-> (Result bool syntax/Error))
+  (try
+    (for i (range 2 n)
+      (let [arm (try! (syntax/at! (mut context) form i))]
+        (when (!= (try! (syntax/tag! context arm)) 5) (continue))
+        (let [count (try! (syntax/count! (mut context) arm))]
+          (when (= count 0) (continue))
+          (let [head (try! (syntax/at! (mut context) arm 0))]
+            (when (syntax/literal? context
+                                   head
+                                   (try! (syntax/tag! context head)))
+              (break :try (Ok true))))
+          (when (< count 2) (continue))
+          (let [fields (try! (syntax/at! (mut context) arm 1))]
+            (when (!= (try! (syntax/tag! context fields)) 6) (continue))
+            (for j (range 0 (try! (syntax/count! (mut context) fields)))
+              (when (try! (refutable! (mut context)
+                                      (try! (syntax/at! (mut context) fields j))))
+                (break :try (Ok true))))))))
+    (Ok false)))
+
+;; Is this `(Variant [patterns...] body...)` arm's pattern vector more than names?
+(defn destructures! [(context (mut code/Context)) (arm (ptr i8))]
+  (-> (Result bool syntax/Error))
+  (try
+    (when (!= (try! (syntax/tag! context arm)) 5) (break :try (Ok false)))
+    (when (< (try! (syntax/count! (mut context) arm)) 2)
+      (break :try (Ok false)))
+    (when (syntax/name? context (try! (syntax/at! (mut context) arm 0)) "_")
+      (break :try (Ok false)))
+    (let [fields (try! (syntax/at! (mut context) arm 1))]
+      (when (!= (try! (syntax/tag! context fields)) 6) (break :try (Ok false)))
+      (for j (range 0 (try! (syntax/count! (mut context) fields)))
+        (when (not (try! (symbol! context
+                                  (try! (syntax/at! (mut context) fields j)))))
+          (break :try (Ok true))))
+      (Ok false))))
+
+;; 0: the match is checked as written; 1: lowered whole; 2: its structured arms
+;; are normalized.
+(defn shape! [(context (mut code/Context)) (form (ptr i8))]
+  (-> (Result u8 syntax/Error))
+  (try
+    (when (!= (try! (syntax/tag! context form)) 5) (break :try (Ok (: 0 u8))))
+    (let [n (try! (syntax/count! (mut context) form))]
+      (when (= n 0) (break :try (Ok (: 0 u8))))
+      (when (not (syntax/name? context
+                               (try! (syntax/at! (mut context) form 0))
+                               "match"))
+        (break :try (Ok (: 0 u8))))
+      (when (try! (refutable-arm! (mut context) form n))
+        (break :try (Ok (: 1 u8))))
+      (for i (range 2 n)
+        (when (try! (destructures! (mut context)
+                                   (try! (syntax/at! (mut context) form i))))
+          (break :try (Ok (: 2 u8)))))
+      (Ok (: 0 u8)))))
+
+(defn needed! [(context (mut code/Context)) (form (ptr i8))]
+  (-> (Result bool syntax/Error))
+  (match (shape! (mut context) form)
+    (Ok [shape] (Ok (!= shape 0)))
+    (Err [error] (Err error))))
+
+(defn provider [(staged (ref engine/Engine)) (name (slice u8))] (-> u32)
+  (let [source (.source staged)
+        module
+          (modules/lookup (.graph source)
+                          (names/find (.symbols source) "coil.binding"))]
+    (if (= module 0)
+        0
+        (declarations/lookup (.index staged)
+                             module
+                             (names/find (.symbols source) name)))))
+
+(defn invoke! [(staged (mut engine/Engine))
+               (owner u32)
+               (argument (ptr i8))
+               (form (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (if (= owner 0)
+      (Err (At form "pattern lowering requires coil.binding"))
+      (match (engine/invoke-at! (mut staged) owner [argument] form)
+        (Ok [value] (Ok value))
+        (Err [error] (Err (Invocation error))))))
+
+;; One structured arm through coil.binding's normalize-match-arm. As the
+;; reference stamps that expansion, what it synthesizes is located at the arm.
+;; An arm with no location of its own is located with the expansion that
+;; produced it.
+(defn normalize-arm! [(staged (mut engine/Engine))
+                      (context (mut code/Context))
+                      (arm (ptr i8))
+                      (form (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try (let [normalized
+               (try! (invoke! (mut staged)
+                              (provider staged "normalize-match-arm")
+                              arm
+                              form))]
+         (match (try! (code-value (code/origin-of context arm)))
+           (Some [site]
+                 (try! (code-value (provenance/stamp! (mut context)
+                                                      arm
+                                                      site
+                                                      "coil.binding.normalize-match-arm"
+                                                      normalized))))
+           (_ 0))
+         (Ok normalized))))
+
+;; The match with each structured arm replaced by coil.binding's
+;; normalize-match-arm, which binds one fresh name per structured payload
+;; field and destructures it in an arm-local let* prologue.
+(defn normalize-arms! [(staged (mut engine/Engine))
+                       (context (mut code/Context))
+                       (form (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (let [a (.alc (.files (.store (.source staged))))
+        (mut items) (ArrayList::new [(ptr i8)] a)
+        answer
+          (try (let [n (try! (pattern-value (syntax/count! (mut context) form)))]
+                 (for i (range 0 n)
+                   (let [item
+                           (try! (pattern-value (syntax/at! (mut context)
+                                                            form
+                                                            i)))]
+                     (push! (mut items)
+                            (if (and (>= i 2)
+                                     (try! (pattern-value (destructures! (mut context)
+                                                                         item))))
+                                (try! (normalize-arm! (mut staged)
+                                                      (mut context)
+                                                      item
+                                                      form))
+                                item))))
+                 (pattern-value (emit/list! (mut context)
+                                            form
+                                            (slice items)
+                                            false))))]
+    (free! (mut items))
+    answer))
+
+;; The reference's words for an arm the arms before it cover: the arm up to
+;; its body, then `...`.
+(defn unreachable-message [(context (mut code/Context))
+                           (form (ptr i8))
+                           (arm syntax/Arm)
+                           (a (dyn Allocator))]
+  (-> (Result (slice u8) code/Error))
+  (try (let [(mut text) (StrBuf::new a)]
+         (push-str! (mut text) "match: the arm (")
+         (for i (range 0 (cast i64 (.body arm)))
+           (try! (program/display! (mut context)
+                                   (try! (code/nth! (mut context)
+                                                    (.source arm)
+                                                    i))
+                                   (mut text)))
+           (push-str! (mut text) " "))
+         (push-str! (mut text)
+                    "...) can never match: the arms before it already match every value it would")
+         (Ok (str text)))))
+
+;; Does a domain's position match `true` or `false`?
+(defn boolean-domain? [(context (ref code/Context))
+                       (input syntax/Input)
+                       (domain u32)] (-> bool)
+  (let [schema (.schema input)
+        (mut key) (.first (get (.domains schema) (cast i64 domain)))
+        (mut found) false]
+    (loop (when (= key 0) (break))
+      (let [constructor (get (.constructors schema) (cast i64 key))
+            atom (get (.atoms input) (cast i64 (.key constructor)))]
+        (when (or (syntax/name? context (.value atom) "true")
+                  (syntax/name? context (.value atom) "false"))
+          (set! found true)
+          (break))
+        (set! key (.next constructor))))
+    found))
+
+;; The message of a lowering error the reference reports at the match form.
+(defn located [(error Error)] (-> (Option (slice u8)))
+  (match error
+    (At [_ message] (Some message))
+    (Pattern [(syntax/Invalid [_ message])] (Some message))
+    (_ (None))))
+
+(defn lower! [(staged (mut engine/Engine))
+              (context (mut code/Context))
+              (form (ptr i8))]
+  (-> (Result (Option (ptr i8)) Error))
+  (let [(mut destructured) (: 0 u32)]
+    (lower-tallied! (mut staged) (mut context) form (mut destructured))))
+
+;; DESTRUCTURED counts the structured payload patterns lowering a refutable
+;; match passed through coil.binding.destructure.
+(defn lower-tallied! [(staged (mut engine/Engine))
+                      (context (mut code/Context))
+                      (form (ptr i8))
+                      (destructured (mut u32))]
+  (-> (Result (Option (ptr i8)) Error))
+  (try
+    (let [shape (try! (pattern-value (shape! (mut context) form)))]
+      (when (= shape 0) (break :try (Ok (None))))
+      (when (= shape 2)
+        (break
+          :try
+            (Ok (Some (try! (normalize-arms! (mut staged) (mut context) form)))))))
+    (let [source (.source staged)
+          a (.alc (.files (.store source)))
+          (mut input) (try! (pattern-value (syntax/read! (mut context) form a)))]
+      (let [compiled
+              (matrix/compile! (.schema input) 1 (slice (.patterns input)))]
+        (match compiled
+          (Err [error]
+               (let [answer
+                       (match error
+                         (matrix/Unreachable [arm]
+                                             (match (unreachable-message (mut context)
+                                                                         form
+                                                                         (get (.arms input)
+                                                                              (cast i64
+                                                                                    arm))
+                                                                         a)
+                                               (Ok [message]
+                                                   (Err [(Option (ptr i8))
+                                                         Error]
+                                                        (At form message)))
+                                               (Err [error]
+                                                    (Err [(Option (ptr i8))
+                                                          Error]
+                                                         (Pattern (syntax/Code error))))))
+                         (matrix/NonExhaustive [domain _]
+                                               (Err [(Option (ptr i8)) Error]
+                                                    (At form
+                                                        (if (boolean-domain? context
+                                                                             input
+                                                                             domain)
+                                                            "match: a boolean position needs both `true` and `false` arms, or an arm that accepts either"
+                                                            "match: literal patterns never cover every value of their type; add an arm for the values they leave out, such as (_ …)"))))
+                         (_ (Err [(Option (ptr i8)) Error]
+                                 (Pattern (syntax/Matrix error)))))]
+                 (syntax/free-input! (mut input))
+                 answer))
+          (Ok [value]
+              (let [(mut program) value
+                    (mut layout) (zeroed emit/Layout)
+                    (mut plans) (ArrayList::new [bind/Plan] a)
+                    (mut bodies) (ArrayList::new [(ptr i8)] a)
+                    (mut forms) (ArrayList::new [(ptr i8)] a)
+                    (mut resolved) (ArrayList::new [(ptr i8)] a)
+                    (mut prepared) false]
+                (let [answer
+                        (try
+                          (let [vocabulary
+                                  (try! (invoke! (mut staged)
+                                                 (provider staged
+                                                           "match-vocabulary")
+                                                 form
+                                                 form))]
+                            (set! layout
+                                  (try! (pattern-value (emit/prepare! (mut context)
+                                                                      program
+                                                                      vocabulary
+                                                                      a))))
+                            (set! prepared true))
+                          (let [created
+                                  (try! (pattern-value (leaf/plans! (mut context)
+                                                                    input
+                                                                    program
+                                                                    (mut layout))))]
+                            (free! (mut plans))
+                            (set! plans created))
+                          (for i (range 0 (len (.arms input)))
+                            (let [arm (get (.arms input) i)
+                                  plan (get plans i)]
+                              (clear! (mut forms))
+                              (push! (mut forms) (emit/word layout 3))
+                              (for j (range (cast i64 (.body arm))
+                                            (try! (pattern-value (syntax/count! (mut context)
+                                                                                (.source arm)))))
+                                (push! (mut forms)
+                                       (try! (pattern-value (syntax/at! (mut context)
+                                                                        (.source arm)
+                                                                        j)))))
+                              (clear! (mut resolved))
+                              (for _ (.wrappers plan)
+                                (push! (mut resolved) (p/cast (ptr i8) 0)))
+                              (for j (range 0 (len (.wrappers plan)))
+                                (let [k
+                                        (if (.reverse plan)
+                                            (- (- (len (.wrappers plan)) 1) j)
+                                            j)
+                                      wrapper (get (.wrappers plan) k)]
+                                  (when (!= (.kind wrapper) 1) (continue))
+                                  (let [pairs
+                                          (try! (pattern-value (emit/list! (mut context)
+                                                                           form
+                                                                           [(.pattern wrapper)
+                                                                            (.value wrapper)]
+                                                                           true)))
+                                        normalized
+                                          (try! (invoke! (mut staged)
+                                                         (provider staged
+                                                                   "destructure")
+                                                         pairs
+                                                         form))]
+                                    (set! destructured
+                                          (+ (load destructured) 1))
+                                    (set! (mut resolved) k normalized))))
+                              (let [body
+                                      (try! (pattern-value (emit/list! (mut context)
+                                                                       (.source arm)
+                                                                       (slice forms)
+                                                                       false)))]
+                                (push! (mut bodies)
+                                       (try! (pattern-value (bind/apply! (mut context)
+                                                                         layout
+                                                                         plan
+                                                                         (slice resolved)
+                                                                         body
+                                                                         form)))))))
+                          (let [scrutinee
+                                  (try! (pattern-value (syntax/at! (mut context)
+                                                                   form
+                                                                   1)))]
+                            (Ok (Some (try! (pattern-value (emit/emit! (mut context)
+                                                                       input
+                                                                       program
+                                                                       layout
+                                                                       (slice bodies)
+                                                                       scrutinee
+                                                                       form)))))))]
+                  (leaf/free-plans! (mut plans))
+                  (free! (mut bodies))
+                  (free! (mut forms))
+                  (free! (mut resolved))
+                  (when prepared (emit/free-layout! (mut layout)))
+                  (matrix/free-program! (mut program))
+                  (syntax/free-input! (mut input))
+                  answer))))))))
+
+(defn failure [(context (ref code/Context)) (error Error)] (-> engine/Error)
+  (match error
+    (Invocation [error] error)
+    (Pattern [(syntax/Code [error])] (engine/Syntax error))
+    (_ (let [message
+               (match error
+                 (At [_ message] message)
+                 (Pattern [(syntax/Invalid [_ message])] message)
+                 (Pattern [(syntax/Matrix [(matrix/NonExhaustive [_ _])])]
+                          "match: non-exhaustive patterns")
+                 (Pattern [(syntax/Matrix [(matrix/Unreachable [_])])]
+                          "match: unreachable arm")
+                 (Pattern [(syntax/Matrix [(matrix/Limit)])]
+                          "match: pattern capacity exhausted")
+                 (_ "match: invalid decision matrix"))]
+         (engine/Syntax (match (code/message! (.alc (.regions context)) message)
+                          (Some [owned] (code/Reported owned))
+                          (_ (code/Capacity))))))))
+
+(defstruct Search [(node (ptr i8)) (candidate (ptr i8))])
+
+; On a typed-check failure, locate the containing refutable match. Only the
+; source path to the failing node matters; quotation is not evaluated here.
+(defn containing! [(context (mut code/Context))
+                   (root (ptr i8))
+                   (target (ptr i8))]
+  (-> (Result (Option (ptr i8)) syntax/Error))
+  (let [(mut work) (ArrayList::new [Search] (.alc (.regions context)))]
+    (let [answer
+            (try
+              (push! (mut work)
+                     (Search :node root :candidate (p/cast (ptr i8) 0)))
+              (loop (when (= (len work) 0) (break :try (Ok (None))))
+                (let [entry (get work (- (len work) 1))
+                      _pop (pop! (mut work))
+                      node (.node entry)
+                      candidate
+                        (if (try! (needed! (mut context) node))
+                            node
+                            (.candidate entry))]
+                  (when (= (p/cast u64 node) (p/cast u64 target))
+                    (break
+                      :try
+                        (Ok (if (= (p/cast u64 candidate) 0)
+                                (None)
+                                (Some candidate)))))
+                  (when (code/list? (try! (syntax/tag! context node)))
+                    (for i (range 0 (try! (syntax/count! (mut context) node)))
+                      (push! (mut work)
+                             (Search
+                               :node (try! (syntax/at! (mut context) node i))
+                               :candidate candidate)))))))]
+      (free! (mut work))
+      answer)))

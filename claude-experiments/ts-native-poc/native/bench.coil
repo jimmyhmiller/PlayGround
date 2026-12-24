@@ -1,0 +1,51 @@
+(module poc.bench)
+(import "coil.args" :as args)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "poc.generated" :as code)
+(import "poc.runtime" :as rt)
+
+(defn verify-fallback [] (-> i64)
+  (let [(mut values) (ArrayList::new [rt/Element] (malloc-allocator))]
+    (push! (mut values) (rt/Number 2.0))
+    (push! (mut values) (rt/Boolean true))
+    (push! (mut values) (rt/Null))
+    (push! (mut values) (rt/Number 3.0))
+    (let [a (rt/Mixed (slice (load values)))]
+      (when (!= (code/guarded a) 14.0) (panic "mixed array returned the wrong result")))
+    (set! (mut values) 1 (rt/Hole))
+    (let [a (rt/Mixed (slice (load values)))
+          result (code/guarded a)]
+      (when (= result result) (panic "a hole must produce NaN here")))
+    (free! (mut values))
+    0))
+
+(defn benchmark [(mode String)] (-> i64)
+  (let [(mut numbers) (ArrayList::new [f64] (malloc-allocator))
+        (mut elements) (ArrayList::new [rt/Element] (malloc-allocator))
+        (mut total) 0.0]
+    (unless (or (= mode "generic") (= mode "guarded") (= mode "direct"))
+      (panic "usage: bench generic|guarded|direct|test"))
+    (for i (range 0 65536)
+      (let [x (+ (cast f64 (% i 64)) 0.5)]
+        (push! (mut numbers) x)
+        (when (= mode "generic") (push! (mut elements) (rt/Number x)))))
+    (let [values (slice (load numbers))
+          mixed (rt/Mixed (slice (load elements)))
+          packed (rt/Packed values)]
+      (for r (range 0 1024)
+        (set! total (+ (load total)
+                       (if (= mode "generic") (code/generic mixed)
+                         (if (= mode "guarded") (code/guarded packed)
+                           (code/packed (data values) (len values))))))))
+    (free! (mut elements))
+    (free! (mut numbers))
+    (let [result (load total)]
+      (when (!= result 91620376576.0) (panic "unexpected sum"))
+      (println "{}" result))
+    0))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [mode (args/nth 1)]
+    (if (= mode "test") (verify-fallback) (benchmark mode))))

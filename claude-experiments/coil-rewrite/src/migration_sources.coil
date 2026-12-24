@@ -1,0 +1,130 @@
+(module rewrite.migration_sources)
+
+; The source text of the namespaces a file imports, for the generic migration of
+; the lint syntax preflight (rewrite.generic_migration's `gm-migrate`). It is the
+; original's `prelint-namespace-text`: a bundled library namespace is read from
+; the toolchain's library, any other from the file the namespace index finds for
+; it, and a namespace neither has answers "". The index is the rewrite's own
+; catalog over the command's indexed source files and `[modules]` mappings
+; (`command_inputs/Inputs` roots and mappings), so a namespace resolves to the
+; file a compile of the same command would load.
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.names" :as names)
+(import "rewrite.files" :as files)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "rewrite.generic_migration" :use [GmNamespaceText])
+(import "coil.compiler.stdlib_manifest" :as library)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.str" :use [to-cstr])
+(import "coil.primitive" :as p)
+
+(defstruct Sources
+  [(a (dyn Allocator))
+   (symbols names/Names)
+   (catalog catalog/Catalog)
+   (layout (Option toolchain/Layout))])
+
+;;; The namespaces ROOTS (indexed `.coil` files or directories to discover) and
+;;; MAPPINGS (explicit `[modules]` entries) declare, and the bundled library of
+;;; LAYOUT. Texts are read into A, which must outlive every answer. A root that
+;;; cannot be indexed is an error naming it.
+(defn new [(a (dyn Allocator))
+           (roots (slice (slice u8)))
+           (mappings (slice project/ManifestMapping))
+           (exclusions (slice (slice u8)))
+           (layout (Option toolchain/Layout))]
+  (-> (Result (ptr Sources) (slice u8)))
+  (block
+    :new
+      (let [sources
+              (box! a
+                    Sources
+                    (Sources
+                      :a a
+                      :symbols (names/new a)
+                      :catalog (catalog/new a)
+                      :layout layout))]
+        ; Like the loader's source discovery: an ambiguous namespace is kept and
+        ; answered by its first file rather than rejecting the whole index.
+        (set! (.strict (.catalog sources)) false)
+        (for mapping mappings
+          (let [name
+                  (match (names/intern! (mut (.symbols sources)) (.key mapping))
+                    (Some [id] id)
+                    (None []
+                          (break :new (Err "namespace index storage exhausted"))))]
+            (match (files/canonical! (mut (.symbols sources)) (.value mapping))
+              (Err [_]
+                   (break
+                     :new
+                       (Err (project/sconcat3 a
+                                              "[modules] namespace '"
+                                              (.key mapping)
+                                              "' points to a file that does not exist"))))
+              (Ok [path]
+                  (match (catalog/map-source! (mut (.catalog sources))
+                                              name
+                                              path)
+                    (Err [_]
+                         (break
+                           :new
+                             (Err (project/sconcat3 a
+                                                    "cannot index the [modules] mapping of '"
+                                                    (.key mapping)
+                                                    "'"))))
+                    (Ok [_] 0))))))
+        (for root roots
+          (match (catalog/discover! (mut (.catalog sources))
+                                    (mut (.symbols sources))
+                                    root
+                                    exclusions)
+            (Err [_]
+                 (break
+                   :new
+                     (Err (project/sconcat3 a
+                                            "cannot index the source root '"
+                                            root
+                                            "'"))))
+            (Ok [_] 0)))
+        (Ok sources))))
+
+;;; The source text of namespace NAME, "" when neither the bundled library nor
+;;; the index has it. A bundled namespace whose file is missing is fatal, as in the
+;;; original: the library ships with the compiler, and a half-present library
+;;; would turn into wrong rewrites.
+(defn text [(sources (ptr Sources)) (name (slice u8))] (-> (slice u8))
+  (let [a (.a sources)
+        bundled (library/stdlib-file-for-namespace name)]
+    (if (> (len bundled) 0)
+        (match (.layout sources)
+          (None []
+                (panic "rewrite.migration_sources: cannot locate the compiler's standard library for '{}'"
+                       name))
+          (Some [layout]
+                (let [path (project/path-join a (.libs layout) bundled)
+                      found (project/read-file a (to-cstr a path))]
+                  (when (= (len found) 0)
+                    (panic "rewrite.migration_sources: the standard library file '{}' is missing"
+                           path))
+                  found)))
+        (let [id (names/find (.symbols sources) name)
+              path
+                (if (= id 0) (: 0 u32) (catalog/lookup (.catalog sources) id))]
+          (if (= path 0)
+              ""
+              (project/read-file a
+                                 (to-cstr a
+                                          (names/spelling (.symbols sources)
+                                                          path))))))))
+
+(defn text-entry [(state (ptr u8)) (name (slice u8))] (-> (slice u8))
+  (text (p/cast (ptr Sources) state) name))
+
+;;; SOURCES as the namespace lookup `gm-migrate` takes.
+(defn lookup [(sources (ptr Sources))] (-> GmNamespaceText)
+  (GmNamespaceText :state (p/cast (ptr u8) sources) :text (fnptr-of text-entry)))
+
+(defn free-sources! [(sources (ptr Sources))] (-> void)
+  (catalog/free-catalog! (mut (.catalog sources)))
+  (names/free-names! (mut (.symbols sources))))

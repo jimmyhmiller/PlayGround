@@ -1,0 +1,163 @@
+(module rewrite.tests.llvm_template)
+(import "rewrite.llvm_template" :as template)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern LLVMContextCreate :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMContextDispose :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMCreateMemoryBufferWithMemoryRangeCopy
+        :cc
+        (cc/C)
+        [(ptr i8) usize (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMParseIRInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr (ptr i8)) (ptr (ptr i8))]
+        (-> i32))
+
+(extern LLVMVerifyModule :cc (cc/C) [(ptr i8) i32 (ptr (ptr i8))] (-> i32))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(defn verify [(text (slice u8))] (-> void)
+  (let [context (LLVMContextCreate)
+        buffer
+          (LLVMCreateMemoryBufferWithMemoryRangeCopy (p/cast (ptr i8)
+                                                             (data text))
+                                                     (p/cast usize (len text))
+                                                     c"template-test")
+        (mut module) (p/cast (ptr i8) 0)
+        (mut error) (p/cast (ptr i8) 0)]
+    ; LLVMParseIRInContext takes ownership of buffer on both paths.
+    (assert-eq (LLVMParseIRInContext context buffer (mut module) (mut error)) 0)
+    (when (!= (p/cast u64 error) 0) (LLVMDisposeMessage error))
+    (set! error (p/cast (ptr i8) 0))
+    (assert-eq (LLVMVerifyModule module 2 (mut error)) 0)
+    (when (!= (p/cast u64 error) 0) (LLVMDisposeMessage error))
+    (LLVMDisposeModule module)
+    (LLVMContextDispose context)))
+
+(defn check [(body (slice u8))
+             (result (slice u8))
+             (types (slice (slice u8)))
+             (expected (slice u8))] (-> void)
+  (let [(mut out) (StrBuf::new (malloc-allocator))]
+    (template/expand! (mut out) body result types)
+    (assert-eq (str out) expected)
+    (free! (mut out))))
+
+(deftest actual-slice-construction-and-extraction-templates
+  (check "%s0 = insertvalue $ret undef, $t0 $0, 0\n%s1 = insertvalue $ret %s0, $t1 $1, 1\nret $ret %s1"
+         "{ ptr, i64 }"
+         ["ptr" "i64"]
+         "%s0 = insertvalue { ptr, i64 } undef, ptr %0, 0\n%s1 = insertvalue { ptr, i64 } %s0, i64 %1, 1\nret { ptr, i64 } %s1")
+  (check "%d = extractvalue $t0 $0, 0\nret $ret %d"
+         "ptr"
+         ["{ ptr, i64 }"]
+         "%d = extractvalue { ptr, i64 } %0, 0\nret ptr %d"))
+
+(deftest multi-digit-indices-and-descending-prefix-semantics
+  (check "$1 $10 $11 $t1 $t10 $t11"
+         "void"
+         ["i1" "i2" "i3" "i4" "i5" "i6" "i7" "i8" "i9" "i10" "i11" "i12"]
+         "%1 %10 %11 i2 i11 i12")
+  (check "$10 $t10 $01 $t01 $9 $t9"
+         "void"
+         ["i8" "i64"]
+         "%10 i640 %01 i81 $9 $t9"))
+
+(deftest textual-substitution-including-comments-and-quoted-text
+  (check "; $t0 $0\n%\"$ret\" = add $t0 $0, 1\nret $ret %\"$ret\""
+         "i32"
+         ["i32"]
+         "; i32 %0\n%\"i32\" = add i32 %0, 1\nret i32 %\"i32\"")
+  (check "$retarget $$0 $t$0 $t$ret" "i64" ["ptr"] "i64arget $%0 $t%0 $ti64"))
+
+(deftest empty-unknown-truncated-and-embedded-nul-templates
+  (check "" "void" [] "")
+  (check "$ $t $r $re $ret $0 $t0" "void" [] "$ $t $r $re void $0 $t0")
+  (check "$0\0$ret\0$t0$" "i64" ["i8"] "%0\0i64\0i8$"))
+
+(deftest enormous-decimal-suffixes-do-not-overflow
+  (check "$199999999999999999999999999999999999999 $t199999999999999999999999999999999999999"
+         "void"
+         ["i8" "ptr"]
+         "%199999999999999999999999999999999999999 ptr99999999999999999999999999999999999999")
+  (assert-eq (template/index-end "9223372036854775808" 0 9223372036854775807)
+             18)
+  (assert-eq (template/index-end "999999999999999999999" 0 0) 0))
+
+(deftest expansion-appends-and-borrows-inputs
+  (let [(mut out) (StrBuf::new (malloc-allocator))]
+    (push-str! (mut out) "prefix:")
+    (template/expand! (mut out) "ret $ret $0" "i64" ["i64"])
+    (template/expand! (mut out) "\nsuffix" "void" [])
+    (assert-eq (str out) "prefix:ret i64 %0\nsuffix")
+    (free! (mut out))))
+
+(deftest standalone-helpers-parse-and-verify-with-llvm
+  (let [a (malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (template/module! a
+                      (mut out)
+                      "rewrite.ir.0"
+                      "%s0 = insertvalue $ret undef, $t0 $0, 0\n%s1 = insertvalue $ret %s0, $t1 $1, 1\nret $ret %s1"
+                      "{ ptr, i64 }"
+                      ["ptr" "i64"])
+    (verify (str out))
+    (free! (mut out)))
+  (let [a (malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (template/module! a
+                      (mut out)
+                      "rewrite.ir.1"
+                      "  declare i64 @llvm.ctpop.i64(i64)\n%r = call $ret @llvm.ctpop.i64($t0 $0)\nret $ret %r"
+                      "i64"
+                      ["i64"])
+    (assert-eq (str out)
+               "  declare i64 @llvm.ctpop.i64(i64)\ndefine i64 @rewrite.ir.1(i64 %0) alwaysinline {\n%r = call i64 @llvm.ctpop.i64(i64 %0)\nret i64 %r\n}\n")
+    (verify (str out))
+    (free! (mut out)))
+  (let [a (malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (template/module! a (mut out) "rewrite.ir.2" "ret $ret\n" "void" [])
+    (verify (str out))
+    (free! (mut out)))
+  ; The reference compiler also accepts this: $t10 with two i64 operands
+  ; becomes i640, rather than an undefined operand-10 placeholder.
+  (let [a (malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (template/module! a
+                      (mut out)
+                      "rewrite.ir.4"
+                      "%wide = add $t10 40, 2\n%small = trunc i640 %wide to $ret\nret $ret %small"
+                      "i64"
+                      ["i64" "i64"])
+    (verify (str out))
+    (free! (mut out))))
+
+(deftest declaration-hoisting-retains-original-line-rules
+  (assert (template/declarations? "   declare void @f()"))
+  (assert (template/declarations? "declare_suffix"))
+  (assert (not (template/declarations? "\tdeclare void @f()")))
+  (assert (not (template/declarations? "; declare void @f()")))
+  (let [a (malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (template/module! a
+                      (mut out)
+                      "rewrite.ir.3"
+                      "; first\nret $ret $0\n declare $ret @f($t0)\n"
+                      "i32"
+                      ["i32"])
+    (assert-eq (str out)
+               " declare i32 @f(i32)\ndefine i32 @rewrite.ir.3(i32 %0) alwaysinline {\n; first\nret i32 %0\n\n}\n")
+    (verify (str out))
+    (free! (mut out))))

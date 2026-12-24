@@ -1,0 +1,33 @@
+(module poc.runtime)
+(import "coil.mem" :use [bits->f64])
+
+;;; A borrowed array accepted by this PoC. It has ordinary own data elements.
+;;; A Hole stands for an absent element on an array with no indexed prototype
+;;; properties. Host code keeps storage live and does not mutate during a call.
+(defsum Element
+  (Number [(value f64)])
+  (Boolean [(value bool)])
+  (Null)
+  (Undefined)
+  (Hole))
+
+(defsum Array
+  (Packed [(values (slice f64))])
+  (Mixed [(values (slice Element))]))
+
+(defn elements [(a Array)] (-> i64)
+  (match a
+    (Packed [data] (len data))
+    (Mixed [data] (len data))))
+
+(defn to-number [(x Element)] (-> f64)
+  (match x
+    (Number [v] v)
+    (Boolean [v] (if v 1.0 0.0))
+    (Null [] 0.0)
+    (_ (bits->f64 0x7ff8000000000000))))
+
+(defn number-at [(a Array) (i i64)] (-> f64)
+  (match a
+    (Packed [data] (get data i))
+    (Mixed [data] (to-number (get data i)))))

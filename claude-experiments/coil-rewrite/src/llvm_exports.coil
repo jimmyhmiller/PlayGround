@@ -1,0 +1,432 @@
+(module rewrite.llvm_exports)
+(import "rewrite.llvm_scalar_abi" :as scalar-abi)
+(import "rewrite.c_exports" :as exports)
+(import "rewrite.llvm_c_abi" :as abi)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.type_kinds" :as k)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr free-cstr from-cstr])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern LLVMCountBasicBlocks :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMBuildUnreachable :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defsum Error
+  (Boundary [(owner u32) (error abi/Error)])
+  (Lowering [(owner u32) (error emit/Error)]))
+
+(defn instance [(registry instances/Table) (owner u32)] (-> u32)
+  (block :find
+    (for i (range 1 (len (.instances registry)))
+      (let [entry (get (.instances registry) i)]
+        (when (and (= (.owner entry) owner) (= (.count entry) 0))
+          (break :find (cast u32 i)))))
+    0))
+
+(extern LLVMDeleteFunction :cc (cc/C) [(ptr i8)] (-> void))
+
+; Only a proven C-compatible declaration may be replaced. Previously emitted
+; calls keep their embedded caller prototype when opaque-pointer uses are moved.
+; Later calls/addresses consult the same typed view through the function registry.
+(defn interpose! [(state (mut llvm/Lowerer))
+                  (functions (mut emit/Functions))
+                  (sigs signatures/Table)
+                  (signature signatures/Signature)
+                  (old (ptr i8))
+                  (name (ptr i8))
+                  (plan abi/Plan)]
+  (-> (Result (ptr i8) emit/Error))
+  (let [(mut owners) (ArrayList::new [u32] (.alc (.nodes (.model state))))
+        result
+          (block :replace
+            (when (or (!= (emit/LLVMGetGlobalParent old) (.module functions))
+                      (!= (emit/LLVMGetLinkage old) 0)
+                      (!= (LLVMCountBasicBlocks old) 0)
+                      (!= (emit/LLVMGetFunctionCallConv old) 0)
+                      (!= (emit/convention state signature) 0)
+                      (!= (.native plan) 0))
+              (break :replace (Err (emit/Duplicate))))
+            (let [prototype (emit/LLVMGlobalGetValueType old)]
+              (for owner (.handles functions)
+                (when (match (get (.handles functions) owner)
+                        (Some [function] (!= function old))
+                        (_ true))
+                  (continue))
+                (let [caller
+                        (match (get (.functions sigs) owner)
+                          (Some [sig] sig)
+                          (_ (break :replace (Err (emit/Signature)))))
+                      expected
+                        (match (get (.c-plans functions) owner)
+                          (Some [plan] (.prototype plan))
+                          (_ (match (emit/prototype! (mut state) sigs caller)
+                               (Ok [type] type)
+                               (Err [error] (break :replace (Err error))))))]
+                  (when (or (not (signatures/foreign? caller))
+                            (not (signatures/interposer-valid? (load (.model state))
+                                                               sigs
+                                                               signature
+                                                               caller))
+                            (not (cond (contains? (.c-views functions) owner)
+                                         (emit/view-valid! (mut state)
+                                                           (load functions)
+                                                           sigs
+                                                           owner
+                                                           old)
+                                       (contains? (.c-aliases functions) owner)
+                                         (emit/alias-valid! (mut state)
+                                                            (load functions)
+                                                            sigs
+                                                            owner
+                                                            old)
+                                       :else
+                                         (and (= expected prototype)
+                                              (match (get (.c-plans functions)
+                                                          owner)
+                                                (Some [plan]
+                                                      (abi/attributes-valid? (load state)
+                                                                             (.module functions)
+                                                                             old
+                                                                             plan))
+                                                (_ (scalar-abi/scalar-attributes-valid? state
+                                                                                        (.module functions)
+                                                                                        old
+                                                                                        sigs
+                                                                                        caller)))))))
+                    (break :replace (Err (emit/Signature))))
+                  (when (and (emit/wasm-module? (.module functions))
+                             (!= (match (get (.c-views functions) owner)
+                                   (Some [view] (.prototype view))
+                                   (_ (match (get (.c-aliases functions) owner)
+                                        (Some [alias] (.prototype alias))
+                                        (_ expected))))
+                                 (.prototype plan)))
+                    (break :replace (Err (emit/ExportType owner))))
+                  (push! (mut owners) owner)))
+              (when (= (len owners) 0) (break :replace (Err (emit/Duplicate))))
+              (emit/LLVMSetValueName2 old c"" 0)
+              (let [function
+                      (match (emit/new-function! (.context state)
+                                                 (.module functions)
+                                                 name
+                                                 (.prototype plan))
+                        (Ok [function] function)
+                        (Err [error]
+                             (emit/LLVMSetValueName2 old
+                                                     name
+                                                     (cast usize
+                                                           (len (from-cstr name))))
+                             (break :replace (Err error))))
+                    (mut definition) (cast u32 (len (.c-definitions functions)))]
+                (for i (range 0 (len (.c-definitions functions)))
+                  (when (= (.function (get (.c-definitions functions) i)) old)
+                    (set! definition (cast u32 i))
+                    (break)))
+                (emit/LLVMSetFunctionCallConv function 0)
+                (abi/attributes! (load state) (.module functions) function plan)
+                (let [entry
+                        (emit/CDefinition
+                          :function function
+                          :signature signature
+                          :plan plan)]
+                  (if (= (cast i64 definition) (len (.c-definitions functions)))
+                      (push! (mut (.c-definitions functions)) entry)
+                      (let [(mut prior)
+                              (.plan (get (.c-definitions functions)
+                                          (cast i64 definition)))]
+                        (abi/close! (mut prior))
+                        (set! (mut (.c-definitions functions))
+                              (cast i64 definition)
+                              entry))))
+                ; HashMap.set! may resize even when updating an existing key. Iterate
+                ; the collected IDs rather than a view of the registry being changed.
+                (for owner owners
+                  ; An alias of the replaced declaration keeps its own prototype too.
+                  (let [declared
+                          (match (get (.c-views functions) owner)
+                            (Some [view] (.prototype view))
+                            (_ (match (get (.c-aliases functions) owner)
+                                 (Some [alias] (.prototype alias))
+                                 (_ prototype))))]
+                    (remove! (mut (.c-aliases functions)) owner)
+                    (set! (mut (.c-views functions))
+                          owner
+                          (emit/CView
+                            :prototype declared
+                            :definition definition)))
+                  (set! (mut (.handles functions)) owner function))
+                (emit/LLVMReplaceAllUsesWith old function)
+                (LLVMDeleteFunction old)
+                (Ok function))))]
+    (free! (mut owners))
+    result))
+
+; A published C definition is a separate boundary. Source recursion and ordinary
+; Coil calls retain the exact original function and its calling convention.
+;; Whether ENTRY's C symbol can be the function itself, as the reference emits a
+;; C export that needs no thunk: every value passes directly, and the function
+;; already has the C prototype, convention and attributes. No other definition
+;; or declaration may hold the symbol.
+(defn direct? [(table (mut layout/Table))
+               (source fields/Table)
+               (index declarations/Index)
+               (parameters kinds/Table)
+               (functions (mut emit/Functions))
+               (registry instances/Table)
+               (entry exports/Entry)] (-> (Result bool Error))
+  (block
+    :direct
+      (let [owner (.owner entry)
+            id (instance registry owner)
+            sig
+              (match (get (.functions (.signatures registry)) id)
+                (Some [sig] sig)
+                (_ (break
+                     :direct (Err (Lowering owner (emit/MissingCallee owner))))))
+            callee
+              (match (get (.handles functions) id)
+                (Some [function] function)
+                (_ (break
+                     :direct (Err (Lowering owner (emit/MissingCallee owner))))))
+            (mut plan)
+              (match (abi/plan! (mut table)
+                                source
+                                index
+                                parameters
+                                (.module functions)
+                                (.signatures registry)
+                                sig)
+                (Ok [plan] plan)
+                (Err [error] (break :direct (Err (Boundary owner error)))))
+            state (p/cast (ptr llvm/Lowerer) (mut (.llvm table)))
+            a (.alc (.nodes (.model state)))
+            name (to-cstr a (.symbol entry))
+            _normalize
+              (when (.default entry)
+                (for i (range 0 (len (.symbol entry)))
+                  (p/store! (p/index name i)
+                            (cast i8 (exports/symbol-byte entry i)))))
+            answer
+              (and (= (p/cast u64
+                              (emit/LLVMGetNamedFunction (.module functions)
+                                                         name))
+                      0)
+                   (block :values
+                     (for value (.parameters plan)
+                       (when (!= (.kind value) 0) (break :values false)))
+                     true)
+                   (= (emit/LLVMGlobalGetValueType callee) (.prototype plan))
+                   (= (emit/LLVMGetFunctionCallConv callee) (.native plan))
+                   (abi/attributes-valid? (load state)
+                                          (.module functions)
+                                          callee
+                                          plan))]
+        (free-cstr a name)
+        (abi/close! (mut plan))
+        (Ok answer))))
+
+;; Give a direct export's function its C symbol, once its body is emitted.
+(defn publish-direct! [(table (mut layout/Table))
+                       (functions (mut emit/Functions))
+                       (registry instances/Table)
+                       (entry exports/Entry)]
+  (-> (Result bool Error))
+  (block
+    :publish
+      (let [owner (.owner entry)
+            id (instance registry owner)
+            callee
+              (match (get (.handles functions) id)
+                (Some [function] function)
+                (_ (break
+                     :publish (Err (Lowering owner (emit/MissingCallee owner))))))
+            state (p/cast (ptr llvm/Lowerer) (mut (.llvm table)))
+            a (.alc (.nodes (.model state)))
+            name (to-cstr a (.symbol entry))
+            _normalize
+              (when (.default entry)
+                (for i (range 0 (len (.symbol entry)))
+                  (p/store! (p/index name i)
+                            (cast i8 (exports/symbol-byte entry i)))))
+            taken
+              (!= (p/cast u64
+                          (emit/LLVMGetNamedFunction (.module functions) name))
+                  0)]
+        (when (not taken)
+          (emit/LLVMSetValueName2 callee
+                                  name
+                                  (cast usize (len (.symbol entry))))
+          (emit/LLVMSetLinkage callee 0))
+        (free-cstr a name)
+        (if taken (Err (Lowering owner (emit/Duplicate))) (Ok true)))))
+
+(defn define! [(table (mut layout/Table))
+               (source fields/Table)
+               (index declarations/Index)
+               (parameters kinds/Table)
+               (functions (mut emit/Functions))
+               (registry instances/Table)
+               (entry exports/Entry)] (-> (Result bool Error))
+  (block
+    :define
+      (let [owner (.owner entry)
+            id (instance registry owner)
+            sig
+              (match (get (.functions (.signatures registry)) id)
+                (Some [sig] sig)
+                (_ (break
+                     :define (Err (Lowering owner (emit/MissingCallee owner))))))
+            callee
+              (match (get (.handles functions) id)
+                (Some [function] function)
+                (_ (break
+                     :define (Err (Lowering owner (emit/MissingCallee owner))))))
+            (mut plan)
+              (match (abi/plan! (mut table)
+                                source
+                                index
+                                parameters
+                                (.module functions)
+                                (.signatures registry)
+                                sig)
+                (Ok [plan] plan)
+                (Err [error] (break :define (Err (Boundary owner error)))))
+            _entry-convention
+              (for value (.parameters plan)
+                (when (!= (.kind value) 0) (set! (.native plan) 0) (break)))
+            state (p/cast (ptr llvm/Lowerer) (mut (.llvm table)))
+            a (.alc (.nodes (.model state)))
+            name (to-cstr a (.symbol entry))
+            _normalize
+              (when (.default entry)
+                (for i (range 0 (len (.symbol entry)))
+                  (p/store! (p/index name i)
+                            (cast i8 (exports/symbol-byte entry i)))))
+            (mut transferred) false
+            result
+              (block
+                :body
+                  (let [old (emit/LLVMGetNamedFunction (.module functions) name)
+                        function
+                          (if (and (!= (p/cast u64 old) 0)
+                                   (or (!= (emit/LLVMGlobalGetValueType old)
+                                           (.prototype plan))
+                                       (not (abi/attributes-valid? (load state)
+                                                                   (.module functions)
+                                                                   old
+                                                                   plan))))
+                              (match (interpose! (mut (.llvm table))
+                                                 (mut functions)
+                                                 (.signatures registry)
+                                                 sig
+                                                 old
+                                                 name
+                                                 plan)
+                                (Ok [function] (set! transferred true) function)
+                                (Err [error]
+                                     (break
+                                       :body
+                                         (Err [bool Error]
+                                              (Lowering owner error)))))
+                              (if (!= (p/cast u64 old) 0)
+                                  old
+                                  (match (emit/new-function! (.context state)
+                                                             (.module functions)
+                                                             name
+                                                             (.prototype plan))
+                                    (Ok [function] function)
+                                    (Err [error]
+                                         (break
+                                           :body
+                                             (Err [bool Error]
+                                                  (Lowering owner error)))))))]
+                    (when (or (!= (emit/LLVMGlobalGetValueType function)
+                                  (.prototype plan))
+                              (!= (LLVMCountBasicBlocks function) 0)
+                              (and (!= (p/cast u64 old) 0)
+                                   (!= (emit/LLVMGetFunctionCallConv function)
+                                       (.native plan)))
+                              (and (!= (p/cast u64 old) 0)
+                                   (not (abi/attributes-valid? (load state)
+                                                               (.module functions)
+                                                               function
+                                                               plan))))
+                      (break
+                        :body
+                          (Err [bool Error] (Lowering owner (emit/Duplicate)))))
+                    (emit/LLVMSetLinkage function 0)
+                    (emit/LLVMSetFunctionCallConv function (.native plan))
+                    (abi/attributes! (load state)
+                                     (.module functions)
+                                     function
+                                     plan)
+                    (abi/forward! (load state)
+                                  (.target table)
+                                  (.module functions)
+                                  function
+                                  callee
+                                  (.signatures registry)
+                                  sig
+                                  plan
+                                  (get (.c-plans functions) id))
+                    ; The definition took over a declaration of its symbol whose
+                    ; prototype it shares: externs aliasing that declaration with
+                    ; other integer widths now call the definition through their own.
+                    (when (not transferred)
+                      (let [(mut aliases) (ArrayList::new [u32] a)]
+                        (for id (.c-aliases functions)
+                          (when (match (get (.handles functions) id)
+                                  (Some [handle] (= handle function))
+                                  (_ false))
+                            (push! (mut aliases) id)))
+                        (when (> (len aliases) 0)
+                          (let [definition
+                                  (cast u32 (len (.c-definitions functions)))]
+                            (push! (mut (.c-definitions functions))
+                                   (emit/CDefinition
+                                     :function function
+                                     :signature sig
+                                     :plan plan))
+                            (set! transferred true)
+                            (for id aliases
+                              (let [declared
+                                      (match (get (.c-aliases functions) id)
+                                        (Some [alias] (.prototype alias))
+                                        (_ (emit/null)))]
+                                (when (and (emit/wasm-module? (.module functions))
+                                           (!= declared (.prototype plan)))
+                                  (free! (mut aliases))
+                                  (break
+                                    :body
+                                      (Err [bool Error]
+                                           (Lowering owner (emit/ExportType id)))))
+                                (remove! (mut (.c-aliases functions)) id)
+                                (set! (mut (.c-views functions))
+                                      id
+                                      (emit/CView
+                                        :prototype declared
+                                        :definition definition))
+                                (when (not (emit/view-valid! (mut (.llvm table))
+                                                             (load functions)
+                                                             (.signatures registry)
+                                                             id
+                                                             function))
+                                  (free! (mut aliases))
+                                  (break
+                                    :body
+                                      (Err [bool Error]
+                                           (Lowering owner (emit/Signature)))))))))
+                        (free! (mut aliases))))
+                    (Ok [bool Error] true)))]
+        (free-cstr a name)
+        (when (not transferred) (abi/close! (mut plan)))
+        result)))

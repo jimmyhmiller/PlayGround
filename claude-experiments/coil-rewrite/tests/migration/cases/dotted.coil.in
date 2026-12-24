@@ -1,0 +1,6 @@
+(module extra.dotted)
+
+(defn t [(m Code)] (-> Code)
+  `(do (coil.arraylist.al-new [i64] (coil.alloc.malloc-allocator))
+       (coil.arraylist.al-len ~m)
+       (coil.hashmap.hm-for [k v ~m] k)))

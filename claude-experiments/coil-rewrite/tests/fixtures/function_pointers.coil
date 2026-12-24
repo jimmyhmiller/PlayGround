@@ -1,0 +1,64 @@
+(module functionPointerFixture)
+(import "coil.cc" :as cc)
+
+(defprimitive address :fnptr-of)
+
+(defprimitive invoke :call-ptr)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive subtract :isub)
+
+(defprimitive at :index)
+
+(defprimitive fetch :load)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defstruct Pair [(x i64) (y i64)])
+
+(defstruct Callback [(call (fnptr (cc/C) [i64] i64))])
+
+(defn identity [T] [(x T)] (-> T)
+  x)
+
+(defn value [(x i64)] (-> i64)
+  x)
+
+(defn wrong [(x i64)] (-> i64)
+  1)
+
+(defn pointer [] (-> (fnptr (cc/C) [i64] i64))
+  (puts c"pointer")
+  (address value))
+
+(defn choose [(first bool)] (-> (fnptr (cc/C) [i64] i64))
+  (if first (address value) (address wrong)))
+
+(defn apply [(f (fnptr (cc/C) [i64] i64)) (x i64)] (-> i64)
+  (invoke f x))
+
+(defn read [(p Pair)] (-> i64)
+  (.x p))
+
+(defn recurse [(n i64)] (-> i64)
+  (if (same n 0) 42 (invoke (address recurse) (subtract n 1))))
+
+(defn generic [T] [(x T)] (-> T)
+  (invoke (address identity [T]) x))
+
+(defn main [] (-> i64)
+  (let [(mut f) (address wrong)
+        cb (Callback :call (address value))
+        fs [(address value) (address wrong)]]
+    (set! f (address value))
+    (if (and (same (invoke (pointer) 42) 42)
+             (same (invoke (fetch f) 42) 42)
+             (same (apply (choose true) 42) 42)
+             (same (invoke (.call cb) 42) 42)
+             (same (invoke (fetch (at fs 0)) 42) 42)
+             (same (invoke (address read) (Pair :x 42 :y 1)) 42)
+             (same (generic [i64] 42) 42)
+             (same (recurse 3) 42))
+        42
+        1)))

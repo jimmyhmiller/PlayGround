@@ -1,0 +1,4 @@
+(defstruct Opt [(name Keyword) (n i64)])
+
+(defn main [] (-> i64)
+  (let [o (Opt :name :x :n 3)] (println "{} {}" (.name o) (.n o)) 0))

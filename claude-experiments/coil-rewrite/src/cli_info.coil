@@ -1,0 +1,333 @@
+(module rewrite.cli_info)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_guide" :as guide)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.toolchain_layout" :as layout)
+(import "coil.alloc" :use [malloc-allocator Allocator])
+(import "coil.scratch" :as scratch)
+(import "coil.io" :use [stderr])
+(import "coil.str" :use [from-cstr to-cstr split starts-with])
+(import "coil.slice" :use [subslice])
+
+(defn argument [(argv (ptr (ptr i8))) (i i64)] (-> (slice u8))
+  (from-cstr (load (index argv i))))
+
+; Read the running executable's sidecar. An unstamped build reports the release
+; version alone; it never borrows another compiler's commit identity.
+(defn version! [(a (dyn Allocator)) (command (slice u8))] (-> i64)
+  (let [stamp
+          (project/read-file a
+                             (to-cstr a
+                                      (project/sconcat3 a
+                                                        (layout/resolve-command a
+                                                                                command)
+                                                        ".toolchain"
+                                                        "")))
+        (mut commit) ""
+        (mut date) ""
+        (mut dirty) false]
+    (for line (split a stamp "\n")
+      (cond (starts-with line "commit ")
+              (set! commit (subslice line 7 (min (len line) 19)))
+            (starts-with line "date ")
+              (set! date (subslice line 5 (min (len line) 15)))
+            (= line "dirty") (set! dirty true)
+            :else 0))
+    (if (= (len commit) 0)
+        (io/write-stdout-all "coil 0.1.0\n")
+        (io/write-stdout-all (project/sconcat3 a
+                                               "coil 0.1.0 (commit "
+                                               commit
+                                               (project/sconcat3 a
+                                                                 (if (> (len date)
+                                                                        0)
+                                                                     (project/sconcat3 a
+                                                                                       ", "
+                                                                                       date
+                                                                                       "")
+                                                                     "")
+                                                                 (if dirty
+                                                                     ", dirty"
+                                                                     "")
+                                                                 ")\n"))))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        sub (if (> argc 1) (argument argv 1) "")
+        configuration (options/prepare-command! a argc argv arena)
+        status
+          (cond (or (= sub "") (= sub "help") (= sub "--help") (= sub "-h"))
+                  (io/write-stdout-all (usage-text))
+                (io/wants-help? argc argv) (io/write-stdout-all (sub-usage sub))
+                (or (= sub "version") (= sub "--version") (= sub "-V"))
+                  (version! a (argument argv 0))
+                (= sub "cheatsheet") (guide/cheatsheet!)
+                (= sub "guide") (guide/guide! a argc argv)
+                (= sub "--print-stdlib-path")
+                  (match (layout/find a (argument argv 0))
+                    (Some [found]
+                          (io/write-stdout-all (project/sconcat3 a
+                                                                 (.libs found)
+                                                                 "\n"
+                                                                 "")))
+                    (_ (missing-library! a (argument argv 0))))
+                :else
+                  (do
+                    (project/ps (stderr)
+                                (project/sconcat3 a
+                                                  "coil: unknown command '"
+                                                  sub
+                                                  "'\n\n"))
+                    (project/ps (stderr) (usage-text))
+                    1))]
+    (scratch/ScratchArena::close! arena)
+    status))
+
+; Public reference text follows pinned c228dd539b4d. It describes the entire
+; compatibility target; command implementations have separate regression gates.
+(defn usage-text [] (-> (slice u8))
+  "coil — the Coil compiler
+
+usage: coil <command> [args]
+
+Build & run
+  run   <file.coil> [flags] [-- args...]   build to a temp exe, run it, propagate its exit code
+  run                                      build+run the ./Coil.toml project
+  build <file.coil> [-o <out>] [flags]     build a native executable
+  build                                    build the ./Coil.toml project
+  install [--root DIR]                     install this package to a user-wide bin directory
+  update [--rollback]                      install the configured binary toolchain atomically
+  check <file.coil> [flags]                typecheck/compile only — no object, exit 0 if it compiles
+  check                                    check every configured project target
+  test  [selector] [--suite NAME]         discover and run project test suites
+  test  <file.coil> [--filter TEXT]...     run matching tests in isolated processes
+  fuzz  <file.coil> [-n N]                 run its (defprop …) under coverage guidance
+  verify                                   fmt, lint, check, build native inputs, and test
+  new   <name>                             scaffold Coil.toml + src/main.coil
+  repl                                     interactive session
+  fmt   [--check|--write] [--width N] [files...]  format files or project sources
+  balance [--check|--write] <files...>     repair unbalanced ()/[] so a file reads again
+  edit  <file.coil> --form ADDR [op]       replace/insert/delete a whole form by name
+  lint  [file.coil]... [--fix|--diff]      run checkers on files or the project
+
+Artifacts
+  emit-obj <file.coil> [-o <out.o>]        build the object file, no link
+  emit-ir  <file.coil>                     print normalized textual LLVM IR
+  dump-ir  <file.coil>                     alias of emit-ir
+  cheader  <file.coil>                     print a C header for (export-c ...) functions
+  build-unit <file.coil> -o <dir>          compile a module ahead of time: an interface + one object
+                                           (consume it with --unit <dir> on build/run/check)
+  cimport  <header.h>                      generate Coil bindings from a C header
+
+Reference
+  cheatsheet                               a short practical language reference
+  guide [topic|--search text|--all]        focused language reference lookup
+  doc   <file.coil>                        markdown for the module's `;;;`-documented surface
+  namespaces                               list bundled standard-library namespaces
+  namespace <name|file.coil>               list every definition, including available docs
+  --version, -V                            print the version
+  --print-stdlib-path                      print the standard-library source directory
+  --help, -h                               this message
+
+Common flags (build / run / emit-obj)
+  -o <out>              exact output path (default: build/release/<name>)
+  --release             select the default optimized, no-symbols profile
+  -O0 / -O1 / -O2 / -O3 LLVM optimization level (default -O3; LLVM backend only)
+  --meta-opt=<n>        -O level for METAPROGRAM objects only (default: follow -O)
+                        -O0 builds ~6x faster and runs much slower — for iterating,
+                        not for anything you intend to run. -O1 costs the built
+                        program almost nothing and still builds ~1.5x faster.
+  --target <triple>     cross-compile (e.g. wasm32-unknown-unknown, x86_64-apple-macosx11.0.0)
+  --backend arm64       use the native arm64 backend instead of LLVM
+  -g, --debug           emit DWARF and use build/debug/ (implies arm64)
+  --debug-checks        bounds, collection, allocator, and stack-return checks
+  --sanitize=address    AddressSanitizer (invalid address/use-after-free)
+  --sanitize=thread     ThreadSanitizer (data races)
+  --sanitize=memory     MemorySanitizer (Linux-only uninitialized reads)
+  --sanitize=undefined  undefined integer/divide/shift operations
+  --debug-runtime       enable debug checks and AddressSanitizer together
+  -l<name>              link a library (e.g. -lm)
+  --link-flag <flag>    pass a raw flag to the linker
+  --lib / --shared      build a static (.a) / shared (.dylib) library
+  --emit-header <h>     also write a C header
+  --use <namespace>     load a metaprogram namespace
+  --quiet               suppress the `wrote <path>` line (run/test pass this)
+
+Pipeline stage dumps (for debugging the compiler itself), each <file.coil>
+  dump-read      the reader's s-expressions
+  dump-ast       the parsed AST
+  dump-load      the AST with imports resolved
+  expand         macro-expanded source
+  dump-expand    the expanded AST
+  dump-hygiene   expanded syntax with lexical scope/origin metadata
+  dump-resolved  after name resolution
+  dump-checked   after type checking
+  dump-mono      after monomorphization
+")
+
+; Static help content is the public reference, not a capability claim. Actual
+; commands remain subject to their own functional compatibility tests.
+(defn sub-usage [(sub (slice u8))] (-> (slice u8))
+  (cond (= sub "lint")
+          "usage: coil lint [file.coil]... [--use <namespace>]... [--target <triple>] [--lint-param KEY=VALUE]... [--fix|--diff] [--max-analyses N] [--verbose]
+
+  (default)      report what the registered checkers say, plus a `help: try:`
+                 line for every fix they propose
+  --use RULE     load an additional project or policy checker
+  --target T     check the program for target triple T instead of the host
+  --lint-param   pass a rule-scoped KEY=VALUE string to loaded checkers
+  --diff         preview the complete --fix fixpoint; write nothing
+  --fix          apply them, re-analysing to a fixpoint
+  --max-analyses N
+                 stop --fix/--diff after N analyses (default 64)
+  --verbose      print a line as each analysis finishes: what it was for, how long it took
+The standard safe-fix profile runs automatically; --use adds project or policy
+rules. A round that produces code which does not compile is REVERTED, so
+--fix can never leave the tree worse than it found it. A plain `coil build`
+never writes to your source; only this command does.
+"
+        (= sub "doc")
+          "usage: coil doc <file.coil>
+
+Prints markdown for every definition carrying a `;;;` doc comment: its name,
+signature, and the doc. A doc comment is a run of lines starting with `;;;`
+DIRECTLY above the definition — a single `;` stays an ordinary comment, so
+documenting something is opt-in. The same rule backs `(primitive/code-doc NODE)` at
+comptime, so doc tooling can be written as a library metaprogram.
+"
+        (= sub "namespace")
+          "usage: coil namespace <name|file.coil> [--name <definition>|--search <text>]
+
+Lists every definition and signature in a namespace; `;;;` docs are included when present.
+"
+        (= sub "namespaces")
+          "usage: coil namespaces
+
+Lists the namespaces bundled into this compiler.
+"
+        (= sub "guide")
+          "usage: coil guide [<topic> [topic...]]|--search <text>|--all
+
+With no arguments, lists compact guide topics. A topic prints only its
+relevant reference section; any number of topics may be combined. --search
+ranks relevant topics and gives excerpts for narrow queries;
+--all prints the complete language guide.
+"
+        (= sub "cimport")
+          "usage: coil cimport <header.h>
+
+Generates Coil bindings from a C header.
+"
+        (= sub "fuzz")
+          "usage: coil fuzz <file.coil> [options]
+
+Runs a COVERAGE-GUIDED FUZZING CAMPAIGN against each of the file's (defprop …)
+properties. The program is built with clang's SanitizerCoverage; worker processes
+mutate a corpus of inputs, keep every input that reaches new code (or reaches it a
+new number of times), and steer mutations with the values failed comparisons
+wanted. Inputs are the generators' choice sequences, so every mutant is a valid
+value of the property's argument types: elements are deleted, repeated and spliced
+between inputs as whole values, never as bytes.
+
+A failure — false, a crash, an AddressSanitizer report, or an input that runs past
+--input-timeout — is minimized by the ordinary shrinker and saved to .coil/pbt/, so
+a plain `coil test` replays it first from then on. The corpus is saved as it grows,
+in .coil/fuzz/<property>/corpus/, and the next campaign starts from it.
+
+  --time SECS          campaign length per property (default 60; 0 = until stopped)
+  -n, --iterations N   stop each worker after N mutated inputs instead
+  --jobs N             worker processes per property, sharing one corpus (default 1)
+  --sanitize=address   build with AddressSanitizer; every generated value gets its
+                       own allocation so an overrun is caught
+  --input-timeout SECS an input running longer is reported as a hang (default 10)
+  --debug-checks       build with bounds and allocation checks (see coil help build)
+  --arena BYTES        per-case arena for generated values (default 8 MiB)
+  --filter SUBSTR      only properties whose name contains SUBSTR
+  --size N             size budget for generated values (default 256)
+  --cases N            random cases each worker generates before mutating (default 200)
+  --seed N             seed for generation and mutation
+  --corpus DIR         read and grow this corpus instead of the default
+  --fuzz-dir DIR       root for campaign files (default .coil/fuzz)
+  --minimize-corpus    replay the corpus, keep only entries that add coverage, stop
+  --status-every SECS  status line interval (default 10; 0 = off)
+  --no-run             build the instrumented binary and stop
+  --keep               keep the build directory (the IR is in program.ll)
+
+Requires the LLVM toolchain that `llvm-config --bindir` names.
+"
+        (= sub "verify")
+          "usage: coil verify
+
+Validates Coil.toml, checks formatting, runs project lint rules, typechecks
+every configured target graph, links the package (which is what validates
+[link]/[cc] — `check` alone never links), and runs all tests.
+"
+        (= sub "new")
+          "usage: coil new <name>
+
+Scaffolds <name>/Coil.toml and <name>/src/main.coil.
+"
+        (= sub "install")
+          "usage: coil install [--root DIR]
+
+Builds the current package and installs its executable as <root>/bin/<package-name>.
+The root is --root DIR, then COIL_INSTALL_ROOT, then ~/.local.
+"
+        (= sub "emit-obj")
+          "usage: coil emit-obj <file.coil> [-o <out.o>]
+
+Builds the object file without linking.
+
+Flags (may appear before or after <file.coil>)
+  -o <out>              output path (default: build/release/<source-or-package-name>)
+  --release             select the default optimized, no-symbols profile
+  --target <triple>     cross-compile (e.g. wasm32-unknown-unknown)
+  --backend arm64       use the native arm64 backend instead of LLVM
+  -g, --debug           emit DWARF and use build/debug/ (implies arm64)
+  --debug-checks        enable zero-cost-when-off runtime safety checks
+  --sanitize=address    instrument with LLVM AddressSanitizer
+  --sanitize=thread     instrument with LLVM ThreadSanitizer
+  --sanitize=memory     instrument with LLVM MemorySanitizer (Linux only)
+  --sanitize=undefined  check undefined integer/divide/shift operations
+  --debug-runtime       enable debug checks and AddressSanitizer together
+  -l<name>              link a library (e.g. -lm)
+  --link-flag <flag>    pass a raw flag to the linker
+  --lib / --shared      build a static (.a) / shared (.dylib) library
+  --emit-header <h>     also write a C header
+  --use <namespace>     load a metaprogram namespace
+  --quiet               suppress the `wrote <path>` line (run/test pass this)
+"
+        (= sub "cheader")
+          "usage: coil cheader <file.coil>
+
+Prints a C header for (export-c ...) functions.
+"
+        (= sub "update")
+          "usage: coil update [--rollback]
+
+COIL_UPDATE_URL names a schema-v1 HTTPS manifest. Authentication headers may be
+provided by COIL_UPDATE_HEADERS or COIL_UPDATE_HEADERS_FILE (one Name: value per line).
+"
+        :else (usage-text)))
+
+(defn missing-library! [(a (dyn Allocator)) (command (slice u8))] (-> i64)
+  (missing-library-for! a command "coil.core"))
+
+(defn missing-library-for! [(a (dyn Allocator))
+                            (command (slice u8))
+                            (want (slice u8))] (-> i64)
+  (project/ps (stderr)
+              (project/sconcat3 a
+                                (project/sconcat3 a
+                                                  "error: cannot find the coil standard library (looking for '"
+                                                  want
+                                                  "')\n  searched upward from the compiler at: ")
+                                (layout/resolve-command a command)
+                                (project/sconcat3 a
+                                                  "\n  and upward from the working directory: "
+                                                  (project/cwd-slice a)
+                                                  "\nnote: a coil installation is <prefix>/bin/coil next to <prefix>/lib/coil/stdlib,\n      and a checkout is a directory holding src/stdlib and src/compiler.\n      The library ships WITH the compiler: install both with\n          python3 scripts/dev.py install\n")))
+  1)

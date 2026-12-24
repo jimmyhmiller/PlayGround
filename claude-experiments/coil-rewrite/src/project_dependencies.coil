@@ -1,0 +1,491 @@
+(module rewrite.project_dependencies)
+(import "rewrite.project_manifest" :as project :use *)
+(import "rewrite.toolchain_layout" :use [dirname])
+(import "rewrite.native_providers" :as providers)
+(import "coil.alloc" :use *)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use *)
+(import "coil.slice" :use *)
+(import "coil.primitive" :as primitive)
+
+(extern system [(ptr i8)] (-> i32))
+
+(extern unlink [(ptr i8)] (-> i32))
+
+(extern chdir [(ptr i8)] (-> i32))
+
+(defn wait-code [(status i64)] (-> i64)
+  (if (< status 0)
+      1
+      (if (= (primitive/iand status 127) 0)
+          (primitive/iand (primitive/ishr status 8) 255)
+          (+ 128 (primitive/iand status 127)))))
+
+(defn m-shell-quoted! [(out (mut StrBuf)) (text (slice u8))] (-> i64)
+  (providers/shell-quote! (mut out) text)
+  0)
+
+(defn ws-line-dir [(line (slice u8))] (-> (slice u8))
+  (let [eq (m-index line (: 61 u8))]
+    (if (< eq 0) "" (subslice line (+ eq 1) (len line)))))
+
+(defn m-contained-path? [(a (dyn Allocator))
+                         (root (slice u8))
+                         (path (slice u8))] (-> bool)
+  (or (= root path) (starts-with path (sconcat a root "/"))))
+
+(defn m-resolve-git-selector! [(a (dyn Allocator)) (d (mut ManifestDep))]
+  (-> i64)
+  (when (= (len (.sha d)) 0)
+    (let [tmp
+            (cat3-d a
+                    ".coil/deps/.resolve-"
+                    (cat3-d a
+                            (i64->str a (hash (.git d)))
+                            (cat3-d a "-" (.name d))))
+          (mut cmd) (StrBuf::new a)]
+      (push-str! (mut cmd) "mkdir -p '.coil/deps' && git ls-remote ")
+      (m-shell-quoted! (mut cmd) (.git d))
+      (if (> (len (.tag d)) 0)
+          (do
+            (push-str! (mut cmd) " ")
+            (m-shell-quoted! (mut cmd) (cat3-d a "refs/tags/" (.tag d)))
+            (push-str! (mut cmd) " ")
+            (m-shell-quoted! (mut cmd)
+                             (cat3-d a "refs/tags/" (cat3-d a (.tag d) "^{}")))
+            (push-str! (mut cmd) " | tail -n 1 | awk '{print $1}' > "))
+          (do
+            (push-str! (mut cmd) " ")
+            (m-shell-quoted! (mut cmd) (cat3-d a "refs/heads/" (.branch d)))
+            (push-str! (mut cmd) " | awk '{print $1}' > ")))
+      (m-shell-quoted! (mut cmd) tmp)
+      (let [rc
+              (wait-code (primitive/cast i64
+                                         (system (to-cstr a
+                                                          (str (load cmd))))))
+            resolved (m-trim (read-file a (to-cstr a tmp)))]
+        (unlink (to-cstr a tmp))
+        (when (or (!= rc 0) (not (m-sha? resolved)))
+          (m-err a
+                 (.line d)
+                 (cat3-d a
+                         "could not resolve git dependency repository '"
+                         (cat3-d a
+                                 (.git d)
+                                 (if (> (len (.tag d)) 0)
+                                     (cat3-d a
+                                             "' tag '"
+                                             (cat3-d a (.tag d) "'"))
+                                     (cat3-d a
+                                             "' branch '"
+                                             (cat3-d a (.branch d) "'"))))))
+          0)
+        (set! (.sha d) resolved))))
+  0)
+
+(defn m-dep-desc [(a (dyn Allocator))
+                  (name (slice u8))
+                  (git (slice u8))
+                  (subdir (slice u8))] (-> (slice u8))
+  (if (> (len subdir) 0)
+      (cat3-d a
+              "git dependency repository '"
+              (cat3-d a
+                      git
+                      (cat3-d a
+                              "' selected subdirectory '"
+                              (cat3-d a subdir "'"))))
+      (cat3-d a "dependency '" (cat3-d a name "'"))))
+
+(defn m-dep-composed? [(a (dyn Allocator))
+                       (deps (ptr (ArrayList ManifestDep)))
+                       (i i64)
+                       (resolved (slice u8))] (-> bool)
+  (let [(mut seen)
+          (match (m-realpath a ".")
+            (Some [p] (= p resolved))
+            (None [] false))]
+    (for [j 0 i]
+      (when (= (.resolved (elem deps j)) resolved)
+        (set! seen true)
+        0)
+      0)
+    (load seen)))
+
+(defn m-compose-dep-inputs! [(a (dyn Allocator))
+                             (src (ptr (ArrayList (slice u8))))
+                             (dst (ptr (ArrayList (slice u8))))
+                             (root (slice u8))] (-> i64)
+  (for [i 0 (len (load src))]
+    (push! dst
+           (if (= (len root) 0)
+               (get (load src) i)
+               (path-join a root (get (load src) i))))
+    0)
+  0)
+
+(defn m-dep-package-id [(m (ptr Manifest)) (root (slice u8))] (-> i64)
+  (let [pkgs (load (field m dep-packages))
+        (mut id) 0]
+    (for [i 0 (len pkgs)]
+      (let [p (get (load pkgs) i)]
+        (when (and (= (load id) 0) (= (.root p) root)) (set! id (.id p)) 0))
+      0)
+    (load id)))
+
+(defn m-new-dep-package! [(a (dyn Allocator))
+                          (m (ptr Manifest))
+                          (name (slice u8))
+                          (root (slice u8))
+                          (roots (ptr (ArrayList (slice u8))))]
+  (-> (ptr ManifestDepPackage))
+  (let [pkgs (load (field m dep-packages))
+        p (box! a ManifestDepPackage (zeroed ManifestDepPackage))]
+    (set! (.id p) (+ (len pkgs) 1))
+    (set! (.name p) name)
+    (set! (.root p) root)
+    (set! (.roots p) roots)
+    (set! (.link p) (m-new-link-set a))
+    (set! (.requires p) (box! a (ArrayList i64) (ArrayList::new [i64] a)))
+    (push! [(ptr ManifestDepPackage)] pkgs p)
+    p))
+
+(defn m-dep-package-requires! [(a (dyn Allocator))
+                               (m (ptr Manifest))
+                               (owner i64)
+                               (id i64)] (-> i64)
+  (when (and (> owner 0) (and (> id 0) (!= owner id)))
+    (let [pkgs (load (field m dep-packages))]
+      (for [i 0 (len pkgs)]
+        (let [p (get (load pkgs) i)]
+          (when (= (.id p) owner)
+            (let [(mut seen) false]
+              (for [j 0 (len (load (.requires p)))]
+                (when (= (get (load (.requires p)) j) id) (set! seen true) 0)
+                0)
+              (unless (load seen) (push! (.requires p) id) 0))
+            0))
+        0))
+    0)
+  0)
+
+(defn m-load-dep-package! [(a (dyn Allocator))
+                           (m (ptr Manifest))
+                           (d (mut ManifestDep))] (-> i64)
+  (let [root (.resolved d)
+        manifest-path (path-join a root "Coil.toml")]
+    (when (!= (primitive/cast i64 (access (to-cstr a manifest-path) 0)) 0)
+      (m-err a
+             (.line d)
+             (cat3-d a
+                     (m-dep-desc a (.name d) (.git d) (.subdir d))
+                     " has no Coil.toml"))
+      0)
+    (let [dm (parse-manifest a (read-file a (to-cstr a manifest-path)))
+          _pointer
+            (when (> (len (.project-path dm)) 0)
+              (m-err a
+                     (.line d)
+                     (cat3-d a
+                             (m-dep-desc a (.name d) (.git d) (.subdir d))
+                             (cat3-d a
+                                     " is a [project] pointer, not a package: depend on '"
+                                     (cat3-d a
+                                             (path-join a
+                                                        root
+                                                        (.project-path dm))
+                                             "'"))))
+              0)
+          roots (m-effective-roots a dm root)]
+      (for [i 0 (len roots)]
+        (let [candidate (path-join a root (get roots i))]
+          (when (= (primitive/cast i64 (access (to-cstr a candidate) 0)) 0)
+            (match (m-realpath a candidate)
+              (Some [p]
+                    (if (m-contained-path? a root p)
+                        (push! (.roots d) p)
+                        (m-err a
+                               (.line d)
+                               (cat3-d a
+                                       (m-dep-desc a
+                                                   (.name d)
+                                                   (.git d)
+                                                   (.subdir d))
+                                       " declares a source root outside the package"))))
+              (None [] 0))
+            0))
+        0)
+      ; A package with no source-root directory (no src/ or tests/ and no declared
+      ; roots) keeps its modules at its top level: the package directory is its
+      ; root, exactly as for a dependency without a manifest.
+      (when (= (len (load (.roots d))) 0)
+        (push! (.roots d) root)
+        0)
+      (let [xs (load (field dm exclude))]
+        (for [i 0 (len xs)]
+          (push! (.excludes d) (path-join a root (get xs i)))
+          0))
+      ; Explicit module mappings are part of the dependency package boundary.
+      ; Reader mappings name namespaces rather than paths and are copied as-is.
+      (let [maps (load (field dm modules))]
+        (for [i 0 (len maps)]
+          (let [x (elem maps i)]
+            (m-add-mapping! a
+                            (load (field m modules))
+                            "modules"
+                            (.key x)
+                            (path-join a root (.value x))
+                            (.line x)))
+          0))
+      (let [maps (load (field dm readers))]
+        (for [i 0 (len maps)]
+          (let [x (elem maps i)]
+            (m-add-mapping! a
+                            (load (field m readers))
+                            "readers"
+                            (.key x)
+                            (.value x)
+                            (.line x)))
+          0))
+      ; This package's own link contribution, recorded under its own id. Inputs
+      ; whose meaning is filesystem-relative are anchored at the selected package.
+      (let [pkg (m-new-dep-package! a m (.name d) root (.roots d))
+            native (load (field dm native-deps))
+            link (.link pkg)]
+        (m-dep-package-requires! a m (.owner d) (.id pkg))
+        ; Compose transitive Coil dependencies. Relative path dependencies belong
+        ; to the selected package, so make them absolute before the root resolver
+        ; processes the newly appended records. Each one is owned by this package,
+        ; so loading this package's code also brings what it depends on.
+        (let [nested (load (field dm deps))]
+          (for [i 0 (len (load nested))]
+            (let [(mut nd) (get (load nested) i)]
+              (when (> (len (.path nd)) 0)
+                (set! (.path nd) (path-join a root (.path nd)))
+                0)
+              (set! (.owner nd) (.id pkg))
+              (push! (load (field m deps)) (load nd)))
+            0))
+        (for [i 0 (len (load native))]
+          (let [(mut x) (get (load native) i)]
+            (when (> (len (.flags-command x)) 0)
+              (set! (.flags-command x) (path-join a root (.flags-command x)))
+              0)
+            (push! (.native-deps link) (load x)))
+          0)
+        (m-compose-dep-inputs! a
+                               (load (field dm frameworks))
+                               (.frameworks link)
+                               "")
+        (m-compose-dep-inputs! a (load (field dm libs)) (.libs link) "")
+        (m-compose-dep-inputs! a (load (field dm flags)) (.flags link) "")
+        (m-compose-dep-inputs! a
+                               (load (field dm search-paths))
+                               (.search-paths link)
+                               root)
+        (m-compose-dep-inputs! a (load (field dm objects)) (.objects link) root)
+        (m-compose-dep-inputs! a (load (field dm sources)) (.sources link) root)
+        (m-compose-dep-inputs! a
+                               (load (field dm include-dirs))
+                               (.include-dirs link)
+                               root)
+        (m-compose-dep-inputs! a (load (field dm ccflags)) (.ccflags link) "")
+        0)
+      0)))
+
+(defn enclosing-workspace-root [(a (dyn Allocator))] (-> (Option (slice u8)))
+  (let [here (cwd-slice a)
+        (mut dir) (dirname here)
+        (mut found) (None [(slice u8)])]
+    (block
+      :search
+        (while (and (> (len dir) 1) (!= dir here))
+          (let [text (read-file a (to-cstr a (sconcat a dir "/Coil.toml")))]
+            (when (> (len text) 0)
+              (let [m (parse-manifest a text)]
+                (when (m-workspace? m)
+                  (when (= (chdir (to-cstr a dir)) 0)
+                    (let [packages (m-workspace-packages a m)
+                          (mut member) false]
+                      (for line (split a packages "\n")
+                        (let [d (ws-line-dir line)]
+                          (when (and (> (len d) 0)
+                                     (match (m-realpath a d)
+                                       (Some [real] (= real here))
+                                       (None [] false)))
+                            (set! member true))))
+                      (chdir (to-cstr a here))
+                      (when member (set! found (Some dir)))))
+                  (return-from :search 0)))))
+          (set! dir (dirname dir))))
+    found))
+
+(defn m-absorb-workspace-deps! [(a (dyn Allocator)) (m (ptr Manifest))] (-> i64)
+  (unless (m-workspace? m)
+    (match (enclosing-workspace-root a)
+      (Some [root]
+            (let [ws
+                    (parse-manifest a
+                                    (read-file a
+                                               (to-cstr a
+                                                        (path-join a
+                                                                   root
+                                                                   "Coil.toml"))))
+                  wdeps (load (field ws deps))
+                  deps (load (field m deps))]
+              (for [i 0 (len (load wdeps))]
+                (let [(mut d) (get (load wdeps) i)]
+                  (unless (block :declared
+                            (for [j 0 (len (load deps))]
+                              (when (= (.name (get (load deps) j)) (.name d))
+                                (break :declared true)))
+                            false)
+                    (when (> (len (.path d)) 0)
+                      (set! (.path d) (path-join a root (.path d)))
+                      0)
+                    (push! deps (load d))
+                    0)))
+              0))
+      (None [] 0)))
+  0)
+
+(defn m-prepare-deps [(a (dyn Allocator)) (m (ptr Manifest))] (-> i64)
+  (m-absorb-workspace-deps! a m)
+  (let [deps (load (field m deps))
+        (mut i) 0]
+    (loop (if (>= (load i) (len (load deps)))
+              (break)
+              (let [(mut d) (get (load deps) (load i))]
+                (when (> (len (.git d)) 0)
+                  (m-resolve-git-selector! a (mut d))
+                  0)
+                (if (> (len (.path d)) 0)
+                    (match (m-realpath a (.path d))
+                      (Some [p]
+                            (do (set! (.checkout d) p) (set! (.resolved d) p) 0))
+                      (None []
+                            (m-err a
+                                   (.line d)
+                                   (cat3-d a
+                                           "dependency '"
+                                           (cat3-d a
+                                                   (.name d)
+                                                   "' path does not exist")))))
+                    (let [cache
+                            (cat3-d a
+                                    ".coil/deps/"
+                                    (cat3-d a
+                                            (i64->str a (hash (.git d)))
+                                            (cat3-d a "-" (.sha d))))
+                          (mut cmd) (StrBuf::new a)]
+                      (push-str! (mut cmd)
+                                 "mkdir -p '.coil/deps' && if [ -d ")
+                      (m-shell-quoted! (mut cmd) (cat3-d a cache "/.git"))
+                      (push-str! (mut cmd) " ]; then test \"$(git -C ")
+                      (m-shell-quoted! (mut cmd) cache)
+                      (push-str! (mut cmd) " remote get-url origin)\" = ")
+                      (m-shell-quoted! (mut cmd) (.git d))
+                      (push-str! (mut cmd) " && if [ \"$(git -C ")
+                      (m-shell-quoted! (mut cmd) cache)
+                      (push-str! (mut cmd) " rev-parse HEAD)\" != ")
+                      (m-shell-quoted! (mut cmd) (.sha d))
+                      (push-str! (mut cmd) " ]; then git -C ")
+                      (m-shell-quoted! (mut cmd) cache)
+                      (push-str! (mut cmd) " checkout --detach --force ")
+                      (m-shell-quoted! (mut cmd) (.sha d))
+                      (push-str! (mut cmd) "; fi")
+                      (push-str! (mut cmd) "; else git clone --no-checkout ")
+                      (m-shell-quoted! (mut cmd) (.git d))
+                      (push-str! (mut cmd) " ")
+                      (m-shell-quoted! (mut cmd) cache)
+                      (push-str! (mut cmd) " && git -C ")
+                      (m-shell-quoted! (mut cmd) cache)
+                      (push-str! (mut cmd) " checkout --detach ")
+                      (m-shell-quoted! (mut cmd) (.sha d))
+                      (push-str! (mut cmd) "; fi")
+                      (let [rc
+                              (primitive/cast i64
+                                              (system (to-cstr a
+                                                               (str (load cmd)))))]
+                        (unless (= (wait-code rc) 0)
+                          (m-err a
+                                 (.line d)
+                                 (cat3-d a
+                                         "could not fetch dependency '"
+                                         (cat3-d a
+                                                 (.name d)
+                                                 "' at requested sha")))))
+                      (match (m-realpath a cache)
+                        (Some [p]
+                              (do
+                                (set! (.checkout d) p)
+                                (if (> (len (.subdir d)) 0)
+                                    (let [selected (path-join a p (.subdir d))]
+                                      (match (m-realpath a selected)
+                                        (Some [sp]
+                                              (if (m-contained-path? a p sp)
+                                                  (set! (.resolved d) sp)
+                                                  (m-err a
+                                                         (.line d)
+                                                         (cat3-d a
+                                                                 "git dependency repository '"
+                                                                 (cat3-d a
+                                                                         (.git d)
+                                                                         (cat3-d a
+                                                                                 "' selected subdirectory '"
+                                                                                 (cat3-d a
+                                                                                         (.subdir d)
+                                                                                         "' escapes the checkout")))))))
+                                        (None []
+                                              (m-err a
+                                                     (.line d)
+                                                     (cat3-d a
+                                                             "git dependency repository '"
+                                                             (cat3-d a
+                                                                     (.git d)
+                                                                     (cat3-d a
+                                                                             "' selected subdirectory '"
+                                                                             (cat3-d a
+                                                                                     (.subdir d)
+                                                                                     "' does not exist"))))))))
+                                    (set! (.resolved d) p))
+                                0))
+                        (None []
+                              (m-err a
+                                     (.line d)
+                                     (cat3-d a
+                                             "dependency cache for '"
+                                             (cat3-d a
+                                                     (.name d)
+                                                     "' is unavailable")))))))
+                (cond ; already part of the build: composed once. Its link record
+                      ; exists, so only the new edge to it is recorded.
+                      (m-dep-composed? a deps (load i) (.resolved d))
+                        (m-dep-package-requires! a
+                                                 m
+                                                 (.owner d)
+                                                 (m-dep-package-id m
+                                                                   (.resolved d)))
+                      ; a package: its manifest is the dependency boundary
+                      (or (> (len (.subdir d)) 0)
+                          (= (primitive/cast i64
+                                             (access (to-cstr a
+                                                              (path-join a
+                                                                         (.resolved d)
+                                                                         "Coil.toml"))
+                                                     0))
+                             0))
+                        (m-load-dep-package! a m (mut d))
+                      ; a bare directory of modules
+                      :else (do (push! (.roots d) (.resolved d)) 0))
+                (set! deps (load i) (load d))
+                (set! i (primitive/iadd (load i) 1)))))
+    0))
+
+; One preparation per manifest value; immutable dependency checkouts are source
+; inputs, not cached compiler artifacts. The command owns all prepared metadata.
+(defn prepare! [(a (dyn Allocator)) (manifest (ptr Manifest))] (-> i64)
+  (unless (.deps-prepared manifest)
+    (m-prepare-deps a manifest)
+    (set! (.deps-prepared manifest) true))
+  0)

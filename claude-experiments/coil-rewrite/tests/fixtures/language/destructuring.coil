@@ -1,0 +1,33 @@
+(defstruct Point [(x i64) (y i64)])
+
+(defn sum-pair [([a b] (slice i64))] (-> i64)
+  (+ a b))
+
+(defn pt-sum [((Point :x x :y y) Point)] (-> i64)
+  (+ x y))
+
+(defn pt [((as w (Point :x x)) Point)] (-> i64)
+  (+ x (.y w)))
+
+(defn main [] (-> i64)
+  (let [[a b & rest] [10 20 30 40]
+        (Point :x px) (Point :x 1 :y 2)
+        [f _ h :as all] [1 2 3]
+        s (: [1 2 3] (slice i64))
+        [p q] s
+        (mut t) 0]
+    (for [u v] [[1 2] [3 4]] (set! t (+ t (* u v))))
+    (println "{} {} {} {} {} {} {} {} {} {} {} {}"
+             a
+             b
+             (len rest)
+             px
+             f
+             h
+             (len all)
+             p
+             q
+             t
+             (sum-pair [3 4])
+             (+ (pt-sum (Point :x 3 :y 4)) (pt (Point :x 3 :y 4))))
+    0))

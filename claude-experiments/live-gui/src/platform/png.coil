@@ -1,0 +1,80 @@
+(module gui.platform.png)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "gui.platform.objc" :use [nsstring])
+
+; Writing pixels to a PNG file with ImageIO: what `snapshot!` saves the
+; window's picture with.
+(extern CGColorSpaceCreateDeviceRGB :cc (cc/C) [] (-> (ptr i8)))
+
+(extern CGBitmapContextCreate
+        :cc
+        (cc/C)
+        [(ptr u8) i64 i64 i64 i64 (ptr i8) u32]
+        (-> (ptr i8)))
+
+(extern CGBitmapContextCreateImage :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern CFURLCreateFromFileSystemRepresentation
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr u8) i64 bool]
+        (-> (ptr i8)))
+
+(extern CGImageDestinationCreateWithURL
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) i64 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern CGImageDestinationAddImage :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> void))
+
+(extern CGImageDestinationFinalize :cc (cc/C) [(ptr i8)] (-> bool))
+
+(extern CFRelease :cc (cc/C) [(ptr i8)] (-> void))
+
+; kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little: BGRA bytes in memory
+(const BITMAP-INFO-BGRX u32 8198)
+
+;;; Write WIDTH x HEIGHT BGRA pixels (top row first) to PATH as a PNG. False if
+;;; the file could not be written.
+(defn write-png [(path (slice u8)) (pixels (ptr u8)) (width i64) (height i64)]
+  (-> bool)
+  (let [space (CGColorSpaceCreateDeviceRGB)
+        context
+          (CGBitmapContextCreate pixels
+                                 width
+                                 height
+                                 8
+                                 (* 4 width)
+                                 space
+                                 BITMAP-INFO-BGRX)
+        image (CGBitmapContextCreateImage context)
+        url
+          (CFURLCreateFromFileSystemRepresentation (primitive/cast (ptr i8) 0)
+                                                   (data path)
+                                                   (len path)
+                                                   false)
+        destination
+          (CGImageDestinationCreateWithURL url
+                                           (nsstring c"public.png")
+                                           1
+                                           (primitive/cast (ptr i8) 0))]
+    (if (= (primitive/cast i64 destination) 0)
+        (do
+          (CFRelease url)
+          (CFRelease image)
+          (CFRelease context)
+          (CFRelease space)
+          false)
+        (do
+          (CGImageDestinationAddImage destination
+                                      image
+                                      (primitive/cast (ptr i8) 0))
+          (let [ok (CGImageDestinationFinalize destination)]
+            (CFRelease destination)
+            (CFRelease url)
+            (CFRelease image)
+            (CFRelease context)
+            (CFRelease space)
+            ok)))))

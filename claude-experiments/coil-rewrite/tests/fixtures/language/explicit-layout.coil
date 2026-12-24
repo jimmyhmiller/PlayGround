@@ -1,0 +1,23 @@
+(import "coil.layout" :as layout)
+
+(defstruct Reg :layout (layout/Explicit) :size 64 :align 8
+  [(id i32 :at 0) (data i64 :at 48)])
+
+(defstruct U :layout (layout/Explicit) [(a i64 :at 0) (b i32 :at 0)])
+
+(defstruct Auto [(x i32 :at 4) (y i8 :at 0)])
+
+(defn main [] (-> i64)
+  (let [(mut r) (zeroed Reg)
+        (mut u) (zeroed U)]
+    (set! (.data r) 5)
+    (set! (.a u) -1)
+    (+ (.data r)
+       (cast i64 (sizeof Reg))
+       (cast i64 (alignof Reg))
+       (cast i64 (sizeof U))
+       (cast i64 (alignof U))
+       (cast i64 (.b u))
+       (cast i64 (sizeof Auto))
+       (cast i64 (alignof Auto))
+       (cast i64 (offsetof Reg data)))))

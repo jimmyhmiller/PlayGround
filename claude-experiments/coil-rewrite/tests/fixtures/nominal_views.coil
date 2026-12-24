@@ -1,0 +1,50 @@
+(defprimitive allocate :alloc-stack)
+
+(defprimitive same :icmp-eq)
+
+(defstruct Pair [(x i64) (y i64)])
+
+(defstruct Outer [(pair Pair)])
+
+(defstruct Box [T] [(value T)])
+
+(defsum Choice (Empty) (Value [(x i64)]))
+
+(defstruct Holder [(box (Box i64)) (choice Choice)])
+
+(defn read [(p Pair)] (-> i64)
+  (.x p))
+
+(defn forward [(p Pair)] (-> i64)
+  (read p))
+
+(defn nested [(p Outer)] (-> i64)
+  (forward (.pair p)))
+
+(defn generic [T] [(p (Box T))] (-> T)
+  (.value p))
+
+(defn change [(p (mut Pair))] (-> i64)
+  (set! (.x p) 42)
+  0)
+
+(defn observe [(p Pair) (ignored i64)] (-> i64)
+  (.x p))
+
+(defn ignore-choice [(value Choice)] (-> i64)
+  42)
+
+(defn main [] (-> i64)
+  (let [p (allocate Outer)
+        h (allocate Holder)]
+    (set! (.x (.pair p)) 1)
+    (set! (.y (.pair p)) 9)
+    (set! (.value (.box h)) 42)
+    (let [seen (observe (.pair p) (change (mut (.pair p))))]
+      (if (same seen 42)
+          (if (same (nested p) 42)
+              (if (same (generic [i64] (.box h)) 42)
+                  (ignore-choice (.choice h))
+                  3)
+              2)
+          1))))

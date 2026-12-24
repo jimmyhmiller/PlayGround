@@ -1,0 +1,409 @@
+(module rewrite.code_fields)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+(defstruct Request
+  [(variant u32) (owner u32) (file u32) (first u32) (count u32) (start u32)])
+
+;; FILE of the Code context's store as STORE numbers it: the same ID in one
+;; store, else the file holding the same path and text (a fork, such as a
+;; whole-program transform's input, can number its files differently). The
+;; same text parses to the same tree, so node IDs carry over. 0 when none.
+(defn same-text? [(x sources/File) (y sources/File)] (-> bool)
+  (and (= (len (.bytes x)) (len (.bytes y)))
+       (or (= (p/cast u64 (.data (.bytes x))) (p/cast u64 (.data (.bytes y))))
+           (= (slice (.bytes x)) (slice (.bytes y))))))
+
+(defn corresponding-file [(context (ref code/Context))
+                          (store sources/Store)
+                          (file u32)] (-> (Option u32))
+  (let [mine (load (.store context))]
+    (cond (>= (cast i64 file) (len (.files mine))) (None)
+          :else
+            (let [x (get (.files mine) (cast i64 file))]
+              (if (and (< (cast i64 file) (len (.files store)))
+                       (= (slice (.path x))
+                          (slice (.path (get (.files store) (cast i64 file)))))
+                       (same-text? x (get (.files store) (cast i64 file))))
+                  (Some file)
+                  (block :found
+                    (for i (range 0 (len (.files store)))
+                      (let [y (get (.files store) i)]
+                        (when (and (= (slice (.path x)) (slice (.path y)))
+                                   (same-text? x y))
+                          (break :found (Some (cast u32 i))))))
+                    (None)))))))
+
+;; The module the last `(module NAME)` header before SITE's top-level form names,
+;; read from the Code context's own tree, as SOURCE knows that name.
+(defn header-module [(context (ref code/Context))
+                     (source (ptr loader/Session))
+                     (site sources/Site)] (-> (Option u32))
+  (let [mine (load (.store context))]
+    (if (>= (cast i64 (.file site)) (len (.files mine)))
+        (None)
+        (let [tree (code/tree context (.file site))
+              src (slice (.bytes (get (.files mine) (cast i64 (.file site)))))
+              at (get (.nodes tree) (cast i64 (.node site)))
+              (mut current) (None [u32])
+              (mut node) (.first (get (.nodes tree) 0))]
+          (block :found
+            (loop (when (= node 0) (break))
+              (let [form (get (.nodes tree) (cast i64 node))
+                    head (.first form)]
+                (when (and (= (.tag form) 5)
+                           (!= head 0)
+                           (syntax/symbol? (get (.nodes tree) (cast i64 head)))
+                           (= (syntax/text tree
+                                           src
+                                           (get (.nodes tree) (cast i64 head)))
+                              "module"))
+                  (let [name (.next (get (.nodes tree) (cast i64 head)))]
+                    (when (!= name 0)
+                      (let [module
+                              (modules/lookup (.graph source)
+                                              (names/find (.symbols source)
+                                                          (syntax/text tree
+                                                                       src
+                                                                       (get (.nodes tree)
+                                                                            (cast i64
+                                                                                  name)))))]
+                        (set! current (if (= module 0) (None) (Some module)))))))
+                (when (and (<= (.lo form) (.lo at)) (>= (.hi form) (.hi at)))
+                  (break :found current))
+                (set! node (.next form))))
+            (None))))))
+
+; Syntax retains the namespace where it was authored, even when a macro in
+; another module receives it. Raw admitted source uses its enclosing form.
+(defn namespace [(context (ref code/Context))
+                 (source (ptr loader/Session))
+                 (head (ptr i8))
+                 (caller u32)] (-> u32)
+  (block :namespace
+    (let [identity (code/effective-identity context head)
+          definition (code/definition-module identity)]
+      (when (> (len definition) 0)
+        (match (modules/lookup-definition-context (.graph source)
+                                                  (names/find (.symbols source)
+                                                              definition))
+          (Some [module] (break :namespace module))
+          (_ 0))))
+    (when (= (p/cast u64 (.store context))
+             (p/cast u64 (p/cast (ptr sources/Store) (mut (.store source)))))
+      ; Code a macro built has no source: it is written in the module expanding.
+      (when (and (!= (.expansion context) 0)
+                 (match (code/origin-of context head)
+                   (Ok [(None)] true)
+                   (_ false)))
+        (break :namespace (.expansion context))))
+    ; A checked fork of the session (a whole-program transform's input) holds
+    ; the same files under the same IDs; their sites mean the same here.
+    (match (code/origin-of context head)
+      (Ok [(Some [written])]
+          (let [site
+                  (match (corresponding-file context
+                                             (.store source)
+                                             (.file written))
+                    (Some [file]
+                          (sources/Site :file file :node (.node written)))
+                    ; A file the session holds only expanded: its own module
+                    ; headers name the module, which the session knows by name.
+                    (_ (match (header-module context source written)
+                         (Some [module] (break :namespace module))
+                         (_ (break
+                              :namespace
+                                (if (and (> caller 0)
+                                         (< (cast i64 caller)
+                                            (len (.declarations (.index source)))))
+                                    (.module (get (.declarations (.index source))
+                                                  (cast i64 caller)))
+                                    0))))))
+                tree (code/tree context (.file written))
+                at (get (.nodes tree) (cast i64 (.node site)))]
+            (for form (.forms (.graph source))
+              (when (= (.file form) (.file site))
+                (let [file
+                        (get (.files (.store source)) (cast i64 (.file form)))]
+                  (match (.tree file)
+                    (Some [tree]
+                          (let [node (get (.nodes tree) (cast i64 (.node form)))]
+                            (when (and (<= (.lo node) (.lo at))
+                                       (>= (.hi node) (.hi at)))
+                              (break :namespace (.module form)))))
+                    (_ 0)))))
+            ; Generated source belongs to the module of the file it was generated from.
+            (let [logical
+                    (modules/logical-file (.source-files (.graph source))
+                                          (.file site))]
+              (when (!= logical (.file site))
+                (for form (.forms (.graph source))
+                  (when (= (.file form) logical)
+                    (break :namespace (.module form))))))
+            ; A whole-program transform may have replaced the file's forms; its
+            ; module headers still place each top-level form, as the loader did.
+            (match (get (.contexts (.graph source)) (.file site))
+              (Some [file-context]
+                    (let [src
+                            (slice (.bytes (get (.files (.store source))
+                                                (cast i64 (.file site)))))
+                          (mut current) (.module file-context)
+                          (mut node) (.first (get (.nodes tree) 0))]
+                      (loop (when (= node 0) (break))
+                        (let [form (get (.nodes tree) (cast i64 node))
+                              head (.first form)]
+                          (when (and (= (.tag form) 5)
+                                     (!= head 0)
+                                     (syntax/symbol? (get (.nodes tree)
+                                                          (cast i64 head)))
+                                     (= (syntax/text tree
+                                                     src
+                                                     (get (.nodes tree)
+                                                          (cast i64 head)))
+                                        "module"))
+                            (let [name
+                                    (.next (get (.nodes tree) (cast i64 head)))]
+                              (when (!= name 0)
+                                (let [module
+                                        (modules/lookup (.graph source)
+                                                        (names/find (.symbols source)
+                                                                    (syntax/text tree
+                                                                                 src
+                                                                                 (get (.nodes tree)
+                                                                                      (cast i64
+                                                                                            name)))))]
+                                  (when (!= module 0) (set! current module))))))
+                          (when (and (<= (.lo form) (.lo at))
+                                     (>= (.hi form) (.hi at)))
+                            (break :namespace current))
+                          (set! node (.next form))))))
+              (_ 0))))
+      (_ 0))
+    (if (and (> caller 0)
+             (< (cast i64 caller) (len (.declarations (.index source)))))
+        (.module (get (.declarations (.index source)) (cast i64 caller)))
+        0)))
+
+(defn head! [(context (mut code/Context)) (node (ptr i8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [tag (try! (code/tag context node))
+             head
+               (if (or (= tag 5) (= tag 6))
+                   (let [(mut cursor) (try! (code/cursor (mut context) node))]
+                     (match (code/next! context (mut cursor))
+                       (Some [head] head)
+                       (_ (break
+                            :try
+                              (Err (code/Expected (try! (code/origin-of context
+                                                                        node))))))))
+                   node)]
+         (when (not (code/symbol? (try! (code/tag context head))))
+           (break
+             :try (Err (code/Expected (try! (code/origin-of context head))))))
+         (Ok head))))
+
+(defn resolve-head-mask! [(context (ref code/Context))
+                          (source (ptr loader/Session))
+                          (head (ptr i8))
+                          (caller u32)
+                          (mask u32)]
+  (-> (Result u32 code/Error))
+  (try
+    (when (= (p/cast u64 source) 0)
+      (break :try (Err (code/MissingEnvironment))))
+    (let [bindings
+            (match (.table source)
+              (Some [table] table)
+              (_ (break :try (Err (code/MissingEnvironment)))))
+          env
+            (resolver/Environment
+              :bindings bindings
+              :graph (.graph source)
+              :store (.store source)
+              :symbols (.symbols source)
+              :index (.index source))
+          module (namespace context source head caller)
+          text (try! (code/text context head))
+          identity (code/effective-identity context head)
+          (mut qualified) false]
+      (for byte text (when (= byte (: 46 u8)) (set! qualified true)))
+      ; A reflected type is the one its binding names, else the one its
+      ; spelling names where it was written, as the reference resolves a type
+      ; reference: a name a macro builds (code-symbol, syntax->datum) names
+      ; the declarations it was written beside.
+      (let [hygienic
+              (if qualified
+                  (resolver/lookup-direct-text env module text mask)
+                  (resolver/lookup-identity env
+                                            module
+                                            text
+                                            (.scope identity)
+                                            (code/definition-module identity)
+                                            (.datum identity)
+                                            mask))
+            found
+              (if (and (= (.first hygienic) 0) (not qualified))
+                  (resolver/lookup-text env module text mask)
+                  hygienic)]
+        (when (and (= (.first found) 0) (= mask 48))
+          (break
+            :try
+              (Err (code/Unscoped (try! (code/origin-of context head))
+                                  (match (names/intern! (mut (.symbols source))
+                                                        text)
+                                    (Some [name] name)
+                                    (_ 0))
+                                  module))))
+        (when (or (= (.first found) 0) (!= (.second found) 0))
+          (break
+            :try (Err (code/Expected (try! (code/origin-of context head))))))
+        (Ok (.first found))))))
+
+(defn resolve-head! [(context (ref code/Context))
+                     (source (ptr loader/Session))
+                     (head (ptr i8))
+                     (caller u32)]
+  (-> (Result u32 code/Error))
+  (resolve-head-mask! context source head caller 48))
+
+(defn resolve! [(context (mut code/Context))
+                (source (ptr loader/Session))
+                (node (ptr i8))
+                (caller u32)]
+  (-> (Result u32 code/Error))
+  (try (resolve-head! context source (try! (head! (mut context) node)) caller)))
+
+(defn shape! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (node (ptr i8))
+              (caller u32)]
+  (-> (Result u64 code/Error))
+  (try (let [head (try! (head! (mut context) node))]
+         (match (resolve-head! context source head caller)
+           (Ok [owner]
+               (Ok (if (= (.kind (get (.declarations (.index source))
+                                      (cast i64 owner)))
+                          4)
+                       (: 0 u64)
+                       1)))
+           (Err [(code/Expected [_])] (Ok 2))
+           (Err [(code/Unscoped [_ _ _])] (Ok 2))
+           (Err [error] (Err error))))))
+
+(defn request! [(context (mut code/Context))
+                (source (ptr loader/Session))
+                (node (ptr i8))
+                (caller u32)]
+  (-> (Result Request code/Error))
+  (try (let [owner (try! (resolve! (mut context) source node caller))]
+         (let [decl (get (.declarations (.index source)) (cast i64 owner))
+               _struct
+                 (when (!= (.kind decl) 4)
+                   (break
+                     :try
+                       (Err (code/Expected (try! (code/origin-of context node))))))
+               file (get (.files (.store source)) (cast i64 (.file decl)))
+               tree
+                 (match (.tree file)
+                   (Some [tree] tree)
+                   (_ (break :try (Err (code/MissingSource)))))
+               header
+                 (match (headers/read tree (slice (.bytes file)) decl)
+                   (Ok [header] header)
+                   (_ (break
+                        :try
+                          (Err (code/Expected (try! (code/origin-of context
+                                                                    node)))))))
+               first (.first (get (.nodes tree) (cast i64 (.body header))))
+               (mut field) first
+               (mut count) (: 0 u32)
+               shared
+                 (= (p/cast u64 (.store context))
+                    (p/cast u64
+                            (p/cast (ptr sources/Store) (mut (.store source)))))
+               site (sources/Site :file (.file decl) :node (.body header))]
+           ; Reuse the existing Code child index. No reflection-specific cache
+           ; or per-field Code descriptors survive a query.
+           (when shared
+             (match (get (.indices context) (code/sources-key site))
+               (Some [span]
+                     (break
+                       :try
+                         (Ok (Request
+                               :variant 0
+                               :owner owner
+                               :file (.file decl)
+                               :first first
+                               :count (.count span)
+                               :start (.start span)))))
+               (_ 0)))
+           (loop (when (= field 0) (break))
+             (let [entry (get (.nodes tree) (cast i64 field))
+                   name (.first entry)]
+               (when (or (!= (.tag entry) 5)
+                         (= name 0)
+                         (not (syntax/symbol? (get (.nodes tree)
+                                                   (cast i64 name))))
+                         (= (.next (get (.nodes tree) (cast i64 name))) 0))
+                 (break
+                   :try
+                     (Err (code/Expected (try! (code/origin-of context node))))))
+               (set! count (+ count 1))
+               (set! field (.next entry))))
+           (let [start
+                   (if shared
+                       (do
+                         (try! (code/admit! (mut context) (.file decl)))
+                         (.start (try! (code/index! (mut context)
+                                                    (code/pointer context site)))))
+                       (: 4294967295 u32))]
+             (Ok (Request
+                   :variant 0
+                   :owner owner
+                   :file (.file decl)
+                   :first first
+                   :count count
+                   :start start)))))))
+
+(defn name! [(context (mut code/Context))
+             (source (ptr loader/Session))
+             (request Request)
+             (index i64)]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (when (= (p/cast u64 source) 0)
+      (break :try (Err (code/MissingEnvironment))))
+    (when (or (< index 0) (>= (cast u64 index) (cast u64 (.count request))))
+      (break :try (Err (code/ReflectionIndex index (.count request)))))
+    (let [file (get (.files (.store source)) (cast i64 (.file request)))
+          tree
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (break :try (Err (code/MissingSource)))))
+          (mut field)
+            (if (= (.start request) (: 4294967295 u32))
+                (.first request)
+                (get (.children context) (+ (cast i64 (.start request)) index)))]
+      (when (= (.start request) (: 4294967295 u32))
+        (for i (range 0 index)
+          (set! field (.next (get (.nodes tree) (cast i64 field))))))
+      (let [entry (get (.nodes tree) (cast i64 field))
+            name (get (.nodes tree) (cast i64 (.first entry)))
+            text (syntax/text tree (slice (.bytes file)) name)]
+        (match (storage/atom! (mut (.generated context))
+                              (None [sources/Site])
+                              (p/ior (: 1 u32) storage/LEXICAL)
+                              text)
+          (Some [node] (Ok node))
+          (_ (Err (code/Capacity))))))))

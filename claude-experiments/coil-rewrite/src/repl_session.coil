@@ -1,0 +1,970 @@
+(module rewrite.repl_session)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as imports)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.trait_queries" :as trait-queries)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.reporting"
+        :use
+        [reported-errors? compilation-reported! failure compile-error
+         expansion-error diagnostic])
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.repl_native" :as native)
+(import "coil.reader" :as r)
+(import "coil.alloc" :as alloc :use [malloc-allocator Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.io" :as io :use [stdout stderr])
+(import "coil.str" :use [StrBuf format! from-cstr to-cstr free-cstr])
+(import "coil.slice" :use [subslice])
+(import "coil.pmap" :use [PMap])
+(import "coil.str" :use [keyops-borrowed])
+(import "coil.primitive" :as p)
+
+; The terminal's implicit first submission: the session namespace and the
+; modules its printers and Var policy use.
+(defn prelude-text [] (-> (slice u8))
+  "(module replsession) (import \"coil.primitive\" :as primitive) (import \"coil.fmt\") (import \"coil.io\") (import \"coil.repl\")")
+
+; An accepted submission's expanded forms. FILE belongs to the session's own
+; store, which leases it into each later candidate; NODES are its top-level
+; forms in program order. Expansion already happened, once, when it was accepted.
+(defstruct Accepted [(file u32) (nodes (ArrayList u32)) (module (slice u8))])
+
+; One source handed to a candidate. DISPLAY is the byte offset its diagnostics
+; count line 1 from: the terminal shows an expression as typed, not the entry
+; function it was compiled inside.
+(defstruct Piece [(name (slice u8)) (text (slice u8)) (display i64)])
+
+; What a candidate compiles, besides the accepted environment. MODE is the
+; terminal mode of the original: 0 compiles definitions, 1 evaluates and
+; prints, 2 checks an expression's type without running it.
+(defstruct Request
+  [(submission (Option Piece))
+   (expression (slice u8))
+   (entry (slice u8))
+   (mode u32)])
+
+(defstruct Session
+  [(a (dyn Allocator))
+   (config inputs/Inputs)
+   (scope environment/Scope)
+   (machine target/Machine)
+   (code retained/State)
+   (store sources/Store)
+   (accepted (ArrayList Accepted))
+   ; Namespaces the terminal's submissions define into, in order of creation.
+   (modules (ArrayList (slice u8)))
+   (module (slice u8))
+   ; The namespace the candidate being compiled defines into.
+   (target (slice u8))
+   (started bool)
+   (native native/State)
+   ; What `:defs` lists: every definition the environment holds.
+   (definitions (ArrayList (slice u8)))
+   ; The file each accepted submission has in the candidate being compiled.
+   (placed (ArrayList u32))])
+
+(defn copy-text [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)] (push-str! (mut out) text) (str out)))
+
+; The session reads the project in the working directory exactly as `coil build`
+; would: its manifest, namespace roots, mappings and language settings.
+(defn open! [(session (mut Session)) (argv0 (ptr i8))] (-> i64)
+  (let [a (malloc-allocator)
+        cwd (project/cwd-slice a)
+        (mut text) (StrBuf::new a)]
+    (format! (mut text) "{}/<jit>" cwd)
+    (let [args
+            [argv0 c"build" (to-cstr a (str text)) c"-O0" (p/cast (ptr i8) 0)]]
+      (match (inputs/prepare! a
+                              4
+                              (data (: args (slice (ptr i8))))
+                              (mut (.scope session)))
+        (Err [error]
+             (fmt (stderr) "error: {}\n" (.message error))
+             (.status error))
+        (Ok [config]
+            (set! (.config session) config)
+            (match (target/open-native! (mut (.machine session)) a 0)
+              (Err [error]
+                   (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+                   (target/free-error! a error)
+                   1)
+              (Ok [_]
+                  (set! (.checks (.machine session)) (.checks config))
+                  (match (native/open! (mut (.native session)) a)
+                    (Err [error]
+                         (fmt (stderr)
+                              "{}: {}\n"
+                              (.phase error)
+                              (.message error))
+                         (target/free-error! a error)
+                         1)
+                    (Ok [_] 0)))))))))
+
+(defn new [] (-> Session)
+  (let [a (malloc-allocator)]
+    (Session
+      :a a
+      :config (zeroed inputs/Inputs)
+      :scope (environment/new a)
+      :machine (zeroed target/Machine)
+      :code (retained/new a)
+      :store (sources/new a)
+      :accepted (ArrayList::new [Accepted] a)
+      :modules
+        (let [(mut modules) (ArrayList::new [(slice u8)] a)]
+          (push! (mut modules) "replsession")
+          modules)
+      :module "replsession"
+      :target "replsession"
+      :started false
+      :native (native/new a)
+      :definitions (ArrayList::new [(slice u8)] a)
+      :placed (ArrayList::new [u32] a))))
+
+(defn release-accepted! [(session (mut Session))] (-> void)
+  (for item (.accepted session)
+    (let [(mut nodes) (.nodes item)] (free! (mut nodes))))
+  (clear! (mut (.accepted session)))
+  (sources/free-store! (mut (.store session)))
+  (set! (.store session) (sources/new (.a session))))
+
+(defn close! [(session (mut Session))] (-> void)
+  (release-accepted! (mut session))
+  (native/close! (mut (.native session)))
+  (retained/close! (mut (.code session)))
+  (target/close! (mut (.machine session))))
+
+; ---- candidate construction ---------------------------------------------------
+
+(defsum Built (Ready [(entry u32)]) (Failed))
+
+(defn module-id! [(source (mut loader/Session)) (name (slice u8))] (-> u32)
+  (match (names/intern! (mut (.symbols source)) name)
+    (Some [id] (modules/lookup (.graph source) id))
+    (_ 0)))
+
+; A file's top-level forms join MODULE as the loader's own forms do, and its
+; imports become dependency edges.
+(defn adopt-forms! [(source (mut loader/Session))
+                    (file u32)
+                    (nodes (slice u32))
+                    (module u32)] (-> (Result bool r/Diag))
+  (block :adopt
+    (set! (mut (.contexts (.graph source)))
+          file
+          (modules/Context
+            :module module
+            :declared module
+            :root false
+            :bundled false))
+    (let [entry (get (.files (.store source)) (cast i64 file))
+          tree
+            (match (.tree entry)
+              (Some [tree] tree)
+              (_ (break :adopt (Ok true))))
+          text (slice (.bytes entry))]
+      (for node nodes
+        (push! (mut (.forms (.graph source)))
+               (modules/Form
+                 :file file
+                 :node node
+                 :module module))
+        (when (= (imports/symbol-name tree text (.first (imports/at tree node)))
+                 "import")
+          (match (imports/parse (mut (.symbols source)) tree text file node)
+            (Ok [import]
+                (push! (mut (.edges (.graph source)))
+                       (modules/Edge :module module :import import)))
+            (Err [diag] (break :adopt (Err diag)))))))
+    (Ok true)))
+
+(defn top-level-nodes [(a (dyn Allocator)) (source loader/Session) (file u32)]
+  (-> (ArrayList u32))
+  (let [(mut nodes) (ArrayList::new [u32] a)
+        entry (get (.files (.store source)) (cast i64 file))]
+    (match (.tree entry)
+      (Some [tree]
+            (let [(mut node) (.first (imports/at tree 0))]
+              (loop (when (= node 0) (break))
+                (push! (mut nodes) node)
+                (set! node (imports/next tree node)))))
+      (_ 0))
+    nodes))
+
+; Index forms added after the language closure, as loader/require! does, and
+; rebuild name resolution over the whole graph.
+(defn index-from! [(source (mut loader/Session)) (first i64)]
+  (-> (Result bool loader/Failure))
+  (block :index
+    (for i (range first (len (.forms (.graph source))))
+      (let [form (get (.forms (.graph source)) i)
+            file (get (.files (.store source)) (cast i64 (.file form)))
+            tree
+              (match (.tree file)
+                (Some [tree] tree)
+                (_ (break :index (Err (loader/State)))))]
+        (match (declarations/collect-form! (mut (.index source))
+                                           (mut (.symbols source))
+                                           (.module form)
+                                           (.file form)
+                                           tree
+                                           (slice (.bytes file))
+                                           (.node form))
+          (Err [message]
+               (break
+                 :index
+                   (Err (loader/Diagnostic (imports/diagnostic tree
+                                                               (.file form)
+                                                               (.node form)
+                                                               message)))))
+          (_ 0))))
+    (match (bindings/build (.alc (.loaded source))
+                           (mut (.symbols source))
+                           (.graph source)
+                           (.store source))
+      (Err [diag] (Err (loader/Diagnostic diag)))
+      (Ok [table]
+          (match (.table source)
+            (Some [old] (let [(mut old) old] (bindings/free-table! (mut old))))
+            (_ 0))
+          (set! (.table source) (Some table))
+          (Ok true)))))
+
+(defn add-piece! [(source (mut loader/Session)) (piece Piece)]
+  (-> (Result u32 r/Diag))
+  (match (sources/add! (mut (.store source))
+                       (.alc (.files (.store source)))
+                       (.name piece)
+                       (.text piece)
+                       (r/default-reader-config))
+    (Err [diag] (Err diag))
+    (Ok [file]
+        (when (> (.display piece) 0)
+          (set! (mut (.lines (elem (mut (.files (.store source)))
+                                   (cast i64 file))))
+                0
+                (cast u32 (.display piece))))
+        (Ok file))))
+
+; The candidate program: the language closure of the prelude, the accepted
+; environment, then this submission and its transaction entry. Everything
+; loaded before the submission is the accepted environment, which program-wide
+; passes do not see.
+(defn build! [(session (mut Session))
+              (source (mut loader/Session))
+              (request Request)] (-> Built)
+  (block
+    :build
+      (let [config (.config session)
+            a (.a session)]
+        (when (and (!= (p/cast u64 (.native config)) 0)
+                   (> (len (.entries (.native config))) 0))
+          (set! (.packages source) (native-links/state (.native config))))
+        (for root (.library-roots config)
+          (match (loader/discover-library! (mut source)
+                                           root
+                                           (slice (.exclusions config)))
+            (Err [error] (failure source error) (break :build (Failed)))
+            (_ 0)))
+        (match (loader/configure-workspace! (mut source) (.workspace config))
+          (Err [error] (failure source error) (break :build (Failed)))
+          (_ 0))
+        (for mapping (.mappings config)
+          (match (loader/map-source! (mut source)
+                                     (.key mapping)
+                                     (.value mapping))
+            (Err [error] (failure source error) (break :build (Failed)))
+            (_ 0)))
+        (for root (.roots config)
+          (match (if (catalog/coil-file? root)
+                     (loader/discover! (mut source)
+                                       root
+                                       (slice (.exclusions config)))
+                     (loader/discover-guest! (mut source) root))
+            (Err [error] (failure source error) (break :build (Failed)))
+            (_ 0)))
+        (let [entry
+                (match (add-piece! (mut source)
+                                   (Piece
+                                     :name "<jit>"
+                                     :text (prelude-text)
+                                     :display 0))
+                  (Ok [file] file)
+                  (Err [diag] (diagnostic source diag) (break :build (Failed))))
+              manifest (.manifest config)]
+          (match (loader/run-language-source! (mut source)
+                                              entry
+                                              (loader/Language
+                                                :prelude
+                                                  (if (> (len (.language-prelude manifest))
+                                                         0)
+                                                      (.language-prelude manifest)
+                                                      "coil.core")
+                                                :bundled
+                                                  (.language-stdlib manifest)
+                                                :hermetic
+                                                  (= (.language-stdlib-profile manifest)
+                                                     "hermetic")
+                                                :providers
+                                                  (slice (load (.language-core-providers manifest)))))
+            (Err [error] (failure source error) (break :build (Failed)))
+            (_ 0))
+          ; The accepted environment: the namespaces submissions opened, then
+          ; their accepted forms.
+          (let [first (len (.forms (.graph source)))
+                edges (len (.edges (.graph source)))]
+            (for name (.modules session)
+              (when (= (module-id! (mut source) name) 0)
+                (when (not (open-module! (mut source) a name))
+                  (break :build (Failed)))))
+            (clear! (mut (.placed session)))
+            (for item (.accepted session)
+              (let [file
+                      (match (sources/share! (mut (.store source))
+                                             (mut (.store session))
+                                             (.file item))
+                        (Ok [file] file)
+                        (_ (fmt (stderr)
+                                "error: cannot share an accepted REPL submission\n")
+                           (break :build (Failed))))
+                    module (module-id! (mut source) (.module item))]
+                (when (= module 0)
+                  (fmt (stderr)
+                       "error: the accepted REPL namespace '{}' is not loaded\n"
+                       (.module item))
+                  (break :build (Failed)))
+                (push! (mut (.placed session)) file)
+                (match (adopt-forms! (mut source)
+                                     file
+                                     (slice (.nodes item))
+                                     module)
+                  (Err [diag] (diagnostic source diag) (break :build (Failed)))
+                  (_ 0))))
+            (match (loader/load-imports! (mut source) edges)
+              (Err [error] (failure source error) (break :build (Failed)))
+              (_ 0))
+            (match (index-from! (mut source) first)
+              (Err [error] (failure source error) (break :build (Failed)))
+              (_ 0)))
+          (when (.started session)
+            (for file (range 0 (len (.files (.store source))))
+              (set! (mut (.accepted (.graph source))) (cast u32 file) true)))
+          ; The submission and its entry. `(module NAME)` selects the namespace
+          ; the submission and later ones define into.
+          (let [first (len (.forms (.graph source)))
+                edges (len (.edges (.graph source)))
+                submission
+                  (match (.submission request)
+                    (Some [piece]
+                          (match (add-piece! (mut source) piece)
+                            (Ok [file] file)
+                            (Err [diag]
+                                 (diagnostic source diag)
+                                 (break :build (Failed)))))
+                    (_ (: 0 u32)))
+                (mut nodes)
+                  (if (= submission 0)
+                      (ArrayList::new [u32] a)
+                      (top-level-nodes a (load source) submission))
+                _declared (set! (.target session) (.module session))
+                _header
+                  (when (> (len nodes) 0)
+                    (match (declared-module (load source)
+                                            submission
+                                            (get nodes 0))
+                      (Some [name]
+                            (set! (.target session) (copy-text a name))
+                            (for i (range 1 (len nodes))
+                              (set! (mut nodes) (- i 1) (get nodes i)))
+                            (pop! (mut nodes))
+                            0)
+                      (_ 0)))
+                _opened
+                  (when (and (= (module-id! (mut source) (.target session)) 0)
+                             (not (open-module! (mut source)
+                                                a
+                                                (.target session))))
+                    (break :build (Failed)))
+                module (module-id! (mut source) (.target session))
+                _module
+                  (when (= module 0)
+                    (fmt (stderr)
+                         "error: the REPL namespace '{}' is not loaded\n"
+                         (.target session))
+                    (break :build (Failed)))
+                _adopted
+                  (when (!= submission 0)
+                    (match (adopt-forms! (mut source)
+                                         submission
+                                         (slice nodes)
+                                         module)
+                      (Err [diag]
+                           (diagnostic source diag)
+                           (free! (mut nodes))
+                           (break :build (Failed)))
+                      (_ 0)))
+                _nodes (free! (mut nodes))
+                (mut text) (StrBuf::new a)
+                entry-name (entry-name session (len (.files (.store source))))
+                prefix
+                  (cond (= (.mode request) 1)
+                          " [] (-> i64) (do (coil.repl/show) "
+                        (= (.mode request) 2) " [] (-> i64) (do "
+                        (= (.mode request) 3)
+                          " [] (-> i64) (let* [__repl_value "
+                        :else " [] (-> i64) ")
+                _text (format! (mut text) "(defn* {}{}" entry-name prefix)
+                display (if (= (.mode request) 0) 0 (len (str text)))
+                _body
+                  (cond (= (.mode request) 0)
+                          (format! (mut text) "{})\n" (.entry request))
+                        (= (.mode request) 3)
+                          (format! (mut text)
+                                   "{}\n {}))\n"
+                                   (.expression request)
+                                   (.entry request))
+                        :else
+                          (format! (mut text)
+                                   "{}\n 0))\n"
+                                   (.expression request)))
+                entry-file
+                  (match (add-piece! (mut source)
+                                     (Piece
+                                       :name
+                                         (if (= (.mode request) 0)
+                                             "<jit entry>"
+                                             "<repl>")
+                                       :text (str text)
+                                       :display display))
+                    (Ok [file] file)
+                    (Err [diag]
+                         (diagnostic source diag)
+                         (break :build (Failed))))]
+            (let [(mut nodes) (top-level-nodes a (load source) entry-file)]
+              (match (adopt-forms! (mut source) entry-file (slice nodes) module)
+                (Err [diag]
+                     (diagnostic source diag)
+                     (free! (mut nodes))
+                     (break :build (Failed)))
+                (_ 0))
+              (free! (mut nodes)))
+            (match (loader/load-imports! (mut source) edges)
+              (Err [error] (failure source error) (break :build (Failed)))
+              (_ 0))
+            (match (index-from! (mut source) first)
+              (Err [error] (failure source error) (break :build (Failed)))
+              (_ 0))
+            (Ready entry-file))))))
+
+; `(module NAME)` as a submission's first form.
+(defn declared-module [(source loader/Session) (file u32) (node u32)]
+  (-> (Option (slice u8)))
+  (let [entry (get (.files (.store source)) (cast i64 file))]
+    (match (.tree entry)
+      (Some [tree]
+            (let [form (imports/at tree node)
+                  text (slice (.bytes entry))]
+              (if (and (= (.tag form) 5)
+                       (= (imports/symbol-name tree text (.first form))
+                          "module")
+                       (!= (imports/next tree (.first form)) 0))
+                  (Some (imports/symbol-name tree
+                                             text
+                                             (imports/next tree (.first form))))
+                  (None [(slice u8)]))))
+      (_ (None [(slice u8)])))))
+
+; A namespace a submission opened is declared by a source of its own, as a
+; file's module header declares one.
+(defn open-module! [(source (mut loader/Session))
+                    (a (dyn Allocator))
+                    (name (slice u8))] (-> bool)
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text) "(module {})" name)
+    (match (add-piece! (mut source)
+                       (Piece
+                         :name "<jit>"
+                         :text (str text)
+                         :display 0))
+      (Err [diag] (diagnostic source diag) false)
+      (Ok [file]
+          (match (modules/scan! (mut (.graph source))
+                                (mut (.symbols source))
+                                (.store source)
+                                file)
+            (Err [diag] (diagnostic source diag) false)
+            (Ok [_] true))))))
+
+; The entry's name carries the number of sources the candidate registered
+; before it, as the reference numbers it by its source id.
+(defn entry-name [(session (ref Session)) (sid i64)] (-> (slice u8))
+  (let [(mut text) (StrBuf::new (.a session))]
+    (format! (mut text) "__coil_jit_entry_{}" sid)
+    (str text)))
+
+; The value the transaction entry's body computes, as checked: the first
+; element of its `(do …)` after every transform ran.
+(defn entry-value [(source loader/Session) (file u32) (form u32)] (-> u32)
+  (let [entry (get (.files (.store source)) (cast i64 file))]
+    (match (.tree entry)
+      (Some [tree]
+            (let [(mut child) (.first (imports/at tree form))]
+              (for _ (range 0 4)
+                (when (!= child 0) (set! child (imports/next tree child))))
+              (if (or (= child 0)
+                      (!= (.tag (imports/at tree child)) 5)
+                      (!= (imports/symbol-name tree
+                                               (slice (.bytes entry))
+                                               (.first (imports/at tree child)))
+                          "do"))
+                  (: 0 u32)
+                  (imports/next tree (.first (imports/at tree child))))))
+      (_ 0))))
+
+; ---- evaluation -----------------------------------------------------------------
+
+(defn report-compile! [(source loader/Session) (error compiler/Error)] (-> void)
+  (diagnostics/flush! (.diagnostics source))
+  (compile-error source error)
+  (compiler/free-error! (.alc (.files (.store source))) error))
+
+; The type the checker gave the submitted expression, references removed, or 0.
+(defn expression-type [(prepared (ref compiler/Prepared))
+                       (source loader/Session)
+                       (file u32)
+                       (node u32)] (-> u32)
+  (let [facts (.semantic prepared)]
+    (if (or (= node 0) (= (p/cast u64 facts) 0))
+        (: 0 u32)
+        (match (semantic/find (load facts)
+                              (.store source)
+                              (sources/Site :file file :node node))
+          (Some [fact]
+                (let [model (load (.model facts))
+                      (mut type) (.type fact)]
+                  (loop (when (or (= type 0)
+                                  (>= (cast i64 type) (len (.nodes model))))
+                          (break))
+                    (let [node (get (.nodes model) (cast i64 type))]
+                      (if (or (= (.kind node) k/REFERENCE)
+                              (= (.kind node) k/MUTABLE-REFERENCE))
+                          (set! type (get (types/arguments model type) 0))
+                          (break))))
+                  type))
+          (_ 0)))))
+
+; The declaration MODULE.NAME, or 0.
+(defn declaration [(source loader/Session)
+                   (module (slice u8))
+                   (name (slice u8))] (-> u32)
+  (let [module-name (names/find (.symbols source) module)
+        item (names/find (.symbols source) name)]
+    (if (or (= module-name 0) (= item 0))
+        (: 0 u32)
+        (let [module (modules/lookup (.graph source) module-name)]
+          (if (= module 0)
+              (: 0 u32)
+              (declarations/lookup (.index source) module item))))))
+
+; How the terminal prints a value of TYPE: 0 nothing (void, Never, or a value
+; coil.repl's print transform printed from its structure), 1 through Debug,
+; 2 through Display.
+(defn printer [(prepared (ref compiler/Prepared))
+               (source loader/Session)
+               (type u32)] (-> u32)
+  (block
+    :printer
+      (let [facts (.semantic prepared)]
+        (when (or (= type 0) (= (p/cast u64 facts) 0)) (break :printer 0))
+        (let [model (.model facts)
+              kind (.kind (get (.nodes (load model)) (cast i64 type)))]
+          (when (or (= kind k/VOID) (= kind k/NEVER)) (break :printer 0))
+          (match (.traits facts)
+            (Some [context]
+                  (let [(mut traits)
+                          (ArrayList::new [u32] (.alc (.files (.store source))))
+                        debug (declaration source "coil.fmt" "Debug")
+                        display (declaration source "coil.fmt" "Display")
+                        answer
+                          (match (trait-queries/implemented-expanded! (mut traits)
+                                                                      (mut model)
+                                                                      (.impls context)
+                                                                      (.bounds context)
+                                                                      type)
+                            (Err [_] (: 0 u32))
+                            (Ok [_]
+                                (let [(mut found) (: 0 u32)]
+                                  (for trait traits
+                                    (when (and (!= debug 0) (= trait debug))
+                                      (set! found 1)))
+                                  (when (= found 0)
+                                    (for trait traits
+                                      (when (and (!= display 0)
+                                                 (= trait display))
+                                        (set! found 2))))
+                                  found)))]
+                    (free! (mut traits))
+                    answer))
+            (_ 0))))))
+
+; Submitted forms the candidate accepted, minus its transaction entry: expanded,
+; checked syntax that later candidates read as the environment.
+(defn accept! [(session (mut Session))
+               (source (mut loader/Session))
+               (entry u32)] (-> bool)
+  (block
+    :accept
+      (let [a (.a session)
+            entry-decl (get (.declarations (.index source)) (cast i64 entry))
+            (mut files) (HashMap::new-scalar [u32 u32] a)
+            (mut present) (HashMap::new-scalar [u64 bool] a)]
+        ; Accepted forms the submission retired are gone from the environment.
+        (for form (.forms (.graph source))
+          (set! (mut present) (declarations/key (.file form) (.node form)) true))
+        (for i (range 0 (len (.accepted session)))
+          (when (< i (len (.placed session)))
+            (let [file (get (.placed session) i)
+                  item (elem (mut (.accepted session)) i)
+                  (mut kept) 0]
+              (for k (range 0 (len (.nodes item)))
+                (let [node (get (.nodes item) k)]
+                  (when (contains? present (declarations/key file node))
+                    (set! (mut (.nodes item)) kept node)
+                    (set! kept (+ kept 1)))))
+              (while (> (len (.nodes item)) kept) (pop! (mut (.nodes item)))))))
+        (free! (mut present))
+        (for form (.forms (.graph source))
+          (when (modules/accepted? (.graph source) (.file form)) (continue))
+          (when (and (= (.file form) (.file entry-decl))
+                     (= (.node form) (.node entry-decl)))
+            (continue))
+          (let [module-name
+                  (get (.modules (.graph source)) (cast i64 (.module form)))
+                name
+                  (if (= module-name 0)
+                      ""
+                      (names/spelling (.symbols source) module-name))
+                (mut ours) false]
+            (for item (.modules session) (when (= item name) (set! ours true)))
+            (when ours
+              (let [file (get (.files (.store source)) (cast i64 (.file form)))
+                    head
+                      (match (.tree file)
+                        (Some [tree]
+                              (imports/symbol-name tree
+                                                   (slice (.bytes file))
+                                                   (.first (imports/at tree
+                                                                       (.node form)))))
+                        (_ ""))]
+                ; Module headers are loader metadata, restated by the prelude.
+                (when (= head "module") (continue)))
+              (let [slot
+                      (match (get files (.file form))
+                        (Some [slot] slot)
+                        (_ (let [shared
+                                   (match (sources/share! (mut (.store session))
+                                                          (mut (.store source))
+                                                          (.file form))
+                                     (Ok [file] file)
+                                     (_ (break :accept false)))
+                                 slot (cast u32 (len (.accepted session)))]
+                             (push! (mut (.accepted session))
+                                    (Accepted
+                                      :file shared
+                                      :nodes (ArrayList::new [u32] a)
+                                      :module (copy-text a name)))
+                             (set! (mut files) (.file form) slot)
+                             slot)))]
+                (push! (mut (.nodes (elem (mut (.accepted session))
+                                          (cast i64 slot))))
+                       (.node form))))))
+        (free! (mut files))
+        true)))
+
+(defsum Outcome (Ran [(status i64)]) (Rejected) (Printed [(method u32)]))
+
+; Compile one candidate and, unless it only reports a type, run its entry.
+(defn attempt! [(session (mut Session)) (request Request)] (-> Outcome)
+  (let [a (.a session)
+        (mut source) (loader/new-lazy a)
+        (mut prepared) (compiler/new-prepared source)
+        _retain (set! (.retain-checked prepared) true)
+        machine (.machine session)
+        config (.config session)
+        outcome
+          (block
+            :attempt
+              (let [built (build! (mut session) (mut source) request)
+                    (mut entry-file) (: 0 u32)]
+                (match built
+                  (Ready [file] (set! entry-file file))
+                  (Failed []
+                          (diagnostics/flush! (.diagnostics source))
+                          (break :attempt (Rejected))))
+                (match (expand/session-prepared! (mut source)
+                                                 machine
+                                                 (.expansion-limit config)
+                                                 (p/cast (ptr retained/State)
+                                                         (mut (.code session)))
+                                                 (mut prepared))
+                  (Err [error]
+                       (diagnostics/flush! (.diagnostics source))
+                       (expansion-error source error)
+                       (expand/free-error! a error)
+                       (break :attempt (Rejected)))
+                  (_ 0))
+                (when (reported-errors? source)
+                  (compilation-reported! source)
+                  (break :attempt (Rejected)))
+                (match (compiler/ensure-prepared! (mut prepared)
+                                                  (mut source)
+                                                  machine)
+                  (Err [error]
+                       (report-compile! source error)
+                       (break :attempt (Rejected)))
+                  (_ 0))
+                (match (compiler/check-retained! (mut prepared)
+                                                 (mut source)
+                                                 entry-file
+                                                 machine)
+                  (Err [error]
+                       (report-compile! source error)
+                       (break :attempt (Rejected)))
+                  (_ 0))
+                (diagnostics/flush! (.diagnostics source))
+                (when (reported-errors? source)
+                  (compilation-reported! source)
+                  (break :attempt (Rejected)))
+                (let [owner
+                        (declaration source
+                                     (.target session)
+                                     (entry-name session (cast i64 entry-file)))
+                      type
+                        (if (or (= (.mode request) 0) (= owner 0))
+                            (: 0 u32)
+                            (let [decl
+                                    (get (.declarations (.index source))
+                                         (cast i64 owner))]
+                              (expression-type prepared
+                                               source
+                                               (.file decl)
+                                               (entry-value source
+                                                            (.file decl)
+                                                            (.node decl)))))]
+                  (when (= owner 0)
+                    (fmt (stderr)
+                         "error: the REPL transaction entry was not declared\n")
+                    (break :attempt (Rejected)))
+                  (when (= (.mode request) 2)
+                    (let [(mut text) (StrBuf::new a)]
+                      (match (native/type-text! (mut text)
+                                                (load (.model (.semantic prepared)))
+                                                (compiler/environment source)
+                                                type)
+                        (Ok [_]
+                            (io/print-str (stdout) (str text))
+                            (io/write-byte (stdout) (: 10 u8)))
+                        (Err [message]
+                             (fmt (stderr) "error: {}\n" message)
+                             (break :attempt (Rejected)))))
+                    (break :attempt (Ran 0)))
+                  (when (= (.mode request) 1)
+                    (let [method (printer prepared source type)]
+                      (when (!= method 0) (break :attempt (Printed method)))))
+                  (match (native/run! (mut (.native session))
+                                      (mut prepared)
+                                      (mut source)
+                                      entry-file
+                                      machine
+                                      owner)
+                    (Err [_]
+                         (diagnostics/flush! (.diagnostics source))
+                         (break :attempt (Rejected)))
+                    (Ok [status]
+                        (when (= (.mode request) 0)
+                          (when (and (.started session)
+                                     (not (accept! (mut session)
+                                                   (mut source)
+                                                   owner)))
+                            (fmt (stderr)
+                                 "error: cannot retain the accepted REPL submission\n"))
+                          (when (!= (.target session) (.module session))
+                            (let [(mut known) false]
+                              (for name (.modules session)
+                                (when (= name (.target session))
+                                  (set! known true)))
+                              (when (not known)
+                                (push! (mut (.modules session))
+                                       (.target session))))
+                            (set! (.module session) (.target session))))
+                        (record-definitions! (mut session) (load source) owner)
+                        (Ran status))))))]
+    (compiler/close-prepared! (mut prepared))
+    (loader/free-session! (mut source))
+    outcome))
+
+; One transaction: its Code session state commits only once its entry ran.
+(defn transact! [(session (mut Session)) (request Request)] (-> i64)
+  (match (retained/begin! (mut (.code session)))
+    (Err [_]
+         (fmt (stderr)
+              "error: the REPL session cannot begin another submission\n")
+         1)
+    (Ok [_]
+        (let [initial (attempt! (mut session) request)
+              outcome
+                (match initial
+                  ; A value printed through Debug or Display: compile the
+                  ; printer around the expression as the submission.
+                  (Printed [method]
+                           (retained/clear! (mut (.staged (.code session))))
+                           (retained/clear! (mut (.candidate-artifacts (.code session))))
+                           (set! (.condition (.code session)) 0)
+                           (attempt! (mut session)
+                                     (Request
+                                       :submission (None [Piece])
+                                       :expression (.expression request)
+                                       :entry
+                                         (if (= method 1)
+                                             "__repl_formatter (coil.primitive.alloc-stack coil.fmt.Formatter)] (coil.fmt.Formatter::init __repl_formatter (coil.io.stdout)) (coil.fmt.debug-fmt __repl_value __repl_formatter) (coil.fmt.print-nl (coil.io.stdout)) 0"
+                                             "__repl_formatter (coil.primitive.alloc-stack coil.fmt.Formatter)] (coil.fmt.Formatter::init __repl_formatter (coil.io.stdout)) (coil.fmt.display-fmt __repl_value __repl_formatter) (coil.fmt.print-nl (coil.io.stdout)) 0")
+                                       :mode 3)))
+                  (_ initial))]
+          (match outcome
+            (Ran [status]
+                 (if (= (.mode request) 2)
+                     (retained/abort! (mut (.code session)))
+                     (retained/commit! (mut (.code session))))
+                 status)
+            (_ (retained/abort! (mut (.code session))) 1))))))
+
+(defn compile! [(session (mut Session)) (text (slice u8)) (entry (slice u8))]
+  (-> i64)
+  (transact! (mut session)
+             (Request
+               :submission
+                 (Some (Piece
+                         :name "<jit>"
+                         :text text
+                         :display 0))
+               :expression ""
+               :entry entry
+               :mode 0)))
+
+(defn evaluate! [(session (mut Session))
+                 (expression (slice u8))
+                 (type-only bool)] (-> i64)
+  (transact! (mut session)
+             (Request
+               :submission (None [Piece])
+               :expression expression
+               :entry ""
+               :mode (if type-only 2 1))))
+
+(defn start! [(session (mut Session))] (-> i64)
+  (let [status
+          (transact! (mut session)
+                     (Request
+                       :submission (None [Piece])
+                       :expression ""
+                       :entry "0"
+                       :mode 0))]
+    (when (= status 0) (set! (.started session) true))
+    status))
+
+; ---- terminal commands ------------------------------------------------------------
+
+; Every constant and definition the environment holds, qualified, as the
+; reference's constant base keys them.
+(defn record-definitions! [(session (mut Session))
+                           (source loader/Session)
+                           (entry u32)] (-> void)
+  (let [a (.a session)]
+    (clear! (mut (.definitions session)))
+    (for id (range 1 (len (.declarations (.index source))))
+      (let [decl (get (.declarations (.index source)) id)]
+        (when (or (= (.kind decl) 8) (= (.kind decl) 9))
+          (let [(mut text) (StrBuf::new a)
+                module
+                  (get (.modules (.graph source)) (cast i64 (.module decl)))]
+            (format! (mut text)
+                     "{}.{}"
+                     (if (= module 0)
+                         ""
+                         (names/spelling (.symbols source) module))
+                     (names/spelling (.symbols source) (.name decl)))
+            (push! (mut (.definitions session)) (str text))))))))
+
+; The module a qualified name belongs to: everything before its last dot.
+(defn qualifier [(name (slice u8))] (-> (slice u8))
+  (let [(mut at) -1]
+    (for i (range 0 (len name)) (when (= (get name i) 46) (set! at i)))
+    (if (< at 0) "" (subslice name 0 at))))
+
+(defn lease-noop [(state (ptr i8))] (-> i64)
+  0)
+
+; Definitions print in the order of the persistent map that holds them, as the
+; reference's constant base does.
+(defn print-definitions! [(session (mut Session))] (-> i64)
+  (let [(mut map)
+          (PMap::new [(slice u8) bool]
+                     (alloc/unsafe-allocator-lease-new (.a session)
+                                                       (p/cast (ptr i8) 0)
+                                                       (p/fnptr-of lease-noop)
+                                                       (p/fnptr-of lease-noop))
+                     (keyops-borrowed))]
+    (for name (.definitions session) (set! (mut map) name true))
+    (for entry map
+      (when (= (qualifier (.key entry)) (.module session))
+        (io/print-str (stdout) (.key entry))
+        (io/write-byte (stdout) (: 10 u8)))))
+  0)
+
+(defn load! [(session (mut Session)) (module (slice u8))] (-> i64)
+  (let [(mut text) (StrBuf::new (.a session))]
+    (format! (mut text) "(import \"{}\" :use *)" module)
+    (compile! (mut session) (str text) "(coil.repl/publish)")))
+
+(defn unknown-command! [(session (mut Session))] (-> i64)
+  (io/print-str (stderr) "error: unknown JIT session command\n")
+  1)
+
+; Release the accepted environment, every image and the Code session state,
+; then begin again from the prelude.
+(defn reset! [(session (mut Session))] (-> i64)
+  (release-accepted! (mut session))
+  (retained/reset! (mut (.code session)))
+  (native/close! (mut (.native session)))
+  (clear! (mut (.definitions session)))
+  (clear! (mut (.modules session)))
+  (push! (mut (.modules session)) "replsession")
+  (set! (.module session) "replsession")
+  (set! (.target session) "replsession")
+  (set! (.started session) false)
+  (match (native/open! (mut (.native session)) (.a session))
+    (Err [error]
+         (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+         (target/free-error! (.a session) error)
+         1)
+    (Ok [_] (start! (mut session)))))

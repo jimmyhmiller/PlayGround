@@ -1,0 +1,30 @@
+(module rewrite.tests.native_function_keys)
+(import "rewrite.native_functions" :as native)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest native-identities-own-ordered-arguments-and-distinguish-owners
+  (let [a (malloc-allocator)
+        (mut table) (native/new a)
+        (mut arguments) (ArrayList::new [u32] a)]
+    (push! (mut arguments) (: 13 u32))
+    (push! (mut arguments) (: 29 u32))
+    (let [first
+            (match (native/request! (mut table) 7 (slice arguments))
+              (Some [id] id)
+              (_ (do (assert false) (: 0 u32))))]
+      (set! (mut arguments) 0 (: 29 u32))
+      (set! (mut arguments) 1 (: 13 u32))
+      (let [second
+              (match (native/request! (mut table) 7 (slice arguments))
+                (Some [id] id)
+                (_ (do (assert false) (: 0 u32))))]
+        (assert (!= first second)))
+      (free! (mut arguments))
+      (match (native/request! (mut table) 7 [(: 13 u32) 29])
+        (Some [id] (assert-eq id first))
+        (_ (assert false)))
+      (match (native/request! (mut table) 8 [(: 13 u32) 29])
+        (Some [id] (assert (!= id first)))
+        (_ (assert false))))
+    (native/free-table! (mut table))))

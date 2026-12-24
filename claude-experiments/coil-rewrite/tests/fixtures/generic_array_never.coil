@@ -1,0 +1,8 @@
+(extern exit [i32] (-> never))
+
+(defn identity [T] [(x T)] (-> T)
+  x)
+
+(defn main [] (-> i64)
+  (identity [(array i64 2)] (exit 42))
+  1)

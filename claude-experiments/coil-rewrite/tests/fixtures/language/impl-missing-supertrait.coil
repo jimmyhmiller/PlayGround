@@ -1,0 +1,10 @@
+(deftrait A [Self] (a [(x Self)] (-> i64)))
+
+(deftrait B [Self] :requires [A] (b [(x Self)] (-> i64)))
+
+(impl B i64
+  (b [(x i64)] (-> i64)
+    x))
+
+(defn main [] (-> i64)
+  42)

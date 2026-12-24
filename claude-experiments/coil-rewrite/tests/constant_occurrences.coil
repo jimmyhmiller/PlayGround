@@ -1,0 +1,142 @@
+(module rewrite.tests.constant_occurrences)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.str" :use [StrBuf format!])
+
+(extern env-get :as "getenv" [(ptr i8)] (-> (ptr i8)))
+
+(extern env-unset :as "unsetenv" [(ptr i8)] (-> i32))
+
+(defstruct Case [(source (slice u8)) (expected i64) (state u8)])
+
+(deftest checked-constant-uses-capture-independent-results-without-unused-initialization
+  (for retained [false true]
+    (for level [(: 0 u32) 2]
+      (for case [(Case
+                   :source
+                     "(defstruct A [(items (array i64 a))]) (defn main [] (-> i64) (do a (sizeof (array i64 a))))"
+                   :expected 168
+                   :state 50)
+                 (Case
+                   :source
+                     "(defn main [] (-> i64) (do a (sizeof (array i64 a))))"
+                   :expected 168
+                   :state 50)
+                 (Case
+                   :source
+                     "(defn main [] (-> i64) (plus (sizeof (array i64 a)) (do a (sizeof (array i64 a)))))"
+                   :expected 336
+                   :state 50)
+                 (Case
+                   :source
+                     "(defn main [] (-> i64) (let [x (: [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0] (array i64 a))] (sizeof (array i64 a))))"
+                   :expected 168
+                   :state 49)
+                 (Case
+                   :source "(defn main [] (-> i64) a)"
+                   :expected 21
+                   :state 49)
+                 (Case
+                   :source "(defn main [] (-> i64) (plus a a))"
+                   :expected 43
+                   :state 50)
+                 (Case
+                   :source
+                     "(const b (plus a 0)) (const c (plus a 0)) (const d (plus b c)) (defn main [] (-> i64) d)"
+                   :expected 43
+                   :state 50)
+                 (Case
+                   :source "(const b (plus a a)) (defn main [] (-> i64) b)"
+                   :expected 43
+                   :state 50)
+                 (Case
+                   :source
+                     "(const b (plus a a)) (defn main [] (-> i64) (plus b b))"
+                   :expected 87
+                   :state 50)
+                 (Case
+                   :source "(const b (plus a 0)) (defn main [] (-> i64) 42)"
+                   :expected 42
+                   :state 0)]
+        (env-unset c"COIL_REWRITE_OCCURRENCE_TEST")
+        (let [a (malloc-allocator)
+              (mut text) (StrBuf::new a)
+              _source
+                (format! (mut text)
+                         "(defprimitive plus :iadd) (defprimitive cast :cast)
+              (extern getenv [(ptr i8)] (-> (ptr i8))) (extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+              (defn init [] (-> i64)
+                (if (cast u64 (getenv c\"COIL_REWRITE_OCCURRENCE_TEST\"))
+                  (do (setenv c\"COIL_REWRITE_OCCURRENCE_TEST\" c\"2\" 1) 22)
+                  (do (setenv c\"COIL_REWRITE_OCCURRENCE_TEST\" c\"1\" 1) 21)))
+              (const a (init)) {}"
+                         (.source case))
+              (mut source) (from-source (str text))
+              (mut machine) (zeroed target/Machine)
+              (mut executable) (zeroed jit/Session)
+              owner
+                (declarations/lookup (.index source)
+                                     0
+                                     (names/find (.symbols source) "main"))]
+          (match (target/open-native! (mut machine) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (match (jit/open-native! (mut executable) a level)
+            (Ok [_] 0)
+            (_ (assert false)))
+          (if retained
+              (let [(mut prepared) (compiler/new-prepared source)]
+                (set! (.retain-checked prepared) true)
+                (match (compiler/check-retained! (mut prepared)
+                                                 (mut source)
+                                                 0
+                                                 machine)
+                  (Ok [_] 0)
+                  (Err [error] (compiler/free-error! a error) (assert false)))
+                (match (compiler/run-prepared-purpose! (mut prepared)
+                                                       (mut source)
+                                                       0
+                                                       machine
+                                                       executable
+                                                       owner
+                                                       false
+                                                       false
+                                                       (target/ObjectOutput)
+                                                       (compiler/NativeEmission))
+                  (Ok [_] 0)
+                  (Err [error] (compiler/free-error! a error) (assert false)))
+                (compiler/close-prepared! (mut prepared)))
+              (match (compiler/jit-function! (mut source)
+                                             owner
+                                             machine
+                                             executable)
+                (Ok [_] 0)
+                (Err [error] (compiler/free-error! a error) (assert false))))
+          (let [state (env-get c"COIL_REWRITE_OCCURRENCE_TEST")]
+            (if (= (.state case) 0)
+                (assert-eq (p/cast u64 state) 0)
+                (do
+                  (assert (!= (p/cast u64 state) 0))
+                  (assert-eq (load (p/cast (ptr u8) state)) (.state case)))))
+          (env-unset c"COIL_REWRITE_OCCURRENCE_TEST")
+          (loader/free-session! (mut source))
+          (let [address
+                  (match (jit/lookup! executable a c"rewrite.entry")
+                    (Ok [address] address)
+                    (_ (do (assert false) (: 0 u64))))
+                function
+                  (p/cast (fnptr (cc/C) [] i64) (p/cast (ptr i8) address))]
+            (for _ (range 0 2)
+              (assert-eq (p/call-ptr function) (.expected case))))
+          (assert-eq (p/cast u64 (env-get c"COIL_REWRITE_OCCURRENCE_TEST")) 0)
+          (match (jit/close! (mut executable) a) (Ok [_] 0) (_ (assert false)))
+          (target/close! (mut machine))
+          (free! (mut text)))))))

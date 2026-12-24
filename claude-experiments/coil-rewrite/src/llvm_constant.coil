@@ -1,0 +1,125 @@
+(module rewrite.llvm_constant)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.llvm_helpers" :as helpers)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMIsAFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetIntTypeWidth :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetTypeAttributeValue :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAddCallSiteAttribute :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(extern LLVMCountStructElementTypes :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMStructGetTypeAtIndex :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+; Byte slices have a pointer and a fixed i64 extent in Coil's native layout.
+(defn byte-slice-result? [(type (ptr i8))] (-> bool)
+  (and (= (meta/LLVMGetTypeKind type) 10)
+       (= (LLVMCountStructElementTypes type) 2)
+       (= (meta/LLVMGetTypeKind (LLVMStructGetTypeAtIndex type 0)) 12)
+       (= (meta/LLVMGetTypeKind (LLVMStructGetTypeAtIndex type 1)) 8)
+       (= (LLVMGetIntTypeWidth (LLVMStructGetTypeAtIndex type 1)) 64)))
+
+; Uniform host ABI for scalar and byte-string results: void(result-storage*).
+; The caller owns at least 16 writable bytes. LLVM stores the actual typed
+; result; the host never calls a narrow/wide integer or float return ABI.
+; An object result is captured by the root's own return hook; the adapter only
+; runs it and stores nothing. A root returning an aggregate through a hidden
+; result pointer is handed storage of its own for it.
+; Initializer compilation and invocation-status ownership remain with the caller.
+(defn emit! [(context (ptr i8))
+             (module (ptr i8))
+             (source (ptr i8))
+             (checked bool)
+             (bytes bool)
+             (object bool)]
+  (-> (Result (ptr i8) emit/Error))
+  (try
+    (when (or (= (p/cast u64 context) 0)
+              (= (p/cast u64 module) 0)
+              (= (p/cast u64 source) 0))
+      (break :try (Err (emit/Signature))))
+    (when (= (p/cast u64 (LLVMIsAFunction source)) 0)
+      (break :try (Err (emit/Signature))))
+    (when (or (!= (emit/LLVMGetModuleContext module) context)
+              (!= (emit/LLVMGetGlobalParent source) module))
+      (break :try (Err (emit/Signature))))
+    (let [prototype (emit/LLVMGlobalGetValueType source)
+          result (emit/LLVMGetReturnType prototype)
+          kind (meta/LLVMGetTypeKind result)
+          sret
+            (emit/LLVMGetEnumAttributeAtIndex source
+                                              1
+                                              (emit/LLVMGetEnumAttributeKindForName c"sret"
+                                                                                    4))
+          indirect (and object (!= (p/cast u64 sret) 0))]
+      (when (or (!= (emit/LLVMCountParams source) (if indirect 1 0))
+                (!= (emit/LLVMIsFunctionVarArg prototype) 0)
+                (not (or object
+                         (= kind 2)
+                         (= kind 3)
+                         (and bytes
+                              (or (= kind 12) (byte-slice-result? result)))
+                         (and (= kind 8)
+                              (> (LLVMGetIntTypeWidth result) 0)
+                              (<= (LLVMGetIntTypeWidth result) 128)))))
+        (break :try (Err (emit/Signature))))
+      (when (helpers/occupied? module c"rewrite.constant" 16)
+        (break :try (Err (emit/Duplicate))))
+      (when (and checked (not (meta/prepare! context module)))
+        (break :try (Err (emit/Signature))))
+      (let [pointer (llvm/LLVMPointerTypeInContext context 0)
+            parameters [pointer]
+            type
+              (llvm/LLVMFunctionType (llvm/LLVMVoidTypeInContext context)
+                                     (data (: parameters (slice (ptr i8))))
+                                     1
+                                     0)
+            function (emit/LLVMAddFunction module c"rewrite.constant" type)
+            block (emit/LLVMAppendBasicBlockInContext context function c"entry")
+            builder (emit/LLVMCreateBuilderInContext context)
+            (mut error) (emit/null)]
+        (emit/LLVMPositionBuilderAtEnd builder block)
+        (when checked (meta/guard! context module builder function (mut error)))
+        (let [storage
+                (if indirect
+                    (emit/LLVMBuildAlloca builder
+                                          (LLVMGetTypeAttributeValue sret)
+                                          c"constant.result")
+                    (emit/null))
+              arguments [storage]
+              call
+                (emit/LLVMBuildCall2 builder
+                                     prototype
+                                     source
+                                     (data (: arguments (slice (ptr i8))))
+                                     (if indirect 1 0)
+                                     (if indirect c"" c"constant.value"))]
+          (emit/LLVMSetInstructionCallConv call
+                                           (emit/LLVMGetFunctionCallConv source))
+          (when indirect
+            (LLVMAddCallSiteAttribute call 1 sret)
+            (let [align
+                    (emit/LLVMGetEnumAttributeAtIndex source
+                                                      1
+                                                      (emit/LLVMGetEnumAttributeKindForName c"align"
+                                                                                            5))]
+              (when (!= (p/cast u64 align) 0)
+                (LLVMAddCallSiteAttribute call 1 align))))
+          (when checked
+            (meta/guard! context module builder function (mut error)))
+          (when (not object)
+            (emit/LLVMSetAlignment (emit/LLVMBuildStore builder
+                                                        call
+                                                        (emit/LLVMGetParam function
+                                                                           0))
+                                   1))
+          (meta/LLVMBuildRetVoid builder))
+        (emit/LLVMDisposeBuilder builder)
+        (Ok function)))))

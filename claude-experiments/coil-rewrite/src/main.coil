@@ -1,0 +1,2026 @@
+(module rewrite.main)
+(import "rewrite.cli_info" :as cli-info)
+(import "rewrite.c_import" :as c-import)
+(import "rewrite.repl" :as repl)
+(import "rewrite.interp" :as interp)
+(import "rewrite.cli_docs" :as cli-docs)
+(import "rewrite.native_readers" :as readers)
+(import "rewrite.generated_units" :as generated)
+(import "rewrite.counting_alloc" :as counting)
+(import "coil.primitive" :as primitive)
+(import "rewrite.reporting"
+        :use
+        [reported-errors? compilation-reported! diagnostic failure site-error
+         owner-error compile-error macro-code-message macro-code-error
+         expansion-error entry-error input-io-error])
+(import "rewrite.code_registrations" :as code-regs)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.code_inputs" :as code-inputs)
+(import "rewrite.code_output" :as code-output)
+(import "rewrite.pipeline_expand" :as host)
+(import "rewrite.program_syntax" :as program)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_session" :as retained)
+(import "rewrite.modules" :as modules)
+(import "rewrite.cli_test" :as cli-test)
+(import "rewrite.cli_unit" :as cli-unit)
+(import "rewrite.cli_new" :as cli-new)
+(import "rewrite.cli_project" :as cli-project)
+(import "rewrite.cli_fuzz" :as cli-fuzz)
+(import "rewrite.project_artifacts" :as project-artifacts)
+(import "rewrite.source_emit" :as source-emit)
+(import "rewrite.cli_dump" :as cli-dump)
+(import "rewrite.stage_dump" :as stage-dump)
+(import "rewrite.update" :as update)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.trace" :as trace)
+(import "rewrite.workspace_fanout" :as workspace)
+(import "rewrite.c_header" :as c-header)
+(import "rewrite.native_providers" :as providers)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.native_command" :as native-command)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "rewrite.compile_help" :as compile-help)
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.prebuilt_units" :as units)
+(import "rewrite.cli_io" :as cli-io)
+(import "coil.scratch" :as scratch :use [ScratchArena])
+(import "rewrite.trace" :as trace)
+(import "rewrite.cli_balance" :as cli-balance)
+(import "rewrite.cli_edit" :as cli-edit)
+(import "rewrite.cli_format" :as cli-format)
+(import "rewrite.cli_lint" :as cli-lint)
+(import "rewrite.target_platform" :as platform)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.macro_engine" :as macro-engine)
+(import "rewrite.code" :as code)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.trait_contracts" :as contracts)
+(import "rewrite.ownership_legality" :as ownership-legality)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.imports" :as imports)
+(import "rewrite.loader" :as loader)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader" :as r)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.io" :as io :use [stderr])
+(import "coil.str"
+        :use
+        [from-cstr to-cstr free-cstr StrBuf format! starts-with])
+
+(defn argument [(argv (ptr (ptr i8))) (i i64)] (-> (slice u8))
+  (from-cstr (load (index argv i))))
+
+(defn inspect-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (or (< argc 5) (!= (argument argv 1) "inspect"))
+      (do
+        (fmt (stderr)
+             "usage: rewrite inspect ENTRY CORE ROOT... [--exclude BASENAME]\n       rewrite bootstrap-build ENTRY CORE ROOT... -o OUTPUT [-O0|-O1|-O2|-O3] [--emit-object|--emit-ir|--emit-bitcode] [--llvm-jobs 1..16] [--debug-checks] [--cc PROGRAM]\nUse '-' for an explicitly core-free input. Inspect loads/indexes source; bootstrap-build compiles explicit source roots to native output.\n")
+        2)
+      (let [a (malloc-allocator)
+            (mut session) (loader/new a)
+            (mut failed) false
+            (mut roots) (ArrayList::new [(slice u8)] a)
+            (mut exclusions) (ArrayList::new [(slice u8)] a)]
+        (for name [".git" ".coil" ".worktrees" "build" "target"]
+          (push! (mut exclusions) name))
+        (let [(mut i) 4]
+          (loop (when (>= i (cast i64 argc)) (break))
+            (if (= (argument argv i) "--exclude")
+                (if (>= (+ i 1) (cast i64 argc))
+                    (do
+                      (fmt (stderr) "--exclude needs a basename\n")
+                      (set! failed true)
+                      (break))
+                    (do
+                      (push! (mut exclusions) (argument argv (+ i 1)))
+                      (set! i (+ i 2))))
+                (do (push! (mut roots) (argument argv i)) (set! i (+ i 1))))))
+        (when (= (len roots) 0)
+          (fmt (stderr) "at least one source root is required\n")
+          (set! failed true))
+        (when (not failed)
+          (for root roots
+            (match (loader/discover! (mut session) root (slice exclusions))
+              (Ok [_] 0)
+              (Err [e] (failure session e) (set! failed true) (break)))))
+        (when (not failed)
+          (match (loader/run! (mut session)
+                              (argument argv 2)
+                              (if (= (argument argv 3) "-")
+                                  ""
+                                  (argument argv 3)))
+            (Err [e] (failure session e) (set! failed true))
+            (Ok [_]
+                (println "loaded {} files, {} named modules, {} imports, {} direct declarations, {} deferred forms"
+                         (len (.files (.store session)))
+                         (- (len (.modules (.graph session))) 1)
+                         (len (.edges (.graph session)))
+                         (- (len (.declarations (.index session))) 1)
+                         (len (.deferred (.index session)))))))
+        (loader/free-session! (mut session))
+        (free! (mut roots))
+        (free! (mut exclusions))
+        (if failed 1 0))))
+
+(defn build-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (< argc 7)
+      (do
+        (fmt (stderr)
+             "usage: rewrite bootstrap-build ENTRY CORE ROOT... -o OUTPUT [-O0|-O1|-O2|-O3] [--emit-object|--emit-ir|--emit-bitcode] [--llvm-jobs 1..16] [--debug-checks] [--cc PROGRAM] [--exclude BASENAME]\nUse '-' for explicitly core-free input.\n")
+        2)
+      (let [a (malloc-allocator)
+            (mut session) (loader/new a)
+            (mut roots) (ArrayList::new [(slice u8)] a)
+            (mut exclusions) (ArrayList::new [(slice u8)] a)
+            (mut failed) false
+            (mut output) ""
+            (mut linker) "cc"
+            (mut level) (: 2 u32)
+            (mut jobs) (: 1 u32)
+            (mut released) false
+            (mut checks) false
+            (mut object-only) false
+            (mut output-kind) (target/ObjectOutput)
+            (mut explicit-output) false
+            (mut machine) (zeroed target/Machine)
+            (mut entry) (: 0 u32)]
+        (for name [".git" ".coil" ".worktrees" "build" "target"]
+          (push! (mut exclusions) name))
+        (let [(mut i) 4]
+          (loop (when (>= i (cast i64 argc)) (break))
+            (let [arg (argument argv i)]
+              (cond (or (= arg "-o")
+                        (= arg "--cc")
+                        (= arg "--exclude")
+                        (= arg "--llvm-jobs"))
+                      (if (>= (+ i 1) (cast i64 argc))
+                          (do
+                            (fmt (stderr) "{} needs a value\n" arg)
+                            (set! failed true)
+                            (break))
+                          (do
+                            (cond (= arg "-o")
+                                    (set! output (argument argv (+ i 1)))
+                                  (= arg "--cc")
+                                    (set! linker (argument argv (+ i 1)))
+                                  (= arg "--llvm-jobs")
+                                    (let [text (argument argv (+ i 1))
+                                          (mut count) (: 0 u32)]
+                                      (when (= (len text) 0) (set! failed true))
+                                      (for byte text
+                                        (when (or (< byte 48)
+                                                  (> byte 57)
+                                                  (> count 16))
+                                          (set! failed true)
+                                          (break))
+                                        (set! count
+                                              (+ (* count 10)
+                                                 (cast u32 (- byte 48)))))
+                                      (when (or (= count 0) (> count 16))
+                                        (set! failed true))
+                                      (when failed
+                                        (fmt (stderr)
+                                             "--llvm-jobs must be 1..16\n"))
+                                      (set! jobs count))
+                                  :else
+                                    (push! (mut exclusions)
+                                           (argument argv (+ i 1))))
+                            (set! i (+ i 2))))
+                    (= arg "--debug-checks")
+                      (do (set! checks true) (set! i (+ i 1)))
+                    (or (= arg "--emit-object")
+                        (= arg "--emit-ir")
+                        (= arg "--emit-bitcode"))
+                      (do
+                        (when explicit-output
+                          (fmt (stderr) "choose one output mode\n")
+                          (set! failed true)
+                          (break))
+                        (set! explicit-output true)
+                        (set! object-only true)
+                        (set! output-kind
+                              (cond (= arg "--emit-ir") (target/IROutput)
+                                    (= arg "--emit-bitcode")
+                                      (target/BitcodeOutput)
+                                    :else (target/ObjectOutput)))
+                        (set! i (+ i 1)))
+                    (or (= arg "-O0") (= arg "-O1") (= arg "-O2") (= arg "-O3"))
+                      (do
+                        (set! level (cast u32 (- (get arg 2) (: 48 u8))))
+                        (set! i (+ i 1)))
+                    (and (> (len arg) 0) (= (get arg 0) 45))
+                      (do
+                        (fmt (stderr) "unknown build option: {}\n" arg)
+                        (set! failed true)
+                        (break))
+                    :else (do (push! (mut roots) arg) (set! i (+ i 1)))))))
+        (when (or (= (len roots) 0) (= (len output) 0))
+          (fmt (stderr) "a build requires source roots and -o OUTPUT\n")
+          (set! failed true))
+        (when (not failed)
+          (match (target/open-native! (mut machine) a level)
+            (Ok [_] 0)
+            (Err [error]
+                 (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+                 (target/free-error! a error)
+                 (set! failed true))))
+        (set! (.checks machine) checks)
+        (when (not failed)
+          (for root roots
+            (match (loader/discover! (mut session) root (slice exclusions))
+              (Ok [_] 0)
+              (Err [error] (failure session error) (set! failed true) (break)))))
+        (when (not failed)
+          (match (loader/run! (mut session)
+                              (argument argv 2)
+                              (if (= (argument argv 3) "-")
+                                  ""
+                                  (argument argv 3)))
+            (Ok [file] (set! entry file))
+            (Err [error] (failure session error) (set! failed true))))
+        (when (not failed)
+          (match (expand/session! (mut session) machine 100000)
+            (Ok [_] 0)
+            (Err [error]
+                 (expansion-error session error)
+                 (expand/free-error! a error)
+                 (set! failed true))))
+        (when (not failed)
+          (match (compiler/output! (mut session)
+                                   entry
+                                   machine
+                                   (if (and (> jobs 1)
+                                            (match output-kind
+                                              (target/ObjectOutput [] true)
+                                              (_ false)))
+                                       (target/BitcodeOutput)
+                                       output-kind))
+            (Err [error]
+                 (compile-error session error)
+                 (compiler/free-error! a error)
+                 (set! failed true))
+            (Ok [buffer]
+                (target/close! (mut machine))
+                (loader/free-session! (mut session))
+                (set! released true)
+                (match (artifacts/publish-backend! a
+                                                   buffer
+                                                   output
+                                                   object-only
+                                                   linker
+                                                   (if (match output-kind
+                                                         (target/ObjectOutput []
+                                                                              true)
+                                                         (_ false))
+                                                       jobs
+                                                       1)
+                                                   level)
+                  (Ok [_] (println "wrote {}" output))
+                  (Err [error]
+                       (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+                       (target/free-error! a error)
+                       (set! failed true)))
+                (target/LLVMDisposeMemoryBuffer buffer))))
+        (when (not released)
+          (target/close! (mut machine))
+          (loader/free-session! (mut session)))
+        (free! (mut roots))
+        (free! (mut exclusions))
+        (if failed 1 0))))
+
+(defn input-language [(config inputs/Inputs)] (-> loader/Language)
+  (loader/Language
+    :prelude
+      (if (> (len (.language-prelude (.manifest config))) 0)
+          (.language-prelude (.manifest config))
+          "coil.core")
+    :bundled (.language-stdlib (.manifest config))
+    :hermetic (= (.language-stdlib-profile (.manifest config)) "hermetic")
+    :providers (slice (load (.language-core-providers (.manifest config))))))
+
+;; Index the namespaces the configuration names: the bundled toolchain,
+;; library roots, the workspace, source mappings and namespace roots. Whether
+;; all of it worked.
+(defn discover-input! [(config inputs/Inputs) (session (mut loader/Session))]
+  (-> bool)
+  (let [a (.alc (.files (.store session)))
+        (mut failed) false]
+    (match (.toolchain config)
+      ; sources are loaded by their canonical paths
+      (Some [layout]
+            (set! (.bundled-libs session)
+                  (match (project/m-realpath a (.libs layout))
+                    (Some [path] path)
+                    (_ (.libs layout))))
+            (set! (.bundled-sdk session)
+                  (match (project/m-realpath a (.sdk layout))
+                    (Some [path] path)
+                    (_ (.sdk layout))))
+            (set! (.bundled-prelude session)
+                  (match (project/m-realpath a (.prelude layout))
+                    (Some [path] path)
+                    (_ (.prelude layout)))))
+      (_ 0))
+    (set! (.units session) (.units config))
+    (for root (.library-roots config)
+      (when failed (break))
+      (match (loader/discover-library! (mut session)
+                                       root
+                                       (slice (.exclusions config)))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (when (not failed)
+      (match (loader/configure-workspace! (mut session) (.workspace config))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (for mapping (.mappings config)
+      (when failed (break))
+      (match (loader/map-source! (mut session) (.key mapping) (.value mapping))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (for root (.roots config)
+      (when failed (break))
+      (match (if (catalog/coil-file? root)
+                 (loader/discover! (mut session)
+                                   root
+                                   (slice (.exclusions config)))
+                 (loader/discover-guest! (mut session) root))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (not failed)))
+
+;; Load the input's program, then expand it unless only its loading is wanted.
+(defn prepare-input! [(config inputs/Inputs)
+                      (session (mut loader/Session))
+                      (machine target/Machine)
+                      (extra (slice (slice u8)))
+                      (prepared (mut compiler/Prepared))
+                      (reader-state (ptr readers/State))] (-> (Option u32))
+  (prepare-input-mode! config
+                       (mut session)
+                       machine
+                       extra
+                       (mut prepared)
+                       reader-state
+                       true))
+
+(defn prepare-input-mode! [(config inputs/Inputs)
+                           (session (mut loader/Session))
+                           (machine target/Machine)
+                           (extra (slice (slice u8)))
+                           (prepared (mut compiler/Prepared))
+                           (reader-state (ptr readers/State))
+                           (expand bool)] (-> (Option u32))
+  (let [a (.alc (.files (.store session)))
+        (mut failed) false
+        (mut entry) (: 0 u32)]
+    (when (and (!= (cast u64 (.native config)) 0)
+               (> (len (.entries (.native config))) 0))
+      (set! (.packages session) (native-links/state (.native config))))
+    (set! failed (not (discover-input! config (mut session))))
+    (when (and (not failed) (!= (cast u64 reader-state) 0))
+      (when (not (readers/initialize! (mut reader-state) (mut session) machine))
+        (readers/report! reader-state)
+        (set! failed true)))
+    (when (not failed)
+      (match (block
+               :load
+                 (let [span
+                         (trace/span-begin "frontend.load"
+                                           (cast (ptr ScratchArena) 0))
+                       loaded
+                         (loader/run-language-roots! (mut session)
+                                                     (.entry config)
+                                                     (input-language config)
+                                                     extra
+                                                     (if (= (cast u64
+                                                                  reader-state)
+                                                            0)
+                                                         (slice (.uses config))
+                                                         (readers/uses (load reader-state)
+                                                                       (slice (.uses config)))))]
+                   (trace/span-end span)
+                   loaded))
+        (Ok [file] (set! entry file))
+        (Err [error] (failure session error) (set! failed true))))
+    ; the bytes loading left live: the catalog, the loaded sources
+    (let [meter (load (counting/meter-cell))]
+      (when (!= (cast u64 meter) 0)
+        (trace/profile-event "arena.live" "frontend.load" (.live meter))))
+    (when (and expand (not failed))
+      (match (let [span
+                     (trace/span-begin "frontend.expand"
+                                       (cast (ptr ScratchArena) 0))
+                   expanded
+                     (expand/session-prepared! (mut session)
+                                               machine
+                                               (.expansion-limit config)
+                                               (cast (ptr retained/State) 0)
+                                               (mut prepared))]
+               (trace/span-end span)
+               expanded)
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (expansion-error session error)
+             (expand/free-error! a error)
+             (set! failed true))
+        (_ 0)))
+    (when (and (not failed) (reported-errors? (load session)))
+      (compilation-reported! (load session))
+      (set! failed true))
+    (if failed (None [u32]) (Some entry))))
+
+(defsum SourcePurpose
+  (SourceValidation)
+  (SourceExecutable)
+  (SourceArtifact [(output target/Output)])
+  (SourceHeader [(text (ptr StrBuf))])
+  (SourceInterpretation [(request (ptr interp/Request))])
+  (SourceExpansion [(text (ptr StrBuf))])
+  (SourceDump [(stage u32) (text (ptr StrBuf))]))
+
+;; STAGE of SESSION's compilation printed to TEXT; false when it failed, reported.
+(defn stage-written! [(text (ptr StrBuf))
+                      (stage u32)
+                      (session (mut loader/Session))
+                      (prepared (mut compiler/Prepared))
+                      (machine target/Machine)] (-> bool)
+  (match (stage-dump/write! (mut text)
+                            stage
+                            (mut session)
+                            (mut prepared)
+                            machine)
+    (Ok [_] true)
+    (Err [error]
+         (compile-error (load session) (compiler/Signatures error))
+         false)))
+
+(defn compile-input-output! [(config inputs/Inputs) (purpose SourcePurpose)]
+  (-> (Option compiler/CompilationProduct))
+  (compile-input-shaped! config purpose (cast (ptr artifacts/LinkShape) 0)))
+
+;; What the reference's driver notes about a checked program for explaining a
+;; failed link: its tests (`coil-test$…` functions) and whether any concrete
+;; function is named `main`.
+(defn record-link-shape! [(shape (ptr artifacts/LinkShape))
+                          (session loader/Session)
+                          (sigs signatures/Table)
+                          (file (slice u8))] (-> void)
+  (let [(mut tests) 0
+        (mut has-main) false]
+    (for id (range 1 (len (.declarations (.index session))))
+      (let [decl (get (.declarations (.index session)) id)]
+        (when (and (= (.kind decl) 1) (!= (.name decl) 0))
+          (match (get (.functions sigs) (cast u32 id))
+            (Some [sig]
+                  (when (= (.generics sig) 0)
+                    (let [name (names/spelling (.symbols session) (.name decl))]
+                      (when (starts-with name "coil-test$")
+                        (set! tests (+ tests 1)))
+                      (when (= name "main") (set! has-main true)))))
+            (_ 0)))))
+    (set! (.tests shape) tests)
+    (set! (.has-main shape) has-main)
+    (set! (.file shape) file)))
+
+(defn compile-input-shaped! [(config inputs/Inputs)
+                             (purpose SourcePurpose)
+                             (shape (ptr artifacts/LinkShape))]
+  (-> (Option compiler/CompilationProduct))
+  (let [a (malloc-allocator)
+        (mut missing) false
+        semantic
+          (match purpose
+            (SourceValidation [] true)
+            (SourceHeader [_] true)
+            (SourceExpansion [_] true)
+            (SourceDump [_ _] true)
+            (_ false))
+        expansion
+          (match purpose
+            (SourceExpansion [_] true)
+            (SourceDump [stage _] (<= stage stage-dump/EXPAND))
+            (_ false))
+        ; A header and a checked stage's dump read the checked program's facts.
+        retained
+          (match purpose
+            (SourceHeader [_] true)
+            (SourceDump [stage _] (stage-dump/checked? stage))
+            (_ false))
+        output
+          (match purpose
+            (SourceArtifact [output] output)
+            (_ (target/ObjectOutput)))
+        artifact (match purpose (SourceArtifact [_] true) (_ false))]
+    (when (> (len (.entry config)) 0)
+      (let [path (to-cstr a (.entry config))]
+        (set! missing (!= (options/access path 0) 0))
+        (free-cstr a path)))
+    (if missing
+        (do (fmt (stderr) "error: no such file: '{}'\n" (.entry config)) (None))
+        (if (and (> (len (.entry config)) 0)
+                 (project/dir? (to-cstr a (.entry config))))
+            (do
+              (fmt (stderr)
+                   "error: '{}' is a directory, not a source file\nnote: `coil run`, `build` and `check` take a directory only when it holds a Coil.toml\n"
+                   (.entry config))
+              (None))
+            (if (= (len (.entry config)) 0)
+                (if semantic
+                    (Some (compiler/SemanticSuccess))
+                    (do
+                      (fmt (stderr) "error: package has no executable entry\n")
+                      (None)))
+                (let [; A traced compilation's session allocates through a meter, so
+                      ; loading can report the memory it leaves live.
+                      (mut meter) (counting/new (malloc-allocator))
+                      traced (trace/trace-env?)
+                      _meter
+                        (when traced
+                          (store! (counting/meter-cell)
+                                  (cast (ptr counting/Counting) (mut meter))))
+                      a
+                        (if traced
+                            (primitive/make-dyn alloc/Allocator
+                                                (cast (ptr counting/Counting)
+                                                      (mut meter)))
+                            a)
+                      (mut session) (loader/new-lazy a)
+                      (mut machine) (zeroed target/Machine)
+                      (mut prepared) (compiler/new-prepared session)
+                      (mut reader-state) (readers/new config)
+                      collector (generated/current)
+                      _retain
+                        (set! (.retain-checked prepared)
+                              (or (not semantic)
+                                  (match purpose
+                                    (SourceDump [_ _] retained)
+                                    (_ false))))
+                      (mut failed) false
+                      (mut entry) (: 0 u32)
+                      (mut product) (None [compiler/CompilationProduct])]
+                  (match purpose
+                    (SourceDump [_ _]
+                                (store! (diagnostics/dump-store-cell)
+                                        (cast (ptr sources/Store)
+                                              (mut (.store session)))))
+                    (_ 0))
+                  (match (target/open-target! (mut machine)
+                                              a
+                                              (.level config)
+                                              (.target config))
+                    (Err [error]
+                         (fmt (stderr)
+                              "error: unsupported --target '{}': {}\n"
+                              (.target config)
+                              (.message error))
+                         (target/free-error! a error)
+                         (set! failed true))
+                    (_ 0))
+                  (set! (.checks machine) (.checks config))
+                  (set! (.meta-level machine) (.meta-level config))
+                  (set! (.backend machine) (.backend config))
+                  (set! (.wasm-side machine) (.wasm-side config))
+                  (set! (.sanitizer machine) (.sanitizer config))
+                  ; The loader refuses header probes when this is not the host platform.
+                  (when (and (not failed)
+                             (> (len (.target config)) 0)
+                             (let [host (from-cstr (.host-triple machine))]
+                               (or (!= (platform/arch (.target config))
+                                       (platform/arch host))
+                                   (!= (platform/os (.target config))
+                                       (platform/os host)))))
+                    (set! (.cross-target session) (.target config)))
+                  (set! (.debug machine) (.debug-info config))
+                  (when (and (not failed) retained)
+                    (match (compiler/observe-prepared! (mut prepared)
+                                                       (mut session)
+                                                       machine)
+                      (Err [error]
+                           (compile-error session error)
+                           (compiler/free-error! a error)
+                           (set! failed true))
+                      (_ 0)))
+                  ; A generated module's interface is a source of the program its
+                  ; reader produces.
+                  (when (!= (cast u64 collector) 0)
+                    (set! (.session collector)
+                          (cast (ptr loader/Session) (mut session)))
+                    (set! (.wasm collector)
+                          (or (= (.backend config) 4)
+                              (artifacts/wasm-target? (.target config)))))
+                  (when (not failed)
+                    (match (prepare-input-mode! config
+                                                (mut session)
+                                                machine
+                                                (slice (.extra config))
+                                                (mut prepared)
+                                                (cast (ptr readers/State)
+                                                      (mut reader-state))
+                                                (match purpose
+                                                  (SourceDump [stage _]
+                                                              (!= stage
+                                                                  stage-dump/LOAD))
+                                                  (_ true)))
+                      (Some [file] (set! entry file))
+                      (_ (set! failed true))))
+                  (diagnostics/flush! (.diagnostics session))
+                  (when (and (not failed) expansion)
+                    (match purpose
+                      (SourceExpansion [text]
+                                       (expanded-forms! (mut text)
+                                                        session
+                                                        entry)
+                                       (set! product
+                                             (Some (compiler/SemanticSuccess))))
+                      (SourceDump [stage text]
+                                  (if (stage-written! text
+                                                      stage
+                                                      (mut session)
+                                                      (mut prepared)
+                                                      machine)
+                                      (set! product
+                                            (Some (compiler/SemanticSuccess)))
+                                      (set! failed true)))
+                      (_ 0)))
+                  (when (and (not failed) (not expansion))
+                    (let [span
+                            (trace/span-begin "frontend.expand-and-check"
+                                              (cast (ptr ScratchArena) 0))]
+                      (match (compiler/ensure-prepared! (mut prepared)
+                                                        (mut session)
+                                                        machine)
+                        (Err [error]
+                             (diagnostics/flush! (.diagnostics session))
+                             (compile-error session error)
+                             (compiler/free-error! a error)
+                             (set! failed true))
+                        (_ 0))
+                      (trace/span-end span)))
+                  (match purpose
+                    (SourceDump [stage text]
+                                (when (and (not failed)
+                                           (= stage stage-dump/RESOLVED))
+                                  (if (stage-written! text
+                                                      stage
+                                                      (mut session)
+                                                      (mut prepared)
+                                                      machine)
+                                      (set! product
+                                            (Some (compiler/SemanticSuccess)))
+                                      (set! failed true))))
+                    (_ 0))
+                  (when (and (not failed) retained)
+                    (match (compiler/capture-retained! (mut prepared)
+                                                       (mut session)
+                                                       entry
+                                                       machine
+                                                       false)
+                      (Err [error]
+                           (diagnostics/flush! (.diagnostics session))
+                           (compile-error session error)
+                           (compiler/free-error! a error)
+                           (set! failed true))
+                      (Ok [_]
+                          (match purpose
+                            (SourceHeader [text]
+                                          (match (c-header/render! (mut text)
+                                                                   (.semantic prepared)
+                                                                   (compiler/environment session)
+                                                                   (.sigs prepared))
+                                            (Err [error]
+                                                 (fmt (stderr)
+                                                      "error: {}\n"
+                                                      error)
+                                                 (set! failed true))
+                                            (Ok [_]
+                                                (set! product
+                                                      (Some (compiler/SemanticSuccess))))))
+                            (SourceDump [stage text]
+                                        (if (stage-written! text
+                                                            stage
+                                                            (mut session)
+                                                            (mut prepared)
+                                                            machine)
+                                            (set! product
+                                                  (Some (compiler/SemanticSuccess)))
+                                            (set! failed true)))
+                            (_ 0)))))
+                  (when (and (not failed) (!= (cast u64 shape) 0))
+                    (record-link-shape! shape
+                                        session
+                                        (.sigs prepared)
+                                        (.entry config)))
+                  (when (and (not failed)
+                             (not expansion)
+                             (not (match purpose
+                                    (SourceHeader [_] true)
+                                    (SourceDump [_ _] true)
+                                    (_ false))))
+                    (let [span
+                            (trace/span-begin "backend.lower-and-emit"
+                                              (cast (ptr ScratchArena) 0))]
+                      (match (compiler/run-prepared-purpose! (mut prepared)
+                                                             (mut session)
+                                                             entry
+                                                             machine
+                                                             (zeroed jit/Session)
+                                                             0
+                                                             false
+                                                             false
+                                                             output
+                                                             (match purpose
+                                                               (SourceInterpretation [request]
+                                                                                     (compiler/Interpretation request))
+                                                               ; An executable whose entry file defines no `main` is its
+                                                               ; program's object alone: the linker reports the missing
+                                                               ; entry point, as it does for the reference.
+                                                               (SourceExecutable []
+                                                                                 (match (compiler/entry-owner-mode session
+                                                                                                                   (.index session)
+                                                                                                                   entry
+                                                                                                                   false)
+                                                                                   (Ok [0]
+                                                                                       (compiler/ArtifactEmission (cast (ptr semantic/Table)
+                                                                                                                        0)))
+                                                                                   (_ (compiler/NativeEmission))))
+                                                               (_ (if semantic
+                                                                      (compiler/SemanticValidation)
+                                                                      (if artifact
+                                                                          (compiler/ArtifactEmission (cast (ptr semantic/Table)
+                                                                                                           0))
+                                                                          (compiler/NativeEmission))))))
+                        (Err [error]
+                             (diagnostics/flush! (.diagnostics session))
+                             (compile-error session error)
+                             (compiler/free-error! a error)
+                             (set! failed true))
+                        (Ok [value] (set! product (Some value))))
+                      (trace/span-end span)))
+                  (diagnostics/flush! (.diagnostics session))
+                  (when (reported-errors? session)
+                    (when (not failed) (compilation-reported! session))
+                    (match product
+                      (Some [(compiler/NativeOutput [buffer])]
+                            (target/LLVMDisposeMemoryBuffer buffer))
+                      (_ 0))
+                    (set! product (None [compiler/CompilationProduct])))
+                  (compiler/close-prepared! (mut prepared))
+                  (store! (diagnostics/dump-store-cell)
+                          (cast (ptr sources/Store) 0))
+                  (loader/free-session! (mut session))
+                  (when (!= (cast u64 collector) 0)
+                    (set! (.session collector) (cast (ptr loader/Session) 0)))
+                  (when (not (readers/close! (mut reader-state)))
+                    (match product
+                      (Some [(compiler/NativeOutput [buffer])]
+                            (target/LLVMDisposeMemoryBuffer buffer))
+                      (_ 0))
+                    (set! product (None [compiler/CompilationProduct])))
+                  (target/close! (mut machine))
+                  ; The program's generated modules compile once its own
+                  ; compilation has released everything.
+                  (store! (counting/meter-cell)
+                          (cast (ptr counting/Counting) 0))
+                  (trace/pending-end!)
+                  (when (and (match product (Some [_] true) (_ false))
+                             (not (compile-generated-units! config purpose)))
+                    (match product
+                      (Some [(compiler/NativeOutput [buffer])]
+                            (target/LLVMDisposeMemoryBuffer buffer))
+                      (_ 0))
+                    (set! product (None [compiler/CompilationProduct])))
+                  product))))))
+
+;; Compile the generated modules the program's readers registered, each on
+;; its own: checked for a check, and otherwise to an object the program links
+;; beside its own (an object command builds and discards them).
+(defn compile-generated-units! [(config inputs/Inputs) (purpose SourcePurpose)]
+  (-> bool)
+  (let [collector (generated/current)]
+    (if (or (= (cast u64 collector) 0) (= (len (.units collector)) 0))
+        true
+        (let [semantic (match purpose (SourceValidation [] true) (_ false))
+              emit
+                (match purpose
+                  (SourceExecutable [] true)
+                  (SourceArtifact [_] true)
+                  (_ false))]
+          (if (not (or semantic emit))
+              (do
+                (fmt (stderr)
+                     "error: generated modules compile only for a check, a build or an object\n")
+                false)
+              (block :units
+                (for i (range 0 (len (.units collector)))
+                  (set! (.compiling collector) true)
+                  (let [product
+                          (compile-generated-unit! config collector i semantic)]
+                    (set! (.compiling collector) false)
+                    (generated/release-body! (mut collector) i)
+                    (match product
+                      (None [] (break :units false))
+                      (Some [(compiler/NativeOutput [buffer])]
+                            (push! (mut (.objects collector))
+                                   (cast (ptr i8) buffer)))
+                      (_ 0))))
+                true))))))
+
+;; One generated module, compiled as its own program: its implementation as
+;; the entry source, every registered interface importable.
+(defn compile-generated-unit! [(config inputs/Inputs)
+                               (collector (ptr generated/Collector))
+                               (at i64)
+                               (semantic bool)]
+  (-> (Option compiler/CompilationProduct))
+  (let [a (malloc-allocator)
+        unit (get (.units collector) at)
+        (mut session) (loader/new-lazy a)
+        (mut machine) (zeroed target/Machine)
+        (mut prepared) (compiler/new-prepared session)
+        (mut failed) false
+        (mut product) (None [compiler/CompilationProduct])
+        (mut display) (StrBuf::new a)
+        (mut entry) (: 0 u32)]
+    (format! (mut display) "<generated:{}>" (.name unit))
+    (match (target/open-target! (mut machine)
+                                a
+                                (.level config)
+                                (.target config))
+      (Err [error]
+           (fmt (stderr)
+                "error: unsupported --target '{}': {}\n"
+                (.target config)
+                (.message error))
+           (target/free-error! a error)
+           (set! failed true))
+      (_ 0))
+    (set! (.checks machine) (.checks config))
+    (set! (.meta-level machine) (.meta-level config))
+    (set! (.backend machine) (.backend config))
+    (set! (.sanitizer machine) (.sanitizer config))
+    (when (not failed)
+      (set! failed (not (discover-input! config (mut session)))))
+    (when (not failed)
+      (for other (.units collector)
+        (loader/add-virtual! (mut session) (.name other) (.interface other)))
+      (match (sources/add! (mut (.store session))
+                           a
+                           (str display)
+                           (.body unit)
+                           (r/default-reader-config))
+        (Err [diag] (diagnostic session diag) (set! failed true))
+        (Ok [file]
+            (set! entry file)
+            (match (loader/run-language-source! (mut session)
+                                                file
+                                                (input-language config))
+              (Err [error] (failure session error) (set! failed true))
+              (_ 0)))))
+    (when (not failed)
+      (match (expand/session-prepared! (mut session)
+                                       machine
+                                       (.expansion-limit config)
+                                       (cast (ptr retained/State) 0)
+                                       (mut prepared))
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (expansion-error session error)
+             (expand/free-error! a error)
+             (set! failed true))
+        (_ 0)))
+    (when (and (not failed) (reported-errors? session))
+      (compilation-reported! session)
+      (set! failed true))
+    (when (not failed)
+      (match (compiler/ensure-prepared! (mut prepared) (mut session) machine)
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (compile-error session error)
+             (compiler/free-error! a error)
+             (set! failed true))
+        (_ 0)))
+    (when (not failed)
+      (match (compiler/run-prepared-purpose! (mut prepared)
+                                             (mut session)
+                                             entry
+                                             machine
+                                             (zeroed jit/Session)
+                                             0
+                                             false
+                                             false
+                                             (target/ObjectOutput)
+                                             (if semantic
+                                                 (compiler/SemanticValidation)
+                                                 (compiler/ArtifactEmission (cast (ptr semantic/Table)
+                                                                                  0))))
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (compile-error session error)
+             (compiler/free-error! a error)
+             (set! failed true))
+        (Ok [value] (set! product (Some value)))))
+    (diagnostics/flush! (.diagnostics session))
+    (when (reported-errors? session)
+      (when (not failed) (compilation-reported! session))
+      (match product
+        (Some [(compiler/NativeOutput [buffer])]
+              (target/LLVMDisposeMemoryBuffer buffer))
+        (_ 0))
+      (set! product (None [compiler/CompilationProduct])))
+    (compiler/close-prepared! (mut prepared))
+    (loader/free-session! (mut session))
+    (target/close! (mut machine))
+    (free! (mut display))
+    product))
+
+(defn compile-input! [(config inputs/Inputs) (semantic bool)]
+  (-> (Option compiler/CompilationProduct))
+  (compile-input-output! config
+                         (if semantic (SourceValidation) (SourceExecutable))))
+
+; Object defaults retain the source directory and replace only its last suffix.
+(defn object-path [(a (dyn alloc/Allocator)) (path (slice u8))] (-> (slice u8))
+  (let [(mut slash) -1
+        (mut dot) -1]
+    (for i (range 0 (len path))
+      (cond (= (get path i) 47) (do (set! slash i) (set! dot -1))
+            (= (get path i) 46) (set! dot i)
+            :else 0))
+    (project/sconcat a (if (> dot (+ slash 1)) (subslice path 0 dot) path) ".o")))
+
+(defn artifact-input! [(a (dyn alloc/Allocator))
+                       (config inputs/Inputs)
+                       (object bool)] (-> i64)
+  (let [argv (.data (.args config))
+        argc (- (len (.args config)) 1)
+        (mut output) (if object (object-path a (.entry config)) "")
+        (mut quiet) false
+        (mut i) 2]
+    (while (< i argc)
+      (let [arg (inputs/arg argv i)]
+        (when (= arg "--") (break))
+        (cond (= arg "-o") (set! output (inputs/arg argv (+ i 1)))
+              (= arg "--quiet") (set! quiet true)
+              :else 0)
+        (set! i (+ i (if (options/flag-takes-value? arg) 2 1)))))
+    (let [semantic (and object (= output "/dev/null"))]
+      (when semantic
+        (fmt (stderr)
+             "note: -o /dev/null: compile-check only, no object written\n"))
+      (if (and object
+               (not semantic)
+               (not (project/dir? (to-cstr a (toolchain/dirname output)))))
+          (do
+            (fmt (stderr)
+                 "error: could not write object file '{}': cannot create its temporary directory; check that the parent directory exists and is writable\n"
+                 output)
+            1)
+          (let [(mut generated-modules) (generated/new a false)
+                collector
+                  (cast (ptr generated/Collector) (mut generated-modules))
+                prior-collector (generated/install! collector)
+                status (artifact-output! a config object semantic output quiet)]
+            (release-generated! collector prior-collector)
+            status)))))
+
+;; The artifact command's compilation: its object or IR. Generated modules'
+;; objects are built and discarded, as the original's object command does.
+(defn artifact-output! [(a (dyn alloc/Allocator))
+                        (config inputs/Inputs)
+                        (object bool)
+                        (semantic bool)
+                        (output (slice u8))
+                        (quiet bool)] (-> i64)
+  (match (compile-input-output! config
+                                (if semantic
+                                    (SourceValidation)
+                                    (SourceArtifact (if object
+                                                        (target/ObjectOutput)
+                                                        (target/IROutput)))))
+    (None [] 1)
+    (Some [(compiler/SemanticSuccess)] 0)
+    (Some [(compiler/NativeOutput [buffer])]
+          (let [status
+                  (if object
+                      (match (artifacts/publish-backend! a
+                                                         buffer
+                                                         output
+                                                         true
+                                                         "cc"
+                                                         1
+                                                         (.level config))
+                        (Ok [_]
+                            (when (not quiet) (println "wrote {}" output))
+                            0)
+                        (Err [error]
+                             (fmt (stderr)
+                                  "{}: {}\n"
+                                  (.phase error)
+                                  (.message error))
+                             (target/free-error! a error)
+                             1))
+                      (cli-io/write-stdout-all (target/bytes buffer)))]
+            (target/LLVMDisposeMemoryBuffer buffer)
+            status))))
+
+(defn artifact-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (options/enable-timings! argc argv)
+  (let [command (argument argv 1)]
+    (if (cli-io/wants-help? argc argv)
+        (cli-info/command argc argv)
+        (let [(mut storage) (zeroed scratch/ScratchArena)
+              arena
+                (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+              a (allocator arena)
+              (mut scope) (environment/new a)
+              (mut status) (: 1 i64)]
+          (options/require-option-values! argc argv)
+          (options/reset-inherited-test-project-env! a)
+          (if (= (inputs/positional argc argv) 0)
+              (fmt (stderr) "usage: coil {} <file.coil>\n" command)
+              (match (inputs/prepare! a argc argv (mut scope))
+                (Err [error]
+                     (fmt (stderr) "error: {}\n" (.message error))
+                     (set! status (.status error)))
+                (Ok [config]
+                    (set! status
+                          (artifact-input! a config (= command "emit-obj"))))))
+          (unless (environment/close! (mut scope))
+            (fmt (stderr) "error: cannot restore project environment\n")
+            (set! status 1))
+          (scratch/ScratchArena::close! arena)
+          status))))
+
+(defn header-input! [(a (dyn alloc/Allocator))
+                     (config inputs/Inputs)
+                     (output (Option (slice u8)))] (-> i64)
+  (let [(mut text) (StrBuf::new a)
+        result
+          (match (compile-input-output! config
+                                        (SourceHeader (cast (ptr StrBuf)
+                                                            (mut text))))
+            (None [] (: 1 i64))
+            (Some [_]
+                  (match output
+                    (None [] (cli-io/write-stdout-all (str text)))
+                    (Some [path]
+                          (let [status (cli-io/d-write-file a path (str text))]
+                            (when (= status 0) (println "wrote {}" path))
+                            status)))))]
+    (free! (mut text))
+    result))
+
+(defn expand-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (cli-io/wants-help? argc argv)
+      (cli-info/command argc argv)
+      (let [(mut storage) (zeroed scratch/ScratchArena)
+            arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+            a (allocator arena)
+            (mut scope) (environment/new a)
+            (mut status) (: 1 i64)]
+        (options/require-option-values! argc argv)
+        (options/reset-inherited-test-project-env! a)
+        (if (= (inputs/positional argc argv) 0)
+            (fmt (stderr) "usage: coil expand <file.coil>\n")
+            (match (inputs/prepare! a argc argv (mut scope))
+              (Err [error]
+                   (fmt (stderr) "error: {}\n" (.message error))
+                   (set! status (.status error)))
+              (Ok [config]
+                  (let [(mut text) (StrBuf::new a)]
+                    (match (compile-input-output! config
+                                                  (SourceExpansion (cast (ptr StrBuf)
+                                                                         (mut text))))
+                      (None [] 0)
+                      (Some [_]
+                            (set! status (cli-io/write-stdout-all (str text)))))
+                    (free! (mut text))))))
+        (unless (environment/close! (mut scope))
+          (fmt (stderr) "error: cannot restore project environment\n")
+          (set! status 1))
+        (scratch/ScratchArena::close! arena)
+        status)))
+
+;; `coil dump-ast|dump-load|dump-expand|dump-hygiene|dump-resolved|dump-checked|
+;; dump-mono FILE`: one stage of FILE's compilation (rewrite.stage_dump). As the
+;; reference's dumps read their arguments, the stage takes its file and, from
+;; expansion on, --target. A stage that fails prints its first error on stdout,
+;; which the reading stages (ast, load, expand) report and still succeed.
+(defn stage-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (cli-io/wants-help? argc argv)
+      (cli-info/command argc argv)
+      (let [file
+              (do
+                (options/require-option-values! argc argv)
+                (inputs/positional argc argv))
+            path (if (= file 0) (cast (ptr i8) 0) (load (index argv file)))]
+        (cond (= file 0)
+                (do
+                  (fmt (stderr)
+                       "usage: coil {} <file.coil>\n"
+                       (argument argv 1))
+                  1)
+              (project/dir? path)
+                (do
+                  (fmt (stderr)
+                       "error: '{}' is a directory, not a source file\nnote: `coil run`, `build` and `check` take a directory only when it holds a Coil.toml\n"
+                       (argument argv file))
+                  1)
+              ; An unreadable file is missing to the reference, which cannot open it.
+              (!= (options/access path 4) 0)
+                (do
+                  (fmt (stderr)
+                       "error: no such file: '{}'\n"
+                       (argument argv file))
+                  1)
+              :else
+                (stage-file! argc
+                             argv
+                             (stage-dump/stage (argument argv 1))
+                             file)))))
+
+(defn stage-file! [(argc i32) (argv (ptr (ptr i8))) (stage u32) (file i64)]
+  (-> i64)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        (mut scope) (environment/new a)
+        (mut text) (StrBuf::new a)
+        (mut status) (: 1 i64)
+        (mut args) (ArrayList::new [(ptr i8)] a)]
+    (store! (diagnostics/dump-cell) 1)
+    (if (= stage stage-dump/AST)
+        (do
+          (stage-dump/ast! (mut text)
+                           a
+                           (argument argv file)
+                           (options/read-src-rc a (load (index argv file)) 1))
+          (set! status 0))
+        (do
+          (options/reset-inherited-test-project-env! a)
+          (for i (range 0 2) (push! (mut args) (load (index argv i))))
+          (push! (mut args) (load (index argv file)))
+          (when (>= stage stage-dump/EXPAND)
+            (for i (range 2 (- (cast i64 argc) 1))
+              (when (= (argument argv i) "--") (break))
+              (when (= (argument argv i) "--target")
+                (push! (mut args) (load (index argv i)))
+                (push! (mut args) (load (index argv (+ i 1)))))))
+          (push! (mut args) (cast (ptr i8) 0))
+          (match (inputs/prepare! a
+                                  (cast i32 (- (len args) 1))
+                                  (.data args)
+                                  (mut scope))
+            (Err [error]
+                 (fmt (stderr) "error: {}\n" (.message error))
+                 (set! status (.status error)))
+            (Ok [config]
+                (match (compile-input-output! config
+                                              (SourceDump stage
+                                                          (cast (ptr StrBuf)
+                                                                (mut text))))
+                  (Some [_] (set! status 0))
+                  (None []
+                        (set! status
+                              (if (and (<= stage stage-dump/EXPAND)
+                                       (= (load (diagnostics/dump-cell)) 2))
+                                  0
+                                  1))))))))
+    (store! (diagnostics/dump-cell) 0)
+    (when (and (= status 0) (> (len (str text)) 0))
+      (set! status (cli-io/write-stdout-all (str text))))
+    (free! (mut text))
+    (free! (mut args))
+    (unless (environment/close! (mut scope))
+      (fmt (stderr) "error: cannot restore project environment\n")
+      (set! status 1))
+    (scratch/ScratchArena::close! arena)
+    status))
+
+(defn header-output [(config inputs/Inputs) (option (slice u8))]
+  (-> (Option (slice u8)))
+  (let [args (.data (.args config))
+        count (- (len (.args config)) 1)
+        (mut output) (None [(slice u8)])
+        (mut i) 2]
+    (while (< i count)
+      (let [arg (inputs/arg args i)]
+        (when (= arg "--") (break))
+        (when (= arg option) (set! output (Some (inputs/arg args (+ i 1)))))
+        (set! i (+ i (if (options/flag-takes-value? arg) 2 1)))))
+    output))
+
+(defn header-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (cli-io/wants-help? argc argv)
+      (cli-info/command argc argv)
+      (let [(mut storage) (zeroed scratch/ScratchArena)
+            arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+            a (allocator arena)
+            (mut scope) (environment/new a)
+            (mut args) (ArrayList::new [(ptr i8)] a)
+            (mut output) (None [(slice u8)])
+            (mut status) (: 1 i64)
+            (mut i) 3]
+        (options/require-option-values! argc argv)
+        (options/reset-inherited-test-project-env! a)
+        (if (< argc 3)
+            (fmt (stderr) "usage: coil cheader <file.coil> [-o out.h]\n")
+            (do
+              ; The standalone command consumes FILE and -o only. In particular,
+              ; --use belongs to build's frontend environment, not this CLI surface.
+              (while (< i (cast i64 argc))
+                (if (= (argument argv i) "-o")
+                    (do
+                      (set! output (Some (argument argv (+ i 1))))
+                      (set! i (+ i 2)))
+                    (set! i (+ i 1))))
+              (for i (range 0 3) (push! (mut args) (load (index argv i))))
+              (match output
+                (Some [path]
+                      (push! (mut args) (to-cstr a "-o"))
+                      (push! (mut args) (to-cstr a path)))
+                (_ 0))
+              (push! (mut args) (cast (ptr i8) 0))
+              (match (inputs/prepare! a
+                                      (cast i32 (- (len args) 1))
+                                      (.data args)
+                                      (mut scope))
+                (Err [error]
+                     (fmt (stderr) "error: {}\n" (.message error))
+                     (set! status (.status error)))
+                (Ok [config]
+                    (set! status
+                          (header-input! a config (header-output config "-o")))))))
+        (free! (mut args))
+        (unless (environment/close! (mut scope))
+          (fmt (stderr) "error: cannot restore project environment\n")
+          (set! status 1))
+        (scratch/ScratchArena::close! arena)
+        status)))
+
+(defn fragment-input-mode! [(session (mut loader/Session))
+                            (path (slice u8))
+                            (raw bool)] (-> (Option u32))
+  (match (code-inputs/read-mode! (mut (.store session)) path raw)
+    (Ok [file] (Some file))
+    (Err [error]
+         (match error
+           (code-inputs/Read [diag] (diagnostic session diag))
+           (code-inputs/Io [path error] (input-io-error path error)))
+         (None [u32]))))
+
+(defn fragment-input! [(session (mut loader/Session)) (path (slice u8))]
+  (-> (Option u32))
+  (fragment-input-mode! (mut session) path false))
+
+(defn run-code! [(config inputs/Inputs) (plan code-inputs/Plan)] (-> i64)
+  (let [a (malloc-allocator)
+        (mut session) (loader/new-lazy a)
+        (mut prepared) (compiler/new-prepared session)
+        _retain (set! (.retain-checked prepared) true)
+        (mut machine) (zeroed target/Machine)
+        (mut status) (: 1 i64)
+        (mut files) (ArrayList::new [u32] a)
+        (mut extra) (ArrayList::new [(slice u8)] a)]
+    (block :run
+      (match (target/open-native! (mut machine) a (.level config))
+        (Err [error]
+             (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+             (target/free-error! a error)
+             (break :run 0))
+        (_ 0))
+      (set! (.checks machine) (.checks config))
+      (set! (.meta-level machine) (.meta-level config))
+      (for file (.extra config) (push! (mut extra) file))
+      (if (.loaded plan)
+          (for path (.paths plan) (push! (mut extra) path))
+          (for path (.paths plan)
+            (match (fragment-input-mode! (mut session)
+                                         path
+                                         (match (.reader plan)
+                                           (Some [_] true)
+                                           (_ false)))
+              (Some [file] (push! (mut files) file))
+              (_ (break :run 0)))))
+      (let [entry
+              (match (prepare-input! config
+                                     (mut session)
+                                     machine
+                                     (slice extra)
+                                     (mut prepared)
+                                     (cast (ptr readers/State) 0))
+                (Some [file] file)
+                (_ (break :run 0)))]
+        (diagnostics/flush! (.diagnostics session))
+        (match (compiler/check-retained! (mut prepared)
+                                         (mut session)
+                                         entry
+                                         machine)
+          (Err [error]
+               (diagnostics/flush! (.diagnostics session))
+               (compile-error session error)
+               (compiler/free-error! a error)
+               (break :run 0))
+          (_ 0))
+        (when (reported-errors? session)
+          (compilation-reported! session)
+          (break :run 0))
+        (let [(mut handler)
+                (match (host/create! (mut session))
+                  (Ok [value] value)
+                  (Err [error]
+                       (expansion-error session error)
+                       (expand/free-error! a error)
+                       (break :run 0)))]
+          (when (.loaded plan)
+            (set! (.semantic (.invocation handler)) (.semantic prepared)))
+          (block :invoke
+            (match (host/open! (mut handler)
+                               machine
+                               (.expansion-limit config)
+                               (cast (ptr retained/State) 0))
+              (Err [error]
+                   (expansion-error (load (.source handler)) error)
+                   (expand/free-error! a error)
+                   (break :invoke 0))
+              (_ 0))
+            (match (host/bind-checked! (mut handler)
+                                       (mut session)
+                                       (mut prepared)
+                                       machine)
+              (Err [error]
+                   (expansion-error (load (.source handler)) error)
+                   (expand/free-error! a error)
+                   (break :invoke 0))
+              (_ 0))
+            (when (or (> (len (.registrations plan)) 0)
+                      (match (.reader plan) (Some [_] true) (_ false)))
+              (when (.implicit-stdin plan)
+                (let [source (.source handler)]
+                  (match (fragment-input-mode! (mut source)
+                                               "/dev/stdin"
+                                               (match (.reader plan)
+                                                 (Some [_] true)
+                                                 (_ false)))
+                    (Some [file] (push! (mut files) file))
+                    (_ (break :invoke 0)))))
+              (match (code-regs/run! (mut handler)
+                                     (slice (.registrations plan))
+                                     (slice files)
+                                     (.reader plan)
+                                     (.project-manifest config))
+                (Err [error]
+                     (diagnostics/flush! (.diagnostics session))
+                     (match error
+                       (code-regs/MissingReader [name]
+                                                (fmt (stderr)
+                                                     "error: reader provider '{}' was not found as a unique Code-signed function\n"
+                                                     name))
+                       (code-regs/Missing [name]
+                                          (fmt (stderr)
+                                               "error: registered metaprogram '{}' was not found as a unique Code-signed function\n"
+                                               name))
+                       (code-regs/Invocation [error]
+                                             (entry-error (load (.source handler))
+                                                          error)
+                                             (expand/free-error! a error))
+                       (code-regs/Syntax [error]
+                                         (fmt (stderr)
+                                              "error: {}\n"
+                                              (macro-code-message error))
+                                         (code/free-error! error))))
+                (Ok [result]
+                    (diagnostics/flush! (.diagnostics session))
+                    (when (not (reported-errors? session))
+                      (match result
+                        (None [] (set! status 0))
+                        (Some [value]
+                              (match (code-output/write-records! (mut (.context handler))
+                                                                 value)
+                                (Ok [true] (set! status 0))
+                                (Err [error]
+                                     (fmt (stderr)
+                                          "error: {}\n"
+                                          (macro-code-message error))
+                                     (code/free-error! error))
+                                (_ 0)))))))
+              (break :invoke 0))
+            (let [source (.source handler)
+                  owner
+                    (match (compiler/entry-owner (load source)
+                                                 (.index source)
+                                                 entry)
+                      (Ok [owner] owner)
+                      (Err [error]
+                           (compile-error (load source) error)
+                           (compiler/free-error! a error)
+                           (break :invoke 0)))
+                  sig
+                    (match (get (.functions (.signatures handler)) owner)
+                      (Some [sig] sig)
+                      (_ (break :invoke 0)))
+                  decl (get (.declarations (.index source)) (cast i64 owner))
+                  module
+                    (modules/definition-name (.graph source)
+                                             (.symbols source)
+                                             (.store source)
+                                             (.module decl)
+                                             (.file decl))]
+              (when (not (signatures/code-macro? (.model handler)
+                                                 (.signatures handler)
+                                                 sig))
+                (fmt (stderr)
+                     "error: code->code main '{}.main' must take only Code parameters and return Code\n"
+                     module)
+                (break :invoke 0))
+              (when (signatures/macro-variadic? sig)
+                (fmt (stderr)
+                     "error: code->code main '{}.main' is variadic; not supported yet\n"
+                     module)
+                (break :invoke 0))
+              (when (and (not (.loaded plan))
+                         (!= (cast i64 (.count sig)) (code-inputs/count plan)))
+                (fmt (stderr)
+                     "error: code->code main '{}.main' expects {} Code input{}, got {}\n"
+                     module
+                     (.count sig)
+                     (if (= (.count sig) 1) "" "s")
+                     (code-inputs/count plan))
+                (break :invoke 0))
+              (when (.implicit-stdin plan)
+                (match (fragment-input! (mut source) "/dev/stdin")
+                  (Some [file] (push! (mut files) file))
+                  (_ (break :invoke 0))))
+              (let [(mut arguments) (ArrayList::new [(ptr i8)] a)
+                    result
+                      (block :arguments
+                        (if (.loaded plan)
+                            (match (program/encode! (mut (.context handler))
+                                                    (mut source))
+                              (Ok [value] (push! (mut arguments) value))
+                              (Err [error]
+                                   (match error
+                                     (program/Syntax [error]
+                                                     (entry-error (load source)
+                                                                  (expand/failure (sources/Site
+                                                                                    :file
+                                                                                      entry
+                                                                                    :node
+                                                                                      0)
+                                                                                  error))
+                                                     (code/free-error! error))
+                                     (program/Invalid [message]
+                                                      (fmt (stderr)
+                                                           "error: {}\n"
+                                                           message)))
+                                   (break :arguments 0)))
+                            (for file files
+                              (match (code-inputs/argument! (mut (.context handler))
+                                                            file)
+                                (Ok [value] (push! (mut arguments) value))
+                                (Err [error]
+                                     (fmt (stderr)
+                                          "error: {}\n"
+                                          (macro-code-message error))
+                                     (code/free-error! error)
+                                     (break :arguments 0)))))
+                        (match (host/invoke-entry! (mut handler)
+                                                   owner
+                                                   (sources/Site
+                                                     :file (.file decl)
+                                                     :node (.node decl))
+                                                   (slice arguments)
+                                                   (cast (ptr runtime/Environment)
+                                                         0))
+                          (Err [error]
+                               (diagnostics/flush! (.diagnostics session))
+                               (entry-error (load source) error)
+                               (expand/free-error! a error))
+                          (Ok [value]
+                              (diagnostics/flush! (.diagnostics session))
+                              (when (not (reported-errors? session))
+                                (match (code-output/write! (mut (.context handler))
+                                                           value)
+                                  (Ok [true] (set! status 0))
+                                  (Err [error]
+                                       (fmt (stderr)
+                                            "error: {}\n"
+                                            (macro-code-message error))
+                                       (code/free-error! error))
+                                  (_ 0)))))
+                        0)]
+                (free! (mut arguments)))))
+          (match (host/close! (mut handler))
+            (Some [error]
+                  (diagnostics/flush! (.diagnostics session))
+                  (expansion-error (load (.source handler)) error)
+                  (expand/free-error! a error)
+                  (set! status 1))
+            (_ 0))
+          (host/release-source! handler))))
+    (diagnostics/flush! (.diagnostics session))
+    (when (reported-errors? session) (set! status 1))
+    (free! (mut files))
+    (free! (mut extra))
+    (compiler/close-prepared! (mut prepared))
+    (target/close! (mut machine))
+    (loader/free-session! (mut session))
+    status))
+
+(defn compile-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (options/enable-timings! argc argv)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        command (argument argv 1)
+        (mut status) (: 0 i64)
+        (mut scope) (environment/new a)
+        ; The command's generated modules, registered by its readers.
+        (mut generated-modules) (generated/new a false)
+        collector (cast (ptr generated/Collector) (mut generated-modules))
+        prior-collector (generated/install! collector)]
+    (if (cli-io/wants-help? argc argv)
+        (print "{}" (compile-help/text command))
+        (do
+          (options/require-option-values! argc argv)
+          (options/reset-inherited-test-project-env! a)
+          (options/enable-timings! argc argv)
+          (match (workspace/command! a
+                                     command
+                                     argc
+                                     argv
+                                     (inputs/positional argc argv))
+            (Some [code] (set! status code))
+            (None []
+                  (match (let [span (trace/span-begin "driver.manifest" arena)
+                               prepared
+                                 (inputs/prepare! a argc argv (mut scope))]
+                           (trace/span-end span)
+                           prepared)
+                    (Err [error]
+                         (fmt (stderr) "error: {}\n" (.message error))
+                         (set! status (.status error)))
+                    (Ok [config]
+                        (cli-unit/prebuilt! a config (mut scope))
+                        (match (.code config)
+                          (Some [plan] (set! status (run-code! config plan)))
+                          (None []
+                                (if (= command "check")
+                                    (match (compile-input! config true)
+                                      (None [] (set! status 1))
+                                      (_ 0))
+                                    ; A bare project build or run produces every declared artifact first.
+                                    (let [artifacts
+                                            (if (and (.project config)
+                                                     (not (.explicit config)))
+                                                (project-artifacts/build! a
+                                                                          (.manifest config)
+                                                                          (toolchain/resolve-command a
+                                                                                                     (argument argv
+                                                                                                               0))
+                                                                          argc
+                                                                          argv)
+                                                0)]
+                                      (if (!= artifacts 0)
+                                          (set! status artifacts)
+                                          (match (native-command/prepare! a
+                                                                          config)
+                                            (Err [error]
+                                                 (fmt (stderr)
+                                                      "{}: {}\n"
+                                                      (.phase error)
+                                                      (.message error))
+                                                 (target/free-error! a error)
+                                                 (set! status 1))
+                                            (Ok [prepared-plan]
+                                                (let [(mut plan) prepared-plan
+                                                      (mut shape)
+                                                        (artifacts/ordinary-shape (.library plan))]
+                                                  (when (.semantic plan)
+                                                    (fmt (stderr)
+                                                         "note: -o /dev/null: compile-check only, no object written\n"))
+                                                  (match (compile-input-shaped! config
+                                                                                (cond (.semantic plan)
+                                                                                        (SourceValidation)
+                                                                                      ; A library has no entry point: its object keeps every export.
+                                                                                      (!= (.library plan)
+                                                                                          0)
+                                                                                        (SourceArtifact (target/ObjectOutput))
+                                                                                      :else
+                                                                                        (SourceExecutable))
+                                                                                (cast (ptr artifacts/LinkShape)
+                                                                                      (mut shape)))
+                                                    (None [] (set! status 1))
+                                                    (Some [(compiler/SemanticSuccess)]
+                                                          0)
+                                                    (Some [(compiler/NativeOutput [buffer])]
+                                                          (let [_units
+                                                                  (units/append-objects! (.units config)
+                                                                                         (mut (.flags plan)))
+                                                                ready
+                                                                  (if (= (cast u64
+                                                                               (.native config))
+                                                                         0)
+                                                                      (Ok [bool
+                                                                           (slice u8)]
+                                                                          true)
+                                                                      (native-links/append-selected! a
+                                                                                                     (.native config)
+                                                                                                     (mut (.flags plan))))
+                                                                (mut flags)
+                                                                  (ArrayList::new [(slice u8)]
+                                                                                  a)
+                                                                crossing
+                                                                  (match (artifacts/cross-link-flags! a
+                                                                                                      (.target config)
+                                                                                                      (slice (.flags plan))
+                                                                                                      (mut flags))
+                                                                    (Ok [_]
+                                                                        (for flag (.flags plan)
+                                                                          (push! (mut flags)
+                                                                                 flag))
+                                                                        (None [target/Error]))
+                                                                    (Err [error]
+                                                                         (Some error)))]
+                                                            (match ready
+                                                              (Err [error]
+                                                                   (fmt (stderr)
+                                                                        "error: {}\n"
+                                                                        error)
+                                                                   (set! status
+                                                                         1))
+                                                              (Ok [_]
+                                                                  (match (cond (match crossing
+                                                                                 (Some [_]
+                                                                                       true)
+                                                                                 (_ false))
+                                                                                 (match crossing
+                                                                                   (Some [error]
+                                                                                         (Err [bool
+                                                                                               target/Error]
+                                                                                              error))
+                                                                                   (_ (Ok [bool
+                                                                                           target/Error]
+                                                                                          false)))
+                                                                               (= (.backend config)
+                                                                                  4)
+                                                                                 (artifacts/publish-module! a
+                                                                                                            buffer
+                                                                                                            (.output plan))
+                                                                               (artifacts/wasm-target? (.target config))
+                                                                                 (artifacts/publish-wasm! a
+                                                                                                          buffer
+                                                                                                          (.output plan)
+                                                                                                          (.wasm-stack plan))
+                                                                               (!= (.library plan)
+                                                                                   0)
+                                                                                 (artifacts/publish-library-shaped! a
+                                                                                                                    buffer
+                                                                                                                    (slice (.objects collector))
+                                                                                                                    (.output plan)
+                                                                                                                    shape
+                                                                                                                    (slice flags)
+                                                                                                                    (.target config)
+                                                                                                                    (.linker plan))
+                                                                               :else
+                                                                                 (artifacts/publish-linked-shaped! a
+                                                                                                                   buffer
+                                                                                                                   (slice (.objects collector))
+                                                                                                                   (.output plan)
+                                                                                                                   false
+                                                                                                                   (.linker plan)
+                                                                                                                   1
+                                                                                                                   (.level config)
+                                                                                                                   (slice flags)
+                                                                                                                   (and (.debug-info config)
+                                                                                                                        (not (.run plan)))
+                                                                                                                   shape))
+                                                                    (Err [error]
+                                                                         (fmt (stderr)
+                                                                              "{}: {}\n"
+                                                                              (.phase error)
+                                                                              (.message error))
+                                                                         (target/free-error! a
+                                                                                             error)
+                                                                         (set! status
+                                                                               1))
+                                                                    (Ok [_]
+                                                                        (when (and (not (.run plan))
+                                                                                   (not (.quiet plan)))
+                                                                          (println "wrote {}"
+                                                                                   (.output plan)))
+                                                                        ; Header emission is a second real frontend pass, as
+                                                                        ; specified by the public build command's phase effects.
+                                                                        (let [header-status
+                                                                                (match (header-output config
+                                                                                                      "--emit-header")
+                                                                                  (Some [path]
+                                                                                        (header-input! a
+                                                                                                       config
+                                                                                                       (Some path)))
+                                                                                  (_ (: 0
+                                                                                        i64)))]
+                                                                          (if (!= header-status
+                                                                                  0)
+                                                                              (set! status
+                                                                                    header-status)
+                                                                              (when (.run plan)
+                                                                                (match (native-command/run! a
+                                                                                                            plan)
+                                                                                  (Ok [code]
+                                                                                      (set! status
+                                                                                            code))
+                                                                                  (Err [error]
+                                                                                       (fmt (stderr)
+                                                                                            "{}: {}\n"
+                                                                                            (.phase error)
+                                                                                            (.message error))
+                                                                                       (target/free-error! a
+                                                                                                           error)
+                                                                                       (set! status
+                                                                                             1)))))))))))
+                                                          (target/LLVMDisposeMemoryBuffer buffer)))
+                                                  (native-command/close! a plan)))))))))))))))
+    (unless (environment/close! (mut scope))
+      (fmt (stderr) "error: cannot restore project environment\n")
+      (set! status 1))
+    (release-generated! collector prior-collector)
+    (scratch/ScratchArena::close! arena)
+    status))
+
+; `expand FILE`: the program as source once every macro has expanded and every
+; registered transform has rewritten it, the entry file's own forms only (the
+; original's expand-src-program): no module header, and no primitive alias,
+; which the loader consumes.
+(defn expanded-forms! [(out (mut StrBuf)) (session loader/Session) (entry u32)]
+  (-> void)
+  (for form (.forms (.graph session))
+    (when (= (modules/logical-file (.source-files (.graph session))
+                                   (.file form))
+             entry)
+      (let [file (get (.files (.store session)) (cast i64 (.file form)))
+            text (slice (.bytes file))]
+        (match (.tree file)
+          (Some [tree]
+                (let [head (.first (s/at tree (.node form)))
+                      module-form
+                        (and (!= head 0)
+                             (syntax/symbol? (s/at tree head))
+                             (= (syntax/text tree text (s/at tree head))
+                                "module"))]
+                  (unless (or module-form
+                              (primitive-alias-form? tree text (.node form)))
+                    (source-emit/emit! (mut out) tree text (.node form) 0)
+                    (push-str! (mut out) "\n\n"))))
+          (_ 0))))))
+
+(defn primitive-alias-form? [(tree syntax/Tree) (src (slice u8)) (node u32)]
+  (-> bool)
+  (let [head (.first (s/at tree node))
+        name (if (= head 0) 0 (s/next tree head))
+        value (if (= name 0) 0 (s/next tree name))]
+    (and (!= value 0)
+         (= (s/next tree value) 0)
+         (syntax/symbol? (s/at tree head))
+         (= (syntax/text tree src (s/at tree head)) "def")
+         (syntax/symbol? (s/at tree value)))))
+
+;; Uninstall COLLECTOR for PRIOR, disposing its units' objects.
+(defn release-generated! [(collector (ptr generated/Collector))
+                          (prior (ptr generated/Collector))] (-> void)
+  (for object (.objects collector) (target/LLVMDisposeMemoryBuffer object))
+  (clear! (mut (.objects collector)))
+  (generated/install! prior)
+  (generated/close! (mut collector)))
+
+;; `coil build-provider MODULE FUNCTION -o EXISTING_DIRECTORY [build options]`:
+;; a reader provider compiled once into an artifact later builds load with
+;; `--reader-artifact`. The options are the build options that shape it.
+(defn provider-option? [(arg (slice u8))] (-> bool)
+  (or (starts-with arg "-O")
+      (starts-with arg "--meta-opt=")
+      (starts-with arg "--sanitize")
+      (= arg "--debug-checks")
+      (= arg "--target")
+      (= arg "--use")
+      (= arg "--link-flag")
+      (starts-with arg "-l")))
+
+(defn provider-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (block :command
+    (when (< argc 6)
+      (fmt (stderr)
+           "usage: coil build-provider MODULE FUNCTION -o EXISTING_DIRECTORY [build options]\n")
+      (break :command 1))
+    (when (interp/meta-requested?)
+      (fmt (stderr)
+           "error: provider artifacts require a native compiler host\n")
+      (break :command 1))
+    (let [(mut storage) (zeroed scratch/ScratchArena)
+          arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+          a (allocator arena)
+          (mut scope) (environment/new a)
+          (mut status) (: 1 i64)
+          (mut output) ""
+          (mut args) (ArrayList::new [(ptr i8)] a)
+          (mut i) (: 4 i64)
+          (mut bad) false]
+      ; The build's options, without the command's own operands, configure it
+      ; as a build of MODULE would be configured.
+      (push! (mut args) (load (index argv 0)))
+      (push! (mut args) (load (index argv 1)))
+      (push! (mut args) (load (index argv 2)))
+      (while (< i (cast i64 argc))
+        (let [arg (argument argv i)
+              takes (options/flag-takes-value? arg)]
+          (when (and takes (>= (+ i 1) (cast i64 argc)))
+            (fmt (stderr) "error: provider build flag requires a value\n")
+            (set! bad true)
+            (break))
+          (cond (= arg "-o") (set! output (argument argv (+ i 1)))
+                (provider-option? arg)
+                  (do
+                    (push! (mut args) (load (index argv i)))
+                    (when takes (push! (mut args) (load (index argv (+ i 1))))))
+                :else
+                  (do
+                    (fmt (stderr) "error: unsupported provider build option\n")
+                    (set! bad true)
+                    (break)))
+          (set! i (+ i (if takes 2 1)))))
+      (when (and (not bad) (= (len output) 0))
+        (fmt (stderr) "error: provider build requires -o DIRECTORY\n")
+        (set! bad true))
+      (push! (mut args) (cast (ptr i8) 0))
+      (when (not bad)
+        (options/require-option-values! (cast i32 (- (len args) 1))
+                                        (.data args))
+        (match (inputs/prepare! a
+                                (cast i32 (- (len args) 1))
+                                (.data args)
+                                (mut scope))
+          (Err [error]
+               (fmt (stderr) "error: {}\n" (.message error))
+               (set! status (.status error)))
+          (Ok [config]
+              (let [(mut session) (loader/new-lazy a)
+                    (mut machine) (zeroed target/Machine)
+                    (mut failed) false]
+                (match (target/open-target! (mut machine)
+                                            a
+                                            (.level config)
+                                            (.target config))
+                  (Err [error]
+                       (fmt (stderr)
+                            "error: unsupported --target '{}': {}\n"
+                            (.target config)
+                            (.message error))
+                       (target/free-error! a error)
+                       (set! failed true))
+                  (_ 0))
+                (set! (.checks machine) (.checks config))
+                (set! (.meta-level machine) (.meta-level config))
+                (set! (.sanitizer machine) (.sanitizer config))
+                (when (not failed)
+                  (set! failed (not (discover-input! config (mut session)))))
+                (when (not failed)
+                  (set! status
+                        (readers/build-artifact! config
+                                                 (mut session)
+                                                 machine
+                                                 (argument argv 2)
+                                                 (argument argv 3)
+                                                 output)))
+                (loader/free-session! (mut session))
+                (target/close! (mut machine))))))
+      (unless (environment/close! (mut scope))
+        (fmt (stderr) "error: cannot restore project environment\n")
+        (set! status 1))
+      (scratch/ScratchArena::close! arena)
+      status)))
+
+; `interp FILE [ARGS...]`: check and lower the program as a native build does,
+; then run its `main` in the bytecode interpreter. The program's argv is
+; everything from FILE on; main's result is the exit status.
+(defn interp-main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        (mut scope) (environment/new a)
+        (mut status) (: 1 i64)
+        file (inputs/positional argc argv)]
+    (if (= file 0)
+        (fmt (stderr) "usage: coil interp <file.coil>\n")
+        (let [(mut args) (ArrayList::new [(ptr i8)] a)]
+          ; the compiler sees only the source; the rest is the program's
+          (push! (mut args) (load (index argv 0)))
+          (push! (mut args) (load (index argv 1)))
+          (push! (mut args) (load (index argv file)))
+          (push! (mut args) (cast (ptr i8) 0))
+          (match (inputs/prepare! a 3 (.data args) (mut scope))
+            (Err [error]
+                 (fmt (stderr) "error: {}\n" (.message error))
+                 (set! status (.status error)))
+            (Ok [config]
+                ; Units are a compiler option wherever they are written, as in every command.
+                (store! (.units config)
+                        (load (options/apply-unit-flags! a
+                                                         argc
+                                                         argv
+                                                         (cast i64
+                                                               (.backend config)))))
+                (let [(mut request)
+                        (interp/new-request a
+                                            (- (cast i64 argc) 2)
+                                            (cast i64 (index argv 2)))]
+                  (match (compile-input-output! config
+                                                (SourceInterpretation (cast (ptr interp/Request)
+                                                                            (mut request))))
+                    (None [] (set! status 1))
+                    (Some [_] (set! status (.status request))))
+                  (interp/free-request! (mut request)))))))
+    (unless (environment/close! (mut scope))
+      (fmt (stderr) "error: cannot restore project environment\n")
+      (set! status 1))
+    (scratch/ScratchArena::close! arena)
+    status))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (cond (match (interp/meta-selection-error)
+          (Some [message] (fmt (stderr) "error: {}\n" message) true)
+          (_ false))
+          2
+        (and (> argc 1) (= (argument argv 1) "interp")) (interp-main argc argv)
+        (and (> argc 1) (= (argument argv 1) "cheader")) (header-main argc argv)
+        (and (> argc 1) (= (argument argv 1) "expand")) (expand-main argc argv)
+        (and (> argc 1)
+             (or (= (argument argv 1) "emit-obj")
+                 (= (argument argv 1) "emit-ir")
+                 (= (argument argv 1) "dump-ir")))
+          (artifact-main argc argv)
+        (and (> argc 1)
+             (or (= (argument argv 1) "doc")
+                 (= (argument argv 1) "namespace")
+                 (= (argument argv 1) "namespaces")))
+          (cli-docs/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "build-provider"))
+          (provider-main argc argv)
+        (and (> argc 1) (= (argument argv 1) "test"))
+          (cli-test/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "repl")) (repl/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "build-unit"))
+          (cli-unit/command argc argv)
+        (and (> argc 1)
+             (or (= (argument argv 1) "check")
+                 (= (argument argv 1) "build")
+                 (= (argument argv 1) "run")))
+          (compile-main argc argv)
+        (and (> argc 1) (= (argument argv 1) "balance"))
+          (cli-balance/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "edit"))
+          (cli-edit/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "fmt"))
+          (cli-format/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "new")) (cli-new/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "fuzz"))
+          (cli-fuzz/command argc argv)
+        (and (> argc 1)
+             (= (argument argv 1) "update")
+             (not (cli-io/wants-help? argc argv)))
+          (update/update-cmd (malloc-allocator) argc argv)
+        (and (> argc 1) (= (argument argv 1) "dump-read"))
+          (cli-dump/command argc argv)
+        (and (> argc 1) (!= (stage-dump/stage (argument argv 1)) 0))
+          (stage-main argc argv)
+        (and (> argc 1)
+             (or (= (argument argv 1) "verify") (= (argument argv 1) "install")))
+          (cli-project/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "lint"))
+          (cli-lint/command argc argv)
+        (and (> argc 1) (= (argument argv 1) "bootstrap-build"))
+          (build-main argc argv)
+        (and (> argc 1) (= (argument argv 1) "inspect"))
+          (inspect-main argc argv)
+        (and (> argc 1)
+             (= (argument argv 1) "cimport")
+             (not (cli-io/wants-help? argc argv)))
+          (c-import/command argc argv)
+        :else (cli-info/command argc argv)))

@@ -1,0 +1,182 @@
+(module rewrite.tests.native_dependencies)
+(import "rewrite.native_dependencies" :as native)
+(import "rewrite.source_packages" :as packages)
+(import "rewrite.loader" :as loader)
+(import "rewrite.session_snapshot" :as snapshots)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.names" :as names)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+(defn append [(registry (ptr native/Registry))
+              (flag (slice u8))
+              (value (slice u8))] (-> void)
+  (match (native/append! (malloc-allocator) registry flag value)
+    (Ok [known] (assert known))
+    (_ (assert false))))
+
+(deftest roots-retain-literal-spelling-and-segment-boundaries
+  (assert (packages/contains-path? "/pkg" "/pkg/code.coil"))
+  (assert (packages/contains-path? "/pkg" "/pkg"))
+  (assert (not (packages/contains-path? "/pkg" "/pkg-extra/code.coil")))
+  (assert (not (packages/contains-path? "pkg" "/project/pkg/code.coil")))
+  (assert (packages/contains-path? "/" "/pkg/code.coil"))
+  (assert (packages/contains-path? "" "/pkg/code.coil"))
+  (assert (not (packages/contains-path? "/pkg/" "/pkg/code.coil"))))
+
+(deftest tagged-arguments-preserve-first-nonempty-name-and-entry-order
+  (let [(mut value) (native/new (malloc-allocator))
+        registry (p/cast (ptr native/Registry) (mut value))]
+    (append registry "--dep-name" "1:")
+    (append registry "--dep-name" "1:one")
+    (append registry "--dep-name" "1:ignored")
+    (match (get (.names value) 1)
+      (Some [name] (assert-eq name "one"))
+      (_ (assert false)))
+    (append registry "--dep-link" "1:A")
+    (append registry "--dep-link" "2:B")
+    (append registry "--dep-link" "1:C:payload")
+    (assert-eq (.id (get (.entries value) 0)) 1)
+    (assert-eq (.id (get (.entries value) 1)) 2)
+    (assert-eq (.value (get (.entries value) 2)) "C:payload")
+    (native/free! registry)))
+
+(deftest malformed-tags-are-rejected-before-any-package-is-selected
+  (let [a (malloc-allocator)
+        (mut value) (native/new a)
+        registry (p/cast (ptr native/Registry) (mut value))]
+    (for text ["bad"
+               "0:zero"
+               "-1:negative"
+               ":empty"
+               "abc:name"
+               "9223372036854775808:overflow"]
+      (match (native/append! a registry "--dep-name" text)
+        (Err [error] (alloc/free [u8] a error))
+        (_ (assert false))))
+    (match (native/append! a registry "--dep-requires" "1:invalid")
+      (Err [error] (alloc/free [u8] a error))
+      (_ (assert false)))
+    (append registry "--dep-requires" "1:0")
+    (append registry "--dep-requires" "1:-2")
+    (append registry "--dep-requires" "1:999")
+    (assert-eq (len (.requires (.activation value))) 3)
+    (native/free! registry)))
+
+(deftest requires-closure-handles-cycles-and-keeps-global-link-order
+  (let [a (malloc-allocator)
+        (mut value) (native/new a)
+        registry (p/cast (ptr native/Registry) (mut value))
+        (mut flags) (ArrayList::new [(slice u8)] a)]
+    (append registry "--dep-package" "1:/pkg")
+    (append registry "--dep-link" "1:A")
+    (append registry "--dep-link" "2:B")
+    (append registry "--dep-link" "1:C")
+    (append registry "--dep-link" "4:D")
+    (append registry "--dep-link" "5:unselected")
+    (for edge ["1:2" "2:3" "3:1" "2:4" "2:4"]
+      (append registry "--dep-requires" edge))
+    (packages/note-path! (native/state registry) "/pkg/code.coil")
+    (match (native/append-selected! a registry (mut flags))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (slice flags) ["A" "B" "C" "D"])
+    (assert-eq (len (.queue (.activation value))) 4)
+    (packages/close-requires! (native/state registry))
+    (assert-eq (len (.queue (.activation value))) 4)
+    (free! (mut flags))
+    (native/free! registry)))
+
+(deftest providers-run-only-for-selected-packages-and-retain-token-order
+  (let [a (malloc-allocator)
+        (mut value) (native/new a)
+        registry (p/cast (ptr native/Registry) (mut value))
+        (mut flags) (ArrayList::new [(slice u8)] a)]
+    (append registry "--dep-package" "1:/pkg")
+    (append registry "--dep-native-command" "1:printf '%s ' -la")
+    (append registry "--dep-native-command" "2:exit 47")
+    (append registry "--dep-native-command" "1:printf '%s ' -lb")
+    (append registry "--dep-native-command" "1:")
+    (append registry "--dep-native-command" "1:   ")
+    (append registry "--dep-native-command" "1:# no flags")
+    (append registry
+            "--dep-native-command"
+            "1:printf '%s ' -lc # trailing comment")
+    (packages/note-path! (native/state registry) "/pkg/code.coil")
+    (match (native/append-selected! a registry (mut flags))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert-eq (slice flags) ["-la" "-lb" "-lc"])
+    (for token flags (alloc/free [u8] a token))
+    (free! (mut flags))
+    (native/free! registry)))
+
+(deftest namespace-activation-survives-staging-snapshot-release
+  (let [a (malloc-allocator)
+        (mut source) (loader/new-lazy a)
+        (mut activation) (packages/new a)
+        state (p/cast (ptr packages/State) (mut activation))
+        api
+          (match (project/m-realpath a
+                                     "tests/fixtures/native_package_routes/api.coil")
+            (Some [path] path)
+            (_ (do (assert false) "")))
+        entry
+          (match (project/m-realpath a
+                                     "tests/fixtures/native_package_routes/entry.coil")
+            (Some [path] path)
+            (_ (do (assert false) "")))
+        extra
+          (match (project/m-realpath a
+                                     "tests/fixtures/native_package_routes/extra.coil")
+            (Some [path] path)
+            (_ (do (assert false) "")))]
+    (for root [(packages/Root :id 1 :path api)
+               (packages/Root :id 2 :path entry)
+               (packages/Root :id 3 :path extra)]
+      (push! (mut (.roots activation)) root))
+    (set! (.packages source) state)
+    (match (loader/discover! (mut source)
+                             "tests/fixtures/native_package_routes"
+                             [])
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (loader/run! (mut source) entry "") (Ok [_] 0) (_ (assert false)))
+    (assert (not (contains? (.used activation) 2)))
+    (assert (not (contains? (.used activation) 1)))
+    (match (loader/require! (mut source)
+                            (names/find (.symbols source) "packageRoute.api")
+                            (sources/Site :file 0 :node 0))
+      (Ok [_] 0)
+      (_ (assert false)))
+    (assert (contains? (.used activation) 1))
+    (match (snapshots/fork! (mut source))
+      (Err [_] (assert false))
+      (Ok [value]
+          (let [(mut child) value
+                before (len (.files (.store source)))]
+            ; Cached namespaces retain activation recorded by their first load.
+            (match (loader/require! (mut child)
+                                    (names/find (.symbols child)
+                                                "packageRoute.api")
+                                    (sources/Site :file 0 :node 0))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (assert (contains? (.used activation) 1))
+            (match (loader/require! (mut child)
+                                    (names/find (.symbols child)
+                                                "packageRoute.extra")
+                                    (sources/Site :file 0 :node 0))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (assert-eq (len (.files (.store source))) before)
+            (loader/free-session! (mut child)))))
+    (assert (contains? (.used activation) 3))
+    (assert (not (contains? (.used activation) 2)))
+    (loader/free-session! (mut source))
+    (packages/free! state)
+    (alloc/free [u8] a api)
+    (alloc/free [u8] a entry)
+    (alloc/free [u8] a extra)))

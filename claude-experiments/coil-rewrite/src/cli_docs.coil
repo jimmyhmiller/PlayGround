@@ -1,0 +1,272 @@
+(module rewrite.cli_docs)
+(import "rewrite.source_docs" :as docs)
+(import "rewrite.cli_info" :as info)
+(import "rewrite.cli_io" :as io)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.toolchain_layout" :as layout)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "coil.compiler.stdlib_manifest" :as library)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.scratch" :as scratch)
+(import "coil.str" :use [StrBuf from-cstr to-cstr starts-with format!])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as reader)
+(import "coil.io" :use [stdout stderr])
+
+; Reference commands expose the reader's compact structured diagnostic, rather
+; than the compilation driver's source-frame presentation.
+(defn parse-error! [(a (dyn Allocator)) (error reader/Diag)] (-> void)
+  (let [(mut out) (StrBuf::new a)
+        hex "0123456789abcdef"]
+    (format! (mut out)
+             "(error@0:{}:{}:{} \""
+             (.lo error)
+             (.hi error)
+             (.ctxt error))
+    (for byte (.msg error)
+      (cond (= byte 92) (push-str! (mut out) "\\\\")
+            (= byte 34) (push-str! (mut out) "\\\"")
+            (= byte 10) (push-str! (mut out) "\\n")
+            (= byte 9) (push-str! (mut out) "\\t")
+            (= byte 13) (push-str! (mut out) "\\r")
+            (and (>= byte 32) (<= byte 126)) (push! (mut out) byte)
+            :else
+              (do
+                (push-str! (mut out) "\\x")
+                (push! (mut out) (get hex (cast i64 (/ byte (: 16 u8)))))
+                (push! (mut out) (get hex (cast i64 (% byte (: 16 u8))))))))
+    (push-str! (mut out) "\")")
+    (project/ps (stderr) (str out))
+    (free! (mut out))))
+
+; The generated library manifest is shared toolchain metadata. It supplies
+; namespace identities and paths, not another compiler's execution machinery.
+(defn kind [(head (slice u8))] (-> (slice u8))
+  (cond (or (= head "defn") (= head "defn*")) "fn"
+        (= head "defstruct") "struct"
+        (= head "defsum") "sum"
+        (= head "deftrait") "trait"
+        (= head "defcc") "convention"
+        (= head "defprimitive") "primitive"
+        (= head "const") "const"
+        (= head "extern") "extern"
+        :else ""))
+
+(defn symbol [(tree syntax/Tree) (text (slice u8)) (id u32)] (-> (slice u8))
+  (if (and (!= id 0) (syntax/symbol? (s/at tree id)))
+      (s/symbol-name tree text id)
+      ""))
+
+(defn signature! [(out (mut StrBuf))
+                  (tree syntax/Tree)
+                  (text (slice u8))
+                  (id u32)
+                  (function bool)] (-> void)
+  (clear! (mut (.bytes out)))
+  (let [form (s/at tree id)
+        (mut end) (.hi form)
+        (mut closed) false]
+    (when function
+      (let [(mut child) (s/next tree (.first form))]
+        (while (!= child 0)
+          (let [node (s/at tree child)]
+            (when (and (= (.tag node) 5)
+                       (= (symbol tree text (.first node)) "->"))
+              (set! end (.hi node))
+              (set! closed true)
+              (break)))
+          (set! child (s/next tree child)))))
+    (push-str! (mut out) (subslice text (cast i64 (.lo form)) (cast i64 end)))
+    (when closed (push! (mut out) (: 41 u8)))))
+
+(defn render! [(a (dyn Allocator))
+               (tree syntax/Tree)
+               (text (slice u8))
+               (target (slice u8))
+               (all bool)
+               (exact (slice u8))
+               (search (slice u8))] (-> i64)
+  (let [(mut comment) (StrBuf::new a)
+        (mut sig) (StrBuf::new a)
+        (mut form) (.first (s/at tree 0))
+        (mut module-doc) false
+        (mut shown) 0
+        (mut status) 0]
+    (while (!= form 0)
+      (let [node (s/at tree form)]
+        (when (and (= (.tag node) 5)
+                   (= (symbol tree text (.first node)) "module")
+                   (!= (s/next tree (.first node)) 0))
+          (project/ps (stdout) "# ")
+          (project/ps (stdout) (symbol tree text (s/next tree (.first node))))
+          (project/ps (stdout) "\n\n")
+          (docs/comment! (mut comment) text (cast i64 (.lo node)))
+          (when (and (> (len (str comment)) 0)
+                     (= (len exact) 0)
+                     (= (len search) 0))
+            (project/ps (stdout) (str comment))
+            (project/ps (stdout) "\n\n")
+            (set! module-doc true))))
+      (set! form (s/next tree form)))
+    (set! form (.first (s/at tree 0)))
+    (while (!= form 0)
+      (when (and (> (len search) 0) (>= shown 10)) (break))
+      (let [node (s/at tree form)
+            head (.first node)
+            name (s/next tree head)
+            tag (if (= (.tag node) 5) (kind (symbol tree text head)) "")]
+        (when (and (> (len tag) 0) (!= name 0))
+          (let [spelling (symbol tree text name)]
+            (docs/comment! (mut comment) text (cast i64 (.lo node)))
+            (signature! (mut sig) tree text form (= tag "fn"))
+            (when (and (or (= (len exact) 0) (= spelling exact))
+                       (or (= (len search) 0)
+                           (docs/contains-ci? spelling search)
+                           (docs/contains-ci? tag search)
+                           (docs/contains-ci? (str sig) search)
+                           (docs/contains-ci? (str comment) search))
+                       (or all (> (len (str comment)) 0)))
+              (set! shown (+ shown 1))
+              (project/ps (stdout) (project/sconcat3 a "## " spelling "  *("))
+              (project/ps (stdout) tag)
+              (project/ps (stdout) ")*\n\n```lisp\n")
+              (project/ps (stdout) (str sig))
+              (project/ps (stdout) "\n```\n\n")
+              (when (> (len (str comment)) 0)
+                (project/ps (stdout) (str comment))
+                (project/ps (stdout) "\n\n"))))))
+      (set! form (s/next tree form)))
+    (when (and (= shown 0) (not module-doc))
+      (cond (> (len exact) 0)
+              (do
+                (project/ps (stderr)
+                            (project/sconcat3 a
+                                              "No definition named `"
+                                              exact
+                                              (project/sconcat3 a
+                                                                "` in "
+                                                                target
+                                                                ".\n")))
+                (set! status 1))
+            (> (len search) 0)
+              (do
+                (project/ps (stderr)
+                            (project/sconcat3 a
+                                              "No definitions matching `"
+                                              search
+                                              (project/sconcat3 a
+                                                                "` in "
+                                                                target
+                                                                ".\n")))
+                (set! status 1))
+            :else
+              (project/ps (stderr)
+                          (project/sconcat3 a
+                                            "note: no `;;;` doc comments in "
+                                            target
+                                            " — a doc is a `;;;` block directly above a definition\n"))))
+    (free! (mut comment))
+    (free! (mut sig))
+    status))
+
+(defn documentation! [(a (dyn Allocator))
+                      (command (slice u8))
+                      (target (slice u8))
+                      (all bool)
+                      (exact (slice u8))
+                      (search (slice u8))] (-> i64)
+  (block
+    :document
+      (let [(mut text) (project/read-file a (to-cstr a target))
+            mapped (library/stdlib-file-for-namespace target)]
+        (when (and (= (len text) 0)
+                   (or (= target "coil.core") (> (len mapped) 0)))
+          (let [found
+                  (match (layout/find a command)
+                    (Some [found] found)
+                    (_ (break
+                         :document
+                           (info/missing-library-for! a
+                                                      command
+                                                      (if (= target "coil.core")
+                                                          "prelude.coil"
+                                                          mapped)))))
+                path
+                  (if (= target "coil.core")
+                      (.prelude found)
+                      (project/path-join a (.libs found) mapped))]
+            (set! text (project/read-file a (to-cstr a path)))
+            (when (= (len text) 0)
+              (break :document (info/missing-library-for! a command path)))))
+        (if (= (len text) 0)
+            (do
+              (project/ps (stderr)
+                          (project/sconcat3 a
+                                            "error: no file or bundled namespace named '"
+                                            target
+                                            "'\n"))
+              1)
+            (match (syntax/read-source a a text (reader/default-reader-config))
+              (Err [error] (parse-error! a error) 1)
+              (Ok [tree]
+                  (let [(mut tree) tree
+                        status (render! a tree text target all exact search)]
+                    (syntax/free-tree! (mut tree))
+                    status)))))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut storage) (zeroed scratch/ScratchArena)
+        arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        sub (info/argument argv 1)
+        configuration (options/prepare-command! a argc argv arena)
+        status
+          (cond (io/wants-help? argc argv)
+                  (io/write-stdout-all (info/sub-usage sub))
+                (= sub "namespaces")
+                  (io/write-stdout-all (library/stdlib-namespaces))
+                (= sub "namespace")
+                  (if (or (= argc 3)
+                          (and (= argc 5)
+                               (or (= (info/argument argv 3) "--name")
+                                   (= (info/argument argv 3) "--search"))))
+                      (documentation! a
+                                      (info/argument argv 0)
+                                      (info/argument argv 2)
+                                      true
+                                      (if (and (= argc 5)
+                                               (= (info/argument argv 3)
+                                                  "--name"))
+                                          (info/argument argv 4)
+                                          "")
+                                      (if (and (= argc 5)
+                                               (= (info/argument argv 3)
+                                                  "--search"))
+                                          (info/argument argv 4)
+                                          ""))
+                      (do
+                        (project/ps (stderr)
+                                    "usage: coil namespace <name|file.coil> [--name <definition>|--search <text>]\n")
+                        1))
+                :else
+                  (let [(mut file) (: 0 i64)
+                        (mut i) (: 2 i64)]
+                    (while (< i (cast i64 argc))
+                      (let [arg (info/argument argv i)]
+                        (when (= arg "--") (break))
+                        (when (not (io/is-flag? arg)) (set! file i) (break))
+                        (set! i (+ i (if (options/flag-takes-value? arg) 2 1)))))
+                    (if (= file 0)
+                        (do
+                          (project/ps (stderr) "usage: coil doc <file.coil>\n")
+                          1)
+                        (documentation! a
+                                        (info/argument argv 0)
+                                        (info/argument argv file)
+                                        false
+                                        ""
+                                        ""))))]
+    (scratch/ScratchArena::close! arena)
+    status))

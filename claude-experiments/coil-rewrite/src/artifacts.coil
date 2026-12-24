@@ -1,0 +1,791 @@
+(module rewrite.artifacts)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_partition" :as partition)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "rewrite.native_wasm" :as wasm)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str"
+        :use
+        [StrBuf format! to-cstr from-cstr free-cstr starts-with])
+(import "coil.slice" :use [subslice])
+(import "coil.io" :use [stderr])
+(import "coil.result" :use [ok?])
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "coil.process" :as process)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern mkdtemp :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern rmdir :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMGetDefaultTargetTriple :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern dlopen :cc (cc/C) [(ptr i8) i32] (-> (ptr i8)))
+
+(extern dlsym :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern dladdr :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn remove-file! [(a (dyn Allocator)) (path (slice u8))] (-> void)
+  (let [name (to-cstr a path)]
+    (when (target/present? name) (unlink name))
+    (free-cstr a name)))
+
+(defn system-error [(a (dyn Allocator)) (phase (slice u8)) (number i64)]
+  (-> target/Error)
+  (let [(mut text) (StrBuf::new a)]
+    (format! (mut text) "system error {}" number)
+    (let [error (target/error a phase (str text))] (free! (mut text)) error)))
+
+(defn link-args! [(a (dyn Allocator))
+                  (program (slice u8))
+                  (object (slice u8))
+                  (output (slice u8))
+                  (flags (slice (slice u8)))
+                  (shape LinkShape)]
+  (-> (Result bool target/Error))
+  (let [(mut args) (ArrayList::new [(slice u8)] a)]
+    (for arg ["-o" output object] (push! (mut args) arg))
+    (for arg flags (push! (mut args) arg))
+    (let [result (tool! a program (slice args) shape)]
+      (free! (mut args))
+      result)))
+
+;; What explains a failed link, as the reference's driver records it once the
+;; program is checked (its EntryShape): the artifact kind, the program's tests
+;; and whether any function is named `main`, and the source file built.
+(defstruct LinkShape [(kind u32) (tests i64) (has-main bool) (file (slice u8))])
+
+(defn ordinary-shape [(kind u32)] (-> LinkShape)
+  (LinkShape
+    :kind kind
+    :tests 0
+    :has-main true
+    :file ""))
+
+(defn signal-name [(signal i64)] (-> (slice u8))
+  (cond (= signal 2) "SIGINT"
+        (= signal 3) "SIGQUIT"
+        (= signal 4) "SIGILL"
+        (= signal 5) "SIGTRAP"
+        (= signal 6) "SIGABRT"
+        (= signal 8) "SIGFPE"
+        (= signal 9) "SIGKILL"
+        (= signal 10) "SIGBUS"
+        (= signal 11) "SIGSEGV"
+        (= signal 13) "SIGPIPE"
+        (= signal 15) "SIGTERM"
+        :else ""))
+
+;; The reference's report of a linker or archiver that did not succeed: the
+;; status (a signal is 128+signo, a program that never started is named), then
+;; what it can explain itself -- an executable of a test file, one whose program
+;; defines no `main`, or else how to supply missing native symbols.
+(defn link-failure [(a (dyn Allocator))
+                    (program (slice u8))
+                    (shape LinkShape)
+                    (started bool)
+                    (code i64)] (-> target/Error)
+  (let [(mut text) (StrBuf::new a)
+        executable (= (.kind shape) EXECUTABLE)]
+    (if started
+        (format! (mut text) "linker/ar failed with exit status: {}" code)
+        (format! (mut text)
+                 "could not execute the linker driver '{}'\nnote: set COIL_CC to the C driver to link with"
+                 program))
+    (cond (and executable (> (.tests shape) 0) (not (.has-main shape)))
+            (format! (mut text)
+                     "\nnote: this file defines {} test(s) and no `main`, so there is no program to link.\n      run them with `coil test {}`, which loads the test runner and\n      gives the suite its entry point."
+                     (.tests shape)
+                     (.file shape))
+          (and executable started (not (.has-main shape)))
+            (push-str! (mut text)
+                       "\nnote: the program defines no `main`, so an executable has no entry point.\n      The entry module needs `(defn main [] (-> i64) …)`; a macro or\n      transform that emits it must name it with the module's own syntax\n      (datum->syntax), or hygiene gives it a fresh name.")
+          started
+            (push-str! (mut text)
+                       "\nnote: if those symbols come from a native library, declare it in Coil.toml\n      [link] flags = [\"-Wl,-force_load,path/to/lib.a\", \"-framework\", \"Foo\"]\n      (applied to `coil build`, `coil run` and `coil test` alike), or pass\n      --link-flag on the command line.")
+          :else 0)
+    (let [failure (target/error a "error" (str text))]
+      (free! (mut text))
+      failure)))
+
+;; Run PROGRAM, a linker or archiver, with ARGS; a failure is reported as the
+;; reference reports it for SHAPE.
+(defn tool! [(a (dyn Allocator))
+             (program (slice u8))
+             (args (slice (slice u8)))
+             (shape LinkShape)]
+  (-> (Result bool target/Error))
+  (let [child (p/alloc-stack process/Child)]
+    (store! child (zeroed process/Child))
+    (let [started
+            (process/Child::spawn a
+                                  child
+                                  program
+                                  args
+                                  (process/Inherit)
+                                  (process/Inherit)
+                                  (process/Inherit))]
+      (match started
+        (Err [_] (Err (link-failure a program shape false 127)))
+        (Ok [_]
+            (let [result
+                    (match (process/Child::wait child)
+                      (Err [error]
+                           (process/Child::kill-and-wait child)
+                           (let [(mut text) (StrBuf::new a)]
+                             (format! (mut text)
+                                      "cannot wait for {}: {}"
+                                      program
+                                      error)
+                             (let [failure (target/error a "link" (str text))]
+                               (free! (mut text))
+                               (Err [bool target/Error] failure))))
+                      (Ok [status]
+                          (match status
+                            (process/Exited [code]
+                                            (if (= code 0)
+                                                (Ok [bool target/Error] true)
+                                                (Err [bool target/Error]
+                                                     (link-failure a
+                                                                   program
+                                                                   shape
+                                                                   true
+                                                                   (cast i64
+                                                                         code)))))
+                            (process/Signaled [signal]
+                                              (let [signal (cast i64 signal)
+                                                    name (signal-name signal)]
+                                                (if (= (len name) 0)
+                                                    (fmt (stderr)
+                                                         "linker terminated by signal {}\n"
+                                                         signal)
+                                                    (fmt (stderr)
+                                                         "linker terminated by signal {} ({})\n"
+                                                         signal
+                                                         name))
+                                                (Err [bool target/Error]
+                                                     (link-failure a
+                                                                   program
+                                                                   shape
+                                                                   true
+                                                                   (+ 128
+                                                                      signal))))))))]
+              (process/Child::close child)
+              result))))))
+
+(const EXECUTABLE (: 0 u32))
+
+(const ARCHIVE (: 1 u32))
+
+(const SHARED (: 2 u32))
+
+(defn host-triple [(a (dyn Allocator))] (-> (slice u8))
+  (let [raw (LLVMGetDefaultTargetTriple)
+        (mut text) (StrBuf::new a)]
+    (push-str! (mut text) (from-cstr raw))
+    (LLVMDisposeMessage raw)
+    (str text)))
+
+(defn has? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (None [] false)))
+
+(defn linux-host? [(a (dyn Allocator))] (-> bool)
+  (has? (host-triple a) "linux"))
+
+;; NAME in the bin directory of the LLVM this compiler runs on, found from
+;; the loaded libLLVM (.../lib/libLLVM.dylib -> .../bin/NAME); empty when there
+;; is none.
+(defn llvm-tool [(a (dyn Allocator)) (name (slice u8))] (-> (slice u8))
+  (let [(mut info) (zeroed (array (ptr i8) 4))
+        process (dlopen (p/cast (ptr i8) 0) 1)
+        symbol
+          (if (= (p/cast u64 process) 0)
+              (p/cast (ptr i8) 0)
+              (dlsym process c"LLVMGetDefaultTargetTriple"))]
+    (if (or (= (p/cast u64 symbol) 0)
+            (= (dladdr symbol (p/cast (ptr i8) (mut info))) 0)
+            (= (p/cast u64 (get info 0)) 0))
+        ""
+        (let [library (from-cstr (get info 0))
+              (mut candidate) (StrBuf::new a)]
+          (format! (mut candidate)
+                   "{}/bin/{}"
+                   (toolchain/dirname (toolchain/dirname library))
+                   name)
+          (let [path (str candidate)
+                cname (to-cstr a path)]
+            (if (= (access cname 0) 0) path ""))))))
+
+;; The archiver for a --lib build of TRIPLE: the host `ar`, or for a target
+;; whose objects it cannot archive the `llvm-ar` beside this compiler's LLVM;
+;; empty when there is none.
+(defn archiver [(a (dyn Allocator)) (triple (slice u8))] (-> (slice u8))
+  (if (or (linux-host? a)
+          (has? triple "wasm")
+          (has? triple "-apple-")
+          (has? triple "darwin")
+          (has? triple "macos"))
+      "ar"
+      (llvm-tool a "llvm-ar")))
+
+;; The linker driver: COIL_CC when set; for a sanitized program the clang of
+;; the LLVM whose sanitizer passes instrumented it (beside LLVM_CONFIG, else
+;; beside the loaded libLLVM, else `clang`), whose runtime libraries match;
+;; otherwise `cc`.
+(defn link-driver [(a (dyn Allocator)) (sanitized bool)] (-> (slice u8))
+  (let [override (environment-text c"COIL_CC")]
+    (cond (> (len override) 0) override
+          (not sanitized) "cc"
+          :else
+            (let [config (environment-text c"LLVM_CONFIG")
+                  (mut beside) (StrBuf::new a)]
+              (when (match (find config "/") (Some [_] true) (_ false))
+                (format! (mut beside) "{}/clang" (toolchain/dirname config)))
+              (if (and (> (len (str beside)) 0) (readable? a (str beside)))
+                  (str beside)
+                  (let [own (llvm-tool a "clang")]
+                    (if (> (len own) 0) own "clang")))))))
+
+;; A --lib archive or --shared library of the program's object: it keeps the
+;; program's whole external surface, and needs no entry point. The archive's
+;; member is program.o.
+(defn publish-library! [(a (dyn Allocator))
+                        (buffer (ptr i8))
+                        (output (slice u8))
+                        (kind u32)
+                        (flags (slice (slice u8)))
+                        (target-triple (slice u8))
+                        (linker (slice u8))]
+  (-> (Result bool target/Error))
+  (publish-library-shaped! a
+                           buffer
+                           []
+                           output
+                           (ordinary-shape kind)
+                           flags
+                           target-triple
+                           linker))
+
+;; EXTRA are further objects (generated modules') the library holds beside the program's.
+(defn publish-library-shaped! [(a (dyn Allocator))
+                               (buffer (ptr i8))
+                               (extra (slice (ptr i8)))
+                               (output (slice u8))
+                               (shape LinkShape)
+                               (flags (slice (slice u8)))
+                               (target-triple (slice u8))
+                               (linker (slice u8))]
+  (-> (Result bool target/Error))
+  (let [kind (.kind shape)
+        (mut invalid) (= (len output) 0)]
+    (for byte output (when (= byte 0) (set! invalid true)))
+    (if invalid
+        (Err (target/error a "output" "output path is empty or contains NUL"))
+        (let [(mut template) (StrBuf::new a)]
+          (format! (mut template)
+                   "{}{}.build-XXXXXX"
+                   (if (= (get output 0) 47) "" "./")
+                   output)
+          (let [directory (to-cstr a (str template))]
+            (free! (mut template))
+            (if (or (not (target/present? directory))
+                    (= (p/cast u64 (mkdtemp directory)) 0))
+                (let [failure
+                        (system-error a "temporary output directory" (os/errno))]
+                  (free-cstr a directory)
+                  (Err failure))
+                (let [(mut object) (StrBuf::new a)
+                      (mut library) (StrBuf::new a)
+                      (mut failure) (None [target/Error])]
+                  (format! (mut object) "{}/program.o" (from-cstr directory))
+                  (format! (mut library) "{}/library" (from-cstr directory))
+                  (match (fs/write-file a (str object) (target/bytes buffer))
+                    (Ok [_] 0)
+                    (Err [error]
+                         (let [(mut text) (StrBuf::new a)]
+                           (format! (mut text) "cannot write object: {}" error)
+                           (set! failure
+                                 (Some (target/error a "output" (str text))))
+                           (free! (mut text)))))
+                  (let [(mut extra-paths) (ArrayList::new [(slice u8)] a)]
+                    (when (match failure (None [] true) (_ false))
+                      (set! failure
+                            (write-extra! a
+                                          (from-cstr directory)
+                                          extra
+                                          (mut extra-paths))))
+                    (when (match failure (None [] true) (_ false))
+                      (if (= kind ARCHIVE)
+                          (let [triple
+                                  (if (= (len target-triple) 0)
+                                      (host-triple a)
+                                      target-triple)
+                                program (archiver a triple)]
+                            (if (= (len program) 0)
+                                (let [(mut text) (StrBuf::new a)]
+                                  (format! (mut text)
+                                           "a --lib archive for {} needs llvm-ar: the host ar archives only Mach-O objects, and there is no llvm-ar beside this compiler's LLVM"
+                                           triple)
+                                  (set! failure
+                                        (Some (target/error a
+                                                            "error"
+                                                            (str text)))))
+                                (let [(mut args) (ArrayList::new [(slice u8)] a)]
+                                  (push! (mut args) "rcs")
+                                  (push! (mut args) (str library))
+                                  (push! (mut args) (str object))
+                                  (for path extra-paths (push! (mut args) path))
+                                  (match (tool! a program (slice args) shape)
+                                    (Ok [_] 0)
+                                    (Err [error] (set! failure (Some error))))
+                                  (free! (mut args)))))
+                          (let [(mut args) (ArrayList::new [(slice u8)] a)
+                                linux (linux-host? a)]
+                            (for path extra-paths (push! (mut args) path))
+                            (for flag flags (push! (mut args) flag))
+                            (push! (mut args)
+                                   (if linux "-shared" "-dynamiclib"))
+                            (when (not linux)
+                              (push! (mut args) "-Wl,-undefined,dynamic_lookup"))
+                            (match (link-args! a
+                                               linker
+                                               (str object)
+                                               (str library)
+                                               (slice args)
+                                               shape)
+                              (Ok [_] 0)
+                              (Err [error] (set! failure (Some error))))
+                            (free! (mut args)))))
+                    (free! (mut extra-paths)))
+                  (when (match failure (None [] true) (_ false))
+                    (match (fs/rename-file a (str library) output)
+                      (Ok [_] 0)
+                      (Err [error]
+                           (let [(mut text) (StrBuf::new a)]
+                             (format! (mut text)
+                                      "cannot publish artifact: {}"
+                                      error)
+                             (set! failure
+                                   (Some (target/error a "output" (str text))))
+                             (free! (mut text))))))
+                  (clean-directory! a (from-cstr directory))
+                  (rmdir directory)
+                  (free-cstr a directory)
+                  (free! (mut object))
+                  (free! (mut library))
+                  (match failure (Some [error] (Err error)) (None [] (Ok true))))))))))
+
+;; Write each of EXTRA, further object buffers, into DIRECTORY as unit-N.o,
+;; adding its path to PATHS. The first failure, or None.
+(defn write-extra! [(a (dyn Allocator))
+                    (directory (slice u8))
+                    (extra (slice (ptr i8)))
+                    (paths (mut (ArrayList (slice u8))))]
+  (-> (Option target/Error))
+  (block :write
+    (for i (range 0 (len extra))
+      (let [(mut path) (StrBuf::new a)]
+        (format! (mut path) "{}/unit-{}.o" directory i)
+        (match (fs/write-file a (str path) (target/bytes (get extra i)))
+          (Ok [_] (push! (mut paths) (str path)))
+          (Err [error]
+               (let [(mut text) (StrBuf::new a)]
+                 (format! (mut text) "cannot write object: {}" error)
+                 (let [failure (target/error a "output" (str text))]
+                   (free! (mut text))
+                   (break :write (Some failure))))))))
+    (None)))
+
+(defn link-args-run! [(a (dyn Allocator))
+                      (program (slice u8))
+                      (arguments (slice (slice u8)))]
+  (-> (Result bool target/Error))
+  (let [child (p/alloc-stack process/Child)]
+    (store! child (zeroed process/Child))
+    (match (process/Child::spawn a
+                                 child
+                                 program
+                                 arguments
+                                 (process/Inherit)
+                                 (process/Inherit)
+                                 (process/Inherit))
+      (Err [_] (Err (target/error a "dsymutil" "cannot start")))
+      (Ok [_]
+          (let [result
+                  (match (process/Child::wait child)
+                    (Ok [(process/Exited [0])] (Ok [bool target/Error] true))
+                    (_ (Err [bool target/Error]
+                            (target/error a "dsymutil" "failed"))))]
+            (process/Child::close child)
+            result)))))
+
+(defn link! [(a (dyn Allocator))
+             (program (slice u8))
+             (object (slice u8))
+             (output (slice u8))]
+  (-> (Result bool target/Error))
+  (link-args! a program object output [] (ordinary-shape EXECUTABLE)))
+
+; Build in a private, same-filesystem directory and rename only the completed
+; artifact. Existing output survives compile/link/write failures. Exact argv
+; elements handle whitespace/metacharacters; relative object paths start ./ so
+; an output basename beginning '-' cannot become a linker option.
+(defn publish-linked-backend! [(a (dyn Allocator))
+                               (buffer (ptr i8))
+                               (output (slice u8))
+                               (object-only bool)
+                               (linker (slice u8))
+                               (parts u32)
+                               (level u32)
+                               (flags (slice (slice u8)))]
+  (-> (Result bool target/Error))
+  (publish-linked-debug! a
+                         buffer
+                         output
+                         object-only
+                         linker
+                         parts
+                         level
+                         flags
+                         false))
+
+; With dsym, `dsymutil` gathers <output>.dSYM once the executable is in place,
+; while the object its debug map names still exists; a failure is a warning.
+(defn publish-linked-debug! [(a (dyn Allocator))
+                             (buffer (ptr i8))
+                             (output (slice u8))
+                             (object-only bool)
+                             (linker (slice u8))
+                             (parts u32)
+                             (level u32)
+                             (flags (slice (slice u8)))
+                             (dsym bool)] (-> (Result bool target/Error))
+  (publish-linked-shaped! a
+                          buffer
+                          []
+                          output
+                          object-only
+                          linker
+                          parts
+                          level
+                          flags
+                          dsym
+                          (ordinary-shape EXECUTABLE)))
+
+;; EXTRA are further objects (generated modules') linked beside the program's.
+(defn publish-linked-shaped! [(a (dyn Allocator))
+                              (buffer (ptr i8))
+                              (extra (slice (ptr i8)))
+                              (output (slice u8))
+                              (object-only bool)
+                              (linker (slice u8))
+                              (parts u32)
+                              (level u32)
+                              (flags (slice (slice u8)))
+                              (dsym bool)
+                              (shape LinkShape)] (-> (Result bool target/Error))
+  (let [(mut invalid) (= (len output) 0)]
+    (for byte output (when (= byte 0) (set! invalid true)))
+    (if invalid
+        (Err (target/error a "output" "output path is empty or contains NUL"))
+        (let [(mut template) (StrBuf::new a)]
+          (format! (mut template)
+                   "{}{}.build-XXXXXX"
+                   (if (= (get output 0) 47) "" "./")
+                   output)
+          (let [directory (to-cstr a (str template))]
+            (free! (mut template))
+            (if (or (not (target/present? directory))
+                    (= (p/cast u64 (mkdtemp directory)) 0))
+                (let [failure
+                        (if object-only
+                            (let [(mut text) (StrBuf::new a)]
+                              (format! (mut text)
+                                       "could not write object file '{}': cannot create its temporary directory; check that the parent directory exists and is writable"
+                                       output)
+                              (let [error (target/error a "error" (str text))]
+                                (free! (mut text))
+                                error))
+                            (system-error a
+                                          "temporary output directory"
+                                          (os/errno)))]
+                  (free-cstr a directory)
+                  (Err failure))
+                (let [(mut object) (StrBuf::new a)
+                      (mut binary) (StrBuf::new a)
+                      (mut combined) (StrBuf::new a)
+                      (mut failure) (None [target/Error])]
+                  (format! (mut object) "{}/input.o" (from-cstr directory))
+                  (format! (mut binary) "{}/program" (from-cstr directory))
+                  (format! (mut combined) "{}/combined.o" (from-cstr directory))
+                  (match (fs/write-file a (str object) (target/bytes buffer))
+                    (Ok [_] 0)
+                    (Err [error]
+                         (let [(mut text) (StrBuf::new a)]
+                           (format! (mut text) "cannot write object: {}" error)
+                           (set! failure
+                                 (Some (target/error a "output" (str text))))
+                           (free! (mut text)))))
+                  (when (and (> parts 1)
+                             (match failure (None [] true) (_ false)))
+                    (when (not (partition/compile-file! (str object)
+                                                        (from-cstr directory)
+                                                        (str combined)
+                                                        parts
+                                                        level
+                                                        linker))
+                      (set! failure
+                            (Some (target/error a
+                                                "partitioned LLVM"
+                                                "native backend failed; see preceding diagnostic")))))
+                  (when (and (not object-only)
+                             (match failure (None [] true) (Some [_] false)))
+                    ; glibc keeps the math library (exp, sqrt, fmod ...) out of libc
+                    ; and cc does not link it by default, while any backend may call
+                    ; it (x64 lowers frem to fmod), so a Linux host's link names it,
+                    ; as the original's final link does.
+                    (let [(mut linked) (ArrayList::new [(slice u8)] a)]
+                      (set! failure
+                            (write-extra! a
+                                          (from-cstr directory)
+                                          extra
+                                          (mut linked)))
+                      (for flag flags (push! (mut linked) flag))
+                      (when (linux-host? a) (push! (mut linked) "-lm"))
+                      (when (match failure (None [] true) (Some [_] false))
+                        (match (link-args! a
+                                           linker
+                                           (if (> parts 1)
+                                               (str combined)
+                                               (str object))
+                                           (str binary)
+                                           (slice linked)
+                                           shape)
+                          (Ok [_] 0)
+                          (Err [error] (set! failure (Some error)))))
+                      (free! (mut linked))))
+                  (when (match failure (None [] true) (Some [_] false))
+                    (match (fs/rename-file a
+                                           (if object-only
+                                               (if (> parts 1)
+                                                   (str combined)
+                                                   (str object))
+                                               (str binary))
+                                           output)
+                      (Ok [_] 0)
+                      (Err [error]
+                           (let [(mut text) (StrBuf::new a)]
+                             (format! (mut text)
+                                      "cannot publish artifact: {}"
+                                      error)
+                             (set! failure
+                                   (Some (target/error a "output" (str text))))
+                             (free! (mut text))))))
+                  (when (and dsym
+                             (not object-only)
+                             (match failure (None [] true) (Some [_] false)))
+                    (when (not (ok? (link-args-run! a "dsymutil" [output])))
+                      (fmt (stderr) "warning: dsymutil failed for {}\n" output)))
+                  (clean-directory! a (from-cstr directory))
+                  (rmdir directory)
+                  (free-cstr a directory)
+                  (free! (mut object))
+                  (free! (mut binary))
+                  (free! (mut combined))
+                  (match failure (Some [error] (Err error)) (None [] (Ok true))))))))))
+
+(defn publish-backend! [(a (dyn Allocator))
+                        (buffer (ptr i8))
+                        (output (slice u8))
+                        (object-only bool)
+                        (linker (slice u8))
+                        (parts u32)
+                        (level u32)] (-> (Result bool target/Error))
+  (publish-linked-backend! a buffer output object-only linker parts level []))
+
+; Each backend writes only flat files into its private staging directory.
+(defn clean-directory! [(a (dyn Allocator)) (path (slice u8))] (-> void)
+  (match (fs/Directory::open a path)
+    (Err [_] 0)
+    (Ok [directory]
+        (let [(mut directory) directory]
+          (loop (match (fs/Directory::next! (mut directory))
+                  (Ok [(Some [entry])]
+                      (let [(mut file) (StrBuf::new a)]
+                        (format! (mut file) "{}/{}" path (.name entry))
+                        (remove-file! a (str file))
+                        (free! (mut file))))
+                  (_ (break))))
+          (fs/Directory::close! (mut directory))))))
+
+(defn publish! [(a (dyn Allocator))
+                (buffer (ptr i8))
+                (output (slice u8))
+                (object-only bool)
+                (linker (slice u8))] (-> (Result bool target/Error))
+  (publish-backend! a buffer output object-only linker 1 2))
+
+;; The arch component of a triple: the text before its first '-'.
+(defn triple-arch [(triple (slice u8))] (-> (slice u8))
+  (match (find triple "-") (Some [at] (subslice triple 0 at)) (None [] triple)))
+
+(defn wasm-target? [(triple (slice u8))] (-> bool)
+  (or (starts-with triple "wasm32") (starts-with triple "wasm64")))
+
+;; A --target whose objects the host cc does not produce by default (arm64):
+;; linking needs `-arch <arch>`. The host and a wasm target never do.
+(defn native-cross-target? [(triple (slice u8))] (-> bool)
+  (and (> (len triple) 0)
+       (not (wasm-target? triple))
+       (let [arch (triple-arch triple)]
+         (not (or (= arch "arm64") (= arch "aarch64"))))))
+
+;; An Apple OS other than macOS: iOS and its simulator, tvOS, watchOS, visionOS.
+;; Its objects carry their own platform, so its link names the triple and that
+;; platform's SDK instead of the host's macOS defaults.
+(defn apple-embedded-target? [(triple (slice u8))] (-> bool)
+  (and (has? triple "-apple-")
+       (or (has? triple "-ios")
+           (has? triple "-tvos")
+           (has? triple "-watchos")
+           (has? triple "-xros"))))
+
+;; The SDK platform an Apple embedded triple builds against, as Xcode names its
+;; `Platforms/<name>.platform` directory.
+(defn apple-embedded-platform [(triple (slice u8))] (-> (slice u8))
+  (let [sim (has? triple "simulator")]
+    (cond (has? triple "-tvos") (if sim "AppleTVSimulator" "AppleTVOS")
+          (has? triple "-watchos") (if sim "WatchSimulator" "WatchOS")
+          (has? triple "-xros") (if sim "XRSimulator" "XROS")
+          :else (if sim "iPhoneSimulator" "iPhoneOS"))))
+
+(defn readable? [(a (dyn Allocator)) (path (slice u8))] (-> bool)
+  (let [name (to-cstr a path)
+        found (= (access name 0) 0)]
+    (free-cstr a name)
+    found))
+
+(defn environment-text [(name (ptr i8))] (-> (slice u8))
+  (let [value (getenv name)] (if (target/present? value) (from-cstr value) "")))
+
+;; That platform's SDK: SDKROOT when set, else the one inside DEVELOPER_DIR or
+;; the default Xcode; empty when there is none.
+(defn apple-embedded-sdk [(a (dyn Allocator)) (triple (slice u8))]
+  (-> (slice u8))
+  (let [platform (apple-embedded-platform triple)
+        (mut tail) (StrBuf::new a)]
+    (format! (mut tail)
+             "/Platforms/{}.platform/Developer/SDKs/{}.sdk"
+             platform
+             platform)
+    (let [root (environment-text c"SDKROOT")
+          developer (environment-text c"DEVELOPER_DIR")
+          (mut from-developer) (StrBuf::new a)
+          (mut xcode) (StrBuf::new a)]
+      (when (> (len developer) 0)
+        (format! (mut from-developer) "{}{}" developer (str tail)))
+      (format! (mut xcode)
+               "/Applications/Xcode.app/Contents/Developer{}"
+               (str tail))
+      (cond (and (> (len root) 0) (readable? a root)) root
+            (and (> (len developer) 0) (readable? a (str from-developer)))
+              (str from-developer)
+            (readable? a (str xcode)) (str xcode)
+            :else ""))))
+
+;; What a cross link adds so cc produces the target's binary: `-arch <arch>` for
+;; another macOS arch, `-target <triple> -isysroot <sdk>` for an Apple embedded
+;; OS. FLAGS are the program's own link flags: a `-isysroot` there wins. A Linux
+;; host adds nothing: cross-linking there needs a cross toolchain.
+(defn cross-link-flags! [(a (dyn Allocator))
+                         (triple (slice u8))
+                         (flags (slice (slice u8)))
+                         (out (mut (ArrayList (slice u8))))]
+  (-> (Result bool target/Error))
+  (cond (or (= (len triple) 0) (linux-host? a)) (Ok true)
+        (apple-embedded-target? triple)
+          (let [(mut chosen) false]
+            (push! (mut out) "-target")
+            (push! (mut out) triple)
+            (for flag flags (when (= flag "-isysroot") (set! chosen true)))
+            (if chosen
+                (Ok true)
+                (let [sdk (apple-embedded-sdk a triple)]
+                  (if (= (len sdk) 0)
+                      (let [(mut text) (StrBuf::new a)]
+                        (format! (mut text)
+                                 "no {} SDK for --target {}; install that platform in Xcode, or set SDKROOT or pass -isysroot"
+                                 (apple-embedded-platform triple)
+                                 triple)
+                        (Err (target/error a "error" (str text))))
+                      (do
+                        (push! (mut out) "-isysroot")
+                        (push! (mut out) sdk)
+                        (Ok true))))))
+        (native-cross-target? triple)
+          (do
+            (push! (mut out) "-arch")
+            (push! (mut out) (triple-arch triple))
+            (Ok true))
+        :else (Ok true)))
+
+;; A WebAssembly program is finalized in-process, never linked: LLVM's
+;; relocatable object becomes the module, written beside OUTPUT and renamed.
+(defn publish-wasm! [(a (dyn Allocator))
+                     (buffer (ptr i8))
+                     (output (slice u8))
+                     (stack-size u64)] (-> (Result bool target/Error))
+  (let [(mut module) (ArrayList::new [u8] a)]
+    (match (wasm/finalize a (target/bytes buffer) stack-size (mut module))
+      (Err [error]
+           (let [(mut text) (StrBuf::new a)]
+             (format! (mut text) "{}" error)
+             (let [message (str text)
+                   body
+                     (if (starts-with message "wasm: ")
+                         (subslice message 6 (len message))
+                         message)]
+               (free! (mut module))
+               (Err (target/error a "wasm" body)))))
+      (Ok [_]
+          (let [result (publish-bytes! a (slice module) output)]
+            (free! (mut module))
+            result)))))
+
+;; The native wasm backend's module is the final artifact: no link step.
+(defn publish-module! [(a (dyn Allocator))
+                       (buffer (ptr i8))
+                       (output (slice u8))] (-> (Result bool target/Error))
+  (publish-bytes! a (target/bytes buffer) output))
+
+(defn publish-bytes! [(a (dyn Allocator))
+                      (module (slice u8))
+                      (output (slice u8))] (-> (Result bool target/Error))
+  (let [(mut staged) (StrBuf::new a)]
+    (format! (mut staged) "{}.coil-tmp" output)
+    (match (fs/write-file a (str staged) module)
+      (Err [error]
+           (let [(mut text) (StrBuf::new a)]
+             (format! (mut text) "cannot write {}: {}" output error)
+             (Err [bool target/Error] (target/error a "error" (str text)))))
+      (Ok [_]
+          (match (fs/rename-file a (str staged) output)
+            (Ok [_] (Ok [bool target/Error] true))
+            (Err [error]
+                 (remove-file! a (str staged))
+                 (let [(mut text) (StrBuf::new a)]
+                   (format! (mut text) "cannot publish artifact: {}" error)
+                   (Err [bool target/Error]
+                        (target/error a "output" (str text))))))))))

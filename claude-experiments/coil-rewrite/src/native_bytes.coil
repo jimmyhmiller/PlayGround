@@ -1,0 +1,69 @@
+(module rewrite.native_bytes)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; Little-endian and LEB128 byte-buffer writers shared by the native encoders and
+; object writers. Values are bit patterns: only their low bytes are written.
+(defn u8! [(b (mut (ArrayList u8))) (v u64)] (-> void)
+  (push! (mut b) (p/cast u8 v)))
+
+(defn u16! [(b (mut (ArrayList u8))) (v u64)] (-> void)
+  (u8! (mut b) v)
+  (u8! (mut b) (>> v 8)))
+
+(defn u32! [(b (mut (ArrayList u8))) (v u64)] (-> void)
+  (u16! (mut b) v)
+  (u16! (mut b) (>> v 16)))
+
+(defn u64! [(b (mut (ArrayList u8))) (v u64)] (-> void)
+  (u32! (mut b) v)
+  (u32! (mut b) (>> v 32)))
+
+(defn bytes! [(b (mut (ArrayList u8))) (s (slice u8))] (-> void)
+  (extend! (mut b) (data s) (len s)))
+
+(defn zeros! [(b (mut (ArrayList u8))) (n u64)] (-> void)
+  (when (> n 0) (extend-zeroed! (mut b) (cast i64 n))))
+
+(defn align-up [(v u64) (align u64)] (-> u64)
+  (let [rem (if (<= align 1) 0 (% v align))]
+    (if (= rem 0) v (+ v (- align rem)))))
+
+; Pad with zeros to the next multiple of align, or up to an absolute offset.
+(defn align! [(b (mut (ArrayList u8))) (align u64)] (-> void)
+  (let [n (cast u64 (len b))] (zeros! (mut b) (- (align-up n align) n))))
+
+(defn pad-to! [(b (mut (ArrayList u8))) (at u64)] (-> void)
+  (let [n (cast u64 (len b))] (when (> at n) (zeros! (mut b) (- at n)))))
+
+(defn patch-u32! [(b (mut (ArrayList u8))) (at u64) (v u64)] (-> void)
+  (for i (range 0 4)
+    (set! (mut b) (+ (cast i64 at) i) (p/cast u8 (>> v (cast u64 (* i 8)))))))
+
+(defn patch-u64! [(b (mut (ArrayList u8))) (at u64) (v u64)] (-> void)
+  (patch-u32! (mut b) at v)
+  (patch-u32! (mut b) (+ at 4) (>> v 32)))
+
+(defn read-u32 [(b (slice u8)) (at u64)] (-> u32)
+  (let [(mut v) (: 0 u32)]
+    (for i (range 0 4)
+      (set! v
+            (| v (<< (cast u32 (get b (+ (cast i64 at) i))) (cast u32 (* i 8))))))
+    v))
+
+(defn uleb! [(b (mut (ArrayList u8))) (value u64)] (-> void)
+  (let [(mut v) value]
+    (loop (let [byte (& v 127)]
+            (set! v (>> v 7))
+            (if (= v 0)
+                (do (u8! (mut b) byte) (break))
+                (u8! (mut b) (| byte 128)))))))
+
+(defn sleb! [(b (mut (ArrayList u8))) (value i64)] (-> void)
+  (let [(mut v) value]
+    (loop (let [byte (p/cast u64 (& v 127))
+                sign (!= (& byte 64) 0)]
+            (set! v (>> v 7))
+            (if (or (and (= v 0) (not sign)) (and (= v -1) sign))
+                (do (u8! (mut b) byte) (break))
+                (u8! (mut b) (| byte 128)))))))

@@ -1,0 +1,635 @@
+(module rewrite.declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.alloc" :use [Allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+
+; next chains declarations by namespace/name; module retains lexical context.
+; Source declarations,
+; forward declarations and externs must survive collection without an early
+; duplicate policy; signature/type checking decides which combinations are legal.
+(defstruct Declaration
+  [(module u32) (name u32) (file u32) (node u32) (kind u32) (next u32)])
+
+(defstruct Deferred [(file u32) (node u32)])
+
+(defstruct Index
+  [(declarations (ArrayList Declaration))
+   (by-name (HashMap u64 u32))
+   ; Private import contexts can share the unnamed declaration namespace.
+   (namespaces (HashMap u32 u32))
+   ; Kind 14 variants, 15 trait methods, 17 impl methods -> (owner, source ordinal).
+   (members (HashMap u32 u64))
+   (deferred (ArrayList Deferred))
+   (annotations (HashMap u32 u32))
+   (runtime-defs (HashMap u64 bool))
+   ; Each (fn* PARAMS BODY...) is a private kind-20 declaration keyed by (file, node);
+   ; the use site's context supplies its signature.
+   (lambdas (HashMap u64 u32))])
+
+(defn new [(a (dyn Allocator))] (-> Index)
+  (let [(mut entries) (ArrayList::new [Declaration] a)]
+    (push! (mut entries) (zeroed Declaration))
+    (Index
+      :declarations entries
+      :by-name (HashMap::new-scalar [u64 u32] a)
+      :namespaces (HashMap::new-scalar [u32 u32] a)
+      :members (HashMap::new-scalar [u32 u64] a)
+      :deferred (ArrayList::new [Deferred] a)
+      :annotations (HashMap::new-scalar [u32 u32] a)
+      :runtime-defs (HashMap::new-scalar [u64 bool] a)
+      :lambdas (HashMap::new-scalar [u64 u32] a))))
+
+(defn free-index! [(index (mut Index))] (-> void)
+  (free! (mut (.declarations index)))
+  (free! (mut (.by-name index)))
+  (free! (mut (.namespaces index)))
+  (free! (mut (.members index)))
+  (free! (mut (.deferred index)))
+  (free! (mut (.annotations index)))
+  (free! (mut (.runtime-defs index)))
+  (free! (mut (.lambdas index))))
+
+(defn key [(module u32) (name u32)] (-> u64)
+  (p/ior (p/ishl (cast u64 module) 32) (cast u64 name)))
+
+(defn runtime-value? [(index Index) (decl Declaration)] (-> bool)
+  (contains? (.runtime-defs index) (key (.file decl) (.node decl))))
+
+(defn namespace [(index Index) (module u32)] (-> u32)
+  (match (get (.namespaces index) module)
+    (Some [module] module)
+    (None [] module)))
+
+(defn lookup [(index Index) (module u32) (name u32)] (-> u32)
+  (match (get (.by-name index) (key (namespace index module) name))
+    (Some [id] id)
+    (None [] 0)))
+
+; Datum declaration names intentionally enter the ordinary caller namespace.
+; Introduced names retain their complete syntax identity, including an empty
+; definition module (fresh identifiers can bind, but cannot capture globals).
+(defn intern-name! [(symbols (mut names/Names))
+                    (tree syntax/Tree)
+                    (site u32)
+                    (text (slice u8))]
+  (-> (Option u32))
+  (block
+    :intern
+      (let [base
+              (match (names/intern! (mut symbols) text)
+                (Some [id] id)
+                (_ (break :intern (None))))]
+        (match (lexical/identity (.context tree) site)
+          (Some [id]
+                (when (and (not (.datum id)) (!= (.scope id) 0))
+                  (let [text (lexical/module-name (.context tree) id)
+                        module
+                          (if (= (len text) 0)
+                              0
+                              (match (names/intern! (mut symbols) text)
+                                (Some [id] id)
+                                (_ (break :intern (None)))))]
+                    (break
+                      :intern
+                        (names/intern-scoped! (mut symbols)
+                                              base
+                                              (.scope id)
+                                              module)))))
+          (_ 0))
+        (Some base))))
+
+(defn intern-site! [(symbols (mut names/Names))
+                    (tree syntax/Tree)
+                    (src (slice u8))
+                    (site u32)]
+  (-> (Option u32))
+  (intern-name! (mut symbols)
+                tree
+                site
+                (syntax/text tree src (get (.nodes tree) (cast i64 site)))))
+
+(defn site-name [(symbols names/Names)
+                 (tree syntax/Tree)
+                 (src (slice u8))
+                 (site u32)] (-> u32)
+  (let [base
+          (names/find symbols
+                      (syntax/text tree src (get (.nodes tree) (cast i64 site))))]
+    (match (lexical/identity (.context tree) site)
+      (Some [id]
+            (if (or (.datum id) (= (.scope id) 0))
+                base
+                (let [text (lexical/module-name (.context tree) id)
+                      module (if (= (len text) 0) 0 (names/find symbols text))]
+                  (if (and (!= (len text) 0) (= module 0))
+                      0
+                      (names/find-scoped symbols base (.scope id) module)))))
+      (_ base))))
+
+(defn kind [(head (slice u8))] (-> u32)
+  (cond (or (= head "defn") (= head "defn*")) 1
+        (= head "declare") 2
+        (= head "extern") 3
+        (= head "defstruct") 4
+        (= head "defsum") 5
+        (= head "deftrait") 6
+        (= head "defalias") 7
+        (= head "const") 8
+        (= head "def") 9
+        (= head "defannotation") 10
+        (= head "defcc") 11
+        (= head "declare-storage") 12
+        (= head "defprimitive") 13
+        (= head "impl") 16
+        (= head "meta") 18
+        (= head "static-assert") 19
+        :else 0))
+
+; `(declare NAME TYPE)` is storage another unit defines; a function declaration
+; has a parameter vector and a return type besides its name, so the two never
+; read alike (the reference parser's declare-storage?).
+(defn form-kind [(tree syntax/Tree) (src (slice u8)) (node u32)] (-> u32)
+  (let [form (get (.nodes tree) (cast i64 node))
+        head-id (if (= (.tag form) 5) (.first form) 0)
+        head (get (.nodes tree) (cast i64 head-id))
+        tag
+          (if (and (!= head-id 0) (syntax/symbol? head))
+              (kind (syntax/text tree src head))
+              0)]
+    (if (= tag 2)
+        (let [name (.next head)
+              type (if (= name 0) 0 (.next (get (.nodes tree) (cast i64 name))))]
+          (if (and (!= type 0)
+                   (= (.next (get (.nodes tree) (cast i64 type))) 0))
+              (: 12 u32)
+              tag))
+        tag)))
+
+(defn lambda [(index Index) (file u32) (node u32)] (-> u32)
+  (match (get (.lambdas index) (key file node)) (Some [id] id) (_ 0)))
+
+; Anonymous functions anywhere in a form, outside quoted templates, which are
+; data until a later expansion reads them again. An unquote inside a
+; quasiquote is code again, at one template level less.
+(defn collect-lambdas! [(index (mut Index))
+                        (module u32)
+                        (file u32)
+                        (tree syntax/Tree)
+                        (src (slice u8))
+                        (form u32)] (-> (Result i64 (slice u8)))
+  (let [(mut work) (ArrayList::new [u64] (.alc (.declarations index)))
+        (mut failure) ""]
+    (push! (mut work) (key 0 form))
+    (loop (when (= (len work) 0) (break))
+      (let [item (get work (- (len work) 1))
+            depth (cast u32 (p/udiv item 4294967296))
+            id (cast u32 item)
+            node (get (.nodes tree) (cast i64 id))]
+        (pop! (mut work))
+        (when (or (= (.tag node) 5) (= (.tag node) 6))
+          (let [head (.first node)
+                text
+                  (if (and (!= head 0)
+                           (syntax/symbol? (get (.nodes tree) (cast i64 head))))
+                      (syntax/text tree src (get (.nodes tree) (cast i64 head)))
+                      "")
+                list (= (.tag node) 5)
+                inner
+                  (cond (and list (= text "quasiquote")) (+ depth 1)
+                        (and list
+                             (> depth 0)
+                             (or (= text "unquote") (= text "unquote-splicing")))
+                          (- depth 1)
+                        :else depth)]
+            (when (and list
+                       (= depth 0)
+                       (= text "fn*")
+                       (not (contains? (.lambdas index) (key file id))))
+              (match (add-private! (mut index) module 0 file id 20)
+                (Some [lambda]
+                      (set! (mut (.lambdas index)) (key file id) lambda))
+                (_ (set! failure
+                         "anonymous function storage exceeds 32-bit limit")
+                   (break))))
+            (when (not (and list (= depth 0) (= text "quote")))
+              (let [(mut child) head]
+                (loop (when (= child 0) (break))
+                  (push! (mut work) (key inner child))
+                  (set! child (.next (get (.nodes tree) (cast i64 child)))))))))))
+    (free! (mut work))
+    (if (= failure "") (Ok 0) (Err failure))))
+
+; Anonymous impls and their methods have identities without entering the
+; ordinary module/name namespace. Their lexical module still resolves types.
+(defn add-private! [(index (mut Index))
+                    (module u32)
+                    (name u32)
+                    (file u32)
+                    (node u32)
+                    (kind u32)]
+  (-> (Option u32))
+  (if (> (len (.declarations index)) 4294967295)
+      (None [u32])
+      (let [id (cast u32 (len (.declarations index)))]
+        (push! (mut (.declarations index))
+               (Declaration
+                 :module module
+                 :name name
+                 :file file
+                 :node node
+                 :kind kind
+                 :next 0))
+        (Some id))))
+
+(defn add! [(index (mut Index))
+            (module u32)
+            (name u32)
+            (file u32)
+            (node u32)
+            (kind u32)]
+  (-> (Option u32))
+  (let [prior (lookup index module name)]
+    (match (add-private! (mut index) module name file node kind)
+      (None [] (None))
+      (Some [id]
+            (set! (.next (elem (mut (.declarations index)) (cast i64 id)))
+                  prior)
+            (set! (mut (.by-name index)) (key (namespace index module) name) id)
+            (Some id)))))
+
+; The second form's grammar distinguishes inherent impls from trait impls,
+; including marker traits with no methods. This is the reference parser's rule.
+(defn implementation-method? [(tree syntax/Tree) (src (slice u8)) (site u32)]
+  (-> bool)
+  (let [node (get (.nodes tree) (cast i64 site))
+        name (if (= (.tag node) 5) (.first node) 0)
+        params (.next (get (.nodes tree) (cast i64 name)))
+        result (.next (get (.nodes tree) (cast i64 params)))
+        arrow
+          (if (= (.tag (get (.nodes tree) (cast i64 result))) 5)
+              (.first (get (.nodes tree) (cast i64 result)))
+              0)]
+    (and (!= name 0)
+         (= (.tag (get (.nodes tree) (cast i64 params))) 6)
+         (syntax/symbol? (get (.nodes tree) (cast i64 arrow)))
+         (= (syntax/text tree src (get (.nodes tree) (cast i64 arrow))) "->"))))
+
+(defstruct ImplementationHeader
+  [(parameters u32) (trait u32) (target u32) (body u32)])
+
+(defn implementation-header [(tree syntax/Tree) (src (slice u8)) (site u32)]
+  (-> ImplementationHeader)
+  (let [head (.first (get (.nodes tree) (cast i64 site)))
+        first (.next (get (.nodes tree) (cast i64 head)))
+        params (if (= (.tag (get (.nodes tree) (cast i64 first))) 6) first 0)
+        first
+          (if (= params 0) first (.next (get (.nodes tree) (cast i64 params))))
+        second (.next (get (.nodes tree) (cast i64 first)))
+        inherent (implementation-method? tree src second)
+        target (if inherent first second)]
+    (ImplementationHeader
+      :parameters params
+      :trait (if inherent 0 first)
+      :target target
+      :body (.next (get (.nodes tree) (cast i64 target))))))
+
+; Trait members are interface labels, not lexical binders. Inherent method
+; declarations retain their lexical identity, as ordinary function definitions do.
+(defn implementation! [(index (mut Index))
+                       (symbols (mut names/Names))
+                       (module u32)
+                       (file u32)
+                       (tree syntax/Tree)
+                       (src (slice u8))
+                       (site u32)] (-> (Result i64 (slice u8)))
+  (block
+    :collect
+      (let [owner
+              (match (add-private! (mut index) module 0 file site 16)
+                (Some [id] id)
+                (_ (break
+                     :collect
+                       (Err "implementation storage exceeds 32-bit limit"))))
+            header (implementation-header tree src site)
+            (mut at) (.body header)
+            (mut ordinal) (: 0 u32)]
+        (loop (when (= at 0) (break))
+          (let [node (get (.nodes tree) (cast i64 at))
+                first (if (= (.tag node) 5) (.first node) 0)]
+            (when (and (!= first 0)
+                       (syntax/symbol? (get (.nodes tree) (cast i64 first))))
+              (let [name
+                      (match (if (= (.trait header) 0)
+                                 (intern-site! (mut symbols) tree src first)
+                                 (names/intern! (mut symbols)
+                                                (syntax/text tree
+                                                             src
+                                                             (get (.nodes tree)
+                                                                  (cast i64
+                                                                        first)))))
+                        (Some [id] id)
+                        (_ (break
+                             :collect
+                               (Err "implementation method name storage exceeds 32-bit limit"))))
+                    id
+                      (match (add-private! (mut index) module name file at 17)
+                        (Some [id] id)
+                        (_ (break
+                             :collect
+                               (Err "implementation method storage exceeds 32-bit limit"))))]
+                (set! (mut (.members index)) id (key owner ordinal))))
+            (when (= ordinal 4294967295) (break))
+            (set! ordinal (+ ordinal 1))
+            (set! at (.next node))))
+        (Ok 1))))
+
+(defn members! [(index (mut Index))
+                (symbols (mut names/Names))
+                (owner u32)
+                (module u32)
+                (file u32)
+                (tree syntax/Tree)
+                (src (slice u8))
+                (name u32)
+                (kind u32)]
+  (-> (Result bool (slice u8)))
+  (let [(mut at) (.next (get (.nodes tree) (cast i64 name)))
+        (mut ordinal) (: 0 u32)
+        (mut failure) ""]
+    (loop (when (or (= at 0) (!= (.tag (get (.nodes tree) (cast i64 at))) 10))
+            (break))
+      (set! at
+            (.next (get (.nodes tree)
+                        (cast i64 (.next (get (.nodes tree) (cast i64 at))))))))
+    ; Trait methods follow the mandatory [Self ...] vector and optional
+    ; :requires [Base ...] clause. Header legality stays with semantic checking.
+    (when (and (= kind 15) (!= (.tag (get (.nodes tree) (cast i64 at))) 6))
+      (set! at 0))
+    (when (= (.tag (get (.nodes tree) (cast i64 at))) 6)
+      (set! at (.next (get (.nodes tree) (cast i64 at)))))
+    (when (and (= kind 15)
+               (= (.tag (get (.nodes tree) (cast i64 at))) 10)
+               (= (syntax/text tree src (get (.nodes tree) (cast i64 at)))
+                  "requires"))
+      (let [value (.next (get (.nodes tree) (cast i64 at)))]
+        (set! at
+              (if (= (.tag (get (.nodes tree) (cast i64 value))) 6)
+                  (.next (get (.nodes tree) (cast i64 value)))
+                  0))))
+    (loop (when (= at 0) (break))
+      (let [node (get (.nodes tree) (cast i64 at))
+            first (if (= (.tag node) 5) (.first node) 0)
+            head (get (.nodes tree) (cast i64 first))]
+        (when (and (!= first 0) (syntax/symbol? head))
+          (match (if (= kind 15)
+                     (names/intern! (mut symbols) (syntax/text tree src head))
+                     (intern-site! (mut symbols) tree src first))
+            (None [] (set! failure "member name storage exceeds 32-bit limit"))
+            (Some [name]
+                  (match (add! (mut index) module name file at kind)
+                    (None []
+                          (set! failure
+                                "member declaration storage exceeds 32-bit limit"))
+                    (Some [id]
+                          (set! (mut (.members index)) id (key owner ordinal)))))))
+        (when (or (!= failure "") (= ordinal 4294967295)) (break))
+        (set! ordinal (+ ordinal 1))
+        (set! at (.next node))))
+    (if (= failure "") (Ok true) (Err failure))))
+
+; Annotation keys are global keywords, outside the value/type namespaces.
+(defn annotation! [(index (mut Index))
+                   (symbols (mut names/Names))
+                   (module u32)
+                   (file u32)
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (node u32)
+                   (key u32)] (-> (Result i64 (slice u8)))
+  (let [name (get (.nodes tree) (cast i64 key))
+        type (.next name)]
+    ; A malformed defannotation is the program's parse error, and one of a
+    ; compiler key or of a key already defined its registration error; until
+    ; then it defines nothing.
+    (if (or (= key 0)
+            (!= (.tag name) 10)
+            (= type 0)
+            (!= (.next (get (.nodes tree) (cast i64 type))) 0))
+        (Ok 0)
+        (let [text (syntax/text tree src name)]
+          (if (or (= text "inline") (= text "params"))
+              (Ok 0)
+              (match (names/intern! (mut symbols) text)
+                (None [] (Err "annotation name storage exceeds 32-bit limit"))
+                (Some [name]
+                      (if (contains? (.annotations index) name)
+                          (Ok 0)
+                          (match (add-private! (mut index)
+                                               module
+                                               name
+                                               file
+                                               node
+                                               10)
+                            (None []
+                                  (Err "annotation declaration storage exceeds 32-bit limit"))
+                            (Some [owner]
+                                  (set! (mut (.annotations index)) name owner)
+                                  (Ok 1)))))))))))
+
+(defn collect-form! [(index (mut Index))
+                     (symbols (mut names/Names))
+                     (module u32)
+                     (file u32)
+                     (tree syntax/Tree)
+                     (src (slice u8))
+                     (node u32)] (-> (Result i64 (slice u8)))
+  (let [start (len (.declarations index))]
+    (match (collect-lambdas! (mut index) module file tree src node)
+      (Err [error] (Err error))
+      (Ok [_]
+          (let [lambdas (len (.declarations index))]
+            (match (collect-declaration! (mut index)
+                                         (mut symbols)
+                                         module
+                                         file
+                                         tree
+                                         src
+                                         node)
+              (Err [error] (Err error))
+              (Ok [count]
+                  (enclose-lambdas! (mut index) tree start lambdas)
+                  (Ok count))))))))
+
+; An anonymous function belongs to the innermost function around it, whose
+; type parameters it shares: (members lambda) is (enclosing, 0).
+(defn enclose-lambdas! [(index (mut Index))
+                        (tree syntax/Tree)
+                        (start i64)
+                        (lambdas i64)] (-> void)
+  (for lambda (range start lambdas)
+    (let [inner
+            (get (.nodes tree)
+                 (cast i64 (.node (get (.declarations index) lambda))))
+          (mut best) (: 0 u32)
+          (mut width) (: -1 i64)]
+      (for id (range start (len (.declarations index)))
+        (let [decl (get (.declarations index) id)
+              kind (.kind decl)]
+          (when (and (!= id lambda)
+                     (or (= kind 1) (= kind 15) (= kind 17) (= kind 20)))
+            (let [outer (get (.nodes tree) (cast i64 (.node decl)))]
+              (when (and (<= (.lo outer) (.lo inner))
+                         (>= (.hi outer) (.hi inner))
+                         (or (< width 0)
+                             (< (- (cast i64 (.hi outer))
+                                   (cast i64 (.lo outer)))
+                                width)))
+                (set! best (cast u32 id))
+                (set! width (- (cast i64 (.hi outer)) (cast i64 (.lo outer)))))))))
+      (when (!= best 0)
+        (set! (mut (.members index)) (cast u32 lambda) (key best 0))))))
+
+(defn defcc-name-error [(a (dyn Allocator))
+                        (tree syntax/Tree)
+                        (src (slice u8))
+                        (node syntax/Node)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "defcc name: expected symbol, got ")
+    (when (= (.tag node) 10) (push-str! (mut out) ":"))
+    (push-str! (mut out) (syntax/text tree src node))
+    (str out)))
+
+(defn collect-declaration! [(index (mut Index))
+                            (symbols (mut names/Names))
+                            (module u32)
+                            (file u32)
+                            (tree syntax/Tree)
+                            (src (slice u8))
+                            (node u32)] (-> (Result i64 (slice u8)))
+  (let [form (get (.nodes tree) (cast i64 node))
+        head-id (if (= (.tag form) 5) (.first form) 0)
+        head (get (.nodes tree) (cast i64 head-id))
+        tag (form-kind tree src node)
+        name-id (if (!= head-id 0) (.next head) 0)
+        name-node (get (.nodes tree) (cast i64 name-id))]
+    (if (= tag 18)
+        (if (or (= name-id 0) (!= (.next name-node) 0))
+            (Err [i64 (slice u8)] "meta: expected (meta EXPR)")
+            (match (add-private! (mut index) module 0 file node tag)
+              (Some [_] (Ok [i64 (slice u8)] 1))
+              (_ (Err [i64 (slice u8)] "meta storage exceeds 32-bit limit"))))
+        ; (static-assert CONDITION [MESSAGE]): the reference parser's shape rules.
+        (if (= tag 19)
+            (let [message (if (= name-id 0) 0 (.next name-node))]
+              (cond (= name-id 0)
+                      (Err [i64 (slice u8)] "static-assert: missing condition")
+                    (and (!= message 0)
+                         (!= (.tag (get (.nodes tree) (cast i64 message))) 2))
+                      (Err [i64 (slice u8)]
+                           "static-assert: message must be a string")
+                    :else
+                      (match (add-private! (mut index) module 0 file node tag)
+                        (Some [_] (Ok [i64 (slice u8)] 1))
+                        (_ (Err [i64 (slice u8)]
+                                "static-assert storage exceeds 32-bit limit")))))
+            ; A defcc names its convention, as the reference parser requires.
+            (if (and (= tag 11)
+                     (or (= name-id 0) (not (syntax/symbol? name-node))))
+                (if (= name-id 0)
+                    (Err [i64 (slice u8)] "defcc: missing name")
+                    (Err [i64 (slice u8)]
+                         (defcc-name-error (.alc (.declarations index))
+                                           tree
+                                           src
+                                           name-node)))
+                (if (= tag 10)
+                    (annotation! (mut index)
+                                 (mut symbols)
+                                 module
+                                 file
+                                 tree
+                                 src
+                                 node
+                                 name-id)
+                    (if (= tag 16)
+                        (implementation! (mut index)
+                                         (mut symbols)
+                                         module
+                                         file
+                                         tree
+                                         src
+                                         node)
+                        (if (and (!= tag 0)
+                                 (!= name-id 0)
+                                 (syntax/symbol? name-node))
+                            (match (intern-site! (mut symbols) tree src name-id)
+                              (None []
+                                    (Err "declaration/name storage exceeds 32-bit limit"))
+                              (Some [name]
+                                    (match (add! (mut index)
+                                                 module
+                                                 name
+                                                 file
+                                                 node
+                                                 tag)
+                                      (None []
+                                            (Err "declaration/name storage exceeds 32-bit limit"))
+                                      (Some [owner]
+                                            (when (= tag 9)
+                                              (let [value (.next name-node)
+                                                    entry
+                                                      (get (.nodes tree)
+                                                           (cast i64 value))]
+                                                ; Exactly (def NAME SYMBOL) is a loader primitive alias.
+                                                (when (not (and (!= value 0)
+                                                                (= (.next entry)
+                                                                   0)
+                                                                (syntax/symbol? entry)))
+                                                  (set! (mut (.runtime-defs index))
+                                                        (key file node)
+                                                        true))))
+                                            (if (or (= tag 5) (= tag 6))
+                                                (match (members! (mut index)
+                                                                 (mut symbols)
+                                                                 owner
+                                                                 module
+                                                                 file
+                                                                 tree
+                                                                 src
+                                                                 name-id
+                                                                 (if (= tag 5)
+                                                                     (: 14 u32)
+                                                                     (: 15 u32)))
+                                                  (Ok [_]
+                                                      (Ok [i64 (slice u8)] 1))
+                                                  (Err [error] (Err error)))
+                                                (Ok [i64 (slice u8)] 1))))))
+                            (do
+                              (push! (mut (.deferred index))
+                                     (Deferred :file file :node node))
+                              (Ok 0))))))))))
+
+;;; Convenience for a tree already known to have one module context. The module
+;;; graph uses collect-form! with each form's lexical module instead. Unrecognized
+;;; forms remain deferred for the owning phase, never silently dropped.
+(defn collect! [(index (mut Index))
+                (symbols (mut names/Names))
+                (module u32)
+                (file u32)
+                (tree syntax/Tree)
+                (src (slice u8))]
+  (-> (Result i64 (slice u8)))
+  (let [(mut node) (.first (get (.nodes tree) 0))
+        (mut count) 0
+        (mut failure) ""]
+    (loop (when (= node 0) (break))
+      (match (collect-form! (mut index) (mut symbols) module file tree src node)
+        (Err [error] (set! failure error) (break))
+        (Ok [added] (set! count (+ count added))))
+      (set! node (.next (get (.nodes tree) (cast i64 node)))))
+    (if (= failure "") (Ok count) (Err failure))))

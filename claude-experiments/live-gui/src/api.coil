@@ -1,0 +1,181 @@
+(module gui.api)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "gui.math" :use [V2 V4])
+
+; The contract between the platform layer and the app layer. The platform
+; owns the process, the OS, memory and time; once per frame it calls
+; gui.app.entry/app-update-and-render with everything the app may touch:
+; memory, input, a render command buffer, and the PlatformAPI function table.
+; This module is types and constants only.
+
+; ---------------------------------------------------------------- memory
+
+;;; Bytes of permanent storage: the app's arenas for what it keeps.
+(const PERMANENT-STORAGE-SIZE i64 (* 64 (* 1024 1024)))
+
+;;; Bytes of transient storage: scratch, and what is rebuilt from files.
+(const TRANSIENT-STORAGE-SIZE i64 (* 64 (* 1024 1024)))
+
+;;; Result of PlatformAPI.file-size when the file cannot be opened.
+(const FILE-MISSING i64 -1)
+
+;;; Services the platform provides to the app. Callbacks take plain pointers
+;;; and lengths so strings never need to be NUL-terminated on the app side.
+;;; Files are read into memory the APP allocates (from an arena): the platform
+;;; never hands out memory the app would have to free.
+;;;
+;;; `write-file(path, len, data, size)` replaces the file with exactly `size`
+;;; bytes, atomically: a reader sees the old file or the new one, never half of
+;;; either. The directory must exist. False if the write failed (the old file
+;;; is untouched). `delete-file(path, len)` is false if the file could not be
+;;; removed (including when it does not exist).
+(defstruct PlatformAPI
+  [(file-size (fnptr (cc/C) [(ptr u8) i64] i64))
+   (read-file-into (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] bool))
+   (write-file (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] bool))
+   (delete-file (fnptr (cc/C) [(ptr u8) i64] bool))
+   (debug-log (fnptr (cc/C) [(ptr u8) i64] i64))])
+
+;;; Everything the app may keep across frames lives in these two blocks. Both
+;;; arrive zero-filled on the first frame.
+(defstruct AppMemory
+  [(permanent (ptr u8))
+   (permanent-size i64)
+   (transient (ptr u8))
+   (transient-size i64)
+   (platform PlatformAPI)])
+
+; ---------------------------------------------------------------- input
+
+;;; `ended-down` is the state at the end of the frame; `half-transitions` counts
+;;; down/up edges during the frame, so a tap shorter than one frame is not lost.
+(defstruct ButtonState [(ended-down bool) (half-transitions i32)])
+
+;;; The mouse. `p` is in drawable pixels, origin top-left, y down (the same
+;;; space as RenderCommands.width/height); `inside` is false while the pointer
+;;; is outside the drawable. `wheel` is scroll this frame in lines, positive
+;;; when the content should move down (the wheel turned toward the user).
+(defstruct MouseInput
+  [(p V2)
+   (inside bool)
+   (left ButtonState)
+   (right ButtonState)
+   (middle ButtonState)
+   (wheel f32)])
+
+;;; Physical keys, independent of the controller mapping. Index `keys` by a
+;;; KEY code: printable keys use their unshifted US-layout ASCII character
+;;; (letters lowercase: `(get keys #\z)`), the others use the KEY-* constants.
+;;; `text` holds the characters typed this frame, key repeats included:
+;;; printable ASCII, plus KEY-BACKSPACE for each backspace. Keys pressed with
+;;; command held type nothing.
+(defstruct KeyboardInput
+  [(keys (array ButtonState 160))
+   (command ButtonState)
+   (shift ButtonState)
+   (option ButtonState)
+   (control ButtonState)
+   (text (array u8 32))
+   (text-count i64)])
+
+(const KEY-BACKSPACE i64 8)
+
+(const KEY-TAB i64 9)
+
+(const KEY-RETURN i64 13)
+
+(const KEY-ESCAPE i64 27)
+
+(const KEY-SPACE i64 32)
+
+(const KEY-DELETE i64 127)
+
+(const KEY-LEFT i64 128)
+
+(const KEY-RIGHT i64 129)
+
+(const KEY-UP i64 130)
+
+(const KEY-DOWN i64 131)
+
+(const KEY-HOME i64 132)
+
+(const KEY-END i64 133)
+
+(const KEY-PAGE-UP i64 134)
+
+(const KEY-PAGE-DOWN i64 135)
+
+;;; KEY-F1 .. KEY-F12 are KEY-F1 + 0 .. 11.
+(const KEY-F1 i64 136)
+
+(const KEY-COUNT i64 160)
+
+;;; `dt` is the seconds this frame simulates (the platform's target frame time).
+;;; `mouse` and `keys` are the raw devices.
+(defstruct AppInput
+  [(dt f32) (mouse MouseInput) (keys KeyboardInput)])
+
+; ---------------------------------------------------------------- rendering
+
+;;; Most lights a frame may use; the app drops the faintest beyond this.
+(const MAX-LIGHTS i64 64)
+
+;;; Entries the platform gives RenderCommands each frame: a rectangle or a
+;;; glyph is one. A frame past it stops the app (`render group bucket full`).
+;;; The render group takes five buckets of this size from the transient block
+;;; each frame.
+(const MAX-RENDER-ENTRIES i64 16384)
+
+;;; One render command. Coordinates are CANVAS pixels: origin top-left, y down.
+;;; Adding a variant forces every renderer backend's match to handle it.
+;;;
+;;; `lit` entries are multiplied by the frame's lighting (ambient + lights);
+;;; unlit entries are drawn at full color (UI, glowing things).
+;;; Sprite `uv-min`/`uv-max` are atlas pixels; swap x to mirror.
+;;; Light: `color.w` is intensity; `direction` is radians (0 = +x, y down);
+;;; `cone` is the half-angle in radians, >= pi for an omni light.
+(defsum RenderEntry
+  (Clear [(color V4)])
+  (Rect [(min V2) (max V2) (color V4) (lit bool)])
+  (Sprite [(min V2) (max V2) (uv-min V2) (uv-max V2) (color V4) (lit bool)])
+  (Light [(p V2) (radius f32) (color V4) (direction f32) (cone f32)]))
+
+;;; The frame description.
+;;;
+;;; Platform sets before calling the app: `width`/`height` (drawable pixels),
+;;; `entries`/`capacity`, and `count` = 0.
+;;;
+;;; Entries before `ui-start` are the WORLD, drawn into the scrolling canvas.
+;;; Entries from `ui-start` on are the UI, drawn after scaling in UI pixels
+;;; (see `ui-scale`), so they never shimmer with the camera's sub-pixel
+;;; scroll. UI entries may not be Clear or Light.
+;;;
+;;; The app sets: the canvas size in pixels; `pixel-scale` (screen pixels
+;;; per canvas pixel); `ui-scale` (screen pixels per UI pixel: the UI is laid
+;;; out in 0..width/ui-scale by 0..height/ui-scale); `view-origin`, the canvas
+;;; point shown at the top-left of the screen (fractional for smooth scrolling
+;;; of pixel-snapped art); the `ambient` light; `vignette` (0 = none, 1 =
+;;; strong darkening of the view's corners, applied to the world only); and
+;;; the sprite `atlas` (RGBA8, row-major, top row first), bumping
+;;; `atlas-version` whenever its pixels change.
+(defstruct RenderCommands
+  [(width i64)
+   (height i64)
+   (canvas-width i64)
+   (canvas-height i64)
+   (pixel-scale i64)
+   (ui-scale i64)
+   (view-origin V2)
+   (ambient V4)
+   (vignette f32)
+   (atlas (ptr u8))
+   (atlas-width i64)
+   (atlas-height i64)
+   (atlas-version i64)
+   (entries (ptr RenderEntry))
+   (count i64)
+   (capacity i64)
+   (ui-start i64)
+   (hide-cursor bool)])  ; the app draws its own (a reticle) this frame

@@ -1,0 +1,1345 @@
+; src/compiler/formatter/balance.coil — delimiter repair for Coil source.
+;
+; `coil balance` takes source whose ()/[] do not pair up and produces source that
+; does. It exists because agents edit Coil as TEXT — a string patch can straddle a
+; delimiter in a way a form-addressed edit never can (see `coil edit`) — and a file
+; that will not read is a file no other tool can help with.
+;
+; The design is a reaction to what Parinfer-style whole-file passes get wrong. Such
+; a pass re-derives structure from indentation EVERYWHERE, so one missing `)` early
+; in a file shifts its notion of depth and it then "corrects" forms downstream that
+; were never broken. That is the failure that motivated this design: a real tool's
+; repair to one function silently moved two `)` out of the NEXT function.
+;
+; Two properties make that class of damage impossible here rather than unlikely:
+;
+;   1. REGION SCOPING. The file is cut into top-level regions at column-0 opening
+;      delimiters, and each region's delimiters are balanced independently. A region
+;      that is already balanced is copied out byte-for-byte — it is never analysed,
+;      so it can never be "fixed".
+;
+;   2. INSERT-ONLY OR DELETE-ONLY, NEVER A MOVE. A region short of closers gets
+;      closers INSERTED and nothing removed; a region with a stray closer gets that
+;      one byte REMOVED and nothing inserted. A region needing both is refused. So
+;      the output always contains every original byte in its original order (or the
+;      input does, for a deletion) — "my parens got rearranged" is unrepresentable.
+;
+; Where a missing closer goes is decided by indentation, which is the one genuine
+; insight in Parinfer: in Lisp written by anyone, a line indented at or left of an
+; open form's column is not inside that form. Scoped to a single damaged region and
+; restricted to insertion, that rule is safe.
+;
+; Anything the rules do not determine — a mismatched `)` against `[`, an unterminated
+; string, a region wanting both an insert and a delete, a repair that disagrees with
+; the surrounding indentation — is REFUSED with a located message. Guessing wrong
+; here produces a file that reads but means something else, which is far worse than
+; a file that does not read.
+(module rewrite.balance)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc :use *)
+(import "coil.slice" :use *)
+(import "coil.reader" :as rd)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+
+; ---- scanned source --------------------------------------------------------
+
+; One ()/[] occurrence in code — i.e. not inside a string, comment, or character
+; literal. `col` is a 0-based column, `line` a 0-based line index.
+(defstruct Delim [(byte i64) (ch i64) (line i64) (col i64)])
+
+; One physical line. `indent` is the column of its first code byte, or -1 when the
+; line has no code (blank, or comment-only). `code-end` is the offset just past its
+; last code byte — where a closer gets inserted, so a trailing comment stays last on
+; its line — or -1 when there is none. `opaque` marks a line that BEGINS inside a
+; multi-line string literal; its indentation means nothing and the indent rule skips
+; it. `semi` marks a comment-only line, likewise skipped. `rparen` marks a line whose
+; first code byte is a CLOSING delimiter — such a line is expected to sit at or left
+; of the column of the form it closes, so the indent rule must skip it too or every
+; hand-written trailing-paren style reads as a defect.
+(defstruct Line
+  [(start i64)
+   (indent i64)
+   (code-end i64)
+   (opaque bool)
+   (semi bool)
+   (rparen bool)])
+
+; Every token, in source order, as a byte range. `balance` itself needs only the
+; delimiters, but `coil edit` has to know the text of a form's leading items in order
+; to address it, and the one thing that must not happen is a second tokenizer: two
+; lexers that disagree about where a token ends would let `edit` splice at a boundary
+; the compiler reads differently. So the scan emits both and they cannot drift.
+;
+;   TK-ATOM covers symbols, numbers, keywords, "strings", c"strings" and \char
+;   literals — anything captured verbatim. TK-PREFIX is a reader-macro glyph, which
+;   is not an item of its own: it glues to the token after it.
+(const TK-ATOM 0)
+
+(const TK-OPEN 1)
+
+(const TK-CLOSE 2)
+
+(const TK-PREFIX 3)
+
+(defstruct Tok [(kind i64) (start i64) (end i64)])
+
+(defstruct Scan
+  [(delims (ArrayList Delim))
+   (toks (ArrayList Tok))
+   (lines (ArrayList Line))
+   ; 1-based line of an unterminated string literal, else -1. Indentation below an
+   ; unterminated string is meaningless, so this is fatal rather than repairable.
+   (bad-string i64)])
+
+(defn opener? [(c i64)] (-> bool)
+  (or (= c #\() (= c #\[)))
+
+(defn closer? [(c i64)] (-> bool)
+  (or (= c #\)) (= c #\])))
+
+(defn close-of [(c i64)] (-> i64)
+  (if (= c #\() #\) #\]))
+
+(defn sbyte [(s (slice u8)) (i i64)] (-> i64)
+  (if (or (< i 0) (>= i (len s)))
+      -1
+      (primitive/cast i64 (get s i))))
+
+(defn ws? [(c i64)] (-> bool)
+  (or (= c #\space)
+      (or (= c #\tab)
+          (or (= c #\newline)
+              (or (= c #\return) (or (= c #\u0B) (= c #\formfeed)))))))
+
+; A byte that ends an atom run. INVARIANT: this must agree with `cst.coil`'s
+; `is-atom-delim` and with `coil.reader`'s tokenizer about where a token ENDS. If
+; the three ever disagree, `balance` will count a delimiter the compiler does not
+; (or miss one it does) and repair source into something that reads differently.
+(defn atom-end? [(c i64)] (-> bool)
+  (if (or (= c -1) (ws? c))
+      true
+      (or (= c #\()
+          (or (= c #\))
+              (or (= c #\[)
+                  (or (= c #\])
+                      (or (= c #\;)
+                          (or (= c #\")
+                              (or (= c #\') (or (= c #\u60) (= c #\u7E)))))))))))
+
+(defn mk-line [(lp (ptr Line))
+               (start i64)
+               (indent i64)
+               (code-end i64)
+               (opaque bool)
+               (semi bool)
+               (rparen bool)] (-> i64)
+  (set! (.start lp) start)
+  (set! (.indent lp) indent)
+  (set! (.code-end lp) code-end)
+  (set! (.opaque lp) opaque)
+  (set! (.semi lp) semi)
+  (set! (.rparen lp) rparen)
+  0)
+
+(defn push-tok! [(sc (ptr Scan))
+                 (slot (ptr Tok))
+                 (kind i64)
+                 (start i64)
+                 (end i64)] (-> i64)
+  (set! (.kind slot) kind)
+  (set! (.start slot) start)
+  (set! (.end slot) end)
+  (push! (mut (.toks sc)) (load slot))
+  0)
+
+; A line the indent rule may judge: it has code, that code is not a continuation of
+; a multi-line string, it is not a bare comment, and it does not begin with a closer.
+(defn judgeable? [(lp (ptr Line))] (-> bool)
+  (and (>= (.indent lp) 0)
+       (and (not (.opaque lp))
+            (and (not (.semi lp)) (not (.rparen lp))))))
+
+(defn scan [(a (dyn Allocator)) (src (slice u8)) (sc (ptr Scan))] (-> i64)
+  (scan-opt a src sc false))
+
+; Walk the source once, recording every code delimiter and a record per line.
+;
+; The loop is a small state machine (normal / in-string / in-comment) rather than a
+; recursive reader, because it must survive source that does not parse — that is the
+; entire point — and because newlines inside a string literal have to end a line just
+; like any other newline while contributing no indentation.
+(defn scan-opt [(a (dyn Allocator))
+                (src (slice u8))
+                (sc (ptr Scan))
+                (reuse bool)] (-> i64)
+  (let [n (len src)
+        dslot (primitive/alloc-stack Delim)
+        lslot (primitive/alloc-stack Line)
+        tslot (primitive/alloc-stack Tok)
+        (mut tokstart) 0
+        (mut pos) 0
+        (mut state) 0  ; 0 normal, 1 string, 2 comment
+        (mut line) 0
+        (mut lstart) 0
+        (mut indent) -1
+        (mut cend) -1
+        (mut opaque) false
+        (mut semi) false
+        (mut rparen) false]
+    ; `reuse` refills an already-initialised Scan instead of allocating three fresh
+    ; lists. Candidate generation scans once per attempted edit — thousands of times on
+    ; a real file — and allocating there put a gigabyte through an allocator that never
+    ; frees. Reusing the buffers holds it to one scan's worth.
+    (if reuse
+        (do
+          (clear! (mut (.delims sc)))
+          (clear! (mut (.toks sc)))
+          (clear! (mut (.lines sc)))
+          0)
+        (do
+          (set! (.delims sc) (ArrayList::new [Delim] a))
+          (set! (.toks sc) (ArrayList::new [Tok] a))
+          (set! (.lines sc) (ArrayList::new [Line] a))
+          0))
+    (set! (.bad-string sc) -1)
+    (loop (if (>= (load pos) n)
+              (break)
+              (let [c (sbyte src (load pos))]
+                (cond ; ---- inside a string literal ----
+                      (= (load state) 1)
+                        (cond (= c #\\)
+                                (do
+                                  (store! pos (primitive/iadd (load pos) 2))
+                                  (store! cend
+                                          (if (> (load pos) n) n (load pos)))
+                                  0)
+                              (= c #\")
+                                (do
+                                  (store! pos (primitive/iadd (load pos) 1))
+                                  (store! state 0)
+                                  (store! cend (load pos))
+                                  ; the whole literal is one token, `c` prefix included
+                                  (push-tok! sc
+                                             tslot
+                                             TK-ATOM
+                                             (load tokstart)
+                                             (load pos))
+                                  0)
+                              (= c #\newline)
+                                (do
+                                  (mk-line lslot
+                                           (load lstart)
+                                           (load indent)
+                                           (load cend)
+                                           (load opaque)
+                                           (load semi)
+                                           (load rparen))
+                                  (push! (mut (field sc lines)) (load lslot))
+                                  (store! pos (primitive/iadd (load pos) 1))
+                                  (store! line (primitive/iadd (load line) 1))
+                                  (store! lstart (load pos))
+                                  (store! indent -1)
+                                  (store! cend -1)
+                                  (store! semi false)
+                                  (store! rparen false)
+                                  (store! opaque true)
+                                  0)
+                              :else
+                                (do
+                                  (store! pos (primitive/iadd (load pos) 1))
+                                  (store! cend (load pos))
+                                  0))
+                      ; ---- inside a line comment ----
+                      (= (load state) 2)
+                        (if (= c #\newline)
+                            (do
+                              (mk-line lslot
+                                       (load lstart)
+                                       (load indent)
+                                       (load cend)
+                                       (load opaque)
+                                       (load semi)
+                                       (load rparen))
+                              (push! (mut (field sc lines)) (load lslot))
+                              (store! pos (primitive/iadd (load pos) 1))
+                              (store! line (primitive/iadd (load line) 1))
+                              (store! lstart (load pos))
+                              (store! indent -1)
+                              (store! cend -1)
+                              (store! semi false)
+                              (store! rparen false)
+                              (store! opaque false)
+                              (store! state 0)
+                              0)
+                            (do (store! pos (primitive/iadd (load pos) 1)) 0))
+                      ; ---- ordinary code ----
+                      (= c #\newline)
+                        (do
+                          (mk-line lslot
+                                   (load lstart)
+                                   (load indent)
+                                   (load cend)
+                                   (load opaque)
+                                   (load semi)
+                                   (load rparen))
+                          (push! (mut (field sc lines)) (load lslot))
+                          (store! pos (primitive/iadd (load pos) 1))
+                          (store! line (primitive/iadd (load line) 1))
+                          (store! lstart (load pos))
+                          (store! indent -1)
+                          (store! cend -1)
+                          (store! semi false)
+                          (store! rparen false)
+                          (store! opaque false)
+                          0)
+                      (ws? c) (do (store! pos (primitive/iadd (load pos) 1)) 0)
+                      :else
+                        (do
+                          ; first code byte on this line fixes its indentation
+                          (when (< (load indent) 0)
+                            (store! indent
+                                    (primitive/isub (load pos) (load lstart)))
+                            (when (= c #\;) (store! semi true) 0)
+                            (when (closer? c) (store! rparen true) 0)
+                            0)
+                          (cond (= c #\;)
+                                  (do
+                                    (store! state 2)
+                                    (store! pos (primitive/iadd (load pos) 1))
+                                    0)
+                                (= c #\")
+                                  (do
+                                    (store! state 1)
+                                    (store! tokstart (load pos))
+                                    (store! pos (primitive/iadd (load pos) 1))
+                                    (store! cend (load pos))
+                                    0)
+                                ; a character literal, `\c` or `#\c`: the reader's own
+                                ; extent (`char-literal-end`), captured whole so that
+                                ; `\(`, `#\(` and `#\"` are never a delimiter or a string.
+                                (or (= c #\\)
+                                    (and (= c #\#)
+                                         (= (sbyte src (+ (load pos) 1)) #\\)))
+                                  (do
+                                    (store! tokstart (load pos))
+                                    (store! pos
+                                            (rd/char-literal-end src
+                                                                 (if (= c #\#)
+                                                                     (+ (load pos)
+                                                                        1)
+                                                                     (load pos))))
+                                    (store! cend (load pos))
+                                    (push-tok! sc
+                                               tslot
+                                               TK-ATOM
+                                               (load tokstart)
+                                               (load pos))
+                                    0)
+                                (or (opener? c) (closer? c))
+                                  (do
+                                    (push-tok! sc
+                                               tslot
+                                               (if (opener? c) TK-OPEN TK-CLOSE)
+                                               (load pos)
+                                               (primitive/iadd (load pos) 1))
+                                    (store! (field dslot byte) (load pos))
+                                    (store! (field dslot ch) c)
+                                    (store! (field dslot line) (load line))
+                                    (store! (field dslot col)
+                                            (primitive/isub (load pos)
+                                                            (load lstart)))
+                                    (push! (mut (field sc delims)) (load dslot))
+                                    (store! pos (primitive/iadd (load pos) 1))
+                                    (store! cend (load pos))
+                                    0)
+                                ; reader-macro glyphs are their own token and never nest
+                                (or (= c #\') (or (= c #\u60) (= c #\u7E)))
+                                  (do
+                                    (push-tok! sc
+                                               tslot
+                                               TK-PREFIX
+                                               (load pos)
+                                               (primitive/iadd (load pos) 1))
+                                    (store! pos (primitive/iadd (load pos) 1))
+                                    (store! cend (load pos))
+                                    0)
+                                :else
+                                  ; an atom run; `c` immediately before a quote folds into c"…"
+                                  (let [start (load pos)]
+                                    (loop (if (and (< (load pos) n)
+                                                   (not (atom-end? (sbyte src
+                                                                          (load pos)))))
+                                              (store! pos
+                                                      (primitive/iadd (load pos)
+                                                                      1))
+                                              (break)))
+                                    (if (and (= (primitive/isub (load pos)
+                                                                start)
+                                                1)
+                                             (and (= (sbyte src start) #\c)
+                                                  (= (sbyte src (load pos)) #\")))
+                                        ; a lone `c` before a quote is the head of c"…" — the
+                                        ; token is not finished, so the string branch emits it
+                                        (do
+                                          (store! state 1)
+                                          (store! tokstart start)
+                                          (store! pos
+                                                  (primitive/iadd (load pos) 1))
+                                          0)
+                                        (push-tok! sc
+                                                   tslot
+                                                   TK-ATOM
+                                                   start
+                                                   (load pos)))
+                                    (store! cend (load pos))
+                                    0)))))))
+    ; the final line (no trailing newline, or trailing bytes after the last one)
+    (mk-line lslot
+             (load lstart)
+             (load indent)
+             (load cend)
+             (load opaque)
+             (load semi)
+             (load rparen))
+    (push! (mut (.lines sc)) (load lslot))
+    (when (= (load state) 1)
+      (store! (field sc bad-string) (primitive/iadd (load line) 1))
+      0)
+    0))
+
+; ---- accessors -------------------------------------------------------------
+(defn dlm [(sc (ptr Scan)) (i i64)] (-> (ptr Delim))
+  (elem (field sc delims) i))
+
+(defn lin [(sc (ptr Scan)) (i i64)] (-> (ptr Line))
+  (elem (field sc lines) i))
+
+(defn n-delims [(sc (ptr Scan))] (-> i64)
+  (len (.delims sc)))
+
+(defn n-lines [(sc (ptr Scan))] (-> i64)
+  (len (.lines sc)))
+
+; ---- the edit plan ---------------------------------------------------------
+; Insertions and deletions are byte offsets into the ORIGINAL source, applied in one
+; pass at the end. Both lists come out in increasing offset order because regions,
+; and lines within a region, are visited in order. `repaired` lists the regions the
+; plan edits; `fallen` the regions whose indentation-derived plan failed `verify`
+; and which close at their end instead (see `balance-src`).
+(defstruct Plan
+  [(ins-at (ArrayList i64))
+   (ins-ch (ArrayList i64))
+   (del-at (ArrayList i64))
+   (repaired (ArrayList i64))
+   (fallen (ArrayList i64))])
+
+; Why we declined to repair, and where. Every refusal names a source position: a bare
+; "balance failed" is exactly what makes a broken file hard to fix by hand.
+; `code` is a stable slug for counting; `why` is the sentence a human reads. They are
+; separate so the sentence can be improved without silently resetting every statistic
+; that was keyed on it.
+(defstruct Refusal [(code (slice u8)) (why (slice u8)) (line i64) (col i64)])
+
+; Closers whose position indentation did NOT determine — see `plan-inserts`. These
+; are still placed, because refusing them costs far more correct repairs than it
+; prevents wrong ones (measured on the mutation corpus: refusing every one of them
+; declines 111 exact restorations to avoid 45 mis-nestings). They are counted and
+; the first line is reported instead, so the result says which repair to look at
+; rather than pretending every closer was derived.
+(defstruct Guesses [(count i64) (first-line i64)])
+
+(defn note-guess! [(gs (ptr Guesses)) (line i64)] (-> i64)
+  (when (= (load (field gs count)) 0)
+    (store! (field gs first-line) line)
+    0)
+  (set! (.count gs) (primitive/iadd (.count gs) 1))
+  0)
+
+(defn refuse! [(rf (ptr Refusal))
+               (code (slice u8))
+               (why (slice u8))
+               (line i64)
+               (col i64)] (-> bool)
+  (set! (.code rf) code)
+  (set! (.why rf) why)
+  (set! (.line rf) line)
+  (set! (.col rf) col)
+  false)
+
+; ---- per-region delimiter analysis -----------------------------------------
+; `deficit` counts openers that never close; `extra` counts closers with nothing open.
+; A `mismatch` is a closer of the wrong KIND for what is open — `)` against `[` —
+; which neither an insertion nor a deletion can honestly fix, because either the
+; opener or the closer is the typo and only the author knows which.
+(defstruct Diag [(deficit i64) (extra i64) (first-extra i64) (mismatch i64)])
+
+(defn analyse [(a (dyn Allocator))
+               (sc (ptr Scan))
+               (dlo i64)
+               (dhi i64)
+               (dg (ptr Diag))] (-> i64)
+  (let [(mut stack) (ArrayList::new [i64] a)
+        (mut i) dlo]
+    (set! (.deficit dg) 0)
+    (set! (.extra dg) 0)
+    (set! (.first-extra dg) -1)
+    (set! (.mismatch dg) -1)
+    (loop (if (>= (load i) dhi)
+              (break)
+              (let [d (dlm sc (load i))
+                    c (.ch d)]
+                (if (opener? c)
+                    (push! (mut stack) (load i))
+                    (let [n (len (load stack))]
+                      (if (= n 0)
+                          (do
+                            (set! (.extra dg) (primitive/iadd (.extra dg) 1))
+                            (when (< (load (field dg first-extra))
+                                     0)
+                              (store! (field dg first-extra) (load i))
+                              0)
+                            0)
+                          (let [top (get (load stack) (primitive/isub n 1))
+                                od (dlm sc top)]
+                            (if (= c (close-of (.ch od)))
+                                (do (pop! [i64] (mut stack)) 0)
+                                (do
+                                  (when (< (load (field dg mismatch))
+                                           0)
+                                    (store! (field dg mismatch) (load i))
+                                    0)
+                                  ; stop at the first mismatch — everything after it is
+                                  ; measured against a structure already known to be wrong
+                                  (set! i dhi)
+                                  0))))))
+                (set! i (primitive/iadd (load i) 1))
+                0)))
+    (set! (.deficit dg) (len (load stack)))
+    0))
+
+; ---- placing the missing closers -------------------------------------------
+
+; The closers on line `li` that close forms opened on EARLIER lines, in order: the
+; line's own openers and the closers that pair with them cancel out. `di` is the
+; line's first delimiter.
+(defn line-reach [(a (dyn Allocator))
+                  (sc (ptr Scan))
+                  (di i64)
+                  (dhi i64)
+                  (li i64)] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] a)
+        (mut depth) 0
+        (mut i) di]
+    (loop (if (>= (load i) dhi)
+              (break)
+              (let [d (dlm sc (load i))]
+                (if (!= (.line d) li)
+                    (break)
+                    (do
+                      (cond (opener? (.ch d))
+                              (do
+                                (set! depth (primitive/iadd (load depth) 1))
+                                0)
+                            (> (load depth) 0)
+                              (do
+                                (set! depth (primitive/isub (load depth) 1))
+                                0)
+                            :else (do (push! (mut out) (.ch d)) 0))
+                      (set! i (primitive/iadd (load i) 1))
+                      0)))))
+    (load out)))
+
+; True when the closers in `reach` pair, innermost first, with the forms still open
+; once the top `skip` entries of `stack` are closed ahead of the line. Closers past
+; the bottom of the stack are not judged here.
+(defn reach-fits? [(sc (ptr Scan))
+                   (stack (ArrayList i64))
+                   (skip i64)
+                   (reach (ArrayList i64))] (-> bool)
+  (let [n (len stack)
+        nr (len reach)
+        (mut j) 0
+        (mut ok) true]
+    (loop (let [at
+                  (primitive/isub (primitive/isub n 1)
+                                  (primitive/iadd skip (load j)))]
+            (if (or (>= (load j) nr) (or (< at 0) (not (load ok))))
+                (break)
+                (do
+                  (when (!= (get reach (load j))
+                            (close-of (.ch (dlm sc (get stack at)))))
+                    (store! ok false)
+                    0)
+                  (set! j (primitive/iadd (load j) 1))
+                  0))))
+    (load ok)))
+
+; Whether a line's indentation may close the innermost open form. The line's own
+; closers have the last word: a line that ends `status 2]` is inside the `[` it
+; closes however far left it starts, and closing that `[` ahead of it would leave
+; its `]` against whatever is open below — a mismatch, which no insertion fixes.
+; So the indent rule yields exactly when closing the top would turn closers that
+; pair into closers that do not.
+(defn indent-may-close? [(sc (ptr Scan))
+                         (stack (ArrayList i64))
+                         (reach (ArrayList i64))] (-> bool)
+  (or (reach-fits? sc stack 1 reach)
+      (not (reach-fits? sc stack 0 reach))))
+
+; Walk the region's lines in order carrying the stack of open delimiters. Before a
+; line's own delimiters are processed, its indentation is compared against the stack:
+; an open form whose column is at or right of this line's indent cannot still contain
+; it, so its closer belongs at the end of the last line that had code.
+;
+; This is the one heuristic in the command, and it is deliberately hemmed in. It runs
+; only inside a region already measured to be short of closers, it may only INSERT,
+; and it must account for exactly that deficit — no more, no fewer. A walk that wants
+; more insertions than the deficit, or that runs a closer against an empty stack (the
+; signature of an insertion made too early), is a refusal rather than a guess.
+(defn plan-inserts [(a (dyn Allocator))
+                    (sc (ptr Scan))
+                    (dlo i64)
+                    (dhi i64)
+                    (llo i64)
+                    (lhi i64)
+                    (deficit i64)
+                    (strict bool)
+                    (pl (ptr Plan))
+                    (gs (ptr Guesses))
+                    (rf (ptr Refusal))] (-> bool)
+  (let [(mut stack) (ArrayList::new [i64] a)
+        (mut di) dlo
+        (mut li) llo
+        (mut lastend) -1
+        (mut lastline) -1
+        (mut made) 0
+        (mut ok) true]
+    (loop (if (or (>= (load li) lhi) (not (load ok)))
+              (break)
+              (let [lp (lin sc (load li))]
+                ; (1) does this line's indentation close anything still open?
+                (when (judgeable? lp)
+                  (let [reach (line-reach a sc (load di) dhi (load li))]
+                    (loop (let [n (len (load stack))]
+                            (if (= n 0)
+                                (break)
+                                (let [top
+                                        (get (load stack) (primitive/isub n 1))
+                                      od (dlm sc top)]
+                                  (if (and (< (load (field od line)) (load li))
+                                           (and (<= (load (field lp indent))
+                                                    (load (field od col)))
+                                                (indent-may-close? sc
+                                                                   (load stack)
+                                                                   reach)))
+                                      (cond (or (< (load lastend)
+                                                   0)
+                                                (<= (load lastend)
+                                                    (load (field od byte))))
+                                              (do
+                                                (store! ok
+                                                        (refuse! rf
+                                                                 "no-place"
+                                                                 "nowhere to close this form: no line with code follows it"
+                                                                 (primitive/iadd (load (field od
+                                                                                              line))
+                                                                                 1)
+                                                                 (primitive/iadd (load (field od
+                                                                                              col))
+                                                                                 1)))
+                                                (break))
+                                            ; The closer would land on the very line that opened the
+                                            ; form. Indentation narrowed it to a line and no further,
+                                            ; and within one line every position balances — so this
+                                            ; placement is a guess. `--strict` declines it; otherwise
+                                            ; it is made and counted, and the caller reports the line
+                                            ; so a reader knows which repair to check.
+                                            (and strict
+                                                 (= (load lastline)
+                                                    (load (field od line))))
+                                              (do
+                                                (store! ok
+                                                        (refuse! rf
+                                                                 "inside-line"
+                                                                 "the missing closer belongs somewhere inside this line, and indentation cannot say where"
+                                                                 (primitive/iadd (load (field od
+                                                                                              line))
+                                                                                 1)
+                                                                 (primitive/iadd (load (field od
+                                                                                              col))
+                                                                                 1)))
+                                                (break))
+                                            :else
+                                              (do
+                                                (when (= (load lastline)
+                                                         (load (field od line)))
+                                                  (note-guess! gs
+                                                               (primitive/iadd (load (field od
+                                                                                            line))
+                                                                               1))
+                                                  0)
+                                                (push! (mut (field pl ins-at))
+                                                       (load lastend))
+                                                (push! (mut (field pl ins-ch))
+                                                       (close-of (load (field od
+                                                                              ch))))
+                                                (pop! [i64] (mut stack))
+                                                (store! made
+                                                        (primitive/iadd (load made)
+                                                                        1))
+                                                (if (> (load made) deficit)
+                                                    (do
+                                                      (store! ok
+                                                              (refuse! rf
+                                                                       "over-fire"
+                                                                       "indentation implies more missing closers than the form is short of"
+                                                                       (primitive/iadd (load li)
+                                                                                       1)
+                                                                       (primitive/iadd (load (field lp
+                                                                                                    indent))
+                                                                                       1)))
+                                                      (break))
+                                                    0)))
+                                      (break)))))))
+                  0)
+                ; (2) this line's own delimiters
+                (loop (if (or (>= (load di) dhi) (not (load ok)))
+                          (break)
+                          (let [d (dlm sc (load di))]
+                            (if (> (.line d) (load li))
+                                (break)
+                                (do
+                                  (if (opener? (.ch d))
+                                      (push! (mut stack) (load di))
+                                      (let [n (len (load stack))]
+                                        (if (= n 0)
+                                            (set! ok
+                                                  (refuse! rf
+                                                           "underflow"
+                                                           "repair would leave this closer with nothing to close"
+                                                           (primitive/iadd (.line d)
+                                                                           1)
+                                                           (primitive/iadd (.col d)
+                                                                           1)))
+                                            (do (pop! [i64] (mut stack)) 0))))
+                                  (set! di (primitive/iadd (load di) 1))
+                                  0)))))
+                (when (>= (load (field lp code-end)) 0)
+                  (store! lastend (load (field lp code-end)))
+                  (store! lastline (load li))
+                  0)
+                (set! li (primitive/iadd (load li) 1))
+                0)))
+    ; (3) anything still open ran to the end of the region — close it there, innermost
+    ; first, which is the order the stack already holds.
+    (loop (if (not (load ok))
+              (break)
+              (let [n (len (load stack))]
+                (if (= n 0)
+                    (break)
+                    (let [top (get (load stack) (primitive/isub n 1))
+                          od (dlm sc top)]
+                      (cond (or (< (load lastend) 0)
+                                (<= (load lastend) (load (field od byte))))
+                              (do
+                                (store! ok
+                                        (refuse! rf
+                                                 "no-place"
+                                                 "nowhere to close this form: no line with code follows it"
+                                                 (primitive/iadd (load (field od
+                                                                              line))
+                                                                 1)
+                                                 (primitive/iadd (load (field od
+                                                                              col))
+                                                                 1)))
+                                (break))
+                            ; Same guess as above: the form opened and ran out on one line, so
+                            ; appending at the end is only one of several balancing answers.
+                            (and strict
+                                 (= (load lastline) (load (field od line))))
+                              (do
+                                (store! ok
+                                        (refuse! rf
+                                                 "inside-line"
+                                                 "the missing closer belongs somewhere inside this line, and indentation cannot say where"
+                                                 (primitive/iadd (load (field od
+                                                                              line))
+                                                                 1)
+                                                 (primitive/iadd (load (field od
+                                                                              col))
+                                                                 1)))
+                                (break))
+                            :else
+                              (do
+                                (when (= (load lastline) (load (field od line)))
+                                  (note-guess! gs
+                                               (primitive/iadd (load (field od
+                                                                            line))
+                                                               1))
+                                  0)
+                                (push! (mut (field pl ins-at)) (load lastend))
+                                (push! (mut (field pl ins-ch))
+                                       (close-of (load (field od ch))))
+                                (pop! [i64] (mut stack))
+                                (store! made (primitive/iadd (load made) 1))
+                                0)))))))
+    (if (not (load ok))
+        false
+        (if (!= (load made) deficit)
+            (refuse! rf
+                     "internal"
+                     "internal: planned closer count does not match the measured deficit"
+                     0
+                     0)
+            true))))
+
+; The fallback placement, for a region whose indentation-derived plan `verify`
+; rejected: every closer the region is short of goes at the end of its last line of
+; code, innermost first. The region has no stray closer and no mismatch (`analyse`
+; refused those), so this always balances; none of these closers was derived, so
+; each is counted as a guess. `verify` still checks the result against indentation.
+(defn plan-at-end [(a (dyn Allocator))
+                   (sc (ptr Scan))
+                   (dlo i64)
+                   (dhi i64)
+                   (llo i64)
+                   (lhi i64)
+                   (pl (ptr Plan))
+                   (gs (ptr Guesses))] (-> bool)
+  (let [(mut stack) (ArrayList::new [i64] a)
+        (mut lastend) -1
+        (mut i) dlo
+        (mut li) llo]
+    (loop (if (>= (load i) dhi)
+              (break)
+              (do
+                (if (opener? (.ch (dlm sc (load i))))
+                    (do (push! (mut stack) (load i)) 0)
+                    (do
+                      (when (> (len (load stack)) 0) (pop! [i64] (mut stack)) 0)
+                      0))
+                (set! i (primitive/iadd (load i) 1))
+                0)))
+    (loop (if (>= (load li) lhi)
+              (break)
+              (do
+                (when (>= (.code-end (lin sc (load li))) 0)
+                  (store! lastend (.code-end (lin sc (load li))))
+                  0)
+                (set! li (primitive/iadd (load li) 1))
+                0)))
+    (loop (let [n (len (load stack))]
+            (if (= n 0)
+                (break)
+                (let [od (dlm sc (get (load stack) (primitive/isub n 1)))]
+                  (note-guess! gs (primitive/iadd (.line od) 1))
+                  (push! (mut (field pl ins-at)) (load lastend))
+                  (push! (mut (field pl ins-ch)) (close-of (.ch od)))
+                  (pop! [i64] (mut stack))
+                  0))))
+    true))
+
+; The same walk with nothing to insert: used on the RESULT to confirm that every
+; delimiter now closes where the file's own indentation says it should. Balance alone
+; is not correctness — a repair can pair every bracket and still nest the code wrongly
+; — so this is the check that a repaired form still means what it looks like.
+(defn indent-consistent? [(a (dyn Allocator))
+                          (sc (ptr Scan))
+                          (dlo i64)
+                          (dhi i64)
+                          (llo i64)
+                          (lhi i64)
+                          (rf (ptr Refusal))] (-> bool)
+  (let [(mut stack) (ArrayList::new [i64] a)
+        (mut di) dlo
+        (mut li) llo
+        (mut ok) true]
+    (loop (if (or (>= (load li) lhi) (not (load ok)))
+              (break)
+              (let [lp (lin sc (load li))]
+                (when (judgeable? lp)
+                  (let [n (len (load stack))]
+                    (when (> n 0)
+                      (let [top (get (load stack) (primitive/isub n 1))
+                            od (dlm sc top)]
+                        (when (and (< (load (field od line)) (load li))
+                                   (and (<= (load (field lp indent))
+                                            (load (field od col)))
+                                        (indent-may-close? sc
+                                                           (load stack)
+                                                           (line-reach a
+                                                                       sc
+                                                                       (load di)
+                                                                       dhi
+                                                                       (load li)))))
+                          (store! ok
+                                  (refuse! rf
+                                           "indent-disagree"
+                                           "repair disagrees with the indentation here: this line sits at or left of a form still open above it"
+                                           (primitive/iadd (load li) 1)
+                                           (primitive/iadd (load (field lp
+                                                                        indent))
+                                                           1)))
+                          0)
+                        0))
+                    0))
+                (loop (if (>= (load di) dhi)
+                          (break)
+                          (let [d (dlm sc (load di))]
+                            (if (> (.line d) (load li))
+                                (break)
+                                (do
+                                  (if (opener? (.ch d))
+                                      (push! (mut stack) (load di))
+                                      (let [n (len (load stack))]
+                                        (when (> n 0)
+                                          (pop! [i64] (mut stack))
+                                          0)))
+                                  (set! di (primitive/iadd (load di) 1))
+                                  0)))))
+                (set! li (primitive/iadd (load li) 1))
+                0)))
+    (load ok)))
+
+; ---- regions ---------------------------------------------------------------
+; A top-level region begins at an opening delimiter in COLUMN 0. Nothing else in
+; formatted Coil starts there, which makes column 0 a resynchronisation anchor that
+; still holds when the running depth is wrong — exactly the situation `balance` is
+; called in, and exactly what a whole-file indentation pass has no way to recover
+; from once an early defect has shifted its idea of the current depth.
+(defn anchor? [(sc (ptr Scan)) (i i64)] (-> bool)
+  (let [d (dlm sc i)]
+    (and (= (.col d) 0)
+         (and (opener? (.ch d))
+              (not (.opaque (lin sc (.line d))))))))
+
+; Delimiter index at which each region starts.
+(defn region-starts [(a (dyn Allocator)) (sc (ptr Scan))] (-> (ArrayList i64))
+  (let [n (n-delims sc)
+        (mut starts) (ArrayList::new [i64] a)
+        (mut i) 0]
+    (loop (if (>= (load i) n)
+              (break)
+              (do
+                (when (or (= (load i) 0)
+                          (anchor? sc (load i)))
+                  (push! (mut starts) (load i))
+                  0)
+                (set! i (primitive/iadd (load i) 1)))))
+    (load starts)))
+
+; The delete-only repair, and the narrowest rule in the file.
+;
+; A stray closer and a MISSING OPENER produce byte-identical damage, and so does a
+; closer that merely landed one form too early. Indentation cannot tell them apart:
+; when an extra `)` closes a form ahead of time, every line after it is still
+; indented deeper than whatever remains open, so nothing looks wrong. Deleting the
+; wrong closer therefore re-nests working code silently — the failure this command
+; is built to prevent — and the fuzz corpus confirms a depth-based rule picks wrong
+; often enough to matter.
+;
+; One case is not ambiguous: a closer in COLUMN 0. Coil never puts one there —
+; closers hug the end of the last line of their form — and across the whole tree the
+; only column-0 closer is in a fixture deliberately written to be invalid. So a
+; column-0 closer with nothing open is a stray with no other reading, and only that
+; is deleted. Every other surplus closer is reported and left alone.
+(defn plan-deletes [(a (dyn Allocator))
+                    (sc (ptr Scan))
+                    (dlo i64)
+                    (dhi i64)
+                    (pl (ptr Plan))
+                    (rf (ptr Refusal))] (-> bool)
+  (let [(mut depth) 0
+        (mut i) dlo
+        (mut ok) true]
+    (loop (if (or (>= (load i) dhi) (not (load ok)))
+              (break)
+              (let [d (dlm sc (load i))]
+                (if (opener? (.ch d))
+                    (set! depth (primitive/iadd (load depth) 1))
+                    (if (= (load depth) 0)
+                        (if (= (.col d) 0)
+                            (push! (mut (.del-at pl)) (.byte d))
+                            (set! ok
+                                  (refuse! rf
+                                           "surplus-ambiguous"
+                                           "more closing than opening delimiters here; a stray closer and a missing opener are indistinguishable, so balance will not choose between them"
+                                           (primitive/iadd (.line d) 1)
+                                           (primitive/iadd (.col d) 1))))
+                        (set! depth (primitive/isub (load depth) 1))))
+                (set! i (primitive/iadd (load i) 1))
+                0)))
+    (load ok)))
+
+; ---- applying the plan -----------------------------------------------------
+; One pass over the original bytes. Insertions land before the byte at their offset;
+; deleted offsets are skipped. Nothing is reordered and nothing else is rewritten, so
+; the output contains every surviving original byte in its original order.
+(defn apply-plan [(a (dyn Allocator)) (src (slice u8)) (pl (ptr Plan))]
+  (-> (slice u8))
+  (let [n (len src)
+        nins (len (.ins-at pl))
+        ndel (len (.del-at pl))
+        (mut sb) (StrBuf::new a)
+        (mut ii) 0
+        (mut dd) 0
+        (mut i) 0]
+    (loop (do
+            (loop (if (and (< (load ii) nins)
+                           (= (get (.ins-at pl) (load ii)) (load i)))
+                      (do
+                        (push! (mut sb)
+                               (primitive/cast u8
+                                               (get (.ins-ch pl)
+                                                    (load ii))))
+                        (set! ii (primitive/iadd (load ii) 1))
+                        0)
+                      (break)))
+            (if (>= (load i) n)
+                (break)
+                (do
+                  (if (and (< (load dd) ndel)
+                           (= (get (.del-at pl) (load dd)) (load i)))
+                      (set! dd (primitive/iadd (load dd) 1))
+                      (push! (mut sb) (get src (load i))))
+                  (set! i (primitive/iadd (load i) 1))
+                  0))))
+    (str (load sb))))
+
+; ---- entry point -----------------------------------------------------------
+
+;;; The result of balancing one file's source. `guessed` counts closers whose position
+;;; indentation did not determine, and `guess-line` is the first such line — zero and
+;;; zero when every closer was placed by the indent rule. A caller that reports those
+;;; numbers is telling the truth about which parts of the repair are derived and which
+;;; are merely plausible.
+(defsum Outcome
+  (BClean)
+  (BFixed [(text (slice u8)) (ins i64) (del i64) (guessed i64) (guess-line i64)])
+  (BRefused [(code (slice u8)) (why (slice u8)) (line i64) (col i64)]))
+
+(defn has? [(l (ArrayList i64)) (v i64)] (-> bool)
+  (let [n (len l)
+        (mut i) 0
+        (mut found) false]
+    (loop (if (or (>= (load i) n) (load found))
+              (break)
+              (do
+                (when (= (get l (load i)) v) (store! found true) 0)
+                (set! i (primitive/iadd (load i) 1)))))
+    (load found)))
+
+(defn region-dhi [(starts (ArrayList i64)) (k i64) (nreg i64) (nd i64)] (-> i64)
+  (if (< (primitive/iadd k 1) nreg) (get starts (primitive/iadd k 1)) nd))
+
+; Re-derive everything from the produced text and confirm it. `analyse` proving every
+; region balanced is the essential gate; `indent-consistent?` on the regions we
+; actually touched is the one that catches a repair that balances but nests wrongly.
+; Regions we did not touch are exempt from the indentation check on purpose: source
+; that was already indented unusually is not this command's business to judge.
+;
+; Returns -1 when the text passes, else the index of the first region that does not
+; (-2 when the failure is not a region's), with `rf` saying why.
+(defn verify [(a (dyn Allocator))
+              (out (slice u8))
+              (repaired (ArrayList i64))
+              (rf (ptr Refusal))] (-> i64)
+  (let [sc (primitive/alloc-stack Scan)
+        dg (primitive/alloc-stack Diag)]
+    (scan a out sc)
+    (if (>= (.bad-string sc) 0)
+        (do
+          (refuse! rf
+                   "internal"
+                   "internal: repair produced an unterminated string literal"
+                   (.bad-string sc)
+                   1)
+          -2)
+        (let [starts (region-starts a sc)
+              nreg (len starts)
+              nd (n-delims sc)
+              nl (n-lines sc)
+              (mut bad) -1
+              (mut k) 0]
+          (loop (if (or (>= (load k) nreg) (>= (load bad) 0))
+                    (break)
+                    (let [dlo (get starts (load k))
+                          dhi (region-dhi starts (load k) nreg nd)
+                          llo (.line (dlm sc dlo))
+                          lhi (if (< dhi nd) (.line (dlm sc dhi)) nl)]
+                      (analyse a sc dlo dhi dg)
+                      (if (or (> (.deficit dg) 0)
+                              (or (> (.extra dg) 0)
+                                  (>= (.mismatch dg) 0)))
+                          (do
+                            ; The indentation-derived plan for this region does not
+                            ; balance. `balance-src` falls back to closing it at its
+                            ; end, which does; this is what --strict, which declines
+                            ; that guess, reports.
+                            (refuse! rf
+                                     "undetermined"
+                                     "indentation does not determine where this form's missing closer goes"
+                                     (primitive/iadd llo 1)
+                                     1)
+                            (set! bad (load k))
+                            0)
+                          (when (and (has? repaired (load k))
+                                     (not (indent-consistent? a
+                                                              sc
+                                                              dlo
+                                                              dhi
+                                                              llo
+                                                              lhi
+                                                              rf)))
+                            (set! bad (load k))
+                            0))
+                      (set! k (primitive/iadd (load k) 1))
+                      0)))
+          (load bad)))))
+
+;;; Byte offsets of every ()/[] in `src` that is real structure — not one inside a
+;;; string, a comment, or a character literal. Exposed so the mutation harness can
+;;; damage only delimiters that matter, and so the scanner's agreement with the
+;;; reader is directly testable rather than inferred.
+(defn code-delims [(a (dyn Allocator)) (src (slice u8))] (-> (ArrayList i64))
+  (let [sc (primitive/alloc-stack Scan)
+        (mut out) (ArrayList::new [i64] a)
+        (mut i) 0]
+    (scan a src sc)
+    (let [n (n-delims sc)]
+      (loop (if (>= (load i) n)
+                (break)
+                (do
+                  (push! (mut out) (.byte (dlm sc (load i))))
+                  (set! i (primitive/iadd (load i) 1))))))
+    (load out)))
+
+;;; True when the scanned source's delimiters all pair up, read as one stream:
+;;; never closing what is not open, no mismatched pair, nothing left open. The
+;;; column-0 regions `balance-src` repairs by are a guess at where a top-level
+;;; form starts, and a `(` at column 0 inside a form (a continuation line written
+;;; flush left) is not one, so source that balances as a whole is clean whatever
+;;; its regions say.
+(defn whole-balanced? [(a (dyn Allocator)) (sc (ptr Scan)) (dg (ptr Diag))]
+  (-> bool)
+  (and (< (.bad-string sc) 0)
+       (do
+         (analyse a sc 0 (n-delims sc) dg)
+         (and (= (load (field dg deficit)) 0)
+              (= (load (field dg extra)) 0)
+              (< (load (field dg mismatch)) 0)))))
+
+;;; True when `src`'s delimiters all pair up (`whole-balanced?`). The REPL uses
+;;; this to decide whether it has read a complete multiline form.
+(defn fully-balanced? [(a (dyn Allocator)) (src (slice u8))] (-> bool)
+  (let [sc (primitive/alloc-stack Scan)
+        dg (primitive/alloc-stack Diag)]
+    (scan a src sc)
+    (whole-balanced? a sc dg)))
+
+;;; Syntactic item boundaries on one physical line. Semantic balancing uses these as
+;;; the only possible positions for a closer indentation located to this line. The
+;;; list is offsets, not copied sources: even a pathological one-line file therefore
+;;; costs linear scanner storage rather than one whole-file allocation per reading.
+(defn item-boundaries-on-line [(a (dyn Allocator)) (src (slice u8)) (line i64)]
+  (-> (ArrayList i64))
+  (let [sc (primitive/alloc-stack Scan)
+        (mut out) (ArrayList::new [i64] a)]
+    (scan a src sc)
+    (let [li (primitive/isub line 1)
+          nl (n-lines sc)]
+      (when (and (>= li 0) (< li nl))
+        (let [lo (.start (lin sc li))
+              hi
+                (if (< (primitive/iadd li 1) nl)
+                    (.start (lin sc (primitive/iadd li 1)))
+                    (len src))
+              nt (len (.toks sc))
+              (mut i) 0]
+          (loop (if (>= (load i) nt)
+                    (break)
+                    (let [tk (elem (field sc toks) (load i))]
+                      (when (and (> (.end tk) lo)
+                                 (and (<= (.end tk) hi)
+                                      (!= (.kind tk) TK-PREFIX)))
+                        (push! (mut out) (.end tk))
+                        0)
+                      (set! i (primitive/iadd (load i) 1))))))
+        0)
+      (load out))))
+
+;;; Construct one reading only after its boundary is selected. During semantic
+;;; inference this runs in the forked checker; the parent calls it once for the winner.
+(defn insert-closer-at [(a (dyn Allocator)) (src (slice u8)) (at i64) (ch i64)]
+  (-> (slice u8))
+  (let [(mut sb) (StrBuf::new a)]
+    (push-str! (mut sb) (subslice src 0 at))
+    (push! (mut sb) (primitive/cast u8 ch))
+    (push-str! (mut sb) (subslice src at (len src)))
+    (str (load sb))))
+
+; Plan every region of `sc` into `pl`, which it resets along with `gs`. A region in
+; `(.fallen pl)` closes at its end (`plan-at-end`); any other region short of closers
+; gets the indentation-derived plan. False, with `rf` set, on a refusal.
+(defn plan-regions [(a (dyn Allocator))
+                    (sc (ptr Scan))
+                    (strict bool)
+                    (pl (ptr Plan))
+                    (dg (ptr Diag))
+                    (gs (ptr Guesses))
+                    (rf (ptr Refusal))] (-> bool)
+  (let [starts (region-starts a sc)
+        nreg (len starts)
+        nd (n-delims sc)
+        nl (n-lines sc)
+        (mut ok) true
+        (mut k) 0]
+    (set! (.count gs) 0)
+    (set! (.first-line gs) 0)
+    (set! (.ins-at pl) (ArrayList::new [i64] a))
+    (set! (.ins-ch pl) (ArrayList::new [i64] a))
+    (set! (.del-at pl) (ArrayList::new [i64] a))
+    (set! (.repaired pl) (ArrayList::new [i64] a))
+    (loop (if (or (>= (load k) nreg) (not (load ok)))
+              (break)
+              (let [dlo (get starts (load k))
+                    dhi (region-dhi starts (load k) nreg nd)
+                    llo (.line (dlm sc dlo))
+                    lhi (if (< dhi nd) (.line (dlm sc dhi)) nl)]
+                (analyse a sc dlo dhi dg)
+                (let [def (.deficit dg)
+                      ext (.extra dg)
+                      mis (.mismatch dg)]
+                  (cond (>= mis 0)
+                          (let [d (dlm sc mis)]
+                            (store! ok
+                                    (refuse! rf
+                                             "mismatch"
+                                             "closing delimiter does not match the form it closes; the typo could be either one, so balance will not choose"
+                                             (primitive/iadd (load (field d
+                                                                          line))
+                                                             1)
+                                             (primitive/iadd (load (field d col))
+                                                             1)))
+                            0)
+                        ; Repairing this needs a delimiter MOVED, and moving delimiters
+                        ; is the failure mode this command exists to avoid.
+                        (and (> def 0)
+                             (> ext 0))
+                          (let [d (dlm sc (load (field dg first-extra)))]
+                            (store! ok
+                                    (refuse! rf
+                                             "move-required"
+                                             "this form is both missing a closer and carrying a stray one; repairing it would mean moving a delimiter"
+                                             (primitive/iadd (load (field d
+                                                                          line))
+                                                             1)
+                                             (primitive/iadd (load (field d col))
+                                                             1)))
+                            0)
+                        (> def 0)
+                          (do
+                            (store! ok
+                                    (if (has? (.fallen pl) (load k))
+                                        (plan-at-end a sc dlo dhi llo lhi pl gs)
+                                        (plan-inserts a
+                                                      sc
+                                                      dlo
+                                                      dhi
+                                                      llo
+                                                      lhi
+                                                      def
+                                                      strict
+                                                      pl
+                                                      gs
+                                                      rf)))
+                            (when (load ok)
+                              (push! (mut (field pl repaired)) (load k))
+                              0)
+                            0)
+                        (> ext 0)
+                          (do
+                            (store! ok (plan-deletes a sc dlo dhi pl rf))
+                            (when (load ok)
+                              (push! (mut (field pl repaired)) (load k))
+                              0)
+                            0)
+                        :else 0))
+                (set! k (primitive/iadd (load k) 1))
+                0)))
+    (load ok)))
+
+(defn refused [(rf (ptr Refusal))] (-> Outcome)
+  (BRefused
+    :code (.code rf)
+    :why (.why rf)
+    :line (.line rf)
+    :col (.col rf)))
+
+; Plan, apply, verify. When `verify` rejects a region whose closers indentation
+; placed, that region is planned again with its closers at its end — the placement
+; that always balances — and the whole file is verified again. Each region falls
+; back at most once, so this ends; under `strict` nothing falls back, because no
+; closer placed that way was derived.
+(defn repair-planned [(a (dyn Allocator))
+                      (src (slice u8))
+                      (sc (ptr Scan))
+                      (strict bool)
+                      (pl (ptr Plan))
+                      (dg (ptr Diag))
+                      (gs (ptr Guesses))
+                      (rf (ptr Refusal))] (-> Outcome)
+  (if (not (plan-regions a sc strict pl dg gs rf))
+      (refused rf)
+      (let [nins (len (.ins-at pl))
+            ndel (len (.del-at pl))]
+        (if (and (= nins 0) (= ndel 0))
+            (BClean)
+            (let [out (apply-plan a src pl)
+                  bad (verify a out (.repaired pl) rf)]
+              (cond (= bad -1)
+                      (BFixed
+                        :text out
+                        :ins nins
+                        :del ndel
+                        :guessed (.count gs)
+                        :guess-line (.first-line gs))
+                    (or strict
+                        (or (< bad 0)
+                            (or (has? (.fallen pl) bad)
+                                (not (has? (.repaired pl) bad)))))
+                      (refused rf)
+                    :else
+                      (do
+                        (push! (mut (field pl fallen)) bad)
+                        (repair-planned a src sc strict pl dg gs rf))))))))
+
+;;; Repair the delimiters in `src`. Returns `(BClean)` when nothing needed doing,
+;;; `(BFixed …)` with the repaired source, or `(BRefused why line col)` when the defect
+;;; is not one a delimiter-only edit can honestly resolve.
+;;;
+;;; Under `strict`, a closer whose position indentation did not determine is refused
+;;; rather than guessed. That is the right setting when nothing downstream will catch
+;;; a mis-nesting; the default suits an ordinary `coil build` following the repair,
+;;; which turns a wrong nesting into a loud type error.
+(defn balance-src [(a (dyn Allocator)) (src (slice u8)) (strict bool)]
+  (-> Outcome)
+  (let [sc (primitive/alloc-stack Scan)
+        pl (primitive/alloc-stack Plan)
+        dg (primitive/alloc-stack Diag)
+        gs (primitive/alloc-stack Guesses)
+        rf (primitive/alloc-stack Refusal)]
+    (scan a src sc)
+    (if (>= (.bad-string sc) 0)
+        (BRefused
+          :code "unterminated-string"
+          :why
+            "unterminated string literal: the indentation below it cannot be trusted"
+          :line (.bad-string sc)
+          :col 1)
+        (if (whole-balanced? a sc dg)
+            (BClean)
+            (do
+              (set! (.fallen pl) (ArrayList::new [i64] a))
+              (repair-planned a src sc strict pl dg gs rf))))))

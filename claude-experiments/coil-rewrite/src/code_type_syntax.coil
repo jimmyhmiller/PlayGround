@@ -1,0 +1,550 @@
+(module rewrite.code_type_syntax)
+(import "rewrite.code" :as code)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.code_field_types" :as reflection)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :as alloc)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Modes distinguish types, bare extents, synthetic function-parameter vectors,
+; and constant values. The same canonical constant has contextual syntax.
+(const TYPE (: 0 u32))
+
+(const EXTENT (: 1 u32))
+
+(const PARAMETERS (: 2 u32))
+
+(const VALUE (: 3 u32))
+
+(defstruct Frame
+  [(type u32)
+   (mode u32)
+   (cursor u32)
+   (count u32)
+   (children (ptr (ptr i8)))
+   (tag u32)])
+
+(defsum Plan (Leaf [(node (ptr i8))]) (Container [(frame Frame)]))
+
+(defn atom! [(context (mut code/Context)) (tag u32) (text (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (match (storage/atom! (mut (.generated context))
+                        (None [sources/Site])
+                        (p/ior tag storage/LEXICAL)
+                        text)
+    (Some [node] (Ok node))
+    (_ (Err (code/Capacity)))))
+
+; Reserved memo keys share grammar tokens without allocating one symbol per
+; pointer/array layer. Canonical type keys use only the low35 bits.
+(defn list! [(context (mut code/Context)) (items (slice (ptr i8)))]
+  (-> (Result (ptr i8) code/Error))
+  (match (storage/list! (mut (.generated context))
+                        (None [sources/Site])
+                        (p/ior (: 5 u32) storage/LEXICAL)
+                        items)
+    (Some [node] (Ok node))
+    (_ (Err (code/Capacity)))))
+
+(defn token! [(context (mut code/Context))
+              (memo (mut (HashMap u64 (ptr i8))))
+              (kind u32)
+              (text (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [key (+ (: 9223372036854775808 u64) (cast u64 kind))]
+         (match (get memo key)
+           (Some [node] (Ok node))
+           (_ (let [node (try! (atom! (mut context) 1 text))]
+                (set! (mut memo) key node)
+                (Ok node)))))))
+
+(defn suffixed! [(context (mut code/Context))
+                 (source loader/Session)
+                 (index declarations/Index)
+                 (owner u32)
+                 (suffix (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (or (= owner 0) (>= (cast i64 owner) (len (.declarations index))))
+      (break :try (Err (code/InvalidOperation))))
+    (let [decl (get (.declarations index) (cast i64 owner))
+          (mut text) (StrBuf::new (.alc (.regions context)))
+          _name
+            (format! (mut text)
+                     "{}.{}{}"
+                     (modules/definition-name (.graph source)
+                                              (.symbols source)
+                                              (.store source)
+                                              (.module decl)
+                                              (.file decl))
+                     (names/spelling (.symbols source) (.name decl))
+                     suffix)
+          result (atom! (mut context) 1 (str text))]
+      (free! (mut text))
+      result)))
+
+(defn named! [(context (mut code/Context))
+              (source loader/Session)
+              (index declarations/Index)
+              (owner u32)]
+  (-> (Result (ptr i8) code/Error))
+  (suffixed! (mut context) source index owner ""))
+
+(defn written! [(context (mut code/Context))
+                (source loader/Session)
+                (index declarations/Index)
+                (identity u64)
+                (mask u32)]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [module (cast u32 (p/udiv identity 4294967296))
+             text (names/spelling (.symbols source) (cast u32 identity))
+             bindings
+               (match (.table source)
+                 (Some [table] table)
+                 (_ (break :try (Err (code/MissingEnvironment)))))
+             env
+               (resolver/Environment
+                 :bindings bindings
+                 :graph (.graph source)
+                 :store (.store source)
+                 :symbols (.symbols source)
+                 :index index)
+             found (resolver/lookup-direct-text env module text mask)]
+         (if (and (!= (.first found) 0) (= (.second found) 0))
+             (named! (mut context) source index (.first found))
+             (atom! (mut context) 1 text)))))
+
+(defn parameter! [(context (mut code/Context))
+                  (model types/Table)
+                  (variables scopes/Scope)
+                  (identity u64)]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [origin
+               (match (.source variables)
+                 (Some [origin] origin)
+                 (_ (break :try (Err (code/InvalidOperation)))))]
+         (for binding (.bindings variables)
+           (when (and (!= (.type binding) 0)
+                      (= (.identity (get (.nodes model)
+                                         (cast i64 (.type binding))))
+                         identity))
+             (let [node (get (.nodes (.tree origin)) (cast i64 (.site binding)))]
+               (break
+                 :try
+                   (atom! (mut context)
+                          1
+                          (syntax/text (.tree origin) (.bytes origin) node))))))
+         (Err (code/InvalidOperation)))))
+
+(defn frame! [(context (mut code/Context))
+              (type u32)
+              (mode u32)
+              (count u32)
+              (tag u32)
+              (head (ptr i8))]
+  (-> (Result Frame code/Error))
+  (try (let [arena
+               (p/cast (ptr ScratchArena) (mut (.arena (.generated context))))
+             children
+               (match (alloc/alloc [(ptr i8)]
+                                   (allocator arena)
+                                   (cast i64 count))
+                 (Some [items] (data items))
+                 (_ (break :try (Err (code/Capacity)))))
+             start (if (= (p/cast u64 head) 0) (: 0 u32) 1)]
+         (when (> start 0) (store! children head))
+         (Ok (Frame
+               :type type
+               :mode mode
+               :cursor start
+               :count count
+               :children children
+               :tag tag)))))
+
+(defn finish! [(context (mut code/Context)) (frame Frame)]
+  (-> (Result (ptr i8) code/Error))
+  (code/publish! (mut context)
+                 (None [sources/Site])
+                 (p/ior (.tag frame) storage/LEXICAL)
+                 (p/cast u64 (.children frame))
+                 (.count frame)))
+
+(defn plan! [(context (mut code/Context))
+             (source loader/Session)
+             (view reflection/View)
+             (variables scopes/Scope)
+             (replacements (HashMap u64 (ptr i8)))
+             (memo (mut (HashMap u64 (ptr i8))))
+             (id u32)
+             (mode u32)
+             (checked bool)] (-> (Result Plan code/Error))
+  (try (let [model (load (.model view))
+             index (load (.index view))
+             node (get (.nodes model) (cast i64 id))
+             kind (.kind node)
+             identity (.identity node)
+             count (.count node)]
+         (when (= mode PARAMETERS)
+           (when (or (!= kind k/FUNCTION) (< count 2))
+             (break :try (Err (code/InvalidOperation))))
+           (break
+             :try
+               (Ok (Container (try! (frame! (mut context)
+                                            id
+                                            mode
+                                            (- count 2)
+                                            6
+                                            (p/cast (ptr i8) 0)))))))
+         (when (= kind k/PARAMETER-APPLICATION)
+           (break
+             :try
+               (Ok (Container (try! (frame! (mut context)
+                                            id
+                                            mode
+                                            count
+                                            5
+                                            (p/cast (ptr i8) 0)))))))
+         (when (and (= kind k/PARAMETER) (contains? replacements identity))
+           (break
+             :try
+               (Ok (Leaf (match (get replacements identity)
+                           (Some [node] node)
+                           (_ (p/cast (ptr i8) 0)))))))
+         (let [constant
+                 (or (= kind k/INTEGER-CONSTANT)
+                     (= kind k/BOOLEAN-CONSTANT)
+                     (= kind k/KEYWORD-CONSTANT)
+                     (= kind k/CONSTANT-REFERENCE)
+                     (= kind k/UNRESOLVED-CONSTANT))]
+           (when (or (and constant (= mode TYPE))
+                     (and (= mode VALUE)
+                          (or (= kind k/CONSTANT-REFERENCE)
+                              (= kind k/UNRESOLVED-CONSTANT))))
+             (break
+               :try
+                 (Ok (Container (try! (frame! (mut context)
+                                              id
+                                              mode
+                                              2
+                                              5
+                                              (try! (token! (mut context)
+                                                            (mut memo)
+                                                            0
+                                                            "const")))))))))
+         (let [head
+                 (cond (= kind k/PACK)
+                         (try! (token! (mut context)
+                                       (mut memo)
+                                       kind
+                                       "$pack-var"))
+                       (= kind k/FUNCTION)
+                         (try! (token! (mut context) (mut memo) kind "fnptr"))
+                       (or (= kind k/APPLICATION) (= kind k/NOMINAL))
+                         (try! (named! (mut context)
+                                       source
+                                       index
+                                       (cast u32 identity)))
+                       (= kind k/UNRESOLVED-APPLICATION)
+                         (try! (written! (mut context) source index identity 48))
+                       (or (= kind k/POINTER)
+                           (= kind k/REFERENCE)
+                           (= kind k/MUTABLE-REFERENCE)
+                           (= kind k/SLICE)
+                           (= kind k/ARRAY)
+                           (= kind k/VECTOR))
+                         (try! (token! (mut context)
+                                       (mut memo)
+                                       kind
+                                       (cond (= kind k/POINTER) "ptr"
+                                             (= kind k/REFERENCE) "ref"
+                                             (= kind k/MUTABLE-REFERENCE) "mut"
+                                             (= kind k/SLICE) "slice"
+                                             (= kind k/ARRAY) "array"
+                                             :else "vec")))
+                       :else (p/cast (ptr i8) 0))]
+           (when (and (!= (p/cast u64 head) 0)
+                      (or (= kind k/FUNCTION)
+                          (= kind k/APPLICATION)
+                          (= kind k/PARAMETER-APPLICATION)
+                          (= kind k/UNRESOLVED-APPLICATION)
+                          (> count 0)))
+             (break
+               :try
+                 (Ok (Container (try! (frame! (mut context)
+                                              id
+                                              mode
+                                              (if (= kind k/FUNCTION)
+                                                  4
+                                                  (+ count 1))
+                                              5
+                                              head))))))
+           (when (!= (p/cast u64 head) 0) (break :try (Ok (Leaf head)))))
+         (let [result
+                 (cond (or (= kind k/SIGNED)
+                           (= kind k/UNSIGNED)
+                           (= kind k/FLOAT))
+                         (let [(mut text)
+                                 (StrBuf::new (.alc (.regions context)))
+                               _text
+                                 (format! (mut text)
+                                          "{}{}"
+                                          (cond (= kind k/SIGNED) "i"
+                                                (= kind k/UNSIGNED) "u"
+                                                :else "f")
+                                          identity)
+                               result (atom! (mut context) 1 (str text))]
+                           (free! (mut text))
+                           (try! result))
+                       (= kind k/INTEGER-CONSTANT)
+                         (try! (code/publish! (mut context)
+                                              (None [sources/Site])
+                                              (p/ior (: 8 u32) storage/LEXICAL)
+                                              identity
+                                              0))
+                       (= kind k/BOOLEAN-CONSTANT)
+                         (try! (atom! (mut context)
+                                      1
+                                      (if (= identity 0) "false" "true")))
+                       (= kind k/KEYWORD-CONSTANT)
+                         (try! (atom! (mut context)
+                                      10
+                                      (names/spelling (.symbols source)
+                                                      (cast u32 identity))))
+                       (= kind k/PARAMETER)
+                         (try! (parameter! (mut context)
+                                           model
+                                           variables
+                                           identity))
+                       (= kind k/CONSTANT-REFERENCE)
+                         (try! (named! (mut context)
+                                       source
+                                       index
+                                       (cast u32 identity)))
+                       (or (= kind k/UNRESOLVED-TYPE)
+                           (= kind k/UNRESOLVED-CONSTANT))
+                         (try! (written! (mut context)
+                                         source
+                                         index
+                                         identity
+                                         (if (= kind k/UNRESOLVED-CONSTANT)
+                                             256
+                                             48)))
+                       (or (= kind k/WRITTEN-CONVENTION-NAME)
+                           (= kind k/WRITTEN-CONVENTION-VALUE))
+                         (let [name
+                                 (try! (written! (mut context)
+                                                 source
+                                                 index
+                                                 identity
+                                                 18432))]
+                           (if (= kind k/WRITTEN-CONVENTION-NAME)
+                               name
+                               (try! (list! (mut context) [name]))))
+                       (= kind k/DYNAMIC-TRAIT)
+                         (try! (suffixed! (mut context)
+                                          source
+                                          index
+                                          (cast u32 identity)
+                                          "-dyn"))
+                       (= kind k/DYNAMIC)
+                         (let [(mut text)
+                                 (StrBuf::new (.alc (.regions context)))
+                               _name
+                                 (format! (mut text)
+                                          "{}-dyn"
+                                          (names/spelling (.symbols source)
+                                                          (cast u32 identity)))
+                               result (atom! (mut context) 1 (str text))]
+                           (free! (mut text))
+                           (try! result))
+                       (= kind k/RESOLVED-CONVENTION)
+                         (let [text
+                                 (cond (= identity 0) "coil.cc.C"
+                                       (= identity 8) "coil.cc.Fast"
+                                       (= identity 9) "coil.cc.Cold"
+                                       (= identity 18) "coil.cc.Tail"
+                                       (= identity 20) "coil.cc.SwiftTail"
+                                       :else "")]
+                           (when (= text "")
+                             (break :try (Err (code/InvalidOperation))))
+                           (try! (list! (mut context)
+                                        [(try! (atom! (mut context) 1 text))])))
+                       ; The checker's types are spelled as the original's type-of
+                       ; spells them; written types, as they are written.
+                       :else
+                         (try! (atom! (mut context)
+                                      1
+                                      (cond (= kind k/BOOL) "bool"
+                                            (= kind k/VOID) "void"
+                                            (= kind k/NEVER)
+                                              (if checked "!" "Never")
+                                            (= kind k/CODE)
+                                              (if checked "code" "Code")
+                                            (= kind k/CODE-BUILDER)
+                                              (if checked
+                                                  "codebuilder"
+                                                  "CodeBuilder")
+                                            (= kind k/EXTERNREF) "externref"
+                                            (= kind k/ERROR) "error"
+                                            :else
+                                              (break
+                                                :try
+                                                  (Err (code/InvalidOperation)))))))]
+           (Ok (Leaf result))))))
+
+(defn walk! [(context (mut code/Context))
+             (source loader/Session)
+             (view reflection/View)
+             (variables scopes/Scope)
+             (replacements (HashMap u64 (ptr i8)))
+             (root u32)
+             (memo (mut (HashMap u64 (ptr i8))))
+             (frames (mut (ArrayList Frame)))
+             (checked bool)]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [(mut current) root
+             (mut mode) TYPE
+             (mut result) (p/cast (ptr i8) 0)
+             model (load (.model view))]
+         (loop (let [key (+ (* (cast u64 current) 8) (cast u64 mode))]
+                 (match (get memo key)
+                   (Some [node] (set! result node))
+                   (_ (match (try! (plan! (mut context)
+                                          source
+                                          view
+                                          variables
+                                          replacements
+                                          (mut memo)
+                                          current
+                                          mode
+                                          checked))
+                        (Leaf [node]
+                              (set! result node)
+                              (set! (mut memo) key node))
+                        (Container [frame]
+                                   (push! (mut frames) frame)
+                                   (when (= (.cursor frame) (.count frame))
+                                     (set! result
+                                           (try! (finish! (mut context) frame)))
+                                     (set! (mut memo) key result)
+                                     (pop! (mut frames)))
+                                   (when (> (.count frame) (.cursor frame))
+                                     (let [node
+                                             (get (.nodes model)
+                                                  (cast i64 current))
+                                           args (types/arguments model current)]
+                                       (cond (= mode PARAMETERS)
+                                               (do
+                                                 (set! current (get args 1))
+                                                 (set! mode TYPE))
+                                             (= (.kind node) k/FUNCTION)
+                                               (do
+                                                 (set! current (get args 0))
+                                                 (set! mode TYPE))
+                                             (or (= (.kind node)
+                                                    k/INTEGER-CONSTANT)
+                                                 (= (.kind node)
+                                                    k/BOOLEAN-CONSTANT)
+                                                 (= (.kind node)
+                                                    k/KEYWORD-CONSTANT)
+                                                 (= (.kind node)
+                                                    k/CONSTANT-REFERENCE)
+                                                 (= (.kind node)
+                                                    k/UNRESOLVED-CONSTANT))
+                                               (set! mode
+                                                     (if (= mode TYPE)
+                                                         VALUE
+                                                         EXTENT))
+                                             :else
+                                               (do
+                                                 (set! current (get args 0))
+                                                 (set! mode TYPE))))
+                                     (continue))))))
+                 (loop (when (= (len frames) 0) (break :try (Ok result)))
+                   (let [frame (elem (mut frames) (- (len frames) 1))
+                         node (get (.nodes model) (cast i64 (.type frame)))
+                         args (types/arguments model (.type frame))]
+                     (store! (p/index (.children frame)
+                                      (cast i64 (.cursor frame)))
+                             result)
+                     (set! (.cursor frame) (+ (.cursor frame) 1))
+                     (when (< (.cursor frame) (.count frame))
+                       (set! current (.type frame))
+                       (set! mode TYPE)
+                       (cond (= (.kind node) k/PARAMETER-APPLICATION)
+                               (set! current
+                                     (get args (cast i64 (.cursor frame))))
+                             (= (.mode frame) PARAMETERS)
+                               (set! current
+                                     (get args (+ (cast i64 (.cursor frame)) 1)))
+                             (= (.kind node) k/FUNCTION)
+                               (if (= (.cursor frame) 2)
+                                   (set! mode PARAMETERS)
+                                   (set! current (get args (- (len args) 1))))
+                             :else
+                               (do
+                                 (set! current
+                                       (get args
+                                            (- (cast i64 (.cursor frame)) 1)))
+                                 (when (or (= (.kind node) k/ARRAY)
+                                           (= (.kind node) k/VECTOR))
+                                   (set! mode EXTENT))))
+                       (break))
+                     (set! result (try! (finish! (mut context) (load frame))))
+                     (set! (mut memo)
+                           (+ (* (cast u64 (.type frame)) 8)
+                              (cast u64 (.mode frame)))
+                           result)
+                     (pop! (mut frames)))))))))
+
+(defn write! [(context (mut code/Context))
+              (source loader/Session)
+              (view reflection/View)
+              (variables scopes/Scope)
+              (replacements (HashMap u64 (ptr i8)))
+              (root u32)] (-> (Result (ptr i8) code/Error))
+  (write-mode! (mut context) source view variables replacements root false))
+
+;; CHECKED spells a checked type as type-of answers it: `code`, `!`.
+(defn write-mode! [(context (mut code/Context))
+                   (source loader/Session)
+                   (view reflection/View)
+                   (variables scopes/Scope)
+                   (replacements (HashMap u64 (ptr i8)))
+                   (root u32)
+                   (checked bool)] (-> (Result (ptr i8) code/Error))
+  (cond (= (p/cast u64 (.store context)) 0) (Err (code/Closed))
+        (= (p/cast u64 (.model view)) 0) (Err (code/MissingEnvironment))
+        (or (= root 0) (>= (cast i64 root) (len (.nodes (.model view)))))
+          (Err (code/InvalidOperation))
+        :else
+          (let [a (.alc (.regions context))
+                (mut memo) (HashMap::new-scalar [u64 (ptr i8)] a)
+                (mut frames) (ArrayList::new [Frame] a)
+                result
+                  (walk! (mut context)
+                         source
+                         view
+                         variables
+                         replacements
+                         root
+                         (mut memo)
+                         (mut frames)
+                         checked)]
+            (free! (mut memo))
+            (free! (mut frames))
+            result)))

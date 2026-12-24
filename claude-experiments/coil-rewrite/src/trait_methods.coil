@@ -1,0 +1,365 @@
+(module rewrite.trait_methods)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.names" :as names)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.modules" :as modules)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+
+(defstruct Entry [(method u32) (next u32)])
+
+(defstruct Table [(entries (ArrayList Entry)) (heads (HashMap u32 u32))])
+
+(defn base [(symbols names/Names) (name u32)] (-> u32)
+  (match (names/identity symbols name) (Some [id] (.base id)) (_ name)))
+
+(defn build [(a (dyn Allocator)) (env resolver/Environment)] (-> Table)
+  (let [(mut table)
+          (Table
+            :entries (ArrayList::new [Entry] a)
+            :heads (HashMap::new-scalar [u32 u32] a))]
+    (push! (mut (.entries table)) (zeroed Entry))
+    (for id (range 1 (len (.declarations (.index env))))
+      (let [decl (get (.declarations (.index env)) id)]
+        (when (!= (.kind decl) 15) (continue))
+        (let [name (base (.symbols env) (.name decl))
+              entry (cast u32 (len (.entries table)))
+              next
+                (match (get (.heads table) name) (Some [id] id) (_ (: 0 u32)))]
+          (push! (mut (.entries table))
+                 (Entry :method (cast u32 id) :next next))
+          (set! (mut (.heads table)) name entry))))
+    table))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.entries table)))
+  (free! (mut (.heads table))))
+
+(defn owner [(index declarations/Index) (method u32)] (-> u32)
+  (match (get (.members index) method)
+    (Some [key] (cast u32 (p/udiv key 4294967296)))
+    (_ 0)))
+
+; Forward spelling of one exported name through an import/reexport. Renames
+; refer their source even outside :use; an absent :use differs from exclusion.
+(defn local-name [(env resolver/Environment)
+                  (import s/Import)
+                  (name u32)
+                  (exported bool)] (-> u32)
+  (block
+    :name
+      (let [file (get (.files (.store env)) (cast i64 (.file import)))
+            tree (match (.tree file) (Some [tree] tree) (_ (break :name 0)))
+            src (slice (.bytes file))
+            text (names/spelling (.symbols env) name)
+            (mut pair)
+              (if (= (.rename import) 0)
+                  0
+                  (.first (s/at tree (.rename import))))]
+        (loop (when (= pair 0) (break))
+          (let [from (.first (s/at tree pair))
+                to (s/next tree from)]
+            (when (= (s/symbol-name tree src from) text)
+              (break
+                :name (names/find (.symbols env) (s/symbol-name tree src to))))
+            (set! pair (s/next tree pair))))
+        (if (s/contains? tree src (.exclude import) text)
+            0
+            (if (or (and exported (= (.use import) 0))
+                    (and (!= (.use import) 0)
+                         (or (= (.tag (s/at tree (.use import))) 1)
+                             (s/contains? tree src (.use import) text))))
+                name
+                0)))))
+
+(defn dropped? [(env resolver/Environment) (import s/Import) (name u32)]
+  (-> bool)
+  (block
+    :drop
+      (let [file (get (.files (.store env)) (cast i64 (.file import)))
+            tree (match (.tree file) (Some [tree] tree) (_ (break :drop false)))
+            src (slice (.bytes file))
+            text (names/spelling (.symbols env) name)
+            (mut pair)
+              (if (= (.rename import) 0)
+                  0
+                  (.first (s/at tree (.rename import))))]
+        (when (s/contains? tree src (.exclude import) text) (break :drop true))
+        (loop (when (= pair 0) (break))
+          (when (= (s/symbol-name tree src (.first (s/at tree pair))) text)
+            (break :drop true))
+          (set! pair (s/next tree pair)))
+        false)))
+
+(defn suppressed? [(env resolver/Environment)
+                   (caller u32)
+                   (trait u32)
+                   (method u32)] (-> bool)
+  (block
+    :suppressed
+      (let [decl (get (.declarations (.index env)) (cast i64 trait))
+            module (.module decl)
+            name (base (.symbols env) (.name decl))
+            core
+              (modules/lookup (.graph env)
+                              (names/find (.symbols env) "coil.core"))
+            (mut explicit-core) false
+            (mut core-refers) false
+            (mut edge) (get (.first (.bindings env)) (cast i64 caller))]
+        (when (= (get (.modules (.graph env)) (cast i64 module)) 0)
+          (break :suppressed false))
+        (loop (when (= edge 0) (break))
+          (let [i (- (cast i64 edge) 1)
+                target (get (.targets (.bindings env)) i)
+                import (.import (get (.edges (.graph env)) i))]
+            (when (= target module)
+              (when (or (dropped? env import name) (dropped? env import method))
+                (break :suppressed true))
+              (when (= module core)
+                (set! explicit-core true)
+                (when (or (!= (local-name env import name false) 0)
+                          (!= (local-name env import method false) 0))
+                  (set! core-refers true))))
+            (set! edge (get (.next (.bindings env)) i))))
+        (and (= module core) explicit-core (not core-refers)))))
+
+(defstruct PublishFrame [(module u32) (edge u32) (waiting u32) (entered bool)])
+
+; Same export walk as the reference's trait-published-as, with an active-module
+; stack instead of host recursion. Source-order reexport routes have priority.
+(defn published [(a (dyn Allocator))
+                 (env resolver/Environment)
+                 (module u32)
+                 (trait u32)] (-> u32)
+  (let [decl (get (.declarations (.index env)) (cast i64 trait))
+        (mut stack) (ArrayList::new [PublishFrame] a)
+        (mut active) (HashMap::new-scalar [u32 bool] a)
+        (mut answer) (: 0 u32)]
+    (push! (mut stack)
+           (PublishFrame
+             :module module
+             :edge 0
+             :waiting 0
+             :entered false))
+    (loop (when (= (len stack) 0) (break))
+      (let [position (- (len stack) 1)
+            frame (get stack position)]
+        (cond (not (.entered frame))
+                (cond (= (.module frame) (.module decl))
+                        (do
+                          (set! answer
+                                (if (bindings/allowed? (.bindings env)
+                                                       (.module frame)
+                                                       (.name decl))
+                                    (.name decl)
+                                    0))
+                          (pop! (mut stack)))
+                      (contains? active (.module frame))
+                        (do (set! answer 0) (pop! (mut stack)))
+                      :else
+                        (do
+                          (set! (mut active) (.module frame) true)
+                          (set! (.entered (elem (mut stack) position)) true)
+                          (set! (.edge (elem (mut stack) position))
+                                (get (.first (.bindings env))
+                                     (cast i64 (.module frame))))))
+              (!= (.waiting frame) 0)
+                (let [i (- (cast i64 (.waiting frame)) 1)
+                      local
+                        (if (= answer 0)
+                            0
+                            (local-name env
+                                        (.import (get (.edges (.graph env)) i))
+                                        answer
+                                        true))]
+                  (set! (.waiting (elem (mut stack) position)) 0)
+                  (when (and (!= local 0)
+                             (bindings/allowed? (.bindings env)
+                                                (.module frame)
+                                                local))
+                    (set! answer local)
+                    (remove! (mut active) (.module frame))
+                    (pop! (mut stack))))
+              (= (.edge frame) 0)
+                (do
+                  (set! answer 0)
+                  (remove! (mut active) (.module frame))
+                  (pop! (mut stack)))
+              :else
+                (let [i (- (cast i64 (.edge frame)) 1)
+                      import (.import (get (.edges (.graph env)) i))]
+                  (set! (.edge (elem (mut stack) position))
+                        (get (.next (.bindings env)) i))
+                  (when (.reexport import)
+                    (set! (.waiting (elem (mut stack) position)) (.edge frame))
+                    (push! (mut stack)
+                           (PublishFrame
+                             :module (get (.targets (.bindings env)) i)
+                             :edge 0
+                             :waiting 0
+                             :entered false)))))))
+    (free! (mut stack))
+    (free! (mut active))
+    answer))
+
+(defn visible? [(env resolver/Environment) (caller u32) (trait u32)] (-> bool)
+  (block
+    :visible
+      (let [decl (get (.declarations (.index env)) (cast i64 trait))
+            module (.module decl)
+            core
+              (modules/lookup (.graph env)
+                              (names/find (.symbols env) "coil.core"))
+            (mut edge) (get (.first (.bindings env)) (cast i64 caller))]
+        (when (or (= module caller)
+                  (= module core)
+                  (= (get (.modules (.graph env)) (cast i64 module)) 0))
+          (break :visible true))
+        (loop (when (= edge 0) (break))
+          (let [i (- (cast i64 edge) 1)
+                import (.import (get (.edges (.graph env)) i))
+                published
+                  (published (.alc (.entries (.symbols env)))
+                             env
+                             (get (.targets (.bindings env)) i)
+                             trait)]
+            (when (and (!= published 0)
+                       (!= (local-name env import published false) 0))
+              (break :visible true))
+            (set! edge (get (.next (.bindings env)) i))))
+        false)))
+
+(defsum Lookup
+  (Found [(method u32)])
+  (Missing)
+  (OutOfScope)
+  (Ambiguous [(first u32) (second u32)]))
+
+; A unique global method needs no import unless explicitly suppressed. Imports
+; select among collisions; a lexical module preference is tried before fallback.
+(defn resolve [(table Table)
+               (env resolver/Environment)
+               (caller u32)
+               (name u32)
+               (qualifier u32)
+               (preferred u32)] (-> Lookup)
+  (block
+    :resolve
+      (let [name (base (.symbols env) name)
+            first (match (get (.heads table) name) (Some [id] id) (_ (: 0 u32)))
+            (mut at) first
+            (mut unique) (: 0 u32)
+            (mut other) (: 0 u32)
+            (mut visible) (: 0 u32)
+            (mut competing) (: 0 u32)
+            (mut scoped) (: 0 u32)
+            (mut scoped-other) (: 0 u32)]
+        (loop (when (= at 0) (break))
+          (let [entry (get (.entries table) (cast i64 at))
+                method (.method entry)
+                trait (owner (.index env) method)
+                decl (get (.declarations (.index env)) (cast i64 trait))]
+            (set! at (.next entry))
+            (when (and (!= qualifier 0) (!= trait qualifier)) (continue))
+            (when (and (!= preferred 0) (= (.module decl) preferred))
+              (if (= scoped 0) (set! scoped method) (set! scoped-other method)))
+            (when (and (= qualifier 0) (suppressed? env caller trait name))
+              (continue))
+            (if (= unique 0) (set! unique method) (set! other method))))
+        (when (!= qualifier 0)
+          (break
+            :resolve
+              (if (= unique 0)
+                  (Missing)
+                  (if (= other 0) (Found unique) (Ambiguous unique other)))))
+        (when (and (!= scoped 0) (= scoped-other 0))
+          (break :resolve (Found scoped)))
+        (when (= unique 0) (break :resolve (Missing)))
+        (when (= other 0) (break :resolve (Found unique)))
+        ; Only collisions need export traversal; the common unique-method path
+        ; allocates no traversal workspace and does not scan unrelated declarations.
+        (set! at first)
+        (loop (when (= at 0) (break))
+          (let [entry (get (.entries table) (cast i64 at))
+                method (.method entry)
+                trait (owner (.index env) method)]
+            (set! at (.next entry))
+            (when (and (not (suppressed? env caller trait name))
+                       (visible? env caller trait))
+              (if (= visible 0) (set! visible method) (set! competing method)))))
+        (cond (= visible 0) (OutOfScope)
+              (= competing 0) (Found visible)
+              :else (Ambiguous visible competing)))))
+
+(defn accepts-count? [(sig signatures/Signature) (count u32)] (-> bool)
+  (let [variadic (!= (p/iand (.flags sig) (: 1 u32)) 0)
+        minimum
+          (if (and variadic (> (.count sig) 0)) (- (.count sig) 1) (.count sig))]
+    (if (or variadic (!= (p/iand (.flags sig) signatures/VARIADIC) 0))
+        (>= count minimum)
+        (= count minimum))))
+
+(defsum Route
+  (Ordinary [(resolution bindings/Resolution)])
+  (Method [(method u32)])
+  (Unresolved [(lookup Lookup)]))
+
+; Raw head qualification and argument parsing happen before this operation.
+; Ordinary functions retain precedence; only implicit arity mismatches can fall
+; through to methods, without inheriting the function's module preference.
+(defn route [(table Table)
+             (env resolver/Environment)
+             (sigs signatures/Table)
+             (caller u32)
+             (name u32)
+             (qualifier u32)
+             (preferred u32)
+             (ordinary bindings/Resolution)
+             (count u32)
+             (implicit bool)] (-> Route)
+  (block
+    :route
+      (let [(mut preference) preferred]
+        (when (and (= qualifier 0) (!= (.second ordinary) 0))
+          (break :route (Ordinary ordinary)))
+        (when (and (= qualifier 0) (!= (.first ordinary) 0))
+          (let [decl
+                  (get (.declarations (.index env))
+                       (cast i64 (.first ordinary)))]
+            (when (not (or (= (.kind decl) 1) (= (.kind decl) 3)))
+              (break :route (Ordinary ordinary)))
+            (let [sig
+                    (match (get (.functions sigs) (.first ordinary))
+                      (Some [sig] sig)
+                      (_ (break :route (Ordinary ordinary))))
+                  fits
+                    (or (accepts-count? sig count)
+                        (signatures/accepts-template-count? sigs sig count))]
+              (when (or fits (not implicit)) (break :route (Ordinary ordinary)))
+              (let [(mut at)
+                      (match (get (.heads table) (base (.symbols env) name))
+                        (Some [id] id)
+                        (_ (: 0 u32)))
+                    (mut matches) false]
+                (loop (when (= at 0) (break))
+                  (let [entry (get (.entries table) (cast i64 at))]
+                    (match (get (.functions sigs) (.method entry))
+                      (Some [sig]
+                            (when (signatures/accepts-template-count? sigs
+                                                                      sig
+                                                                      count)
+                              (set! matches true)))
+                      (_ 0))
+                    (set! at (.next entry))))
+                (when (not matches) (break :route (Ordinary ordinary))))
+              (set! preference 0))))
+        (let [lookup (resolve table env caller name qualifier preference)]
+          (match lookup
+            (Found [method] (Method method))
+            (_ (Unresolved lookup)))))))

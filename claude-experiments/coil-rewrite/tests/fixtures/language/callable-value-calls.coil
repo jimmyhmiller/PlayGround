@@ -1,0 +1,13 @@
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn sq [(x i64)] (-> i64)
+  (* x x))
+
+(defn apply-direct [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64)
+  (f x))
+
+(defn main [] (-> i64)
+  (let [slot (Var::new (malloc-allocator) (fnptr-of sq))]
+    (+ (apply-direct (fnptr-of sq) 3) (slot 4))))

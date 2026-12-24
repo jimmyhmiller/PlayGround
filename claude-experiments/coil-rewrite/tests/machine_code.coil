@@ -1,0 +1,96 @@
+(module rewrite.tests.machine_code)
+(import "rewrite.machine_code" :as machine)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn check [(words (slice u32)) (expected bool)] (-> void)
+  (let [(mut pool) (ArrayList::new [u32] (malloc-allocator))]
+    (for word words (push! (mut pool) word))
+    (assert-eq (machine/valid? pool 0) expected)
+    (free! (mut pool))))
+
+(deftest machine-bytes-check-storage-and-fixed-or-compressed-instruction-boundaries
+  (check [(: 1 u32) 1 0] true)
+  (check [(: 1 u32) 0] false)
+  (check [(: 2 u32) 4 0x91000400] true)
+  (check [(: 2 u32) 3 0x91000400] false)
+  (check [(: 3 u32) 2 1] true)
+  (check [(: 3 u32) 4 0x13] true)
+  (check [(: 3 u32) 6 0x00130001 0] true)
+  (check [(: 3 u32) 3 0x13] false)
+  (check [(: 3 u32) 4 0x1f] false)
+  (check [(: 4 u32) 4 0] false)
+  (check [(: 2 u32) 4294967295 0] false)
+  (check [] false))
+
+(import "rewrite.llvm_machine" :as raw)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.bodies" :as bodies)
+(import "coil.str" :use [from-cstr])
+(import "coil.primitive" :as p)
+
+(defn contains? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (_ false)))
+
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMAddFunction :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPrintModuleToString :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(deftest naked-machine-emission-appends-a-return-only-for-returning-functions
+  (for returns [false true]
+    (let [a (malloc-allocator)
+          context (llvm/LLVMContextCreate)
+          module (LLVMModuleCreateWithNameInContext c"machine-ir" context)
+          type
+            (llvm/LLVMFunctionType (llvm/LLVMIntTypeInContext context 64)
+                                   (p/cast (ptr (ptr i8)) 0)
+                                   0
+                                   0)
+          function (LLVMAddFunction module c"code" type)
+          (mut body)
+            (bodies/Body
+              :owner 0
+              :root 0
+              :nodes (ArrayList::new [bodies/Node] a)
+              :operands (ArrayList::new [u32] a)
+              :targets (ArrayList::new [u32] a)
+              :texts []
+              :bytes [])]
+      (for word [(: 2 u32) 4 0xd503201f] (push! (mut (.operands body)) word))
+      (target/LLVMSetTarget module c"aarch64-unknown-linux-gnu")
+      (assert (raw/compatible? module 2))
+      (assert (not (raw/compatible? module 1)))
+      (raw/emit! context
+                 function
+                 body
+                 (bodies/Node
+                   :kind bodies/MACHINE-CODE
+                   :type 0
+                   :site 0
+                   :start 0
+                   :count 0
+                   :payload 0)
+                 returns)
+      (match (target/verify! a module) (Ok [_] 0) (_ (assert false)))
+      (let [message (LLVMPrintModuleToString module)
+            text (from-cstr message)]
+        (assert (contains? text "naked"))
+        (assert (contains? text "noinline"))
+        (assert (contains? text "~{memory}"))
+        (assert (contains? text "unreachable"))
+        (assert-eq (contains? text "ret") returns)
+        (target/LLVMDisposeMessage message))
+      (bodies/free-body! (mut body))
+      (LLVMDisposeModule module)
+      (llvm/LLVMContextDispose context))))

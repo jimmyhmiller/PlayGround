@@ -1,0 +1,227 @@
+(module rewrite.tests.ownership_types)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures"
+        :use
+        [from-source environment parse resolved])
+(import "coil.alloc" :use [malloc-allocator])
+
+(defstruct Fixture
+  [(sigs signatures/Table)
+   (source loader/Session)
+   (model types/Table)
+   (traits traits/Context)
+   (fields fields/Table)
+   (bound fields/Instances)
+   (parameters kinds/Table)
+   (ownership own/Table)])
+
+(defn fixture [(text (slice u8))] (-> Fixture)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut model) (types/new a)
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols source))
+                                    (environment source)
+                                    64)
+            (Ok [sigs] sigs)
+            (_ (do (assert false) (signatures/new a))))
+        context
+          (match (traits/build! (mut model)
+                                (mut (.symbols source))
+                                (environment source)
+                                sigs
+                                64)
+            (Ok [context] context)
+            (_ (do (assert false) (traits/routing (environment source)))))
+        parameters
+          (match (kinds/build! (mut model)
+                               (mut (.symbols source))
+                               (environment source)
+                               64)
+            (Ok [parameters] parameters)
+            (_ (do (assert false) (kinds/new a))))
+        ; Ownership is asked while a program stages, before the whole-program
+        ; containment check refuses a self-containing type.
+        fields
+          (match (fields/build-mode! (mut model)
+                                     (mut (.symbols source))
+                                     (environment source)
+                                     64
+                                     true)
+            (Ok [fields] fields)
+            (_ (do (assert false) (fields/new a))))]
+    (Fixture
+      :sigs sigs
+      :source source
+      :model model
+      :traits context
+      :fields fields
+      :parameters parameters
+      :bound (fields/new-instances a)
+      :ownership (own/new a (environment source)))))
+
+(defn close! [(f (mut Fixture))] (-> void)
+  (signatures/free-table! (mut (.sigs f)))
+  (own/free-table! (mut (.ownership f)))
+  (fields/free-instances! (mut (.bound f)))
+  (fields/free-table! (mut (.fields f)))
+  (kinds/free-table! (mut (.parameters f)))
+  (traits/free-context! (mut (.traits f)))
+  (types/free-table! (mut (.model f)))
+  (loader/free-session! (mut (.source f))))
+
+(defn type! [(f (mut Fixture)) (text (slice u8))] (-> u32)
+  (let [written (parse (mut (.model f)) (mut (.source f)) "app" text)]
+    (resolved (mut (.model f)) (environment (.source f)) written)))
+
+(defn ask! [(f (mut Fixture)) (root u32)] (-> (Result own/Facts own/Error))
+  (own/get! (mut (.ownership f))
+            (mut (.model f))
+            (.traits f)
+            (.fields f)
+            (mut (.bound f))
+            (.parameters f)
+            root))
+
+(defn facts! [(f (mut Fixture)) (text (slice u8))] (-> own/Facts)
+  (let [root (type! (mut f) text)]
+    (match (ask! (mut f) root)
+      (Ok [facts] facts)
+      (_ (do (assert false) (zeroed own/Facts))))))
+
+(deftest owners-propagate-through-values-and-stop-at-pointer-reference-and-view-boundaries
+  (let [(mut f)
+          (fixture "(module coil.core) (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+     (module app) (import \"coil.core\" :use [Drop])
+     (defstruct Owner [(value i64)]) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+     (defstruct Box [T] [(value T)]) (defsum Choice [T] (Empty) (Full [(value T)]))")]
+    (for text ["Owner" "(Box Owner)" "(Choice Owner)" "(array Owner 3)"]
+      (let [facts (facts! (mut f) text)]
+        (assert (.drop facts))
+        (assert (.affine facts))))
+    (for text ["i64"
+               "bool"
+               "(Box i64)"
+               "(Choice i64)"
+               "(ptr Owner)"
+               "(ref Owner)"
+               "(mut Owner)"
+               "(slice Owner)"]
+      (let [facts (facts! (mut f) text)]
+        (assert (.copy facts))
+        (assert (not (.drop facts)))
+        (assert (not (.affine facts)))))
+    (close! (mut f))))
+
+(deftest manually-drop-suppresses-cleanup-but-remains-affine-only-for-the-canonical-core-type
+  (let [(mut f)
+          (fixture "(module coil.core) (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+     (defstruct ManuallyDrop [T] [(value T)])
+     (module app) (import \"coil.core\" :use [Drop] :as core)
+     (defstruct Owner []) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+     (defstruct ManuallyDrop [T] [(value T)])")]
+    (let [manual (facts! (mut f) "(core/ManuallyDrop Owner)")
+          ordinary (facts! (mut f) "(ManuallyDrop Owner)")]
+      (assert (not (.drop manual)))
+      (assert (.affine manual))
+      (assert (.drop ordinary)))
+    (close! (mut f))))
+
+(deftest malformed-and-waiting-types-never-publish-ownership-facts-or-poison-later-queries
+  ; The whole program is refused at the declaration, as the reference refuses it.
+  (let [(mut source)
+          (from-source "(module app) (defstruct Recursive [(value Recursive)])")
+        (mut model) (types/new (malloc-allocator))]
+    (match (fields/build! (mut model)
+                          (mut (.symbols source))
+                          (environment source)
+                          64)
+      (Err [(signatures/Source [diag])]
+           (assert-eq (.msg diag)
+                      "struct 'app.Recursive' contains itself by value (app.Recursive -> app.Recursive), so it would have no finite size; hold the inner one through a pointer, e.g. (ptr ...)"))
+      (Ok [table]
+          (let [(mut table) table] (fields/free-table! (mut table)))
+          (assert false))
+      (_ (assert false)))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source)))
+  (let [(mut f)
+          (fixture "(module app) (defstruct Recursive [(value Recursive)])")
+        recursive (type! (mut f) "Recursive")]
+    (match (ask! (mut f) recursive)
+      (Err [(own/Cycle [_])] 0)
+      (_ (assert false)))
+    (match (ask! (mut f) 0) (Err [(own/Invalid [_])] 0) (_ (assert false)))
+    (match (types/intern! (mut (.model f)) k/PARAMETER 1 [])
+      (Ok [parameter]
+          (match (ask! (mut f) parameter)
+            (Err [(own/Pending [_])] 0)
+            (_ (assert false))))
+      (_ (assert false)))
+    (assert (not (contains? (.known (.ownership f)) recursive)))
+    (assert (.copy (facts! (mut f) "i64")))
+    (close! (mut f))))
+
+(deftest copy-witnesses-and-drop-selection-are-independent-canonical-properties
+  (assert-eq (sizeof own/Facts) 8)
+  (let [(mut f)
+          (fixture "(module coil.core) (deftrait Copy [Self])
+     (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+     (module app) (import \"coil.core\" :use [Copy Drop])
+     (defstruct Plain [(value Code)]) (defstruct Explicit [(value Code)]) (impl Copy Explicit)
+     (defstruct Owner []) (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+     (defstruct Box [T] [(value T)])")]
+    (assert (not (.copy (facts! (mut f) "Plain"))))
+    (assert (.copy (facts! (mut f) "Explicit")))
+    (let [owner (facts! (mut f) "Owner")
+          box (facts! (mut f) "(Box Owner)")]
+      (assert (.copy owner))
+      (assert (.affine owner))
+      (assert (.drop owner))
+      (assert (!= (.implementation owner) 0))
+      (assert (.drop box))
+      (assert-eq (.implementation box) (: 0 u32)))
+    (assert (.copy (facts! (mut f) "(Box Explicit)")))
+    (close! (mut f))))
+
+(deftest deep-contained-types-use-an-explicit-stack-and-reuse-closed-facts
+  (let [(mut f) (fixture "(module app)")
+        (mut root) (type! (mut f) "i64")
+        size
+          (match (types/intern! (mut (.model f)) k/INTEGER-CONSTANT 1 [])
+            (Ok [size] size)
+            (_ (do (assert false) (: 0 u32))))]
+    (for i (range 0 10000)
+      (set! root
+            (match (types/intern! (mut (.model f)) k/ARRAY 0 [root size])
+              (Ok [array] array)
+              (_ (do (assert false) (: 0 u32))))))
+    (match (ask! (mut f) root)
+      (Ok [facts] (assert (.copy facts)) (assert (not (.drop facts))))
+      (_ (assert false)))
+    (let [count (len (.known (.ownership f)))]
+      (match (ask! (mut f) root)
+        (Ok [facts] (assert (.copy facts)))
+        (_ (assert false)))
+      (assert-eq (len (.known (.ownership f))) count))
+    (close! (mut f))))
+
+(deftest manually-drop-without-ownership-traits-does-not-wait-for-unrelated-trait-metadata
+  (let [(mut f)
+          (fixture "(module coil.core) (defstruct ManuallyDrop [T] [(value T)])
+                         (module app) (defstruct Wrapper [(value (ManuallyDrop i64))])")]
+    (set! (.ready (.traits f)) false)
+    (for text ["(ManuallyDrop i64)"]
+      (let [facts (facts! (mut f) text)]
+        (assert (.affine facts))
+        (assert (not (.drop facts)))))
+    (assert (.copy (facts! (mut f) "i64")))
+    (close! (mut f))))

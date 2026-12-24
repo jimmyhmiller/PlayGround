@@ -1,0 +1,121 @@
+(module rewrite.tests.trait_receivers)
+(import "rewrite.trait_receivers" :as receiver)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "rewrite.loader" :as loader)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn key [(model (mut types/Table))
+           (kind u32)
+           (identity u64)
+           (args (slice u32))] (-> u32)
+  (match (types/intern! (mut model) kind identity args)
+    (Ok [id] id)
+    (_ (do (assert false) 0))))
+
+(defn expect! [(model (mut types/Table))
+               (table impl/Table)
+               (source bounds/Table)
+               (trait u32)
+               (actual u32)
+               (self u32)
+               (selected u32)] (-> void)
+  (match (receiver/resolve! (mut model) table source trait actual)
+    (Ok [found]
+        (assert-eq (.type found) self)
+        (match (.answer found)
+          (query/Selected [id] (assert-eq id selected))
+          (query/No [] (assert-eq selected (: 0 u32)))
+          (_ (assert false))))
+    (_ (assert false))))
+
+(deftest receivers-prefer-own-pointer-and-array-impls-before-peeling-or-slicing
+  (let [(mut source)
+          (from-source "(module app) (deftrait Value [Self])
+           (impl Value i64) (impl Value (ptr i64)) (impl Value (slice i64)) (impl Value (array i64 3))")
+        (mut model) (types/new (malloc-allocator))
+        (mut table)
+          (match (impl/build! (mut model)
+                              (mut (.symbols source))
+                              (environment source)
+                              64)
+            (Ok [table] table)
+            (_ (do (assert false) (impl/new (malloc-allocator)))))
+        (mut bound)
+          (match (bounds/build! (malloc-allocator)
+                                (mut (.symbols source))
+                                (environment source))
+            (Ok [table] table)
+            (_ (do (assert false) (bounds/new (malloc-allocator)))))
+        module
+          (modules/lookup (.graph source) (names/find (.symbols source) "app"))
+        trait
+          (declarations/lookup (.index source)
+                               module
+                               (names/find (.symbols source) "Value"))
+        integer (key (mut model) k/SIGNED 64 [])
+        boolean (key (mut model) k/BOOL 0 [])
+        pointer (key (mut model) k/POINTER 0 [integer])
+        slice (key (mut model) k/SLICE 0 [integer])
+        three (key (mut model) k/INTEGER-CONSTANT 3 [])
+        four (key (mut model) k/INTEGER-CONSTANT 4 [])
+        array3 (key (mut model) k/ARRAY 0 [integer three])
+        array4 (key (mut model) k/ARRAY 0 [integer four])
+        other (key (mut model) k/ARRAY 0 [boolean three])]
+    (expect! (mut model) table bound trait integer integer 1)
+    (expect! (mut model) table bound trait pointer pointer 2)
+    (expect! (mut model)
+             table
+             bound
+             trait
+             (key (mut model) k/REFERENCE 0 [pointer])
+             pointer
+             2)
+    (expect! (mut model)
+             table
+             bound
+             trait
+             (key (mut model) k/POINTER 0 [pointer])
+             pointer
+             2)
+    (expect! (mut model) table bound trait array3 array3 4)
+    (expect! (mut model) table bound trait array4 slice 3)
+    (expect! (mut model)
+             table
+             bound
+             trait
+             (key (mut model) k/MUTABLE-REFERENCE 0 [array3])
+             array3
+             4)
+    (expect! (mut model)
+             table
+             bound
+             trait
+             (key (mut model) k/POINTER 0 [other])
+             other
+             0)
+    (let [(mut deep) pointer]
+      (for _ (range 0 10000) (set! deep (key (mut model) k/REFERENCE 0 [deep])))
+      (expect! (mut model) table bound trait deep pointer 2))
+    (match (receiver/resolve! (mut model)
+                              table
+                              bound
+                              trait
+                              (key (mut model)
+                                   k/DYNAMIC-TRAIT
+                                   (cast u64 trait)
+                                   []))
+      (Ok [found]
+          (match (.answer found) (query/Pending [] 0) (_ (assert false))))
+      (_ (assert false)))
+    (bounds/free-table! (mut bound))
+    (impl/free-table! (mut table))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

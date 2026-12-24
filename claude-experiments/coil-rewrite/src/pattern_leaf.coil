@@ -1,0 +1,396 @@
+(module rewrite.pattern_leaf)
+(import "rewrite.pattern_bind" :as bind)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.code" :as code)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [Allocator])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+(defn guard-key [(path u32) (constructor u32)] (-> u64)
+  (p/ior (p/ishl (cast u64 path) 32) (cast u64 constructor)))
+
+(defstruct Binding
+  [(pattern (ptr i8))
+   (variant (ptr i8))
+   (path u32)
+   (parent u32)
+   (field u32)
+   (arity u32)
+   (kind u32)])
+
+(defstruct Item
+  [(pattern (ptr i8))
+   (normalized u32)
+   (path u32)
+   (parent u32)
+   (variant (ptr i8))
+   (field u32)
+   (arity u32)])
+
+; guards is the current decision-tree ancestry, not a global path lookup: the
+; same parent/constructor may be tested in distinct sibling branches.
+(defn collect! [(context (mut code/Context))
+                (input syntax/Input)
+                (arm u32)
+                (guards (HashMap u64 u32))
+                (a (dyn Allocator))]
+  (-> (Result (ArrayList Binding) syntax/Error))
+  (let [(mut result) (ArrayList::new [Binding] a)
+        (mut work) (ArrayList::new [Item] a)]
+    (let [answer
+            (try
+              (push! (mut work)
+                     (Item
+                       :pattern (.pattern (get (.arms input) (cast i64 arm)))
+                       :normalized (get (.patterns input) (cast i64 arm))
+                       :path 1
+                       :parent 0
+                       :variant (p/cast (ptr i8) 0)
+                       :field 0
+                       :arity 0))
+              (loop (when (= (len work) 0)
+                      (break :try (Ok [bool syntax/Error] true)))
+                (let [item (get work (- (len work) 1))
+                      _pop (pop! (mut work))
+                      node (.pattern item)
+                      tag (try! (syntax/tag! context node))]
+                  (when (or (syntax/literal? context node tag)
+                            (syntax/name? context node "_"))
+                    (continue))
+                  (let [plain (bind/plain? context node tag)
+                        head
+                          (if (= tag 5)
+                              (try! (syntax/at! (mut context) node 0))
+                              node)
+                        alias (and (= tag 5) (syntax/name? context head "as"))]
+                    (when (or plain
+                              alias
+                              (not (try! (syntax/variant? (mut context) node))))
+                      (push! (mut result)
+                             (Binding
+                               :pattern
+                                 (if alias
+                                     (try! (syntax/at! (mut context) node 1))
+                                     node)
+                               :variant (.variant item)
+                               :path (.path item)
+                               :parent (.parent item)
+                               :field (.field item)
+                               :arity (.arity item)
+                               :kind
+                                 (if (or plain alias)
+                                     (: 0 u32)
+                                     (if (and (= tag 5)
+                                              (syntax/name? context head "mut"))
+                                         (: 2 u32)
+                                         (: 1 u32)))))
+                      (when alias
+                        (let [(mut child) item]
+                          (set! (.pattern child)
+                                (try! (syntax/at! (mut context) node 2)))
+                          (push! (mut work) child)))
+                      (continue))
+                    (let [pattern
+                            (get (.patterns (.schema input))
+                                 (cast i64 (.normalized item)))
+                          constructor (.constructor pattern)
+                          shape
+                            (get (.constructors (.schema input))
+                                 (cast i64 constructor))
+                          count (cast i64 (.count shape))]
+                      (when (= count 0) (continue))
+                      (let [span
+                              (match (get guards
+                                          (guard-key (.path item) constructor))
+                                (Some [span] span)
+                                (_ (break
+                                     :try
+                                       (Err (syntax/Invalid node
+                                                            "match leaf is missing its constructor guard")))))
+                            fields (try! (syntax/at! (mut context) node 1))]
+                        (for j (range 0 count)
+                          (let [i (- (- count 1) j)]
+                            (push! (mut work)
+                                   (Item
+                                     :pattern
+                                       (try! (syntax/at! (mut context) fields i))
+                                     :normalized
+                                       (get (.fields (.schema input))
+                                            (+ (cast i64 (.start pattern)) i))
+                                     :path (+ span (cast u32 i))
+                                     :parent (.path item)
+                                     :variant head
+                                     :field (cast u32 i)
+                                     :arity (.count shape)))))))))))]
+      (free! (mut work))
+      (match answer
+        (Ok [_] (Ok result))
+        (Err [error] (free! (mut result)) (Err error))))))
+
+; Mark payload paths whose entire branch contains exactly one leaf and whose
+; original arm has only that leaf. Parent IDs precede child IDs in Program.
+(defn eligible! [(input syntax/Input)
+                 (program matrix/Program)
+                 (a (dyn Allocator))] (-> (ArrayList u32))
+  (let [(mut counts) (ArrayList::new [u32] a)
+        (mut arms) (ArrayList::new [u32] a)
+        (mut paths) (ArrayList::new [u32] a)]
+    (for _ (.nodes program)
+      (push! (mut counts) (: 0 u32))
+      (push! (mut arms) (: 0 u32)))
+    (for _ (.paths program) (push! (mut paths) (: 0 u32)))
+    (for j (range 1 (len (.nodes program)))
+      (let [i (- (len (.nodes program)) j)
+            node (get (.nodes program) i)]
+        (if (= (.kind node) 0)
+            (do
+              (set! (mut counts) i (: 1 u32))
+              (set! (mut arms) i (+ (.arm node) 1)))
+            (let [(mut count) (: 0 u32)
+                  (mut arm) (: 0 u32)]
+              (for k (range 0
+                            (+ (cast i64 (.count node))
+                               (if (= (.fallback node) 0) 0 1)))
+                (let [child
+                        (if (= k (cast i64 (.count node)))
+                            (.fallback node)
+                            (.node (get (.branches program)
+                                        (+ (cast i64 (.start node)) k))))]
+                  (let [sum (+ count (get counts (cast i64 child)))]
+                    (set! count (if (> sum 2) (: 2 u32) sum)))
+                  (set! arm (get arms (cast i64 child)))))
+              (set! (mut counts) i count)
+              (set! (mut arms) i arm)))))
+    (for branch (.branches program)
+      (let [arm (get arms (cast i64 (.node branch)))]
+        (when (and (= (get counts (cast i64 (.node branch))) 1)
+                   (= (get (.uses program) (- (cast i64 arm) 1)) 1))
+          (let [shape
+                  (get (.constructors (.schema input))
+                       (cast i64 (.constructor branch)))]
+            (for i (range 0 (cast i64 (.count shape)))
+              (set! (mut paths) (+ (cast i64 (.paths branch)) i) arm))))))
+    (free! (mut counts))
+    (free! (mut arms))
+    paths))
+
+(defn plan! [(context (mut code/Context))
+             (layout (mut emit/Layout))
+             (bindings (ArrayList Binding))
+             (eligible (ArrayList u32))
+             (arm u32)] (-> (Result bind/Plan syntax/Error))
+  (let [a (.alc bindings)
+        (mut plan) (bind/new a)
+        (mut uses) (HashMap::new-scalar [u32 u32] a)
+        (mut groups) (ArrayList::new [bind/Wrapper] a)]
+    (set! (.reverse plan) true)
+    (let [answer
+            (try
+              (for binding bindings
+                (let [previous
+                        (match (get uses (.path binding)) (Some [n] n) (_ 0))]
+                  (set! (mut uses) (.path binding) (+ previous 1))))
+              (for binding bindings
+                (when (and (= (.kind binding) 0)
+                           (= (get eligible (cast i64 (.path binding)))
+                              (+ arm 1))
+                           (= (match (get uses (.path binding))
+                                (Some [n] n)
+                                (_ 0))
+                              1))
+                  (set! (mut (.paths layout))
+                        (cast i64 (.path binding))
+                        (.pattern binding))))
+              ; Nested lets retain the source initializer order of the reference's one
+              ; let*. Structural normalization itself is requested in source order.
+              (for j (range 0 (len bindings))
+                (let [binding (get bindings (- (- (len bindings) 1) j))]
+                  (when (!= (.kind binding) 0)
+                    (push! (mut (.wrappers plan))
+                           (bind/Wrapper
+                             :kind (.kind binding)
+                             :pattern (.pattern binding)
+                             :value
+                               (get (.paths layout) (cast i64 (.path binding)))
+                             :start 0
+                             :count 0)))))
+              (for binding bindings
+                (when (!= (.kind binding) 0) (continue))
+                (let [value (get (.paths layout) (cast i64 (.path binding)))]
+                  (when (= (p/cast u64 value) (p/cast u64 (.pattern binding)))
+                    (continue))
+                  (when (= (.parent binding) 0)
+                    (break
+                      :try
+                        (Err (syntax/Invalid (.pattern binding)
+                                             "plain match binder has no payload parent"))))
+                  (let [parent
+                          (get (.paths layout) (cast i64 (.parent binding)))
+                        (mut group) (- 1)]
+                    (for i (range 0 (len groups))
+                      (let [candidate (get groups i)]
+                        (when (and (= (p/cast u64 (.value candidate))
+                                      (p/cast u64 parent))
+                                   (= (.count candidate)
+                                      (cast i64 (.arity binding)))
+                                   (syntax/name? context
+                                                 (.pattern candidate)
+                                                 (try! (syntax/text! context
+                                                                     (.variant binding))))
+                                   (= (p/cast u64
+                                              (get (.slots plan)
+                                                   (+ (.start candidate)
+                                                      (cast i64
+                                                            (.field binding)))))
+                                      0))
+                          (set! group i)
+                          (break))))
+                    (when (= group (- 1))
+                      (set! group (len groups))
+                      (push! (mut groups)
+                             (bind/Wrapper
+                               :kind 0
+                               :value parent
+                               :pattern (.variant binding)
+                               :start (len (.slots plan))
+                               :count (cast i64 (.arity binding))))
+                      (for _ (range 0 (cast i64 (.arity binding)))
+                        (push! (mut (.slots plan)) (p/cast (ptr i8) 0))))
+                    (set! (mut (.slots plan))
+                          (+ (.start (get groups group))
+                             (cast i64 (.field binding)))
+                          (.pattern binding)))))
+              (for j (range 0 (len groups))
+                (push! (mut (.wrappers plan))
+                       (get groups (- (- (len groups) 1) j))))
+              (Ok [bool syntax/Error] true))]
+      (free! (mut uses))
+      (free! (mut groups))
+      (match answer
+        (Ok [_] (Ok plan))
+        (Err [error] (bind/free! (mut plan)) (Err error))))))
+
+(defn free-plans! [(plans (mut (ArrayList bind/Plan)))] (-> void)
+  (for i (range 0 (len (load plans))) (bind/free! (elem plans i)))
+  (free! (mut plans)))
+
+(defstruct Visit
+  [(node u32)
+   (progress u32)
+   (key u64)
+   (previous u32)
+   (guard bool)
+   (restore bool)])
+
+; The caller owns Layout and discards it on failure. No body is inspected or
+; expanded here; structural requests remain available to the macro driver.
+(defn plans! [(context (mut code/Context))
+              (input syntax/Input)
+              (program matrix/Program)
+              (layout (mut emit/Layout))]
+  (-> (Result (ArrayList bind/Plan) syntax/Error))
+  (let [a (.alc (.paths layout))
+        (mut plans) (ArrayList::new [bind/Plan] a)
+        (mut eligible) (eligible! input program a)
+        (mut guards) (HashMap::new-scalar [u64 u32] a)
+        (mut work) (ArrayList::new [Visit] a)]
+    (let [answer
+            (try
+              (for i (range 0 (len (.arms input)))
+                (let [arm (get (.arms input) i)]
+                  (push! (mut plans)
+                         (if (and (> (get (.uses program) i) 1)
+                                  (!= (.count arm) 0))
+                             (try! (bind/project! (mut context)
+                                                  (.pattern arm)
+                                                  (.scrutinee layout)
+                                                  a))
+                             (bind/new a)))))
+              (push! (mut work)
+                     (Visit
+                       :node 1
+                       :progress 0
+                       :key 0
+                       :previous 0
+                       :guard false
+                       :restore false))
+              (loop (when (= (len work) 0)
+                      (break :try (Ok [bool syntax/Error] true)))
+                (let [position (- (len work) 1)
+                      frame (get work position)
+                      node (get (.nodes program) (cast i64 (.node frame)))
+                      count
+                        (if (= (.kind node) 0)
+                            (: 0 u32)
+                            (+ (.count node)
+                               (if (= (.fallback node) 0) (: 0 u32) (: 1 u32))))]
+                  (when (and (= (.kind node) 0)
+                             (= (get (.uses program) (cast i64 (.arm node))) 1))
+                    (let [(mut bindings)
+                            (try! (collect! (mut context)
+                                            input
+                                            (.arm node)
+                                            guards
+                                            a))
+                          result
+                            (plan! (mut context)
+                                   (mut layout)
+                                   bindings
+                                   eligible
+                                   (.arm node))]
+                      (free! (mut bindings))
+                      (let [plan (try! result)]
+                        (bind/free! (elem (mut plans) (cast i64 (.arm node))))
+                        (set! (mut plans) (cast i64 (.arm node)) plan))))
+                  (if (< (.progress frame) count)
+                      (do
+                        (set! (.progress (elem (mut work) position))
+                              (+ (.progress frame) 1))
+                        (if (= (.progress frame) (.count node))
+                            (push! (mut work)
+                                   (Visit
+                                     :node (.fallback node)
+                                     :progress 0
+                                     :key 0
+                                     :previous 0
+                                     :guard false
+                                     :restore false))
+                            (let [branch
+                                    (get (.branches program)
+                                         (+ (cast i64 (.start node))
+                                            (cast i64 (.progress frame))))
+                                  key
+                                    (guard-key (.path node)
+                                               (.constructor branch))
+                                  previous (get guards key)]
+                              (set! (mut guards) key (.paths branch))
+                              (push! (mut work)
+                                     (Visit
+                                       :node (.node branch)
+                                       :progress 0
+                                       :key key
+                                       :previous
+                                         (match previous
+                                           (Some [value] value)
+                                           (_ 0))
+                                       :guard true
+                                       :restore
+                                         (match previous
+                                           (Some [_] true)
+                                           (_ false)))))))
+                      (do
+                        (when (.guard frame)
+                          (if (.restore frame)
+                              (set! (mut guards) (.key frame) (.previous frame))
+                              (remove! (mut guards) (.key frame))))
+                        (pop! (mut work)))))))]
+      (free! (mut work))
+      (free! (mut guards))
+      (free! (mut eligible))
+      (match answer
+        (Ok [_] (Ok plans))
+        (Err [error] (free-plans! (mut plans)) (Err error))))))

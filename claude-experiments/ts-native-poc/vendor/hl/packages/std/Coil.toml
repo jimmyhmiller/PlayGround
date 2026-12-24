@@ -1,0 +1,7 @@
+# Libraries .rules programs may use: JavaScript's numbers (hl.std.js), 32-bit floats as CSS engines have them (hl.std.css), a development server (hl.std.serve).
+[package]
+name = "hl-std"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }

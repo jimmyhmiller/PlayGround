@@ -1,0 +1,82 @@
+(module rewrite.tests.test_arguments)
+(import "rewrite.test_arguments" :as arguments)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr from-cstr])
+(import "coil.primitive" :as p)
+
+(defn parse [(a (dyn Allocator)) (values (slice (slice u8)))]
+  (-> arguments/Plan)
+  (let [(mut argv) (ArrayList::new [(ptr i8)] a)]
+    (for value values (push! (mut argv) (to-cstr a value)))
+    (push! (mut argv) (p/cast (ptr i8) 0))
+    (arguments/parse a (cast i32 (len values)) (.data argv) "/tmp/current-coil")))
+
+(deftest compiler-and-runner-arguments-retain-value-ownership-and-literal-bytes
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        plan
+          (parse a
+                 ["coil"
+                  "test"
+                  "--filter"
+                  "a ' ; $literal"
+                  "file.coil"
+                  "--profile"
+                  "release"
+                  "--jobs=2"
+                  "--"
+                  "--no-run"])]
+    (assert (not (.no-run plan)))
+    (match (.error plan) (None [] 0) (_ (assert false)))
+    (assert-eq (len (.runner plan)) 4)
+    (assert-eq (get (.runner plan) 0) "--filter")
+    (assert-eq (get (.runner plan) 1) "a ' ; $literal")
+    (assert-eq (get (.runner plan) 2) "--jobs")
+    (assert-eq (get (.runner plan) 3) "2")
+    (assert-eq (from-cstr (get (.compiler plan) 0)) "/tmp/current-coil")
+    (assert-eq (from-cstr (get (.compiler plan) 2)) "file.coil")
+    (assert-eq (from-cstr (get (.compiler plan) 6)) "--profile")
+    (assert-eq (from-cstr (get (.compiler plan) 7)) "release")
+    (assert-eq (len (.compiler plan)) 9)
+    (ScratchArena::close! arena)))
+
+(deftest usage-errors-are-retained-without-losing-later-profile-options
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        plan
+          (parse a
+                 ["coil"
+                  "test"
+                  "file.coil"
+                  "--filter"
+                  ""
+                  "--profile"
+                  "dev"
+                  "--no-run"])]
+    (match (.error plan)
+      (Some [message] (assert-eq message "--filter needs a nonempty substring"))
+      (_ (assert false)))
+    (assert (.no-run plan))
+    (assert-eq (from-cstr (get (.compiler plan) 6)) "--profile")
+    (assert-eq (from-cstr (get (.compiler plan) 7)) "dev")
+    (let [bad (parse a ["coil" "test" "file.coil" "--verbose=words"])
+          good (parse a ["coil" "test" "file.coil" "--verbose=2"])]
+      (match (.error bad) (Some [_] 0) (_ (assert false)))
+      (match (.error good) (None [] 0) (_ (assert false)))
+      (assert-eq (get (.runner good) 0) "--verbose=2"))
+    (ScratchArena::close! arena)))
+
+(deftest suite-values-do-not-become-file-positionals
+  (let [(mut storage) (zeroed ScratchArena)
+        arena (ScratchArena::init (mut storage) (malloc-allocator))
+        a (allocator arena)
+        (mut argv) (ArrayList::new [(ptr i8)] a)]
+    (for value ["coil" "test" "--suite" "fast" "--filter" "alpha" "a.coil"]
+      (push! (mut argv) (to-cstr a value)))
+    (push! (mut argv) (p/cast (ptr i8) 0))
+    (assert-eq (arguments/file-index 7 (.data argv)) 6)
+    (ScratchArena::close! arena)))

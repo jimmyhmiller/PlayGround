@@ -1,0 +1,14 @@
+(import "coil.cc" :as cc)
+
+(defprimitive address :fnptr-of)
+
+(defprimitive invoke :call-ptr)
+
+(defn value [(x i64)] (-> i64)
+  x)
+
+(defn apply [(f (fnptr (cc/C) [i64] i64))] (-> i64)
+  (invoke f 42))
+
+(defn main [] (-> i64)
+  (apply (address value)))

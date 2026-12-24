@@ -1,0 +1,8 @@
+(fn 1 "bare.main.main" (sig [] [] i64)
+  (sequence i64 (let i64 $5=(borrow (ref bare.main.Pair) (borrow (mut bare.main.Pair) #3 (struct bare.main.Pair #4 (integer i64 1) (integer i64 2)))) $6=(integer i64 3) (sequence i64 (match i64 #19 (borrow (ref bare.main.Choice) #1 (sum bare.main.Choice #14 (load i64 (field (ref i64) (local (ref bare.main.Pair) $5))))) (let i64 $12=(payload (ref i64) #24) (sequence i64 (call i64 "bare.main.first__i64" (let i64 $13=(local i64 $6) (sequence i64 (binary i64 (local i64 $13) (local i64 $13)))) (call i64 "bare.prelude.pick" (load i64 (local (ref i64) $12)) (load i64 (field (ref i64) #1 (local (ref bare.main.Pair) $5))))))) (let i64 (sequence i64 (integer i64 0))))))))
+(fn 2 "bare.prelude.twice" (sig [] [(param "value" code)] code)
+  (sequence code (let code $1=(quasi-scope i64) (quasi-container code (quasi-literal code #35 (local i64 $1)) (quasi-container code #1 (quasi-literal code #37 (local i64 $1)) (unquote code (parameter code "value"))) (quasi-container code (quasi-literal code #42 (local i64 $1)) (quasi-literal code #43 (local i64 $1)) (quasi-literal code #44 (local i64 $1)))))))
+(fn 3 "bare.prelude.pick" (sig [] [(param "a" i64) (param "b" i64)] i64)
+  (sequence i64 (parameter i64 "b")))
+(template 5 "bare.main.first" (sig [T] [(param "x" T) (param "y" T)] T :flags 2)
+  (sequence T (parameter T "x")))

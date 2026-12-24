@@ -1,0 +1,361 @@
+(module rewrite.tests.code_promote)
+(import "rewrite.code_promote" :as promote)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_quote" :as quote)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(defn unwrap [(value (Result (ptr i8) code/Error))] (-> (ptr i8))
+  (match value (Ok [value] value) (_ (do (assert false) (p/cast (ptr i8) 0)))))
+
+(deftest promotion-freezes-live-descendants-preserves-sharing-and-lexical-metadata
+  (assert-eq (sizeof promote/Frame) 32)
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "promotion"
+                               "(x 42 [] ())"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        source (unwrap (code/admit! (mut context) file))
+        _source-snapshot
+          (assert-eq (unwrap (promote/snapshot! (mut context) source)) source)
+        _source-index (assert-eq (len (.indices context)) 0)
+        prototype
+          (unwrap (quote/evaluate! (mut context)
+                                   (unwrap (code/nth! (mut context) source 0))
+                                   "definition"))
+        symbol (unwrap (code/nth! (mut context) prototype 0))
+        builder (unwrap (code/builder! (mut context)))
+        _push (unwrap (code/push! (mut context) builder symbol))
+        live-base (unwrap (code/freeze! (mut context) builder))
+        _inherit (code/inherit! (mut context) prototype live-base)
+        live (unwrap (code/marked! (mut context) live-base true))
+        vector
+          (unwrap (code/list! (mut context)
+                              prototype
+                              [live live prototype]
+                              true))
+        _vector-id (code/inherit! (mut context) prototype vector)
+        promoted (unwrap (promote/snapshot! (mut context) vector))
+        first (unwrap (code/nth! (mut context) promoted 0))
+        second (unwrap (code/nth! (mut context) promoted 1))]
+    (assert (!= promoted vector))
+    (assert (!= first live))
+    (assert-eq first second)
+    (assert-eq (unwrap (code/nth! (mut context) first 0)) symbol)
+    (assert-eq (unwrap (code/nth! (mut context) promoted 2)) prototype)
+    (match (code/tag context promoted)
+      (Ok [tag] (assert-eq tag (: 6 u32)))
+      (_ (assert false)))
+    (for pair [[live first] [prototype promoted]]
+      (match (code/identity context (get pair 0))
+        (Ok [(Some [expected])]
+            (match (code/identity context (get pair 1))
+              (Ok [(Some [actual])]
+                  (assert-eq (.scope actual) (.scope expected))
+                  (assert-eq (.flags actual) (.flags expected))
+                  (assert-eq (.origin actual) (.origin expected))
+                  (assert-eq (code/definition-module actual) "definition"))
+              (_ (assert false))))
+        (_ (assert false))))
+    (unwrap (code/push! (mut context) builder prototype))
+    (match (code/count! (mut context) live)
+      (Ok [n] (assert-eq n 2))
+      (_ (assert false)))
+    (match (code/count! (mut context) first)
+      (Ok [n] (assert-eq n 1))
+      (_ (assert false)))
+    (assert-eq (unwrap (promote/snapshot! (mut context) promoted)) promoted)
+    (let [updated (unwrap (promote/snapshot! (mut context) vector))]
+      (match (code/count! (mut context)
+                          (unwrap (code/nth! (mut context) updated 0)))
+        (Ok [n] (assert-eq n 2))
+        (_ (assert false))))
+    (for index [2 3]
+      (let [empty (unwrap (code/nth! (mut context) prototype index))]
+        (assert-eq (unwrap (promote/snapshot! (mut context) empty)) empty)))
+    (let [cyclic-builder (unwrap (code/builder! (mut context)))
+          cyclic (unwrap (code/freeze! (mut context) cyclic-builder))
+          located (unwrap (code/list! (mut context) prototype [cyclic] false))]
+      (unwrap (code/push! (mut context) cyclic-builder located))
+      (match (promote/snapshot! (mut context) located)
+        (Err [error]
+             (match error
+               (code/Cyclic [origin]
+                            (match origin
+                              (Some [site]
+                                    (match (code/resolve context prototype)
+                                      (Ok [expected]
+                                          (assert-eq (.file site)
+                                                     (.file expected))
+                                          (assert-eq (.node site)
+                                                     (.node expected)))
+                                      (_ (assert false))))
+                              (_ (assert false))))
+               (_ (assert false))))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest promotion-rejects-cycles-but-not-repeated-subgraphs-and-is-stack-safe
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        builder (unwrap (code/builder! (mut context)))
+        live (unwrap (code/freeze! (mut context) builder))]
+    (unwrap (code/push! (mut context) builder live))
+    (match (promote/snapshot! (mut context) live)
+      (Err [error]
+           (match error
+             (code/Cyclic [origin]
+                          (match origin (None [] 0) (_ (assert false))))
+             (_ (assert false))))
+      (_ (assert false)))
+    (let [left (unwrap (code/builder! (mut context)))
+          right (unwrap (code/builder! (mut context)))
+          one (unwrap (code/freeze! (mut context) left))
+          two (unwrap (code/freeze! (mut context) right))]
+      (unwrap (code/push! (mut context) left two))
+      (unwrap (code/push! (mut context) right one))
+      (match (promote/snapshot! (mut context) one)
+        (Err [error] (match error (code/Cyclic [_] 0) (_ (assert false))))
+        (_ (assert false))))
+    (let [empty-builder (unwrap (code/builder! (mut context)))
+          empty (unwrap (code/freeze! (mut context) empty-builder))
+          (mut root) empty]
+      ; A binary DAG has exponentially many paths, but only 20,001 containers.
+      (for _ (range 0 20000)
+        (set! root (unwrap (code/list! (mut context) root [root root] false))))
+      (let [(mut result) (unwrap (promote/snapshot! (mut context) root))]
+        (for _ (range 0 20000)
+          (let [left (unwrap (code/nth! (mut context) result 0))
+                right (unwrap (code/nth! (mut context) result 1))]
+            (assert-eq left right)
+            (set! result left)))
+        (assert (!= result empty))
+        (match (code/count! (mut context) result)
+          (Ok [n] (assert-eq n 0))
+          (_ (assert false)))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest macro-completion-keeps-native-faults-and-validates-successful-code
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        (mut state) (runtime/new (p/cast (ptr code/Context) (mut context)))
+        invalid (p/cast (ptr i8) 1)
+        builder (unwrap (code/builder! (mut context)))
+        live (unwrap (code/freeze! (mut context) builder))]
+    (match (runtime/finish-code! (mut state) live)
+      (Ok [result] (assert (!= result live)))
+      (_ (assert false)))
+    (match (runtime/finish-code! (mut state) invalid)
+      (Err [error]
+           (match error
+             (runtime/Syntax [error]
+                             (match error
+                               (code/InvalidHandle [] 0)
+                               (_ (assert false))))
+             (_ (assert false))))
+      (_ (assert false)))
+    (runtime/query (p/cast (ptr runtime/Invocation) (mut state))
+                   3
+                   invalid
+                   0
+                   0
+                   17
+                   23)
+    (match (runtime/finish-code! (mut state) invalid)
+      (Err [error]
+           (match error
+             (runtime/Runtime [fault]
+                              (assert-eq (.site fault) (: 17 u32))
+                              (assert-eq (.owner fault) (: 23 u32)))
+             (_ (assert false))))
+      (_ (assert false)))
+    (runtime/begin! (mut state))
+    (unwrap (code/push! (mut context) builder live))
+    (match (runtime/finish-code! (mut state) live)
+      (Err [error]
+           (match error
+             (runtime/Syntax [error]
+                             (match error
+                               (code/Cyclic [_] 0)
+                               (_ (assert false))))
+             (_ (assert false))))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (match (runtime/finish-code! (mut state) live)
+      (Err [error]
+           (match error
+             (runtime/Syntax [error]
+                             (match error (code/Closed [] 0) (_ (assert false))))
+             (_ (assert false))))
+      (_ (assert false)))
+    (sources/free-store! (mut store))))
+
+(deftest explicit-copy-owns-every-text-and-module-and-concat-shares-only-elements
+  (assert-eq (sizeof copy/Frame) 40)
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "copy"
+                               "(x \"text\" :key c\"bytes\" 42 1.25 [] (a) `x)"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) (: 0 u32))))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        source (unwrap (code/nth! (mut context) root 0))
+        symbol (unwrap (code/nth! (mut context) source 0))
+        (mut module) (sources/copy-bytes a "definition.module")]
+    (set! (mut (.identities context))
+          (p/cast u64 source)
+          (code/identity-record 17 (slice module) code/AUTHORED))
+    (set! (mut (.identities context))
+          (p/cast u64 symbol)
+          (code/identity-record 17 (slice module) code/AUTHORED))
+    (let [owned (unwrap (copy/copy! (mut context) source))
+          owned-symbol (unwrap (code/nth! (mut context) owned 0))
+          vector (unwrap (code/list! (mut context) source [symbol] true))
+          joined (unwrap (copy/concat! (mut context) source vector))]
+      (assert (!= owned source))
+      (match (code/equal? (mut context) source owned)
+        (Ok [same] (assert same))
+        (_ (assert false)))
+      (for i (range 0 9)
+        (let [original (unwrap (code/nth! (mut context) source i))
+              cloned (unwrap (code/nth! (mut context) owned i))]
+          (assert (!= original cloned))
+          (match (code/tag context original)
+            (Ok [tag]
+                (when (code/text-tag? tag)
+                  (let [before
+                          (match (code/text context original)
+                            (Ok [text] text)
+                            (_ ""))
+                        after
+                          (match (code/text context cloned)
+                            (Ok [text] text)
+                            (_ ""))]
+                    (assert-eq before after)
+                    (assert (!= (data before) (data after))))))
+            (_ (assert false)))))
+      (assert-eq (unwrap (code/nth! (mut context) joined 0)) symbol)
+      (assert-eq (unwrap (code/nth! (mut context) joined 9)) symbol)
+      (match (code/tag context joined)
+        (Ok [tag] (assert-eq tag (: 5 u32)))
+        (_ (assert false)))
+      (match (code/origin-of context joined)
+        (Ok [(None [])] 0)
+        (_ (assert false)))
+      (set! (mut module) 0 (: 88 u8))
+      (for handle [owned owned-symbol]
+        (match (code/identity context handle)
+          (Ok [(Some [id])]
+              (assert-eq (.scope id) (: 17 u64))
+              (assert-eq (code/definition-module id) "definition.module"))
+          (_ (assert false)))))
+    (free! (mut module))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest explicit-copy-preserves-dag-sharing-detects-cycles-and-uses-no-native-recursion
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        leaf (unwrap (code/publish! (mut context) (None [sources/Site]) 8 42 0))
+        (mut source) leaf]
+    (for _ (range 0 20000)
+      (set! source
+            (unwrap (code/list! (mut context) source [source source] false))))
+    (let [(mut owned) (unwrap (copy/copy! (mut context) source))
+          (mut original) source]
+      (for _ (range 0 20000)
+        (assert (!= owned original))
+        (let [left (unwrap (code/nth! (mut context) owned 0))
+              right (unwrap (code/nth! (mut context) owned 1))]
+          (assert-eq left right)
+          (set! owned left))
+        (set! original (unwrap (code/nth! (mut context) original 0))))
+      (assert (!= owned leaf))
+      (match (code/integer context owned)
+        (Ok [n] (assert-eq n 42))
+        (_ (assert false))))
+    (let [builder (unwrap (code/builder! (mut context)))
+          live (unwrap (code/freeze! (mut context) builder))]
+      (unwrap (code/push! (mut context) builder live))
+      (match (copy/copy! (mut context) live)
+        (Err [(code/Cyclic [_])] 0)
+        (_ (assert false))))
+    (assert (!= (unwrap (copy/copy! (mut context) leaf)) leaf))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest cross-context-copy-retains-provenance-hygiene-and-owned-graphs-after-source-closes
+  (let [a (malloc-allocator)
+        (mut original) (sources/new a)
+        (mut retained) (sources/new a)
+        file
+          (match (sources/add! (mut original)
+                               a
+                               "cross-copy"
+                               "(name 42)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        _dummy
+          (match (sources/add! (mut retained)
+                               a
+                               "unrelated"
+                               "wrong-file"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut from) (code/new (p/cast (ptr sources/Store) (mut original)) a)
+        (mut to) (code/new (p/cast (ptr sources/Store) (mut retained)) a)
+        root
+          (unwrap (code/nth! (mut from)
+                             (unwrap (code/admit! (mut from) file))
+                             0))
+        name (unwrap (code/nth! (mut from) root 0))
+        scoped (unwrap (code/datum-to-syntax! (mut from) name "owned-name"))
+        (mut id) (code/identity-record 400 "owned.module" code/AUTHORED)
+        _identity (set! (mut (.identities from)) (p/cast u64 scoped) id)
+        graph (unwrap (code/arguments! (mut from) [root scoped root]))
+        copied (unwrap (copy/into! (mut from) (mut to) graph))]
+    (assert-eq (len (.files retained)) 2)
+    (assert-eq (.introduction to) (: 400 u64))
+    (assert-eq (unwrap (code/nth! (mut to) copied 0))
+               (unwrap (code/nth! (mut to) copied 2)))
+    (code/close! (mut from))
+    (sources/free-store! (mut original))
+    (let [root (unwrap (code/nth! (mut to) copied 0))
+          name (unwrap (code/nth! (mut to) root 0))
+          scoped (unwrap (code/nth! (mut to) copied 1))]
+      (assert-eq (match (code/text to name) (Ok [text] text) (_ "")) "name")
+      (assert-eq (match (code/text to scoped) (Ok [text] text) (_ ""))
+                 "owned-name")
+      (assert-eq (code/definition-module (code/effective-identity to scoped))
+                 "owned.module")
+      (match (code/origin-of to name)
+        (Ok [(Some [site])] (assert-eq (.file site) (: 1 u32)))
+        (_ (assert false)))
+      (assert-eq (match (code/integer to (unwrap (code/nth! (mut to) root 1)))
+                   (Ok [n] n)
+                   (_ 0))
+                 42))
+    (code/close! (mut to))
+    (sources/free-store! (mut retained))))

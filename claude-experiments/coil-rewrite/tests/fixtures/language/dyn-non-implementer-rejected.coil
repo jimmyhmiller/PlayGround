@@ -1,0 +1,19 @@
+(deftrait Speak [Self]
+  (speak [(self (ptr Self))] (-> (slice u8)))
+  (bump! [(self (ptr Self))] (-> i64)))
+
+(defstruct Dog2 [(age i64)])
+
+(impl Speak Dog2
+  (speak [(self (ptr Dog2))] (-> (slice u8))
+    "woof")
+  (bump! [(self (ptr Dog2))] (-> i64)
+    (set! (.age self) (+ (.age self) 1))
+    (.age self)))
+
+(defn introduce [(animal (dyn Speak))] (-> i64)
+  (println "  says {}" (speak animal))
+  (bump! animal))
+
+(defn main [] (-> i64)
+  (let [(mut c) 5] (introduce (mut c))))

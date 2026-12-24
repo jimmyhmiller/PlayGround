@@ -1,0 +1,316 @@
+(module rewrite.tests.pattern_matrix)
+(import "coil.primitive" :as p)
+(import "rewrite.pattern_matrix" :as m)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defn require [T] [(result (Result T m/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(defstruct Value [(constructor u32) (start u32) (count u32)])
+
+(defn value! [(values (mut (ArrayList Value)))
+              (fields (mut (ArrayList u32)))
+              (constructor u32)
+              (children (slice u32))] (-> u32)
+  (let [id (cast u32 (len values))
+        start (cast u32 (len fields))]
+    (for child children (push! (mut fields) child))
+    (push! (mut values)
+           (Value
+             :constructor constructor
+             :start start
+             :count (cast u32 (len children))))
+    id))
+
+; Interpret decisions independently of LLVM, checking every projection guard.
+(defn select [(program m/Program)
+              (values (ArrayList Value))
+              (fields (ArrayList u32))
+              (root u32)] (-> u32)
+  (let [(mut node) (: 1 u32)
+        (mut chain) (ArrayList::new [u32] (.alc values))
+        (mut arm) (: 0 u32)]
+    (loop (let [decision (get (.nodes program) (cast i64 node))
+                (mut current) root
+                (mut path) (.path decision)]
+            (when (= (.kind decision) 0) (set! arm (.arm decision)) (break))
+            (clear! (mut chain))
+            (loop (when (= path 0) (break))
+              (push! (mut chain) path)
+              (set! path (.parent (get (.paths program) (cast i64 path)))))
+            (for i (range 0 (len chain))
+              (let [projection
+                      (get (.paths program)
+                           (cast i64 (get chain (- (- (len chain) 1) i))))]
+                (when (= (.parent projection) 0) (continue))
+                (let [value (get values (cast i64 current))]
+                  (assert-eq (.constructor value) (.constructor projection))
+                  (assert (< (.field projection) (.count value)))
+                  (set! current
+                        (get fields
+                             (+ (cast i64 (.start value))
+                                (cast i64 (.field projection))))))))
+            (let [key (.constructor (get values (cast i64 current)))
+                  (mut next) (.fallback decision)]
+              (for i (range 0 (cast i64 (.count decision)))
+                (let [branch
+                        (get (.branches program)
+                             (+ (cast i64 (.start decision)) i))]
+                  (when (= key (.constructor branch))
+                    (for field (range 0
+                                      (cast i64
+                                            (.count (get values
+                                                         (cast i64 current)))))
+                      (let [path
+                              (get (.paths program)
+                                   (+ (cast i64 (.paths branch)) field))]
+                        (assert-eq (.parent path) (.path decision))
+                        (assert-eq (.constructor path) key)
+                        (assert-eq (.field path) (cast u32 field))))
+                    (set! next (.node branch))
+                    (break))))
+              (assert (!= next 0))
+              (set! node next))))
+    (free! (mut chain))
+    arm))
+
+(deftest ordered-multiple-field-patterns-share-original-arm-identities
+  (let [a (malloc-allocator)
+        (mut s) (m/new a)
+        number (require (m/domain! (mut s) false))
+        inner (require (m/domain! (mut s) true))
+        pair (require (m/domain! (mut s) true))
+        n (require (m/constructor! (mut s) number 42 []))
+        ca (require (m/constructor! (mut s) inner 0 [number]))
+        cb (require (m/constructor! (mut s) inner 1 []))
+        cp (require (m/constructor! (mut s) pair 0 [inner inner]))
+        pa (require (m/pattern! (mut s) ca [0]))
+        aa (require (m/pattern! (mut s) cp [pa pa]))
+        aw (require (m/pattern! (mut s) cp [pa 0]))
+        wa (require (m/pattern! (mut s) cp [0 pa]))
+        ww (require (m/pattern! (mut s) cp [0 0]))
+        (mut program) (require (m/compile! s pair [aa aw wa ww]))
+        (mut values) (ArrayList::new [Value] a)
+        (mut fields) (ArrayList::new [u32] a)
+        scalar (value! (mut values) (mut fields) n [])
+        va (value! (mut values) (mut fields) ca [scalar])
+        vb (value! (mut values) (mut fields) cb [])
+        first (value! (mut values) (mut fields) cp [va va])
+        second (value! (mut values) (mut fields) cp [va vb])
+        third (value! (mut values) (mut fields) cp [vb va])
+        fourth (value! (mut values) (mut fields) cp [vb vb])]
+    (assert-eq (select program values fields first) (: 0 u32))
+    (assert-eq (select program values fields second) (: 1 u32))
+    (assert-eq (select program values fields third) (: 2 u32))
+    (assert-eq (select program values fields fourth) (: 3 u32))
+    (m/free-program! (mut program))
+    (free! (mut values))
+    (free! (mut fields))
+    (m/free-schema! (mut s))))
+
+(deftest closed-domain-coverage-and-shadowed-nested-rows-are-checked
+  (let [a (malloc-allocator)
+        (mut s) (m/new a)
+        inner (require (m/domain! (mut s) true))
+        outer (require (m/domain! (mut s) true))
+        ca (require (m/constructor! (mut s) inner 0 []))
+        cb (require (m/constructor! (mut s) inner 1 []))
+        wrap (require (m/constructor! (mut s) outer 0 [inner]))
+        empty (require (m/constructor! (mut s) outer 1 []))
+        pa (require (m/pattern! (mut s) ca []))
+        pb (require (m/pattern! (mut s) cb []))
+        a-pattern (require (m/pattern! (mut s) wrap [pa]))
+        b-pattern (require (m/pattern! (mut s) wrap [pb]))
+        any-pattern (require (m/pattern! (mut s) wrap [0]))
+        no-payload (require (m/pattern! (mut s) empty []))]
+    (match (m/compile! s outer [a-pattern no-payload])
+      (Err [(m/NonExhaustive [domain constructor])]
+           (assert-eq domain inner)
+           (assert-eq constructor cb))
+      (Ok [program]
+          (let [(mut program) program] (m/free-program! (mut program)))
+          (assert false))
+      (_ (assert false)))
+    (match (m/compile! s outer [any-pattern a-pattern no-payload])
+      (Err [(m/Unreachable [arm])] (assert-eq arm (: 1 u32)))
+      (Ok [program]
+          (let [(mut program) program] (m/free-program! (mut program)))
+          (assert false))
+      (_ (assert false)))
+    (let [(mut program)
+            (require (m/compile! s outer [a-pattern b-pattern no-payload]))]
+      (for count (.uses program) (assert-eq count (: 1 u32)))
+      (m/free-program! (mut program)))
+    (m/free-schema! (mut s))))
+
+(deftest open-literal-domains-require-a-fallback-and-preserve-key-order
+  (let [a (malloc-allocator)
+        (mut s) (m/new a)
+        domain (require (m/domain! (mut s) false))
+        zero (require (m/constructor! (mut s) domain 0 []))
+        nine (require (m/constructor! (mut s) domain 9 []))
+        other (require (m/constructor! (mut s) domain 42 []))
+        p0 (require (m/pattern! (mut s) zero []))
+        p9 (require (m/pattern! (mut s) nine []))]
+    (match (m/compile! s domain [p0 p9])
+      (Err [(m/NonExhaustive [missing constructor])]
+           (assert-eq missing domain)
+           (assert-eq constructor (: 0 u32)))
+      (Ok [program]
+          (let [(mut program) program] (m/free-program! (mut program)))
+          (assert false))
+      (_ (assert false)))
+    (let [(mut program) (require (m/compile! s domain [p0 p9 0]))
+          (mut values) (ArrayList::new [Value] a)
+          (mut fields) (ArrayList::new [u32] a)
+          v0 (value! (mut values) (mut fields) zero [])
+          v9 (value! (mut values) (mut fields) nine [])
+          vx (value! (mut values) (mut fields) other [])]
+      (assert-eq (select program values fields v0) (: 0 u32))
+      (assert-eq (select program values fields v9) (: 1 u32))
+      (assert-eq (select program values fields vx) (: 2 u32))
+      (m/free-program! (mut program))
+      (free! (mut values))
+      (free! (mut fields)))
+    (m/free-schema! (mut s))))
+
+(deftest deeply-nested-decisions-use-an-explicit-stack-and-share-fallback-bodies
+  (let [a (malloc-allocator)
+        (mut s) (m/new a)
+        domain (require (m/domain! (mut s) true))
+        end (require (m/constructor! (mut s) domain 0 []))
+        link (require (m/constructor! (mut s) domain 1 [domain]))
+        depth (: 4096 u32)
+        (mut pattern) (require (m/pattern! (mut s) end []))]
+    (for _ (range 0 (cast i64 depth))
+      (set! pattern (require (m/pattern! (mut s) link [pattern]))))
+    (let [(mut program) (require (m/compile! s domain [pattern 0]))]
+      (assert-eq (get (.uses program) 0) (: 1 u32))
+      (assert-eq (get (.uses program) 1) (+ depth 1))
+      (assert-eq (len (.nodes program)) (+ (* (cast i64 depth) 2) 4))
+      (m/free-program! (mut program)))
+    (m/free-schema! (mut s))))
+
+(deftest malformed-typed-patterns-reject-before-publishing-arena-entries
+  (let [(mut s) (m/new (malloc-allocator))
+        a (require (m/domain! (mut s) true))
+        b (require (m/domain! (mut s) true))
+        ca (require (m/constructor! (mut s) a 0 [a]))
+        cb (require (m/constructor! (mut s) b 0 []))
+        wrong (require (m/pattern! (mut s) cb []))
+        before (len (.patterns s))]
+    (for fields [[wrong] [(: 4294967295 u32)]]
+      (match (m/pattern! (mut s) ca fields)
+        (Err [(m/Invalid)] 0)
+        (_ (assert false)))
+      (assert-eq (len (.patterns s)) before))
+    (match (m/constructor! (mut s) a 0 [b])
+      (Err [(m/Invalid)] 0)
+      (_ (assert false)))
+    (m/free-schema! (mut s))))
+
+(deftest deferred-syntax-domains-retain-an-explicit-type-checking-obligation
+  (let [(mut s) (m/new (malloc-allocator))
+        domain (require (m/deferred-domain! (mut s)))
+        a (require (m/constructor! (mut s) domain 0 []))
+        b (require (m/constructor! (mut s) domain 1 []))
+        pattern (require (m/pattern! (mut s) a []))]
+    (let [(mut program) (require (m/compile! s domain [pattern]))
+          root (get (.nodes program) 1)]
+      (assert (.deferred program))
+      (assert-eq (.count root) (: 1 u32))
+      (assert-eq (.fallback root) (: 0 u32))
+      (m/free-program! (mut program)))
+    (let [(mut program) (require (m/compile! s domain [pattern 0]))
+          root (get (.nodes program) 1)]
+      (assert (.deferred program))
+      (assert (!= (.fallback root) 0))
+      (assert-eq (get (.uses program) 1) (: 1 u32))
+      (m/free-program! (mut program)))
+    (m/free-schema! (mut s))))
+
+; All 81 pairs of product patterns are compared with a direct first-match
+; interpreter over the four values. This checks usefulness as well as routing.
+(deftest exhaustive-small-domain-comparison-with-ordered-pattern-interpretation
+  (let [a (malloc-allocator)
+        (mut s) (m/new a)
+        bit (require (m/domain! (mut s) true))
+        pair (require (m/domain! (mut s) true))
+        zero (require (m/constructor! (mut s) bit 0 []))
+        one (require (m/constructor! (mut s) bit 1 []))
+        tuple (require (m/constructor! (mut s) pair 0 [bit bit]))
+        p0 (require (m/pattern! (mut s) zero []))
+        p1 (require (m/pattern! (mut s) one []))
+        choices [p0 p1 (: 0 u32)]
+        (mut grid) (ArrayList::new [u32] a)
+        (mut values) (ArrayList::new [Value] a)
+        (mut fields) (ArrayList::new [u32] a)
+        v0 (value! (mut values) (mut fields) zero [])
+        v1 (value! (mut values) (mut fields) one [])
+        values-of-bit [v0 v1]
+        (mut samples) (ArrayList::new [u32] a)]
+    (for x (range 0 3)
+      (for y (range 0 3)
+        (push! (mut grid)
+               (require (m/pattern! (mut s)
+                                    tuple
+                                    [(get choices x) (get choices y)])))))
+    (for x (range 0 2)
+      (for y (range 0 2)
+        (push! (mut samples)
+               (value! (mut values)
+                       (mut fields)
+                       tuple
+                       [(get values-of-bit x) (get values-of-bit y)]))))
+    (for first (range 0 9)
+      (for second (range 0 9)
+        (let [(mut used) [false false false]
+              (mut expected) [(: 0 u32) 0 0 0]]
+          (for x (range 0 2)
+            (for y (range 0 2)
+              (let [f
+                      (and (or (= (/ first 3) 2) (= (/ first 3) x))
+                           (or (= (p/irem first 3) 2) (= (p/irem first 3) y)))
+                    g
+                      (and (or (= (/ second 3) 2) (= (/ second 3) x))
+                           (or (= (p/irem second 3) 2) (= (p/irem second 3) y)))
+                    winner (if f (: 0 u32) (if g (: 1 u32) (: 2 u32)))]
+                (set! (mut used) (cast i64 winner) true)
+                (set! (mut expected) (+ (* x 2) y) winner))))
+          (let [(mut missing) (: 3 u32)]
+            (for i (range 0 3)
+              (when (not (get used i)) (set! missing (cast u32 i)) (break)))
+            (match (m/compile! s pair [(get grid first) (get grid second) 0])
+              (Ok [program]
+                  (let [(mut program) program]
+                    (assert-eq missing (: 3 u32))
+                    (assert (not (.deferred program)))
+                    (for i (range 0 4)
+                      (assert-eq (select program values fields (get samples i))
+                                 (get expected i)))
+                    (m/free-program! (mut program))))
+              (Err [(m/Unreachable [arm])] (assert-eq arm missing))
+              (_ (assert false)))))))
+    (free! (mut grid))
+    (free! (mut values))
+    (free! (mut fields))
+    (free! (mut samples))
+    (m/free-schema! (mut s))))
+
+(deftest finite-constructor-tests-retain-source-key-order-for-macro-expansion
+  (let [(mut s) (m/new (malloc-allocator))
+        domain (require (m/domain! (mut s) true))
+        a (require (m/constructor! (mut s) domain 0 []))
+        b (require (m/constructor! (mut s) domain 1 []))
+        pa (require (m/pattern! (mut s) a []))
+        pb (require (m/pattern! (mut s) b []))]
+    (for order [[pa pb] [pb pa]]
+      (let [(mut program) (require (m/compile! s domain order))
+            root (get (.nodes program) 1)
+            first
+              (.constructor (get (.branches program) (cast i64 (.start root))))]
+        (assert-eq first
+                   (.constructor (get (.patterns s) (cast i64 (get order 0)))))
+        (m/free-program! (mut program))))
+    (m/free-schema! (mut s))))

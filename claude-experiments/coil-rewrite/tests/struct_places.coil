@@ -1,0 +1,386 @@
+(module rewrite.tests.struct_places)
+(import "rewrite.modules" :as modules)
+(import "coil.str" :use [StrBuf format!])
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.layout_queries" :as prepare)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(deftest native-field-validation-checks-canonical-types-and-ordinals-before-emission
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(defprimitive field :field) (defprimitive fetch :load)
+          (defstruct P [(x i32)]) (defsum S (Value [(x i32)])) (defn main [(p (ptr P))] (-> i32) (fetch (field p x)))")
+        (mut model) (types/new a)
+        (mut source)
+          (match (fields/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed fields/Table))))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed signatures/Table))))
+        (mut machine) (zeroed target/Machine)
+        (mut layouts) (zeroed layout/Table)
+        owner
+          (declarations/lookup (.index s) 0 (names/find (.symbols s) "main"))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (layout/init! (mut layouts)
+                         (p/cast (ptr types/Table) (mut model))
+                         (.layout machine)
+                         8
+                         a)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut body)
+            (match (bodies/check-context! (mut model)
+                                          (mut (.symbols s))
+                                          (environment s)
+                                          sigs
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table) 0)
+                                          parameters
+                                          source
+                                          (p/cast (ptr fields/Instances)
+                                                  (mut (.bound layouts))))
+              (Ok [body] body)
+              (_ (do (assert false) (zeroed bodies/Body))))
+          (mut field-id) (: 0 u32)
+          (mut parameter-id) (: 0 u32)]
+      (assert-eq (sizeof bodies/Node) 24)
+      (assert-eq (sizeof bodies/Frame) 44)
+      (match (prepare/resolve! (mut layouts)
+                               source
+                               parameters
+                               s
+                               owner
+                               (mut body))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (for i (range 1 (len (.nodes body)))
+        (when (= (.kind (get (.nodes body) i)) bodies/FIELD)
+          (set! field-id (cast u32 i)))
+        (when (= (.kind (get (.nodes body) i)) bodies/PARAMETER)
+          (set! parameter-id (cast u32 i))))
+      (assert (!= field-id 0))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"fields"
+                                                 (.context (.llvm layouts)))
+            (mut functions) (emit/new-functions a module)
+            sig
+              (match (get (.functions sigs) owner)
+                (Some [sig] sig)
+                (_ (zeroed signatures/Signature)))
+            original (get (.nodes body) (cast i64 field-id))
+            original-parameter (get (.nodes body) (cast i64 parameter-id))
+            parameter (get (.parameters sigs) (cast i64 (.start sig)))
+            sum-type
+              (match (types/intern! (mut model)
+                                    k/NOMINAL
+                                    (cast u64
+                                          (declarations/lookup (.index s)
+                                                               0
+                                                               (names/find (.symbols s)
+                                                                           "S")))
+                                    [])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            sum-pointer
+              (match (types/intern! (mut model) k/POINTER 0 [sum-type])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            unsigned
+              (match (types/intern! (mut model) k/UNSIGNED 32 [])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            pointer
+              (match (types/intern! (mut model) k/POINTER 0 [unsigned])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))]
+        (match (layout/get! (mut layouts) source (.index s) parameters sum-type)
+          (Ok [_] 0)
+          (_ (assert false)))
+        (for mode (range 0 4)
+          (set! (.field-types (.llvm layouts))
+                (p/cast (ptr fields/Instances) (mut (.bound layouts))))
+          (let [(mut forged) original]
+            (cond (= mode 0) (set! (.payload forged) 99)
+                  (= mode 1) (set! (.type forged) pointer)
+                  (= mode 2)
+                    (set! (.field-types (.llvm layouts))
+                          (p/cast (ptr fields/Instances) 0))
+                  :else
+                    (let [(mut wrong-parameter) parameter
+                          (mut wrong-node) original-parameter]
+                      (set! (.type wrong-parameter) sum-pointer)
+                      (set! (.type wrong-node) sum-pointer)
+                      (set! (mut (.parameters sigs))
+                            (cast i64 (.start sig))
+                            wrong-parameter)
+                      (set! (mut (.nodes body))
+                            (cast i64 parameter-id)
+                            wrong-node)))
+            (set! (mut (.nodes body)) (cast i64 field-id) forged)
+            (match (emit/validate! (mut (.llvm layouts))
+                                   body
+                                   sigs
+                                   sig
+                                   functions)
+              (Err [(emit/Invalid [id])] (assert-eq id field-id))
+              (_ (assert false)))
+            (assert-eq (p/cast u64
+                               (emit/LLVMGetNamedFunction module c"field.test"))
+                       0)))
+        (set! (mut (.nodes body)) (cast i64 parameter-id) original-parameter)
+        (set! (mut (.parameters sigs)) (cast i64 (.start sig)) parameter)
+        (set! (mut (.nodes body)) (cast i64 field-id) original)
+        (set! (.field-types (.llvm layouts))
+              (p/cast (ptr fields/Instances) (mut (.bound layouts))))
+        (match (emit/emit-with-functions! (mut (.llvm layouts))
+                                          module
+                                          sigs
+                                          body
+                                          c"field.test"
+                                          (mut functions))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (target/verify! a module)
+          (Ok [_] 0)
+          (Err [error] (target/free-error! a error) (assert false)))
+        (emit/free-functions! (mut functions))
+        (LLVMDisposeModule module))
+      (bodies/free-body! (mut body)))
+    (layout/close! (mut layouts))
+    (target/close! (mut machine))
+    (fields/free-table! (mut source))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest bit-field-ordinals-and-result-types-are-validated-before-function-publication
+  (let [a (malloc-allocator)
+        (mut s)
+          (from-source "(module coil.layout) (export Layout Bits) (defsum Layout (Bits))
+          (module app) (import \"coil.layout\" :as layout) (defprimitive getbit :bit-get)
+          (defstruct R :layout (layout/Bits) [(x :bits 5)])
+          (defn main [(p (ptr R))] (-> u5) (getbit p x))")
+        (mut model) (types/new a)
+        (mut source)
+          (match (fields/build! (mut model)
+                                (mut (.symbols s))
+                                (environment s)
+                                64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed fields/Table))))
+        (mut parameters)
+          (match (kinds/build! (mut model)
+                               (mut (.symbols s))
+                               (environment s)
+                               64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed kinds/Table))))
+        (mut sigs)
+          (match (signatures/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+            (Ok [table] table)
+            (_ (do (assert false) (zeroed signatures/Table))))
+        (mut machine) (zeroed target/Machine)
+        (mut layouts) (zeroed layout/Table)
+        owner
+          (declarations/lookup (.index s)
+                               (modules/lookup (.graph s)
+                                               (names/find (.symbols s) "app"))
+                               (names/find (.symbols s) "main"))]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (layout/init! (mut layouts)
+                         (p/cast (ptr types/Table) (mut model))
+                         (.layout machine)
+                         8
+                         a)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [(mut body)
+            (match (bodies/check-context! (mut model)
+                                          (mut (.symbols s))
+                                          (environment s)
+                                          sigs
+                                          owner
+                                          64
+                                          (p/cast (ptr instances/Table) 0)
+                                          parameters
+                                          source
+                                          (p/cast (ptr fields/Instances)
+                                                  (mut (.bound layouts))))
+              (Ok [body] body)
+              (_ (do (assert false) (zeroed bodies/Body))))
+          (mut id) (: 0 u32)]
+      (for i (range 1 (len (.nodes body)))
+        (when (= (.kind (get (.nodes body) i)) bodies/BIT-GET)
+          (set! id (cast u32 i))))
+      (assert (!= id 0))
+      (match (prepare/resolve! (mut layouts)
+                               source
+                               parameters
+                               s
+                               owner
+                               (mut body))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [module
+              (LLVMModuleCreateWithNameInContext c"bits"
+                                                 (.context (.llvm layouts)))
+            original (get (.nodes body) (cast i64 id))]
+        (assert-eq (.kind original) bodies/BIT-GET)
+        (let [signed
+                (match (types/intern! (mut model) k/SIGNED 5 [])
+                  (Ok [id] id)
+                  (_ (do (assert false) 0)))]
+          (for mode (range 0 2)
+            (let [(mut forged) original]
+              (if (= mode 0)
+                  (set! (.payload forged) 99)
+                  (set! (.type forged) signed))
+              (set! (mut (.nodes body)) (cast i64 id) forged)
+              (match (emit/emit! (mut (.llvm layouts))
+                                 module
+                                 sigs
+                                 body
+                                 c"bit.test")
+                (Err [(emit/Invalid [_])] 0)
+                (_ (assert false)))
+              (assert-eq (p/cast u64
+                                 (emit/LLVMGetNamedFunction module c"bit.test"))
+                         0))))
+        (set! (mut (.nodes body)) (cast i64 id) original)
+        (match (emit/emit! (mut (.llvm layouts)) module sigs body c"bit.test")
+          (Ok [_] 0)
+          (_ (assert false)))
+        (match (target/verify! a module)
+          (Ok [_] 0)
+          (Err [error] (target/free-error! a error) (assert false)))
+        (LLVMDisposeModule module))
+      (bodies/free-body! (mut body)))
+    (layout/close! (mut layouts))
+    (target/close! (mut machine))
+    (fields/free-table! (mut source))
+    (kinds/free-table! (mut parameters))
+    (signatures/free-table! (mut sigs))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut s))))
+
+(deftest bit-field-checking-rejects-nonpointers-invalid-fields-and-addressable-bit-places
+  (for expression ["(getbit p absent)"
+                   "(getbit p)"
+                   "(getbit p x 1)"
+                   "(setbit p x)"
+                   "(setbit p x 32)"
+                   "(setbit p x true)"
+                   "(field p x)"
+                   "(offset R x)"
+                   "(let [(mut q) p] (getbit q x))"
+                   "(let [(mut q) p] (setbit q x 1))"]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (format! (mut text)
+               "(module coil.layout) (export Layout Bits) (defsum Layout (Bits))
+        (module app) (import \"coil.layout\" :as layout)
+        (defprimitive getbit :bit-get) (defprimitive setbit :bit-set!)
+        (defprimitive field :field) (defprimitive offset :offsetof)
+        (defstruct R :layout (layout/Bits) [(x :bits 5)])
+        (defn main [(p (ptr R))] (-> i64) {} 42)"
+               expression)
+      (let [(mut s) (from-source (str text))
+            (mut model) (types/new a)
+            (mut source)
+              (match (fields/build! (mut model)
+                                    (mut (.symbols s))
+                                    (environment s)
+                                    64)
+                (Ok [table] table)
+                (_ (do (assert false) (zeroed fields/Table))))
+            (mut parameters)
+              (match (kinds/build! (mut model)
+                                   (mut (.symbols s))
+                                   (environment s)
+                                   64)
+                (Ok [table] table)
+                (_ (do (assert false) (zeroed kinds/Table))))
+            (mut sigs)
+              (match (signatures/build! (mut model)
+                                        (mut (.symbols s))
+                                        (environment s)
+                                        64)
+                (Ok [table] table)
+                (_ (do (assert false) (zeroed signatures/Table))))
+            (mut bound) (fields/new-instances a)
+            owner
+              (declarations/lookup (.index s)
+                                   (modules/lookup (.graph s)
+                                                   (names/find (.symbols s)
+                                                               "app"))
+                                   (names/find (.symbols s) "main"))]
+        (match (bodies/check-context! (mut model)
+                                      (mut (.symbols s))
+                                      (environment s)
+                                      sigs
+                                      owner
+                                      64
+                                      (p/cast (ptr instances/Table) 0)
+                                      parameters
+                                      source
+                                      (p/cast (ptr fields/Instances)
+                                              (mut bound)))
+          (Err [_] 0)
+          (Ok [body]
+              (let [(mut body) body] (bodies/free-body! (mut body)))
+              (assert false)))
+        (fields/free-instances! (mut bound))
+        (fields/free-table! (mut source))
+        (kinds/free-table! (mut parameters))
+        (signatures/free-table! (mut sigs))
+        (types/free-table! (mut model))
+        (loader/free-session! (mut s)))
+      (free! (mut text)))))

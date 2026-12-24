@@ -1,0 +1,15 @@
+(import "anonymousScopeOrigin"
+        :as
+        source
+        :use
+        [visible]
+        :rename
+        [[visible chosen]])
+(import "anonymousScopeDependency" :as dep)
+
+(defprimitive same :icmp-eq)
+
+(defn main [] (-> i64)
+  (if (and (same (chosen) 42) (same (global-helper) 42) (same (dep/read) 42))
+      42
+      1))

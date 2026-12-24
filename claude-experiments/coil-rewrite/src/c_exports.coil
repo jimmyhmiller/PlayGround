@@ -1,0 +1,343 @@
+(module rewrite.c_exports)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.names" :as names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "coil.primitive" :as p)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.sources" :as sources)
+(import "rewrite.modules" :as modules)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+; Symbols borrow retained source/namespace storage. Entries are resolved anew
+; for the actual typed generation, never by copying declaration IDs from a fork.
+(defstruct Entry
+  [(owner u32) (symbol (slice u8)) (default bool) (site sources/Site)])
+
+(defsum Error (Invalid [(site sources/Site) (message (slice u8))]))
+
+(defn symbol-byte [(entry Entry) (i i64)] (-> u8)
+  (let [byte (get (.symbol entry) i)]
+    (if (and (.default entry) (= byte 45)) (: 95 u8) byte)))
+
+(defn symbol-same? [(left Entry) (right Entry)] (-> bool)
+  (block :same
+    (when (!= (len (.symbol left)) (len (.symbol right))) (break :same false))
+    (for i (range 0 (len (.symbol left)))
+      (when (!= (symbol-byte left i) (symbol-byte right i)) (break :same false)))
+    true))
+
+(defn symbol-valid? [(entry Entry)] (-> bool)
+  (block :valid
+    (when (= (len (.symbol entry)) 0) (break :valid false))
+    (for i (range 0 (len (.symbol entry)))
+      (let [byte (symbol-byte entry i)]
+        (when (not (or (= byte 95)
+                       (and (>= byte 65) (<= byte 90))
+                       (and (>= byte 97) (<= byte 122))
+                       (and (> i 0) (>= byte 48) (<= byte 57))))
+          (break :valid false))))
+    true))
+
+(defn c-type? [(env resolver/Environment)
+               (model types/Table)
+               (type u32)
+               (result bool)] (-> bool)
+  (let [node (get (.nodes model) (cast i64 type))
+        kind (.kind node)]
+    (or (= kind k/SIGNED)
+        (= kind k/UNSIGNED)
+        (= kind k/BOOL)
+        (= kind k/FLOAT)
+        (= kind k/POINTER)
+        (= kind k/FUNCTION)
+        (= kind k/EXTERNREF)
+        (and result (= kind k/VOID))
+        (and (or (= kind k/NOMINAL) (= kind k/APPLICATION))
+             (or result (= (.count node) 0))
+             (< (.identity node) (cast u64 (len (.declarations (.index env)))))
+             (= (.kind (get (.declarations (.index env))
+                            (cast i64 (.identity node))))
+                4)))))
+
+;; The reference's account of an export the extern of its C symbol cannot bind
+;; to: a struct-by-value function needs a thunk the extern's signature cannot
+;; address; otherwise the two signatures side by side.
+(defn qualified-name [(env resolver/Environment) (owner u32)] (-> (slice u8))
+  (let [decl (get (.declarations (.index env)) (cast i64 owner))
+        module
+          (modules/definition-name (.graph env)
+                                   (.symbols env)
+                                   (.store env)
+                                   (.module decl)
+                                   (.file decl))
+        a (.alc (.files (.store env)))
+        (mut text) (StrBuf::new a)]
+    (when (> (len module) 0)
+      (push-str! (mut text) module)
+      (push-str! (mut text) "."))
+    (push-str! (mut text) (names/spelling (.symbols env) (.name decl)))
+    (str text)))
+
+(defn types-text! [(out (mut StrBuf))
+                   (env resolver/Environment)
+                   (model types/Table)
+                   (sigs signatures/Table)
+                   (sig signatures/Signature)] (-> void)
+  (push-str! (mut out) "[")
+  (for i (range 0 (cast i64 (.count sig)))
+    (when (> i 0) (push-str! (mut out) " "))
+    (match (type-text/write! (mut out)
+                             model
+                             env
+                             (.type (get (.parameters sigs)
+                                         (+ (cast i64 (.start sig)) i))))
+      (_ 0)))
+  (push-str! (mut out) (if (signatures/c-variadic? sig) " ...] -> " "] -> "))
+  (match (type-text/write! (mut out) model env (.result sig)) (_ 0)))
+
+(defn mismatch-message [(env resolver/Environment)
+                        (model types/Table)
+                        (sigs signatures/Table)
+                        (sig signatures/Signature)
+                        (symbol (slice u8))
+                        (extern u32)
+                        (a (dyn Allocator))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        name (qualified-name env extern)
+        thunk
+          (block :thunk
+            (for i (range 0 (cast i64 (.count sig)))
+              (let [kind
+                      (.kind (get (.nodes model)
+                                  (cast i64
+                                        (.type (get (.parameters sigs)
+                                                    (+ (cast i64 (.start sig))
+                                                       i))))))]
+                (when (or (= kind k/NOMINAL)
+                          (= kind k/APPLICATION)
+                          (= kind k/ARRAY))
+                  (break :thunk true))))
+            false)]
+    (format! (mut out) "export-c defines C symbol '{}'" symbol)
+    (if thunk
+        (format! (mut out)
+                 ", which '{}' also declares; a function taking a struct by value cannot stand in for an extern of that symbol. Export it under a different C symbol"
+                 name)
+        (do
+          (push-str! (mut out) " as ")
+          (types-text! (mut out) env model sigs sig)
+          (format! (mut out) ", but '{}' declares that symbol as {} " name name)
+          (match (get (.functions sigs) extern)
+            (Some [foreign] (types-text! (mut out) env model sigs foreign))
+            (_ 0))))
+    (str out)))
+
+(defn collect! [(env resolver/Environment)
+                (model types/Table)
+                (sigs signatures/Table)
+                (a (dyn Allocator))]
+  (-> (Result (ArrayList Entry) Error))
+  (let [(mut entries) (ArrayList::new [Entry] a)
+        result
+          (block :collect
+            (for form (.forms (.graph env))
+              (let [file (get (.files (.store env)) (cast i64 (.file form)))
+                    tree (match (.tree file) (Some [tree] tree) (_ (continue)))
+                    text (slice (.bytes file))
+                    head (.first (s/at tree (.node form)))]
+                (when (or (not (syntax/symbol? (s/at tree head)))
+                          (!= (s/symbol-name tree text head) "export-c"))
+                  (continue))
+                (let [(mut cursor) (s/next tree head)]
+                  (loop (when (= cursor 0) (break))
+                    (let [site (sources/Site :file (.file form) :node cursor)
+                          vector (= (.tag (s/at tree cursor)) 6)
+                          name (if vector (.first (s/at tree cursor)) cursor)
+                          key (if vector (s/next tree name) 0)
+                          value (if vector (s/next tree key) 0)]
+                      (when (or (not (syntax/symbol? (s/at tree name)))
+                                (and vector
+                                     (or (!= (.tag (s/at tree key)) 10)
+                                         (!= (s/symbol-name tree text key) "as")
+                                         (!= (.tag (s/at tree value)) 2))))
+                        (break
+                          :collect
+                            (Err [bool Error]
+                                 (Invalid site
+                                          "export-c: each entry is a function name or [name :as \"symbol\"]"))))
+                      (let [found
+                              (resolver/lookup-site env
+                                                    (.module form)
+                                                    tree
+                                                    text
+                                                    name
+                                                    (: 2 u32))
+                            owner (.first found)]
+                        (when (or (= owner 0) (!= (.second found) 0))
+                          (let [(mut message) (StrBuf::new a)]
+                            (format! (mut message)
+                                     "export-c: unknown function '{}'"
+                                     (s/symbol-name tree text name))
+                            (break
+                              :collect
+                                (Err [bool Error] (Invalid site (str message))))))
+                        (let [decl
+                                (get (.declarations (.index env))
+                                     (cast i64 owner))
+                              sig
+                                (match (get (.functions sigs) owner)
+                                  (Some [sig] sig)
+                                  (_ (break
+                                       :collect
+                                         (Err [bool Error]
+                                              (Invalid site
+                                                       "export-c: missing function signature")))))
+                              symbol
+                                (if vector
+                                    (syntax/text tree text (s/at tree value))
+                                    (names/spelling (.symbols env) (.name decl)))
+                              (mut duplicate) false
+                              entry
+                                (Entry
+                                  :owner owner
+                                  :symbol symbol
+                                  :default (not vector)
+                                  :site site)]
+                          ; The reference's validate-export: generic, convention,
+                          ; each parameter, the result, then the symbol.
+                          (let [(mut dn) (StrBuf::new a)]
+                            (match (artifact-names/qualified! (mut dn)
+                                                              env
+                                                              owner)
+                              (_ 0))
+                            (when (!= (p/iand (.flags sig) 2) 0)
+                              (let [(mut message) (StrBuf::new a)]
+                                (format! (mut message)
+                                         "export-c: '{}' is generic — a generic function has no single C symbol; export a concrete wrapper instead"
+                                         (str dn))
+                                (break
+                                  :collect
+                                    (Err [bool Error]
+                                         (Invalid site (str message))))))
+                            (when (!= (.flags sig) 0)
+                              (break
+                                :collect
+                                  (Err [bool Error]
+                                       (Invalid site
+                                                "export-c: expected a monomorphic non-variadic function"))))
+                            (when (match (signatures/native-cc model sig)
+                                    (Some [_] false)
+                                    (_ true))
+                              (let [(mut message) (StrBuf::new a)]
+                                (format! (mut message)
+                                         "export-c: '{}' uses a (coil.cc.Shim) convention, which isn't the C ABI"
+                                         (str dn))
+                                (break
+                                  :collect
+                                    (Err [bool Error]
+                                         (Invalid site (str message))))))
+                            (for i (range 0 (cast i64 (.count sig)))
+                              (let [parameter
+                                      (get (.parameters sigs)
+                                           (+ (cast i64 (.start sig)) i))]
+                                (when (not (c-type? env
+                                                    model
+                                                    (.type parameter)
+                                                    false))
+                                  (let [(mut message) (StrBuf::new a)]
+                                    (format! (mut message)
+                                             "export-c: '{}' parameter '{}' has type "
+                                             (str dn)
+                                             (names/spelling (.symbols env)
+                                                             (.name parameter)))
+                                    (match (type-text/write! (mut message)
+                                                             model
+                                                             env
+                                                             (.type parameter))
+                                      (_ 0))
+                                    (push-str! (mut message)
+                                               ", which has no C representation (a slice, sum, SIMD vector, or generic instantiation can't cross the C boundary — take a `(ptr …)` or lower it to a C-layout struct)")
+                                    (break
+                                      :collect
+                                        (Err [bool Error]
+                                             (Invalid site (str message))))))))
+                            (when (not (c-type? env model (.result sig) true))
+                              (let [(mut message) (StrBuf::new a)]
+                                (format! (mut message)
+                                         "export-c: '{}' returns "
+                                         (str dn))
+                                (match (type-text/write! (mut message)
+                                                         model
+                                                         env
+                                                         (.result sig))
+                                  (_ 0))
+                                (push-str! (mut message)
+                                           ", which has no C representation")
+                                (break
+                                  :collect
+                                    (Err [bool Error]
+                                         (Invalid site (str message))))))
+                            (when (not (symbol-valid? entry))
+                              (let [(mut message) (StrBuf::new a)]
+                                (format! (mut message)
+                                         "export-c: '{}' → '{}' isn't a valid C identifier; give one with :as \"name\""
+                                         (str dn)
+                                         symbol)
+                                (break
+                                  :collect
+                                    (Err [bool Error]
+                                         (Invalid site (str message)))))))
+                          (for other (.functions sigs)
+                            (let [foreign
+                                    (match (get (.functions sigs) other)
+                                      (Some [sig] sig)
+                                      (_ (continue)))]
+                              (when (and (signatures/foreign? foreign)
+                                         (symbol-same? entry
+                                                       (Entry
+                                                         :owner other
+                                                         :symbol
+                                                           (signatures/extern-link-text sigs
+                                                                                        env
+                                                                                        other)
+                                                         :default false
+                                                         :site site))
+                                         (not (signatures/interposer-valid? model
+                                                                            sigs
+                                                                            sig
+                                                                            foreign)))
+                                (break
+                                  :collect
+                                    (Err [bool Error]
+                                         (Invalid site
+                                                  (mismatch-message env
+                                                                    model
+                                                                    sigs
+                                                                    sig
+                                                                    (.symbol entry)
+                                                                    other
+                                                                    a)))))))
+                          ; A C symbol is exported once, even by one function twice.
+                          (for previous entries
+                            (when (symbol-same? previous entry)
+                              (let [(mut message) (StrBuf::new a)]
+                                (format! (mut message)
+                                         "export-c: two functions export the same C symbol '{}'"
+                                         symbol)
+                                (break
+                                  :collect
+                                    (Err [bool Error]
+                                         (Invalid site (str message)))))))
+                          (when (not duplicate) (push! (mut entries) entry))))
+                      (set! cursor (s/next tree cursor)))))))
+            (Ok [bool Error] true))]
+    (match result
+      (Err [error] (free! (mut entries)) (Err error))
+      (_ (Ok entries)))))

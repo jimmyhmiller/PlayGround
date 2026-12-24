@@ -1,0 +1,272 @@
+(module rewrite.derive_registration)
+(import "rewrite.loader" :as loader)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.imports" :as s)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.sources" :as sources)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :use [Allocator])
+(import "coil.try" :use [try try!])
+
+; Retained source sites, not copied names. Resolution belongs to the current
+; declaration generation, so a registration may precede a generated trait.
+(defstruct Registration
+  [(site sources/Site) (module u32) (trait u32) (struct-arm u32) (sum-arm u32)])
+
+(defstruct Entry [(site sources/Site) (struct-arm u32) (sum-arm u32)])
+
+(defsum Error (Invalid [(site sources/Site) (message (slice u8))]))
+
+(defn read [(tree syntax/Tree)
+            (text (slice u8))
+            (form sources/Site)
+            (module u32)]
+  (-> (Result Registration Error))
+  (try (let [head (.first (s/at tree (.node form)))
+             trait (s/next tree head)
+             (mut cursor) (s/next tree trait)
+             (mut sa) (: 0 u32)
+             (mut ua) (: 0 u32)]
+         (when (not (syntax/symbol? (s/at tree trait)))
+           (break
+             :try
+               (Err (Invalid form "register-derive: expected a trait symbol"))))
+         ; The language reads keyword/value pairs and the last occurrence wins.
+         (loop (when (= cursor 0) (break))
+           (let [value (s/next tree cursor)]
+             (when (= value 0) (break))
+             (when (and (= (.tag (s/at tree cursor)) 10)
+                        (syntax/symbol? (s/at tree value)))
+               (let [key (s/symbol-name tree text cursor)]
+                 (when (= key "struct") (set! sa value))
+                 (when (= key "sum") (set! ua value))))
+             (set! cursor (s/next tree value))))
+         (when (and (= sa 0) (= ua 0))
+           (break
+             :try
+               (Err (Invalid form
+                             "register-derive: needs at least one of :struct FN / :sum FN"))))
+         (Ok (Registration
+               :site form
+               :module module
+               :trait trait
+               :struct-arm sa
+               :sum-arm ua)))))
+
+(defn lookup [(env resolver/Environment)
+              (registration Registration)
+              (node u32)
+              (mask u32)]
+  (-> (Result u32 Error))
+  (try (let [file
+               (get (.files (.store env))
+                    (cast i64 (.file (.site registration))))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (Invalid (.site registration)
+                                      "registration source is unavailable")))))
+             found
+               (resolver/lookup-site env
+                                     (.module registration)
+                                     tree
+                                     (slice (.bytes file))
+                                     node
+                                     mask)]
+         (when (!= (.second found) 0)
+           (break
+             :try
+               (Err (Invalid (.site registration)
+                             "register-derive: ambiguous name"))))
+         (Ok (.first found)))))
+
+; Resolve syntax and arm contracts without publishing a partial registration.
+(defstruct Resolved [(trait u32) (entry Entry)])
+
+(defstruct Collection [(directives bool) (pending (Option Error))])
+
+(defn resolve! [(env resolver/Environment)
+                (model types/Table)
+                (functions signatures/Table)
+                (form sources/Site)
+                (module u32)] (-> (Result Resolved Error))
+  (try (let [file (get (.files (.store env)) (cast i64 (.file form)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break
+                      :try
+                        (Err (Invalid form "registration source is unavailable")))))
+             registration (try! (read tree (slice (.bytes file)) form module))
+             trait (try! (lookup env registration (.trait registration) 64))
+             sa
+               (if (= (.struct-arm registration) 0)
+                   0
+                   (try! (lookup env registration (.struct-arm registration) 2)))
+             ua
+               (if (= (.sum-arm registration) 0)
+                   0
+                   (try! (lookup env registration (.sum-arm registration) 2)))]
+         (for arm [(: (.struct-arm registration) u32) (.sum-arm registration)]
+           (when (!= arm 0)
+             (let [owner (if (= arm (.struct-arm registration)) sa ua)
+                   sig
+                     (match (get (.functions functions) owner)
+                       (Some [sig] sig)
+                       (_ (break
+                            :try
+                              (Err (Invalid form
+                                            "register-derive: each arm must name a Code function in scope")))))]
+               (when (not (signatures/code-macro? model functions sig))
+                 (break
+                   :try
+                     (Err (Invalid form
+                                   "register-derive: each arm must name a Code function in scope")))))))
+         (Ok (Resolved
+               :trait trait
+               :entry
+                 (Entry
+                   :site form
+                   :struct-arm sa
+                   :sum-arm ua))))))
+
+; The initial pipeline is authoritative. Tower-generated directives only seed
+; visible derivers: invalid or duplicate generated registrations are ignored.
+; Seed collection also ignores authored errors until pipeline validation runs.
+(defn gather! [(table (mut (HashMap u32 Entry)))
+               (env resolver/Environment)
+               (model types/Table)
+               (functions signatures/Table)
+               (authored-files i64)
+               (seed bool)]
+  (-> (Result Collection Error))
+  (try
+    (clear! (mut table))
+    (let [(mut collection)
+            (Collection :directives false :pending (None [Error]))]
+      (for generated [false true]
+        (for form (.forms (.graph env))
+          (let [authored (< (cast i64 (.file form)) authored-files)]
+            (when (= authored generated) (continue))
+            (let [file (get (.files (.store env)) (cast i64 (.file form)))
+                  tree (match (.tree file) (Some [tree] tree) (_ (continue)))
+                  head (.first (s/at tree (.node form)))]
+              (when (and (syntax/symbol? (s/at tree head))
+                         (= (s/symbol-name tree (slice (.bytes file)) head)
+                            "register-derive"))
+                (set! (.directives collection) true)
+                (let [resolved
+                        (match (resolve! env
+                                         model
+                                         functions
+                                         (sources/Site
+                                           :file (.file form)
+                                           :node (.node form))
+                                         (.module form))
+                          (Ok [resolved] resolved)
+                          (Err [error]
+                               (when (and authored (not seed))
+                                 (break :try (Err error)))
+                               (continue)))
+                      trait (.trait resolved)
+                      entry (.entry resolved)]
+                  (when (= trait 0)
+                    (when (and authored
+                               (match (.pending collection)
+                                 (None [] true)
+                                 (_ false)))
+                      (set! (.pending collection)
+                            (Some (Invalid (.site entry)
+                                           "register-derive: name does not refer to a trait"))))
+                    (continue))
+                  (when (contains? (load table) trait)
+                    (when (and authored (not seed))
+                      (break
+                        :try
+                          (Err (Invalid (.site entry)
+                                        "register-derive: trait already has a deriver"))))
+                    (continue))
+                  (set! (mut table) trait entry)))))))
+      (Ok collection))))
+
+; Standalone validation treats every supplied source as authored.
+(defn collect! [(table (mut (HashMap u32 Entry)))
+                (env resolver/Environment)
+                (model types/Table)
+                (functions signatures/Table)
+                (final bool)] (-> (Result bool Error))
+  (try (let [collection
+               (try! (gather! (mut table)
+                              env
+                              model
+                              functions
+                              (len (.files (.store env)))
+                              false))]
+         (when final
+           (match (.pending collection)
+             (Some [error] (break :try (Err error)))
+             (_ 0)))
+         (Ok (.directives collection)))))
+
+; Selection returns the function declaration, leaving qualified spelling and
+; native invocation to the existing macro machinery.
+(defn select [(table (HashMap u32 Entry))
+              (env resolver/Environment)
+              (trait u32)
+              (target u32)
+              (bare bool)
+              (site sources/Site)] (-> (Result u32 Error))
+  (try (let [entry
+               (match (get table trait)
+                 (Some [entry] entry)
+                 (_ (break
+                      :try
+                        (Err (Invalid site
+                                      "derive: no deriver is registered for this trait")))))]
+         (when (or (= target 0)
+                   (>= (cast i64 target) (len (.declarations (.index env)))))
+           (break
+             :try
+               (Err (Invalid site
+                             "derive: target is neither a struct nor a sum"))))
+         (let [decl (get (.declarations (.index env)) (cast i64 target))
+               kind (.kind decl)]
+           (when (not (or (= kind 4) (= kind 5)))
+             (break
+               :try
+                 (Err (Invalid site
+                               "derive: target is neither a struct nor a sum"))))
+           (when bare
+             (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+                   tree
+                     (match (.tree file)
+                       (Some [tree] tree)
+                       (_ (break
+                            :try
+                              (Err (Invalid site
+                                            "derive: target source is unavailable")))))
+                   header
+                     (match (headers/read tree (slice (.bytes file)) decl)
+                       (Ok [header] header)
+                       (_ (break
+                            :try
+                              (Err (Invalid site
+                                            "derive: invalid target declaration")))))]
+               (when (> (.arity header) 0)
+                 (break
+                   :try
+                     (Err (Invalid site
+                                   "derive: target is generic; name its parameters"))))))
+           (let [arm (if (= kind 4) (.struct-arm entry) (.sum-arm entry))]
+             (when (= arm 0)
+               (break
+                 :try
+                   (Err (Invalid site
+                                 "derive: registration has no arm for this target shape"))))
+             (Ok arm))))))

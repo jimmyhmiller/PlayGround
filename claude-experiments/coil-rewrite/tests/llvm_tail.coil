@@ -1,0 +1,246 @@
+(module rewrite.tests.llvm_tail)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.native_layout" :as layout)
+(import "rewrite.layout_queries" :as prepare)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source environment])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMModuleCreateWithNameInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMDisposeModule :cc (cc/C) [(ptr i8)] (-> void))
+
+(import "rewrite.llvm_tail" :as tail)
+(import "rewrite.modules" :as modules)
+
+(extern LLVMGetTailCallKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetFirstBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsACallInst :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(deftest tail-analysis-borrows-incoming-places-and-preserves-local-frame-lifetimes
+  (for mode (range 0 9)
+    (let [a (malloc-allocator)
+          source
+            (cond (= mode 0)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive fetch :load)
+               (defn leaf :cc (cc/Tail) [(p (ref i64))] (-> i64) (fetch p))
+               (defn caller :cc (cc/Tail) [] (-> i64) (let [(mut n) 42] (leaf n)))"
+                  (= mode 1)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive fetch :load)
+               (defn leaf :cc (cc/Tail) [(p (ref i64))] (-> i64) (fetch p))
+               (defn caller :cc (cc/Tail) [(p (ref i64))] (-> i64) (leaf p))"
+                  (= mode 3)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defstruct Node [(next (ptr Node))])
+               (defn leaf :cc (cc/Tail) [(p (ptr Node))] (-> i64) 42)
+               (defn caller :cc (cc/Tail) [(p (ptr Node))] (-> i64) (leaf (.next p)))"
+                  (= mode 4)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive raw :llvm-ir)
+               (defn leaf :cc (cc/Tail) [(x i64)] (-> i64) x)
+               (defn caller :cc (cc/Tail) [] (-> i64)
+                 (raw i64 [40 2] \"%r = add i64 $0, $1\\nret i64 %r\") (leaf 42))"
+                  (= mode 5)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive raw :llvm-ir)
+               (defn leaf :cc (cc/Tail) [(x i64)] (-> i64) x)
+               (defn caller :cc (cc/Tail) [] (-> i64)
+                 (raw i64 [] \"declare void @save(ptr)\\n%p = alloca i64\\ncall void @save(ptr %p)\\nret i64 42\") (leaf 42))"
+                  (= mode 6)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive cast :cast) (defprimitive write :store!)
+               (defn leaf :cc (cc/Tail) [(x i64)] (-> i64) x)
+               (defn caller :cc (cc/Tail) [(out (ptr u64))] (-> i64)
+                 (let [(mut n) 42] (write out (cast u64 (cast (ptr i64) (mut n)))) (leaf 42)))"
+                  (= mode 7)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive raw :llvm-ir) (defprimitive cast :cast)
+               (defn leaf :cc (cc/Tail) [(x i64)] (-> i64) x)
+               (defn caller :cc (cc/Tail) [] (-> i64)
+                 (let [(mut n) 42]
+                   (raw u64 [(cast (ptr i64) (mut n))] \"%v = ptrtoint ptr $0 to i64\\nret i64 %v\")) (leaf 42))"
+                  (= mode 8)
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive stack :alloc-stack) (defprimitive write :alias-store!)
+               (defn leaf :cc (cc/Tail) [(x i64)] (-> i64) x)
+               (defn caller :cc (cc/Tail) [(out (ptr (ptr i64)))] (-> i64)
+                 (let [n (stack i64)] (write out n) (leaf 42)))"
+                  :else
+                    "(module coil.cc) (export NativeCc Tail) (defsum NativeCc (Tail))
+               (module app) (import \"coil.cc\" :as cc) (defprimitive cast :cast) (defprimitive write :store!)
+               (defn leaf :cc (cc/Tail) [(x i64)] (-> i64) x)
+               (defn caller :cc (cc/Tail) [(out (ptr (ptr i64)))] (-> i64)
+                 (let [(mut n) 42] (write out (cast (ptr i64) (mut n))) (leaf 42)))")
+          (mut s) (from-source source)
+          (mut model) (types/new a)
+          (mut source)
+            (match (fields/build! (mut model)
+                                  (mut (.symbols s))
+                                  (environment s)
+                                  64)
+              (Ok [table] table)
+              (_ (do (assert false) (zeroed fields/Table))))
+          (mut parameters)
+            (match (kinds/build! (mut model)
+                                 (mut (.symbols s))
+                                 (environment s)
+                                 64)
+              (Ok [table] table)
+              (_ (do (assert false) (zeroed kinds/Table))))
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols s))
+                                      (environment s)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (zeroed signatures/Table))))
+          (mut machine) (zeroed target/Machine)
+          (mut layouts) (zeroed layout/Table)
+          owner
+            (declarations/lookup (.index s)
+                                 (modules/lookup (.graph s)
+                                                 (names/find (.symbols s) "app"))
+                                 (names/find (.symbols s) "caller"))]
+      (match (target/open-native! (mut machine) a 0)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (layout/init! (mut layouts)
+                           (p/cast (ptr types/Table) (mut model))
+                           (.layout machine)
+                           8
+                           a)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut body)
+              (match (bodies/check-context! (mut model)
+                                            (mut (.symbols s))
+                                            (environment s)
+                                            sigs
+                                            owner
+                                            64
+                                            (p/cast (ptr instances/Table) 0)
+                                            parameters
+                                            source
+                                            (p/cast (ptr fields/Instances)
+                                                    (mut (.bound layouts))))
+                (Ok [body] body)
+                (_ (do (assert false) (zeroed bodies/Body))))
+            (mut call) (: 0 u32)]
+        (match (prepare/resolve! (mut layouts)
+                                 source
+                                 parameters
+                                 s
+                                 owner
+                                 (mut body))
+          (Ok [_] 0)
+          (_ (assert false)))
+        (for i (range 1 (len (.nodes body)))
+          (when (= (.kind (get (.nodes body) i)) bodies/CALL)
+            (set! call (cast u32 i))))
+        (assert (!= call 0))
+        (let [sig
+                (match (get (.functions sigs) owner)
+                  (Some [sig] sig)
+                  (_ (zeroed signatures/Signature)))
+              node (get (.nodes body) (cast i64 call))
+              module
+                (LLVMModuleCreateWithNameInContext c"tails"
+                                                   (.context (.llvm layouts)))
+              (mut functions) (emit/new-functions a module)]
+          (target/configure! machine module)
+          (match (emit/declare! (mut (.llvm layouts))
+                                (mut functions)
+                                sigs
+                                (.payload node)
+                                c"leaf.test")
+            (Ok [_] 0)
+            (_ (assert false)))
+          (let [caller
+                  (match (emit/declare! (mut (.llvm layouts))
+                                        (mut functions)
+                                        sigs
+                                        owner
+                                        c"caller.test")
+                    (Ok [function] function)
+                    (_ (do (assert false) (p/cast (ptr i8) 0))))]
+            (match (emit/validate! (mut (.llvm layouts))
+                                   body
+                                   sigs
+                                   sig
+                                   functions)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (let [(mut bits)
+                    (tail/prepare! (mut (.llvm layouts))
+                                   module
+                                   body
+                                   sigs
+                                   sig
+                                   (emit/LLVMGlobalGetValueType caller)
+                                   (.handles functions))]
+              (assert-eq (tail/has? bits call)
+                         (or (= mode 1) (= mode 3) (= mode 4) (= mode 5)))
+              (when (not (or (= mode 1) (= mode 3) (= mode 4) (= mode 5)))
+                (assert-eq (len bits) 0))
+              (free! (mut bits)))
+            (match (emit/emit-with-functions! (mut (.llvm layouts))
+                                              module
+                                              sigs
+                                              body
+                                              c"caller.test"
+                                              (mut functions))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (let [(mut instruction)
+                    (emit/LLVMGetFirstInstruction (LLVMGetFirstBasicBlock caller))
+                  (mut calls) 0]
+              (loop (when (= (p/cast u64 instruction) 0) (break))
+                (when (!= (p/cast u64 (LLVMIsACallInst instruction)) 0)
+                  (assert-eq (LLVMGetTailCallKind instruction)
+                             (if (and (= calls
+                                         (if (or (= mode 4)
+                                                 (= mode 5)
+                                                 (= mode 7))
+                                             1
+                                             0))
+                                      (or (= mode 1) (= mode 3) (= mode 4)))
+                                 (: 2 u32)
+                                 0))
+                  (set! calls (+ calls 1)))
+                (set! instruction (LLVMGetNextInstruction instruction)))
+              (assert-eq calls (if (or (= mode 4) (= mode 5) (= mode 7)) 2 1))))
+          (assert-eq (sizeof emit/Frame) (+ 8 (* 3 (sizeof (ptr i8)))))
+          (assert-eq (sizeof tail/Branch) 8)
+          (match (target/verify! a module) (Ok [_] 0) (_ (assert false)))
+          (emit/free-functions! (mut functions))
+          (LLVMDisposeModule module))
+        (bodies/free-body! (mut body)))
+      (layout/close! (mut layouts))
+      (target/close! (mut machine))
+      (kinds/free-table! (mut parameters))
+      (fields/free-table! (mut source))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut s)))))

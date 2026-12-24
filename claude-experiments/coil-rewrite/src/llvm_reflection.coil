@@ -1,0 +1,249 @@
+(module rewrite.llvm_reflection)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.llvm_meta" :as meta)
+(import "rewrite.code_ops" :as ops)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMConstStringInContext2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) usize i32]
+        (-> (ptr i8)))
+
+(extern LLVMConstArray2 :cc (cc/C) [(ptr i8) (ptr (ptr i8)) u64] (-> (ptr i8)))
+
+(extern LLVMConstStructInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMBuildZExt
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMTypeOf :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetInitializer :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMSetGlobalConstant :cc (cc/C) [(ptr i8) i32] (-> void))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) u32] (-> void))
+
+; Validate every packed-text span before decoding; forged metadata cannot turn
+; an operand offset into a host read or an out-of-bounds LLVM initializer.
+(defn valid? [(model types/Table) (body ir/Body) (node ir/Node)] (-> bool)
+  (block :valid
+    (when (or (not (ir/field-table? (.kind node)))
+              (!= (.count node) 1)
+              (>= (cast i64 (.payload node)) (len (.operands body)))
+              (>= (cast i64 (.start node)) (len (.operands body)))
+              (= (.type node) 0)
+              (>= (cast i64 (.type node)) (len (.nodes model))))
+      (break :valid false))
+    (let [op (- (.kind node) ir/FIELD-TABLE)
+          count (get (.operands body) (cast i64 (.payload node)))
+          operand (get (.operands body) (cast i64 (.start node)))
+          _operand
+            (when (or (= operand 0) (>= (cast i64 operand) (len (.nodes body))))
+              (break :valid false))
+          argument (.type (get (.nodes body) (cast i64 operand)))
+          _argument
+            (when (or (= argument 0)
+                      (>= (cast i64 argument) (len (.nodes model))))
+              (break :valid false))
+          shape (get (.nodes model) (cast i64 argument))
+          result (get (.nodes model) (cast i64 (.type node)))]
+      (when (if (or (= op 1) (= op 3))
+                (not (and (= (.kind result) k/SIGNED) (= (.identity result) 64)))
+                (not (ir/text-type? model (.type node) false)))
+        (break :valid false))
+      (when (and (!= (.kind shape) k/NEVER)
+                 (if (= op 3)
+                     (not (ir/text-type? model argument false))
+                     (not (and (ir/integer-kind? (.kind shape))
+                               (> (.identity shape) 0)))))
+        (break :valid false))
+      (when (> (+ (cast u64 (.payload node)) (+ 1 (cast u64 count)))
+               (cast u64 (len (.operands body))))
+        (break :valid false))
+      (for i (range 0 (cast i64 count))
+        (let [entry
+                (get (.operands body) (+ (cast i64 (.payload node)) (+ 1 i)))]
+          (if (= op 1)
+              (when (> entry 8) (break :valid false))
+              (do
+                (when (>= (cast i64 entry) (len (.operands body)))
+                  (break :valid false))
+                (let [size (get (.operands body) (cast i64 entry))]
+                  (when (> (+ (cast u64 entry)
+                              (+ 1 (p/udiv (+ (cast u64 size) 3) 4)))
+                           (cast u64 (len (.operands body))))
+                    (break :valid false)))))))
+      true)))
+
+(defn global! [(module (ptr i8)) (value (ptr i8))] (-> (ptr i8))
+  (let [global (meta/LLVMAddGlobal module (LLVMTypeOf value) c"")]
+    (LLVMSetInitializer global value)
+    (LLVMSetGlobalConstant global 1)
+    (LLVMSetLinkage global 9)
+    global))
+
+(defn text-type [(context (ptr i8))] (-> (ptr i8))
+  (let [members
+          [(llvm/LLVMPointerTypeInContext context 0)
+           (llvm/LLVMIntTypeInContext context 64)]]
+    (llvm/LLVMStructTypeInContext context
+                                  (data (: members (slice (ptr i8))))
+                                  2
+                                  0)))
+
+(defn text! [(context (ptr i8)) (module (ptr i8)) (body ir/Body) (offset u32)]
+  (-> (ptr i8))
+  (let [size (get (.operands body) (cast i64 offset))
+        (mut bytes) (ArrayList::new [u8] (.alc (.nodes body)))]
+    (for i (range 0 (cast i64 size))
+      (push! (mut bytes) (ir/linker-byte body offset (cast u32 i))))
+    (let [constant
+            (LLVMConstStringInContext2 context
+                                       (if (= size 0)
+                                           c""
+                                           (p/cast (ptr i8) (.data bytes)))
+                                       (cast usize size)
+                                       1)
+          global (global! module constant)
+          members
+            [global
+             (meta/LLVMConstInt (llvm/LLVMIntTypeInContext context 64)
+                                (cast u64 size)
+                                0)]
+          value
+            (LLVMConstStructInContext context
+                                      (data (: members (slice (ptr i8))))
+                                      2
+                                      0)]
+      (free! (mut bytes))
+      value)))
+
+(defn table! [(context (ptr i8))
+              (module (ptr i8))
+              (body ir/Body)
+              (node ir/Node)] (-> (ptr i8))
+  (let [count (get (.operands body) (cast i64 (.payload node)))
+        integer (llvm/LLVMIntTypeInContext context 64)
+        scalar (= (.kind node) (+ ir/FIELD-TABLE 1))
+        (mut entries) (ArrayList::new [(ptr i8)] (.alc (.nodes body)))]
+    (for i (range 0 (cast i64 count))
+      (let [entry (get (.operands body) (+ (cast i64 (.payload node)) (+ i 1)))]
+        (push! (mut entries)
+               (if scalar
+                   (meta/LLVMConstInt integer (cast u64 entry) 0)
+                   (text! context module body entry)))))
+    (let [values
+            (global! module
+                     (LLVMConstArray2 (if scalar integer (text-type context))
+                                      (.data entries)
+                                      (cast u64 count)))
+          header [(meta/LLVMConstInt integer (cast u64 count) 0) values]
+          global
+            (global! module
+                     (LLVMConstStructInContext context
+                                               (data (: header (slice (ptr i8))))
+                                               2
+                                               0))]
+      (free! (mut entries))
+      global)))
+
+(defn value! [(state (ref llvm/Lowerer))
+              (module (ptr i8))
+              (builder (ptr i8))
+              (body ir/Body)
+              (node ir/Node)
+              (operand (ptr i8))] (-> (ptr i8))
+  (let [context (.context state)
+        integer (llvm/LLVMIntTypeInContext context 64)
+        op (- (.kind node) ir/FIELD-TABLE)
+        zero (meta/LLVMConstInt integer 0 0)
+        argument
+          (if (= op 3)
+              (meta/LLVMBuildPtrToInt builder
+                                      (meta/LLVMBuildExtractValue builder
+                                                                  operand
+                                                                  0
+                                                                  c"")
+                                      integer
+                                      c"")
+              (let [child
+                      (get (.nodes body)
+                           (cast i64
+                                 (get (.operands body) (cast i64 (.start node)))))
+                    shape
+                      (get (.nodes (load (.model state)))
+                           (cast i64 (.type child)))]
+                (meta/LLVMBuildIntCast2 builder
+                                        operand
+                                        integer
+                                        (if (= (.kind shape) k/SIGNED) 1 0)
+                                        c"field.index")))
+        upper
+          (if (= op 3)
+              (meta/LLVMBuildExtractValue builder operand 1 c"")
+              (let [child
+                      (get (.nodes body)
+                           (cast i64
+                                 (get (.operands body) (cast i64 (.start node)))))
+                    shape
+                      (get (.nodes (load (.model state)))
+                           (cast i64 (.type child)))]
+                ; Compare the original width before truncation. Unsigned
+                ; comparison also rejects every negative signed value.
+                (if (<= (.identity shape) 64)
+                    zero
+                    (LLVMBuildZExt builder
+                                   (meta/LLVMBuildICmp builder
+                                                       35
+                                                       operand
+                                                       (meta/LLVMConstInt (LLVMTypeOf operand)
+                                                                          (cast u64
+                                                                                (get (.operands body)
+                                                                                     (cast i64
+                                                                                           (.payload node))))
+                                                                          0)
+                                                       c"field.wide.outside")
+                                   integer
+                                   c"field.wide.invalid"))))
+        result
+          (meta/call! context
+                      module
+                      builder
+                      (+ ops/FIELD-NAME op)
+                      (table! context module body node)
+                      argument
+                      upper
+                      (.site node)
+                      (.owner body))]
+    (if (or (= op 1) (= op 3))
+        result
+        (let [type (text-type context)
+              pointer (llvm/LLVMPointerTypeInContext context 0)
+              partial
+                (meta/LLVMBuildInsertValue builder
+                                           (meta/LLVMGetUndef type)
+                                           (meta/LLVMBuildIntToPtr builder
+                                                                   result
+                                                                   pointer
+                                                                   c"")
+                                           0
+                                           c"")]
+          (meta/LLVMBuildInsertValue builder
+                                     partial
+                                     (meta/word! context module builder 1)
+                                     1
+                                     c"field.text")))))

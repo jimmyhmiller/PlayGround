@@ -1,0 +1,7 @@
+(module extra.core)
+(import "coil.core" :use [formatter-writer Formatter])
+
+(defn w [(f (ptr Formatter))] (-> i64)
+  (formatter-writer f)
+  (formatter-disarm! f)
+  0)

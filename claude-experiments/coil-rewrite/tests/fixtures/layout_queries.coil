@@ -1,0 +1,48 @@
+(defprimitive bytes :sizeof)
+
+(defprimitive alignment :alignof)
+
+(defprimitive offset :offsetof)
+
+(defprimitive same :icmp-eq)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defstruct Pair [(a u8) (b i64) (c u16)])
+
+(defalias PublicPair Pair)
+
+(defstruct Node [(next (ptr Node)) (children (slice Node)) (value i32)])
+
+(defstruct Box [T] [(value T)])
+
+(defstruct Sized [T (const N i64)] [(items (array T N))])
+
+(defsum Choice (Empty) (Small [(x u8) (y i32)]) (Large [(value (Sized i64 3))]))
+
+(defsum Signal (Ready) (Stop))
+
+(defn byte-count [T] [] (-> i64)
+  (bytes T))
+
+(defn element-offset [T] [] (-> i64)
+  (offset (Box T) value))
+
+(defn fixed-count [T (const N i64)] [] (-> i64)
+  (sizeof (array (Box T) N)))
+
+(defn main [] (-> i64)
+  (if (and (same (bytes PublicPair) 24)
+           (same (sizeof Node) 32)
+           (same (alignment Pair) 8)
+           (same (alignof (array Pair 3)) 8)
+           (same (offset Pair b) 8)
+           (same (offsetof Pair c) 16)
+           (same (byte-count [(Box i32)]) 4)
+           (same (byte-count [Choice]) 32)
+           (same (element-offset [i64]) 0)
+           (same (fixed-count [i64 3]) 24)
+           (same (bytes Signal) 8)
+           (same (bytes (Sized i32 0)) 0))
+      (do (puts c"layouts") 42)
+      1))

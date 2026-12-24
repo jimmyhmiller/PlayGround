@@ -1,0 +1,4 @@
+(defn main [] (-> i64)
+  (let [(mut t) 0]
+    (for x (map (fn [n] (* n 2)) (range 0 4)) (set! t (+ t x)))
+    t))

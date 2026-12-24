@@ -1,0 +1,180 @@
+(module rewrite.tests.code_field_types)
+(import "rewrite.code_field_types" :as reflection)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code" :as code)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+
+(deftest field-kind-shares-bound-instances-and-reflects-partially-staged-fields
+  (for source-text ["(module model) (defstruct Header [T] [(value T)])"
+                    "(module model) (defstruct Header [T] [(value T) (later (Future T))])"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source source-text)
+          (mut model) (types/new a)
+          (mut metadata) (compiler/new-staging-metadata a)]
+      (match (compiler/staging-metadata! (mut metadata)
+                                         (mut source)
+                                         (.index source)
+                                         (mut model)
+                                         64)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [file
+              (match (sources/add! (mut (.store source))
+                                   a
+                                   "query"
+                                   "(model.Header i64)"
+                                   (reader/default-reader-config))
+                (Ok [file] file)
+                (_ (do (assert false) 0)))
+            (mut context)
+              (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+            root
+              (match (code/admit! (mut context) file)
+                (Ok [root] root)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            query
+              (match (code/nth! (mut context) root 0)
+                (Ok [query] query)
+                (_ (do (assert false) root)))
+            (mut state) (runtime/new (p/cast (ptr code/Context) (mut context)))
+            (mut view)
+              (reflection/View
+                :model (p/cast (ptr types/Table) (mut model))
+                :fields (p/cast (ptr fields/Table) (mut (.fields metadata)))
+                :parameters
+                  (p/cast (ptr kinds/Table) (mut (.parameters metadata)))
+                :instances
+                  (p/cast (ptr fields/Instances) (mut (.instances metadata)))
+                :index (p/cast (ptr declarations/Index) (mut (.index source)))
+                :bits 64)
+            invocation (p/cast (ptr runtime/Invocation) (mut state))]
+        (set! (.source state) (p/cast (ptr loader/Session) (mut source)))
+        (runtime/query invocation 16 query 0 0 10 0)
+        (match (.fault state)
+          (Some [fault]
+                (match (.cause fault)
+                  (code/MissingEnvironment [] 0)
+                  (_ (assert false))))
+          (_ (assert false)))
+        (set! (.reflection state) (p/cast (ptr reflection/View) (mut view)))
+        (for i (range 0 100)
+          (runtime/begin! (mut state))
+          (assert-eq (runtime/query invocation 16 query 0 0 11 0) (: 0 u64))
+          (match (.fault state) (None [] 0) (_ (assert false))))
+        (if (= source-text "(module model) (defstruct Header [T] [(value T)])")
+            (do
+              (assert-eq (len (.entries (.instances metadata))) 1)
+              (assert-eq (len (.types (.instances metadata))) 1))
+            (do
+              (assert-eq (len (.entries (.instances metadata))) 0)
+              (assert-eq (runtime/query invocation 16 query 1 0 12 0) (: 8 u64))))
+        (let [argument
+                (match (code/nth! (mut context) query 1)
+                  (Ok [node] node)
+                  (_ (do (assert false) query)))]
+          (assert-eq (runtime/query invocation 17 query 0 0 13 0)
+                     (p/cast u64 argument))
+          (assert-eq (runtime/query invocation 50 query 0 0 14 0)
+                     (p/cast u64 argument)))
+        (runtime/query invocation 16 query -1 0 13 0)
+        (match (.fault state)
+          (Some [fault]
+                (match (.cause fault)
+                  (code/ReflectionIndex [_ _] 0)
+                  (_ (assert false))))
+          (_ (assert false)))
+        (set! (.reflection state) (p/cast (ptr reflection/View) 0))
+        (code/close! (mut context)))
+      (match (compiler/staging-metadata! (mut metadata)
+                                         (mut source)
+                                         (.index source)
+                                         (mut model)
+                                         32)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (assert-eq (len (.entries (.instances metadata))) 0)
+      (assert-eq (len (.types (.instances metadata))) 0)
+      (compiler/free-staging-metadata! (mut metadata))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source)))))
+
+(deftest sum-payload-types-reflect-with-an-unresolved-later-variant
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module model) (defsum Header [T] (Empty) (Value [(value T)]) (Later [(next (Future T))]))")
+        (mut model) (types/new a)
+        (mut metadata) (compiler/new-staging-metadata a)]
+    (match (compiler/staging-metadata! (mut metadata)
+                                       (mut source)
+                                       (.index source)
+                                       (mut model)
+                                       64)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [file
+            (match (sources/add! (mut (.store source))
+                                 a
+                                 "query"
+                                 "(model.Header i64)"
+                                 (reader/default-reader-config))
+              (Ok [file] file)
+              (_ (do (assert false) 0)))
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          root
+            (match (code/admit! (mut context) file)
+              (Ok [root] root)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          query
+            (match (code/nth! (mut context) root 0)
+              (Ok [query] query)
+              (_ (do (assert false) root)))
+          argument
+            (match (code/nth! (mut context) query 1)
+              (Ok [node] node)
+              (_ (do (assert false) query)))
+          (mut state) (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut view)
+            (reflection/View
+              :model (p/cast (ptr types/Table) (mut model))
+              :fields (p/cast (ptr fields/Table) (mut (.fields metadata)))
+              :parameters
+                (p/cast (ptr kinds/Table) (mut (.parameters metadata)))
+              :instances
+                (p/cast (ptr fields/Instances) (mut (.instances metadata)))
+              :index (p/cast (ptr declarations/Index) (mut (.index source)))
+              :bits 64)
+          invocation (p/cast (ptr runtime/Invocation) (mut state))]
+      (set! (.source state) (p/cast (ptr loader/Session) (mut source)))
+      (set! (.reflection state) (p/cast (ptr reflection/View) (mut view)))
+      (assert-eq (runtime/query invocation 48 query 1 0 10 0)
+                 (p/cast u64 argument))
+      (let [result
+              (p/cast (ptr i8) (runtime/query invocation 48 query 2 0 11 0))
+            head
+              (match (code/nth! (mut context) result 0)
+                (Ok [head] head)
+                (_ (do (assert false) query)))
+            value
+              (match (code/nth! (mut context) result 1)
+                (Ok [value] value)
+                (_ (do (assert false) query)))]
+        (assert-eq (match (code/text context head) (Ok [text] text) (_ ""))
+                   "Future")
+        (assert-eq value argument))
+      (assert-eq (.failed state) (: 0 u64))
+      (runtime/close! (mut state))
+      (code/close! (mut context)))
+    (compiler/free-staging-metadata! (mut metadata))
+    (types/free-table! (mut model))
+    (loader/free-session! (mut source))))

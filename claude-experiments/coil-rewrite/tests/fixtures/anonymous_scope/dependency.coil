@@ -1,0 +1,8 @@
+(defn global-helper [] (-> i64)
+  42)
+
+(module anonymousScopeDependency)
+(import "anonymousScopeOrigin" :as own)
+
+(defn read [] (-> i64)
+  (own/visible))

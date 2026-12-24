@@ -1,0 +1,104 @@
+(module rewrite.llvm_scalar_abi)
+(import "rewrite.c_abi" :as c-abi)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.signatures" :as signatures)
+(import "coil.str" :use [from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern LLVMGetTarget :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetEnumAttributeKindForName :cc (cc/C) [(ptr i8) u64] (-> u32))
+
+(extern LLVMCreateEnumAttribute :cc (cc/C) [(ptr i8) u32 u64] (-> (ptr i8)))
+
+(extern LLVMAddAttributeAtIndex :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(extern LLVMAddCallSiteAttribute :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(extern LLVMGetEnumAttributeAtIndex :cc (cc/C) [(ptr i8) u32 u32] (-> (ptr i8)))
+
+(defn convention [(state (ref llvm/Lowerer)) (sig signatures/Signature)]
+  (-> u32)
+  (match (signatures/native-cc (load (.model state)) sig)
+    (Some [id] id)
+    ; A defcc function's body is compiled for the C convention.
+    (_ (do
+         (assert (!= (signatures/defined-convention (load (.model state)) sig)
+                     0))
+         0))))
+
+(defn scalar-extension [(state (ref llvm/Lowerer))
+                        (module (ptr i8))
+                        (type u32)
+                        (native u32)] (-> u32)
+  (if (and (= native 0) (c-abi/narrow? (load (.model state)) type))
+      (c-abi/extension (from-cstr (LLVMGetTarget module))
+                       (load (.model state))
+                       type)
+      0))
+
+(defn extension-kind [(extension u32)] (-> u32)
+  (if (= extension 1)
+      (LLVMGetEnumAttributeKindForName c"signext" 7)
+      (LLVMGetEnumAttributeKindForName c"zeroext" 7)))
+
+(defn scalar-attribute! [(state (ref llvm/Lowerer))
+                         (module (ptr i8))
+                         (target (ptr i8))
+                         (index u32)
+                         (type u32)
+                         (native u32)
+                         (call bool)] (-> void)
+  (let [extension (scalar-extension state module type native)]
+    (when (!= extension 0)
+      (let [attribute
+              (LLVMCreateEnumAttribute (.context state)
+                                       (extension-kind extension)
+                                       0)]
+        (if call
+            (LLVMAddCallSiteAttribute target index attribute)
+            (LLVMAddAttributeAtIndex target index attribute))))))
+
+(defn scalar-attributes! [(state (ref llvm/Lowerer))
+                          (module (ptr i8))
+                          (target (ptr i8))
+                          (table signatures/Table)
+                          (sig signatures/Signature)
+                          (call bool)] (-> void)
+  (let [native (convention state sig)]
+    (scalar-attribute! state module target 0 (.result sig) native call)
+    (for i (range 0 (cast i64 (.count sig)))
+      (scalar-attribute! state
+                         module
+                         target
+                         (+ (cast u32 i) 1)
+                         (.type (get (.parameters table)
+                                     (+ (cast i64 (.start sig)) i)))
+                         native
+                         call))))
+
+(defn scalar-attributes-valid? [(state (ref llvm/Lowerer))
+                                (module (ptr i8))
+                                (function (ptr i8))
+                                (table signatures/Table)
+                                (sig signatures/Signature)] (-> bool)
+  (block :valid
+    (for i (range 0 (+ (cast i64 (.count sig)) 1))
+      (let [type
+              (if (= i 0)
+                  (.result sig)
+                  (.type (get (.parameters table)
+                              (+ (cast i64 (.start sig)) (- i 1)))))
+            extension
+              (scalar-extension state module type (convention state sig))]
+        (when (c-abi/narrow? (load (.model state)) type)
+          (for kind [(: 1 u32) 2]
+            (when (!= (= extension kind)
+                      (!= (p/cast u64
+                                  (LLVMGetEnumAttributeAtIndex function
+                                                               (cast u32 i)
+                                                               (extension-kind kind)))
+                          0))
+              (break :valid false))))))
+    true))

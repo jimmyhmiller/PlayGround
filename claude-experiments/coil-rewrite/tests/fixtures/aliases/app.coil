@@ -1,0 +1,14 @@
+(module rewriteAliasApp)
+(import "rewriteAliasFacade" :as facade :use [Visible callAlias Size])
+
+(defn main [] (-> i64)
+  (let [value (Visible :value (callAlias))]
+    (.value value)))
+
+; Canonical dotted annotation names bypass export visibility in the reference.
+(defn canonical-private [(value rewriteAliasOrigin.Hidden)]
+  (-> rewriteAliasOrigin.Public)
+  value)
+
+(defn sized-value [(value (array i64 Size))] (-> (array i64 facade/Size))
+  value)

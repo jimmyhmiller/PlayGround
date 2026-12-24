@@ -1,0 +1,469 @@
+(module rewrite.tests.code_syntax)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf])
+
+(defn unwrap [(result (Result (ptr i8) code/Error))] (-> (ptr i8))
+  (match result (Ok [v] v) (_ (do (assert false) (p/cast (ptr i8) 0)))))
+
+(defn allocated-nodes [(context (ref code/Context))] (-> u64)
+  (let [(mut total) (: 0 u64)]
+    (for block (.blocks (.generated context))
+      (set! total (+ total (cast u64 (.used block)))))
+    total))
+
+(deftest generated-documents-preserve-data-and-own-scopes-module-bytes-and-text
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "input"
+                               "(x [42 -7 1.5 :key \"line\\nquoted\\\"\" c\"bytes\"] ())"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root (unwrap (code/admit! (mut context) file))
+        fresh (unwrap (code/fresh-identifier! (mut context) "x"))
+        form (unwrap (code/nth! (mut context) root 0))
+        combined
+          (unwrap (code/list! (mut context) form [fresh fresh form] false))
+        document
+          (match (material/materialize! (mut context) combined a 100)
+            (Ok [v] v)
+            (_ (do (assert false) (zeroed material/Document))))
+        (mut destination) (sources/new a)
+        output
+          (match (sources/adopt-tree! (mut destination)
+                                      "generated"
+                                      (.source document)
+                                      (.tree document))
+            (Some [id] id)
+            (_ (do (assert false) 0)))
+        (mut admitted)
+          (code/new (p/cast (ptr sources/Store) (mut destination)) a)
+        copied
+          (unwrap (code/nth! (mut admitted)
+                             (unwrap (code/admit! (mut admitted) output))
+                             0))]
+    (code/close! (mut context))
+    (sources/free-store! (mut store))
+    (let [one (unwrap (code/nth! (mut admitted) copied 0))
+          two (unwrap (code/nth! (mut admitted) copied 1))
+          values
+            (unwrap (code/nth! (mut admitted)
+                               (unwrap (code/nth! (mut admitted) copied 2))
+                               1))]
+      (assert (!= one two))
+      (match (code/identifier-equal? admitted one two false)
+        (Ok [v] (assert v))
+        (_ (assert false)))
+      (match (code/float-bits admitted
+                              (unwrap (code/nth! (mut admitted) values 2)))
+        (Ok [v] (assert-eq v (: 4609434218613702656 i64)))
+        (_ (assert false)))
+      (match (code/text admitted (unwrap (code/nth! (mut admitted) values 4)))
+        (Ok [v] (assert-eq v "line\nquoted\""))
+        (_ (assert false))))
+    (code/close! (mut admitted))
+    (sources/free-store! (mut destination))))
+
+(deftest generated-document-limits-cycles-empty-roots-and-deep-traversal
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "empty"
+                               ""
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        source (unwrap (code/admit! (mut context) file))
+        builder (unwrap (code/builder! (mut context)))
+        live (unwrap (code/freeze! (mut context) builder))
+        (mut root) live]
+    (match (material/materialize! (mut context) source a 1)
+      (Ok [value]
+          (let [(mut document) value]
+            (assert-eq (len (.nodes (.tree document))) 1)
+            (material/free-document! (mut document))))
+      (_ (assert false)))
+    (for _ (range 0 20000)
+      (set! root (unwrap (code/list! (mut context) root [root] false))))
+    (let [before (allocated-nodes context)]
+      (match (material/materialize! (mut context) root a 20002)
+        (Ok [value]
+            (let [(mut document) value]
+              (assert-eq (len (.nodes (.tree document))) 20002)
+              (material/free-document! (mut document))))
+        (_ (assert false)))
+      (assert-eq (allocated-nodes context) before))
+    (match (material/materialize! (mut context) root a 32)
+      (Err [(code/Capacity)] 0)
+      (_ (assert false)))
+    (unwrap (code/push! (mut context) builder live))
+    (match (material/materialize! (mut context) live a 100)
+      (Err [error] (match error (code/Cyclic [_] 0) (_ (assert false))))
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest exact-source-replacement-preserves-siblings-and-does-not-walk-the-result
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "replace"
+                               "(root (keep 1) [(change 2) (keep 3)] '(change 4))"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        admitted (unwrap (code/admit! (mut context) file))
+        root (unwrap (code/nth! (mut context) admitted 0))
+        keep (unwrap (code/nth! (mut context) root 1))
+        vector (unwrap (code/nth! (mut context) root 2))
+        quoted (unwrap (code/nth! (mut context) root 3))
+        target (unwrap (code/nth! (mut context) vector 0))
+        other (unwrap (code/nth! (mut context) vector 1))
+        fresh (unwrap (code/fresh-identifier! (mut context) "introduced"))
+        replacement
+          (unwrap (code/list! (mut context) target [fresh target] false))
+        result
+          (unwrap (material/replace-source! (mut context)
+                                            root
+                                            target
+                                            replacement))
+        changed (unwrap (code/nth! (mut context) result 2))]
+    (assert (!= result root))
+    (assert (!= changed vector))
+    (assert-eq (unwrap (code/nth! (mut context) result 1)) keep)
+    (assert-eq (unwrap (code/nth! (mut context) result 3)) quoted)
+    (assert-eq (unwrap (code/nth! (mut context) changed 0)) replacement)
+    (assert-eq (unwrap (code/nth! (mut context) changed 1)) other)
+    (assert-eq (unwrap (code/nth! (mut context) vector 0)) target)
+    (assert-eq (unwrap (code/nth! (mut context) replacement 0)) fresh)
+    (assert-eq (unwrap (code/nth! (mut context) replacement 1)) target)
+    (assert-eq (unwrap (material/replace-source! (mut context)
+                                                 root
+                                                 root
+                                                 replacement))
+               replacement)
+    (match (material/replace-source! (mut context) keep target replacement)
+      (Err [(code/MissingSource)] 0)
+      (_ (assert false)))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest written-calls-survive-replacement-and-source-projection
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "written"
+                               "(outer (inner 1) (inner 2))"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        admitted (unwrap (code/admit! (mut context) file))
+        original (unwrap (code/nth! (mut context) admitted 0))
+        (mut root) original
+        (mut written) (HashMap::new-scalar [u64 (ptr i8)] a)
+        (mut copies) (ArrayList::new [material/Written] a)
+        replacement
+          (unwrap (code/fresh-identifier! (mut context) "replacement"))]
+    (for ordinal [1 2]
+      (let [target (unwrap (code/nth! (mut context) root ordinal))
+            rewritten
+              (unwrap (material/replace-source-with! (mut context)
+                                                     root
+                                                     target
+                                                     replacement
+                                                     (p/cast (ptr (HashMap u64
+                                                                           (ptr i8)))
+                                                             (mut written))))]
+        (match (material/materialize-tracked! (mut context)
+                                              rewritten
+                                              a
+                                              2
+                                              (mut written)
+                                              (mut copies))
+          (Err [(code/Capacity)] (assert-eq (len copies) 0))
+          (_ (assert false)))
+        (let [document
+                (match (material/materialize-tracked! (mut context)
+                                                      rewritten
+                                                      a
+                                                      100
+                                                      (mut written)
+                                                      (mut copies))
+                  (Ok [document] document)
+                  (_ (do (assert false) (zeroed material/Document))))
+              projected
+                (match (sources/adopt-tree! (mut store)
+                                            "projected"
+                                            (.source document)
+                                            (.tree document))
+                  (Some [file] file)
+                  (_ (do (assert false) 0)))
+              admitted (unwrap (code/admit! (mut context) projected))]
+          (for copy copies
+            (set! (mut written)
+                  (p/cast u64
+                          (code/pointer context
+                                        (sources/Site
+                                          :file projected
+                                          :node (.node copy))))
+                  (.raw copy)))
+          (clear! (mut copies))
+          (set! root (unwrap (code/nth! (mut context) admitted 0)))
+          (assert-eq (match (get written (p/cast u64 root))
+                       (Some [raw] raw)
+                       (_ (p/cast (ptr i8) 0)))
+                     original))))
+    (let [first (unwrap (code/nth! (mut context) original 1))
+          second (unwrap (code/nth! (mut context) original 2))]
+      (assert-eq (match (code/integer context
+                                      (unwrap (code/nth! (mut context) first 1)))
+                   (Ok [n] n)
+                   (_ 0))
+                 1)
+      (assert-eq (match (code/integer context
+                                      (unwrap (code/nth! (mut context) second 1)))
+                   (Ok [n] n)
+                   (_ 0))
+                 2))
+    (let [mimic (unwrap (code/list! (mut context) root [replacement] false))
+          _origin (code/inherit! (mut context) root mimic)
+          combined (unwrap (code/list! (mut context) root [root mimic] true))]
+      (match (material/materialize-tracked! (mut context)
+                                            combined
+                                            a
+                                            100
+                                            (mut written)
+                                            (mut copies))
+        (Ok [value]
+            (let [(mut document) value]
+              (assert-eq (len copies) 1)
+              (material/free-document! (mut document))))
+        (_ (assert false))))
+    (free! (mut written))
+    (free! (mut copies))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(deftest exact-source-replacement-uses-an-explicit-deep-path
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)
+        (mut store) (sources/new a)]
+    (for _ (range 0 20000) (push-str! (mut text) "("))
+    (push-str! (mut text) "1")
+    (for _ (range 0 20000) (push-str! (mut text) ")"))
+    (let [file
+            (match (sources/add! (mut store)
+                                 a
+                                 "deep"
+                                 (str text)
+                                 (reader/default-reader-config))
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+          admitted (unwrap (code/admit! (mut context) file))
+          root (unwrap (code/nth! (mut context) admitted 0))
+          (mut target) root
+          replacement (unwrap (code/fresh-identifier! (mut context) "leaf"))]
+      (for _ (range 0 20000)
+        (set! target (unwrap (code/nth! (mut context) target 0))))
+      (let [(mut result)
+              (unwrap (material/replace-source! (mut context)
+                                                root
+                                                target
+                                                replacement))]
+        (for _ (range 0 20000)
+          (set! result (unwrap (code/nth! (mut context) result 0))))
+        (assert (= (p/cast u64 result) (p/cast u64 replacement))))
+      (code/close! (mut context)))
+    (free! (mut text))
+    (sources/free-store! (mut store))))
+
+(deftest floating-document-spelling-reinterprets-bits-without-changing-values
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        file
+          (match (sources/add! (mut store)
+                               a
+                               "floats"
+                               "(0.5 1.5 -0.0)"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (assert false) (: 0 u32)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (unwrap (code/nth! (mut context)
+                             (unwrap (code/admit! (mut context) file))
+                             0))
+        (mut document)
+          (match (material/materialize! (mut context) root a 20)
+            (Ok [document] document)
+            (_ (assert false) (zeroed material/Document)))]
+    (assert-eq (slice (.source document)) "(0.5 1.5 -0.0)")
+    (let [numbers (.numbers (.tree document))]
+      (assert-eq (get numbers 0) (: 4602678819172646912 i64))
+      (assert-eq (get numbers 1) (: 4609434218613702656 i64))
+      (assert-eq (get numbers 2) (: -9223372036854775808 i64)))
+    (material/free-document! (mut document))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))
+
+(import "rewrite.code_locations" :as locations)
+
+(deftest materialized-origins-survive-independent-file-namespaces-and-close-orders
+  (let [a (malloc-allocator)
+        (mut original) (sources/new a)
+        file
+          (match (sources/add! (mut original)
+                               a
+                               "original.coil"
+                               "\n  (assert false)\n"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut original)) a)
+        form
+          (unwrap (code/nth! (mut context)
+                             (unwrap (code/admit! (mut context) file))
+                             0))
+        unlocated (unwrap (code/fresh-identifier! (mut context) "fresh"))
+        pair (unwrap (code/list! (mut context) form [form unlocated] false))
+        document
+          (match (material/materialize! (mut context) pair a 100)
+            (Ok [document] document)
+            (_ (do (assert false) (zeroed material/Document))))
+        (mut intermediate) (sources/new a)
+        _padding
+          (sources/add! (mut intermediate)
+                        a
+                        "padding"
+                        "unused"
+                        (reader/default-reader-config))
+        projected
+          (match (sources/adopt-tree! (mut intermediate)
+                                      "generated"
+                                      (.source document)
+                                      (.tree document))
+            (Some [file] file)
+            (_ (do (assert false) 0)))
+        (mut second)
+          (code/new (p/cast (ptr sources/Store) (mut intermediate)) a)]
+    (code/close! (mut context))
+    (sources/free-store! (mut original))
+    (let [root
+            (unwrap (code/nth! (mut second)
+                               (unwrap (code/admit! (mut second) projected))
+                               0))
+          document
+            (match (material/materialize! (mut second) root a 100)
+              (Ok [document] document)
+              (_ (do (assert false) (zeroed material/Document))))
+          (mut final) (sources/new a)
+          projected
+            (match (sources/adopt-tree! (mut final)
+                                        "generated-again"
+                                        (.source document)
+                                        (.tree document))
+              (Some [file] file)
+              (_ (do (assert false) 0)))
+          (mut third) (code/new (p/cast (ptr sources/Store) (mut final)) a)]
+      (code/close! (mut second))
+      (sources/free-store! (mut intermediate))
+      (let [root
+              (unwrap (code/nth! (mut third)
+                                 (unwrap (code/admit! (mut third) projected))
+                                 0))
+            written (unwrap (code/nth! (mut third) root 0))
+            fresh (unwrap (code/nth! (mut third) root 1))]
+        (match (locations/text! third written 33)
+          (Ok [value] (assert-eq value "original.coil"))
+          (_ (assert false)))
+        (match (locations/text! third written 0)
+          (Ok [value] (assert-eq value "(assert false)"))
+          (_ (assert false)))
+        (match (locations/coordinate! third written 40)
+          (Ok [value] (assert-eq value (: 2 u64)))
+          (_ (assert false)))
+        (match (locations/coordinate! third written 41)
+          (Ok [value] (assert-eq value (: 3 u64)))
+          (_ (assert false)))
+        (match (code/origin-of third fresh) (Ok [(None)] 0) (_ (assert false)))
+        (match (locations/text! third fresh 33)
+          (Ok [value] (assert-eq value ""))
+          (_ (assert false)))
+        (match (locations/coordinate! third fresh 40)
+          (Ok [value] (assert-eq value (: 0 u64)))
+          (_ (assert false))))
+      (code/close! (mut third))
+      (sources/free-store! (mut final)))))
+
+(deftest failed-origin-admission-rolls-back-region-and-origin-lookups
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        input
+          (match (sources/add! (mut store)
+                               a
+                               "input"
+                               "(a b)"
+                               (reader/default-reader-config))
+            (Ok [file] file)
+            (_ (do (assert false) 0)))
+        (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+        root
+          (unwrap (code/nth! (mut context)
+                             (unwrap (code/admit! (mut context) input))
+                             0))
+        (mut document)
+          (match (material/materialize! (mut context) root a 100)
+            (Ok [document] document)
+            (_ (do (assert false) (zeroed material/Document))))
+        metadata (.context (.tree document))
+        saved
+          (match (get (.origins metadata) (: 1 u32))
+            (Some [(Some [site])] site)
+            (_ (do (assert false) (zeroed sources/Site))))
+        _invalid
+          (set! (mut (.origins metadata))
+                (: 2 u32)
+                (Some (sources/Site :file (.file saved) :node 4294967295)))
+        projected
+          (match (sources/adopt-tree! (mut store)
+                                      "invalid-origin"
+                                      (.source document)
+                                      (.tree document))
+            (Some [file] file)
+            (_ (do (assert false) 0)))
+        before-regions (len (.regions context))
+        before-origins (len (.origins context))]
+    (for _ (range 0 2)
+      (match (code/admit! (mut context) projected)
+        (Err [(code/InvalidHandle)] 0)
+        (_ (assert false)))
+      (assert-eq (len (.regions context)) before-regions)
+      (assert-eq (len (.origins context)) before-origins)
+      (match (code/text context (unwrap (code/nth! (mut context) root 0)))
+        (Ok [text] (assert-eq text "a"))
+        (_ (assert false))))
+    (code/close! (mut context))
+    (sources/free-store! (mut store))))

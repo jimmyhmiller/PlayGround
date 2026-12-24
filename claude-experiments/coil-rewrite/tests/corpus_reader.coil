@@ -1,0 +1,110 @@
+(module rewrite.tests.corpus_reader)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.tests.reader_compare" :use [equivalent?])
+(import "coil.reader" :as reader)
+(import "coil.fs" :as fs)
+(import "coil.str" :use [from-cstr])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.scratch" :use [ScratchArena])
+
+(defn validate [(path (slice u8))] (-> bool)
+  (let [(mut arena) (zeroed ScratchArena)
+        ar (ScratchArena::init (mut arena) (malloc-allocator))
+        a (allocator ar)
+        result
+          (match (fs/read-file a path)
+            (Err [_] (do (println "cannot read {}" path) false))
+            (Ok [src]
+                (let [reference (reader/read-all a src 0)
+                      candidate
+                        (syntax/read-source a
+                                            a
+                                            src
+                                            (reader/default-reader-config))]
+                  (match reference
+                    (Err [expected]
+                         (match candidate
+                           (Ok [_]
+                               (do
+                                 (println "unexpected acceptance: {}" path)
+                                 false))
+                           (Err [got]
+                                (let [same
+                                        (and (= (.lo expected) (.lo got))
+                                             (= (.hi expected) (.hi got))
+                                             (= (.msg expected) (.msg got)))]
+                                  (when (not same)
+                                    (println "diagnostic differs: {}\nreference {}..{}: {}\ncandidate {}..{}: {}"
+                                             path
+                                             (.lo expected)
+                                             (.hi expected)
+                                             (.msg expected)
+                                             (.lo got)
+                                             (.hi got)
+                                             (.msg got)))
+                                  same))))
+                    (Ok [forms]
+                        (match candidate
+                          (Err [d]
+                               (do
+                                 (println "unexpected rejection: {}: {}"
+                                          path
+                                          (.msg d))
+                                 false))
+                          (Ok [tree]
+                              (if (not (equivalent? a tree src forms))
+                                  (do
+                                    (println "semantic reader mismatch: {}"
+                                             path)
+                                    false)
+                                  (match (reader/tokenize-with a
+                                                               src
+                                                               (reader/default-reader-config))
+                                    (Err [_] false)
+                                    (Ok [tokens]
+                                        (match (syntax/from-tokens a
+                                                                   (len src)
+                                                                   (load tokens))
+                                          (Err [_] false)
+                                          (Ok [other]
+                                              (let [(mut same)
+                                                      (= (len (.nodes tree))
+                                                         (len (.nodes other)))]
+                                                (when same
+                                                  (for i (range 0
+                                                                (len (.nodes tree)))
+                                                    (let [x
+                                                            (get (.nodes tree)
+                                                                 i)
+                                                          y
+                                                            (get (.nodes other)
+                                                                 i)]
+                                                      (when (not (and (= (.lo x)
+                                                                         (.lo y))
+                                                                      (= (.hi x)
+                                                                         (.hi y))
+                                                                      (= (.first x)
+                                                                         (.first y))
+                                                                      (= (.next x)
+                                                                         (.next y))
+                                                                      (= (.tag x)
+                                                                         (.tag y))))
+                                                        (set! same false)))))
+                                                (when (not same)
+                                                  (println "structure differs: {}"
+                                                           path))
+                                                same)))))))))))))]
+    (close! ar)
+    result))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (<= argc 1)
+      (do (println "usage: reader-corpus FILE.coil ...") 2)
+      (let [(mut failures) 0]
+        (for i (range 1 (cast i64 argc))
+          (when (not (validate (from-cstr (load (index argv i)))))
+            (set! failures (+ failures 1))))
+        (println "reader corpus: {} files, {} mismatches"
+                 (- (cast i64 argc) 1)
+                 failures)
+        (if (= failures 0) 0 1))))

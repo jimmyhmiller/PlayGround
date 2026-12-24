@@ -1,0 +1,6 @@
+(module rewrite.command_failure)
+
+(defstruct Failure [(message (slice u8)) (status i64)])
+
+(defn failure [(message (slice u8))] (-> Failure)
+  (Failure :message message :status 1))

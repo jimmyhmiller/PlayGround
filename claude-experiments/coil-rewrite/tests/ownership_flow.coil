@@ -1,0 +1,301 @@
+(module rewrite.tests.ownership_flow)
+(import "rewrite.ownership_flow" :as flow)
+(import "rewrite.tests.ownership_types" :as fixture)
+(import "rewrite.tests.type_fixtures" :use [environment])
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "coil.str" :use [StrBuf])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+
+(defn analyze! [(text (slice u8))] (-> (Result flow/Plan flow/Error))
+  (let [a (malloc-allocator)
+        (mut source) (StrBuf::new a)]
+    (push-str! (mut source)
+               "(module coil.core) (deftrait Drop [Self] (drop [(x (mut Self))] (-> void)))
+       (module app) (import \"coil.core\" :use [Drop]) (defstruct Owner [(value i64)])
+       (impl Drop Owner (drop [(x (mut Owner))] (-> void) (do)))
+       (defn consume [(x Owner)] (-> i64) 0)
+       (defn inspect [(x (ref Owner))] (-> i64) 0) ")
+    (push-str! (mut source) text)
+    (let [(mut f) (fixture/fixture (str source))
+          owner
+            (declarations/lookup (.index (.source f))
+                                 (modules/lookup (.graph (.source f))
+                                                 (names/find (.symbols (.source f))
+                                                             "app"))
+                                 (names/find (.symbols (.source f)) "main"))
+          sig
+            (match (get (.functions (.sigs f)) owner)
+              (Some [sig] sig)
+              (_ (do (assert false) (zeroed signatures/Signature))))
+          (mut registry) (instances/new a)
+          (mut body)
+            (match (bodies/check-traits! (mut (.model f))
+                                         (mut (.symbols (.source f)))
+                                         (environment (.source f))
+                                         (.sigs f)
+                                         owner
+                                         64
+                                         (mut registry)
+                                         (.parameters f)
+                                         (.fields f)
+                                         (mut (.bound f))
+                                         (mut (.traits f)))
+              (Ok [body] body)
+              (_ (do (assert false) (zeroed bodies/Body))))
+          result
+            (flow/plan! (mut (.ownership f))
+                        (mut (.model f))
+                        (.traits f)
+                        (.fields f)
+                        (mut (.bound f))
+                        (.parameters f)
+                        (.sigs f)
+                        sig
+                        (flow/Escapes
+                          :calls
+                            (HashMap::new-scalar [u32 bool] (malloc-allocator))
+                          :take false
+                          :forget false
+                          :cleanups
+                            (HashMap::new-scalar [u32 u32] (malloc-allocator)))
+                        (mut body))]
+      (bodies/free-body! (mut body))
+      (instances/free-table! (mut registry))
+      (fixture/close! (mut f))
+      (free! (mut source))
+      result)))
+
+(deftest consuming-an-owner-prevents-a-second-consume-or-borrow
+  (for text ["(defn main [] (-> i64) (let [x (Owner :value 7)] (consume x) (consume x)))"
+             "(defn main [] (-> i64) (let [x (Owner :value 7)] (consume x) (inspect x)))"]
+    (match (analyze! text)
+      (Err [(flow/Moved [_ _])] 0)
+      (Ok [plan]
+          (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+          (assert false))
+      (_ (assert false)))))
+
+(deftest borrowing-preserves-the-owner-and-cleanup-is-planned-on-scope-exit
+  (match (analyze! "(defn main [] (-> i64) (let [x (Owner :value 7)] (inspect x) (inspect x) 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.owners plan)) 1)
+          (assert-eq (len (.cleanups plan)) 1)
+          (assert (not (.before (get (.cleanups plan) 0))))
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest branches-must-agree-on-surviving-owner-state
+  (match (analyze! "(defn main [(flag bool)] (-> i64) (let [x (Owner :value 7)] (if flag (consume x) 0) 42))")
+    (Err [(flow/Join [_ _ _ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false)))
+  (match (analyze! "(defn main [(flag bool)] (-> i64) (let [x (Owner :value 7)] (if flag (consume x) (consume x)) 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 0)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest loop-backedges-cannot-consume-an-owner-from-the-enclosing-scope
+  (match (analyze! "(defn main [] (-> i64) (let [x (Owner :value 7)] (loop (consume x))))")
+    (Err [(flow/Join [_ _ _ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false)))
+  (match (analyze! "(defn main [] (-> i64) (loop (let [x (Owner :value 7)] (break 42))))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (assert (.before (get (.cleanups plan) 0)))
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest moved-returns-transfer-ownership-and-live-parameters-leave-one-cleanup
+  (match (analyze! "(defn main [(x Owner)] (-> Owner) x)")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 0)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false)))
+  (match (analyze! "(defn main [(x Owner)] (-> i64) (inspect x) 42)")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest overwrite-drops-only-the-current-live-value-and-reinitializes-a-moved-slot
+  (for text ["(defprimitive put :store!) (defn main [] (-> i64) (let [(mut x) (Owner :value 7)] (put x (Owner :value 8)) 42))"
+             "(defprimitive put :store!) (defn main [] (-> i64) (let [(mut x) (Owner :value 7)] (consume x) (put x (Owner :value 8)) 42))"]
+    (match (analyze! text)
+      (Ok [plan]
+          (let [(mut plan) plan]
+            (assert-eq (len (.cleanups plan))
+                       (if (match (find text "(consume x)")
+                             (Some [_] true)
+                             (_ false))
+                           1
+                           2))
+            (flow/free-plan! (mut plan))))
+      (_ (assert false)))))
+
+(deftest discarded-owner-results-have-their-own-cleanup-and-locals-leave-in-reverse-order
+  (match (analyze! "(defn main [] (-> i64) (let [x (Owner :value 7) y (Owner :value 8)] (Owner :value 9) 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 3)
+          (assert-eq (.owner (get (.cleanups plan) 1)) (: 1 u32))
+          (assert-eq (.owner (get (.cleanups plan) 2)) (: 0 u32))
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest break-paths-agree-on-enclosing-owner-state-and-unreachable-code-does-not-consume
+  (match (analyze! "(defn main [(flag bool)] (-> i64) (let [x (Owner :value 7)] (loop (if flag (do (consume x) (break 42)) (break 17)))))")
+    (Err [(flow/Join [_ _ _ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false)))
+  (match (analyze! "(defn main [] (-> i64) (let [x (Owner :value 7)] (loop (break 42) (consume x)) (inspect x) 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest taking-an-owner-from-a-borrow-rejects-and-a-borrowed-rvalue-gets-call-cleanup
+  (match (analyze! "(defprimitive fetch :load) (defn main [(x (ref Owner))] (-> Owner) (fetch x))")
+    (Err [(flow/BorrowedMove [_ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false)))
+  (match (analyze! "(defn main [] (-> i64) (inspect (Owner :value 7)))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (assert (not (.before (get (.cleanups plan) 0))))
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest an-unused-binding-expression-does-not-consume-and-fresh-call-arguments-transfer
+  (for text ["(defn main [] (-> i64) (let [x (Owner :value 7)] x (consume x) 42))"
+             "(defn main [] (-> i64) (consume (Owner :value 7)) 42)"]
+    (match (analyze! text)
+      (Ok [plan]
+          (let [(mut plan) plan]
+            (assert-eq (len (.cleanups plan)) 0)
+            (flow/free-plan! (mut plan))))
+      (_ (assert false)))))
+
+(deftest raw-pointer-stores-do-not-drop-the-old-destination-value
+  (match (analyze! "(defprimitive put :store!) (defn main [(x (ptr Owner))] (-> i64) (put x (Owner :value 7)) 42)")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 0)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest continue-cleans-iteration-locals-and-preserves-enclosing-owner-state
+  (match (analyze! "(defn main [] (-> i64) (loop (let [x (Owner :value 7)] (continue))))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (assert (.before (get (.cleanups plan) 0)))
+          (flow/free-plan! (mut plan))))
+    (_ (assert false)))
+  (match (analyze! "(defn main [] (-> i64) (let [x (Owner :value 7)] (loop (consume x) (continue))))")
+    (Err [(flow/Join [_ _ _ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false))))
+
+(deftest a-labeled-exit-cleans-intervening-scopes-exactly-once
+  (match (analyze! "(defn main [] (-> i64) (block* :done (let [x (Owner :value 7)] (loop (break :done 42)))))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (assert (.before (get (.cleanups plan) 0)))
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest an-explicitly-borrowed-fresh-owner-can-transfer-into-a-lexical-binding
+  (for text ["(defn main [] (-> i64) (let [x (mut (Owner :value 7))] 42))"
+             "(defn touch [(x (mut Owner))] (-> i64) 42)
+               (defn main [] (-> i64) (let [(mut x) (mut (Owner :value 7))] (touch (mut x)) 42))"]
+    (match (analyze! text)
+      (Ok [plan]
+          (let [(mut plan) plan]
+            (assert-eq (len (.cleanups plan)) 1)
+            (flow/free-plan! (mut plan))))
+      (_ (assert false))))
+  (match (analyze! "(defn main [] (-> i64) (let [x (mut (Owner :value 7))] (consume x) (consume x)))")
+    (Err [(flow/Moved [_ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false))))
+
+(deftest ordinary-affine-bindings-transfer-source-state-through-alias-chains
+  (for text ["(defn main [] (-> i64) (let [x (Owner :value 7) y x] (consume x) 42))"
+             "(defn main [] (-> i64) (let [x (Owner :value 7) y x z y] (consume y) 42))"
+             "(defn main [(x Owner)] (-> i64) (let [y x] (consume x) 42))"]
+    (match (analyze! text)
+      (Err [(flow/Moved [_ _])] 0)
+      (Ok [plan]
+          (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+          (assert false))
+      (_ (assert false))))
+  (match (analyze! "(defn main [] (-> i64) (let [x (Owner :value 7) y x z y] 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.cleanups plan)) 1)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest borrowed-parameters-and-explicit-loans-do-not-become-owned-bindings
+  (match (analyze! "(defn main [(x (ref Owner))] (-> i64) (let [y x] (inspect x) (inspect y) 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.owners plan)) 0)
+          (assert-eq (len (.cleanups plan)) 0)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false)))
+  (match (analyze! "(defn main [] (-> i64) (let [(mut x) (Owner :value 7) y (mut x)] (inspect y) (inspect x) 42))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.owners plan)) 1)
+          (assert-eq (len (.cleanups plan)) 1)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false))))
+
+(deftest named-match-payloads-remain-borrowed-and-have-no-second-owner
+  (match (analyze! "(defsum Choice (Empty) (Full [(x Owner)]))
+      (defn main [] (-> i64) (let [s (Full :x (Owner :value 7))]
+        (match s (Empty [] 42) (Full [x] (inspect x) 42))))")
+    (Ok [plan]
+        (let [(mut plan) plan]
+          (assert-eq (len (.owners plan)) 1)
+          (assert-eq (len (.cleanups plan)) 1)
+          (flow/free-plan! (mut plan))))
+    (_ (assert false)))
+  (match (analyze! "(defsum Choice (Empty) (Full [(x Owner)]))
+      (defn main [] (-> i64) (let [s (Full :x (Owner :value 7))]
+        (match s (Empty [] 42) (Full [x] (consume x) 42))))")
+    (Err [(flow/BorrowedMove [_ _])] 0)
+    (Ok [plan]
+        (let [(mut plan) plan] (flow/free-plan! (mut plan)))
+        (assert false))
+    (_ (assert false))))

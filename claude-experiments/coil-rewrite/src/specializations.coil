@@ -1,0 +1,692 @@
+(module rewrite.specializations)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.trait_bounds" :as bounds)
+(import "rewrite.trait_queries" :as query)
+(import "rewrite.trait_requirement_queries" :as applied)
+(import "coil.try" :use [try try!])
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+; Instance IDs have their own namespace. A source declaration can own many
+; instances; declaration IDs must never be passed to an instance signature map.
+; Ordered argument tuples live in one pool, never one heap array per instance.
+(defstruct Instance [(owner u32) (start u32) (count u32) (next u32)])
+
+; Optional session-report provenance is borrowed, never retained by an ordinary
+; specialization table. One record names a source dispatch; as in the original,
+; its first concrete artifact wins across repeated generic caller instances.
+(defstruct TraitUse
+  [(caller u32)
+   (trait u32)
+   (implementation u32)
+   (method u32)
+   (instance u32)
+   (next u32)])
+
+(defstruct Provenance [(uses (ArrayList TraitUse)) (buckets (HashMap u64 u32))])
+
+(defn new-provenance [(a (dyn Allocator))] (-> Provenance)
+  (Provenance
+    :uses (ArrayList::new [TraitUse] a)
+    :buckets (HashMap::new-scalar [u64 u32] a)))
+
+(defn free-provenance! [(source (mut Provenance))] (-> void)
+  (free! (mut (.uses source)))
+  (free! (mut (.buckets source))))
+
+(defn record-use! [(source (ptr Provenance))
+                   (caller u32)
+                   (trait u32)
+                   (implementation u32)
+                   (method u32)
+                   (instance u32)] (-> bool)
+  (block :record
+    (when (= (p/cast u64 source) 0) (break :record true))
+    (let [hash
+            (types/fingerprint caller (cast u64 trait) [implementation method])
+          first
+            (match (get (.buckets source) hash) (Some [id] id) (_ (: 0 u32)))
+          (mut at) first]
+      (loop (when (= at 0) (break))
+        (let [entry (get (.uses source) (- (cast i64 at) 1))]
+          (when (and (= (.caller entry) caller)
+                     (= (.trait entry) trait)
+                     (= (.implementation entry) implementation)
+                     (= (.method entry) method))
+            (break :record true))
+          (set! at (.next entry))))
+      (when (>= (len (.uses source)) 4294967295) (break :record false))
+      (push! (mut (.uses source))
+             (TraitUse
+               :caller caller
+               :trait trait
+               :implementation implementation
+               :method method
+               :instance instance
+               :next first))
+      (set! (mut (.buckets source)) hash (cast u32 (len (.uses source))))
+      true)))
+
+(defstruct Table
+  [(instances (ArrayList Instance))
+   (arguments (ArrayList u32))
+   (buckets (HashMap u64 u32))
+   (signatures signatures/Table)
+   (traits (ptr traits/Context))
+   (provenance (ptr Provenance))])
+
+(defsum Error
+  (Metadata)
+  (MissingSignature [(owner u32)])
+  (InvalidArgument [(id u32)])
+  (Arity [(owner u32) (expected u32) (actual u32)])
+  (Bound [(owner u32) (position u32) (trait u32) (argument u32)])
+  (Query [(error query/Error)])
+  (Kind [(error kinds/Error)])
+  (Storage [(error types/Error)])
+  (Limit))
+
+; Ready means argument binding completed, not that layout, ownership, ABI or a
+; body has been validated. Symbolic type arguments can bind successfully too.
+; Pending publishes neither an instance nor a callable signature.
+(defsum Request (Ready [(id u32)]) (Pending))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (let [(mut instances) (ArrayList::new [Instance] a)]
+    (push! (mut instances) (zeroed Instance))
+    (Table
+      :instances instances
+      :arguments (ArrayList::new [u32] a)
+      :buckets (HashMap::new-scalar [u64 u32] a)
+      :signatures (signatures/new a)
+      :traits (p/cast (ptr traits/Context) 0)
+      :provenance (p/cast (ptr Provenance) 0))))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.instances table)))
+  (free! (mut (.arguments table)))
+  (free! (mut (.buckets table)))
+  (signatures/free-table! (mut (.signatures table))))
+
+(defn arguments [(table Table) (id u32)] (-> (slice u32))
+  (let [instance (get (.instances table) (cast i64 id))]
+    (subslice (slice (.arguments table))
+              (cast i64 (.start instance))
+              (+ (cast i64 (.start instance)) (cast i64 (.count instance))))))
+
+(defn find [(table Table) (owner u32) (args (slice u32)) (hash u64)] (-> u32)
+  (let [(mut id) (match (get (.buckets table) hash) (Some [id] id) (None [] 0))]
+    (loop (when (= id 0) (break))
+      (let [entry (get (.instances table) (cast i64 id))
+            (mut same)
+              (and (= owner (.owner entry))
+                   (= (len args) (cast i64 (.count entry))))]
+        (when same
+          (for i (range 0 (len args))
+            (when (!= (get args i)
+                      (get (.arguments table) (+ (cast i64 (.start entry)) i)))
+              (set! same false)
+              (break))))
+        (when same (break))
+        (set! id (.next entry))))
+    id))
+
+(defn check-bound! [(model (mut types/Table))
+                    (metadata traits/Context)
+                    (owner u32)
+                    (position u32)
+                    (ordinal u32)
+                    (actual u32)
+                    (replacements (HashMap u32 u32))
+                    (caller u32)] (-> (Result bool Error))
+  (block
+    :function
+      (let [trait
+              (get (bounds/traits (.bounds metadata) owner position)
+                   (cast i64 ordinal))
+            (mut wanted)
+              (match (bounds/arguments! (.bounds metadata)
+                                        (mut model)
+                                        owner
+                                        position
+                                        ordinal
+                                        replacements)
+                (Ok [values] values)
+                (Err [error]
+                     (break
+                       :function
+                         (Err (match error
+                                (bounds/Storage [error] (Storage error))
+                                (_ (Metadata)))))))
+            result
+              (try
+                (let [parameter (get (.nodes model) (cast i64 actual))]
+                  (when (= (.kind parameter) k/PARAMETER)
+                    (let [proven
+                            (try! (match (bounds/entails-canonical! (.bounds metadata)
+                                                                    (mut model)
+                                                                    (cast u32
+                                                                          (p/udiv (.identity parameter)
+                                                                                  4294967296))
+                                                                    (cast u32
+                                                                          (.identity parameter))
+                                                                    trait
+                                                                    (slice wanted))
+                                    (Ok [yes] (Ok [bool Error] yes))
+                                    (Err [error]
+                                         (Err [bool Error]
+                                              (match error
+                                                (bounds/Storage [error]
+                                                                (Storage error))
+                                                (_ (Metadata)))))))]
+                      (when proven (break :try (Ok true))))))
+                (let [answer
+                        (try! (match (applied/query-context-expanded! (mut model)
+                                                                      (.impls metadata)
+                                                                      (.bounds metadata)
+                                                                      (.associated metadata)
+                                                                      trait
+                                                                      actual
+                                                                      (slice wanted)
+                                                                      caller)
+                                (Ok [answer] (Ok [query/Answer Error] answer))
+                                (Err [error]
+                                     (Err [query/Answer Error] (Query error)))))]
+                  (match answer
+                    (query/No [] (Err (Bound owner position trait actual)))
+                    (query/Pending [] (Ok false))
+                    (query/Ambiguous [_ _] (Ok (= (len wanted) 0)))
+                    (_ (Ok true)))))]
+        (free! (mut wanted))
+        result)))
+
+; Build physical parameters before publishing any instance storage. Expanded
+; elements retain the value-copy boundary of their generic pack binder.
+(defn physical-parameters! [(model types/Table)
+                            (source signatures/Table)
+                            (sig signatures/Signature)
+                            (rewritten (slice u32))]
+  (-> (Result (ArrayList signatures/Parameter) Error))
+  (let [(mut output)
+          (ArrayList::new [signatures/Parameter] (.alc (.nodes model)))
+        (mut failure) (None [Error])]
+    (for i (range 0 (cast i64 (.count sig)))
+      (let [original (get (.parameters source) (+ (cast i64 (.start sig)) i))
+            value (get rewritten i)
+            node (get (.nodes model) (cast i64 value))
+            packed (!= (p/iand (.flags original) (: 2 u32)) 0)]
+        (if packed
+            (if (!= (.kind node) k/TYPE-PACK)
+                (set! failure (Some (Storage (types/PackPlacement value))))
+                (for element (types/arguments model value)
+                  (let [(mut parameter) original
+                        kind (.kind (get (.nodes model) (cast i64 element)))]
+                    (set! (.type parameter) element)
+                    (set! (.flags parameter)
+                          (p/iand (.flags parameter) (: 4294967293 u32)))
+                    (when (or (= kind k/ARRAY)
+                              (= kind k/NOMINAL)
+                              (= kind k/APPLICATION)
+                              (= kind k/DYNAMIC-TRAIT))
+                      (set! (.flags parameter)
+                            (p/ior (.flags parameter) signatures/COPY-VALUE)))
+                    (push! (mut output) parameter))))
+            (let [(mut parameter) original
+                  kind (.kind node)]
+              (when (= kind k/TYPE-PACK)
+                (set! failure (Some (Storage (types/PackPlacement value)))))
+              (when (and (= (.kind (get (.nodes model)
+                                        (cast i64 (.type original))))
+                            k/PARAMETER)
+                         (or (= kind k/ARRAY)
+                             (= kind k/NOMINAL)
+                             (= kind k/APPLICATION)
+                             (= kind k/DYNAMIC-TRAIT)))
+                (set! (.flags parameter)
+                      (p/ior (.flags parameter) signatures/COPY-VALUE)))
+              (set! (.type parameter) value)
+              (push! (mut output) parameter)))))
+    (match failure
+      (Some [error] (free! (mut output)) (Err error))
+      (None [] (Ok output)))))
+
+; The source signature/kind tables are immutable snapshots of one compilation.
+; Registry and model belong to that same compilation, never a persistent cache.
+; Bounds require canonical trait evidence from the borrowed immutable context.
+; Without it they remain pending; pack expansion remains a separate obligation.
+(defn append-context! [(table (mut Table))
+                       (model (mut types/Table))
+                       (source signatures/Table)
+                       (parameters kinds/Table)
+                       (env resolver/Environment)
+                       (owner u32)
+                       (args (slice u32))
+                       (caller u32)]
+  (-> (Result Request Error))
+  (let [a (.alc (.instances table))
+        (mut failure) (None [Error])
+        (mut ready) true
+        (mut packed) false
+        (mut expand) false
+        (mut supplied) (ArrayList::new [u32] a)
+        (mut roots) (ArrayList::new [u32] a)
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)
+        (mut result) (Pending)]
+    ; Copy arguments before interning parameter keys can relocate the type pool.
+    (for arg args
+      (when (or (= arg 0) (>= (cast i64 arg) (len (.nodes model))))
+        (set! failure (Some (InvalidArgument arg))))
+      (when (and (!= arg 0)
+                 (< (cast i64 arg) (len (.nodes model)))
+                 (= (.kind (get (.nodes model) (cast i64 arg))) k/PACK))
+        (set! packed true))
+      (push! (mut supplied) arg))
+    (when (match failure (None [] true) (_ false))
+      (match (kinds/pack-layout parameters model owner)
+        (Some [layout]
+              (set! expand true)
+              (match (types/pack-arguments! (mut model)
+                                            (slice supplied)
+                                            (cast u32
+                                                  (p/udiv layout 4294967296))
+                                            (cast u32 layout))
+                (Err [error] (set! failure (Some (Storage error))))
+                (Ok [values] (free! (mut supplied)) (set! supplied values))))
+        (_ 0)))
+    (when (match failure (None [] true) (_ false))
+      (for i (range 0 (len supplied))
+        (match (types/intern! (mut model)
+                              k/PARAMETER
+                              (declarations/key owner (cast u32 i))
+                              [])
+          (Err [error] (set! failure (Some (Storage error))))
+          (Ok [parameter] (set! (mut replacements) parameter (get supplied i))))))
+    (let [sig
+            (match (get (.functions source) owner)
+              (Some [sig] sig)
+              (None []
+                    (set! failure (Some (MissingSignature owner)))
+                    (zeroed signatures/Signature)))]
+      (when (or (= owner 0)
+                (>= (cast i64 owner) (len (.declarations (.index env)))))
+        (set! failure (Some (MissingSignature owner))))
+      (when (match failure (Some [_] false) (None [] true))
+        (block
+          :binders
+            (let [binder-file
+                    (match (headers/binder-file (.index env) owner)
+                      (Some [file] file)
+                      (_ (set! failure (Some (MissingSignature owner)))
+                         (break :binders)))
+                  file (get (.files (.store env)) (cast i64 binder-file))]
+              (match (.tree file)
+                (None [] (set! failure (Some (MissingSignature owner))))
+                (Some [tree]
+                      (let [(mut entry)
+                              (if (= (.generics sig) 0)
+                                  0
+                                  (.first (s/at tree (.generics sig))))
+                            (mut arity) (: 0 u32)]
+                        (loop (when (= entry 0) (break))
+                          (set! arity (+ arity 1))
+                          (set! entry (s/next tree entry)))
+                        (cond packed (set! ready false)
+                              (!= (cast i64 arity) (len supplied))
+                                (set! failure
+                                      (Some (Arity owner
+                                                   arity
+                                                   (cast u32 (len supplied)))))
+                              :else
+                                (do
+                                  (set! entry
+                                        (if (= (.generics sig) 0)
+                                            0
+                                            (.first (s/at tree (.generics sig)))))
+                                  (for i (range 0 (len supplied))
+                                    (let [value-site
+                                            (kinds/value-site tree
+                                                              (slice (.bytes file))
+                                                              entry)
+                                          node (s/at tree entry)]
+                                      (when (and (= (.tag node) 5)
+                                                 (= value-site 0)
+                                                 (!= (s/next tree (.first node))
+                                                     0))
+                                        (if (= (p/cast u64 (.traits table)) 0)
+                                            (set! ready false)
+                                            (let [metadata
+                                                    (load (.traits table))
+                                                  _ready
+                                                    (when (not (.ready metadata))
+                                                      (set! failure
+                                                            (Some (Metadata))))
+                                                  required
+                                                    (bounds/traits (.bounds metadata)
+                                                                   owner
+                                                                   (cast u32 i))]
+                                              ; Source syntax says a bound exists: absent canonical
+                                              ; metadata must never manufacture a successful proof.
+                                              (when (= (len required) 0)
+                                                (set! ready false))
+                                              (for ordinal (range 0
+                                                                  (len required))
+                                                (match (check-bound! (mut model)
+                                                                     metadata
+                                                                     owner
+                                                                     (cast u32
+                                                                           i)
+                                                                     (cast u32
+                                                                           ordinal)
+                                                                     (get supplied
+                                                                          i)
+                                                                     replacements
+                                                                     caller)
+                                                  (Err [error]
+                                                       (set! failure
+                                                             (Some error)))
+                                                  (Ok [complete]
+                                                      (when (not complete)
+                                                        (set! ready false))))))))
+                                      (match (kinds/check parameters
+                                                          model
+                                                          owner
+                                                          (cast u32 i)
+                                                          (get supplied i))
+                                        ; The first parameter whose argument has the wrong kind is the error.
+                                        (Err [error]
+                                             (when (match failure
+                                                     (Some [(Kind [_])] false)
+                                                     (_ true))
+                                               (set! failure
+                                                     (Some (Kind error)))))
+                                        (Ok [complete]
+                                            (when (not complete)
+                                              (set! ready false)))))
+                                    (set! entry (s/next tree entry)))))))))))
+      (when (or (and (!= (p/iand (.flags sig) (: 8 u32)) 0)
+                     (not (signatures/c-variadic? sig)))
+                (and (!= (p/iand (.flags sig) (: 1 u32)) 0)
+                     (not (signatures/code-macro? model source sig)))
+                (> (+ (cast i64 (.start sig)) (cast i64 (.count sig)))
+                   (len (.parameters source))))
+        (set! ready false))
+      (when (and ready (match failure (Some [_] false) (None [] true)))
+        (let [hash (types/fingerprint owner 0 (slice supplied))
+              prior (find table owner (slice supplied) hash)]
+          (if (!= prior 0)
+              (set! result (Ready prior))
+              (if (not (types/fits? (len (.instances table))
+                                    (len (.arguments table))
+                                    (len supplied)))
+                  (set! failure (Some (Limit)))
+                  (do
+                    (for i (range 0 (cast i64 (.count sig)))
+                      (push! (mut roots)
+                             (.type (get (.parameters source)
+                                         (+ (cast i64 (.start sig)) i)))))
+                    (push! (mut roots) (.result sig))
+                    (match (types/substitute-many-mode! (mut model)
+                                                        (slice roots)
+                                                        replacements
+                                                        expand)
+                      (Err [error] (set! failure (Some (Storage error))))
+                      (Ok [values]
+                          (let [(mut rewritten) values
+                                id (cast u32 (len (.instances table)))
+                                start (cast u32 (len (.arguments table)))
+                                parameter-start
+                                  (cast u32
+                                        (len (.parameters (.signatures table))))
+                                (mut concrete) sig]
+                            (match (physical-parameters! (load model)
+                                                         source
+                                                         sig
+                                                         (slice rewritten))
+                              (Err [error] (set! failure (Some error)))
+                              (Ok [physical]
+                                  (let [(mut physical) physical]
+                                    (if (> (+ (len (.parameters (.signatures table)))
+                                              (len physical))
+                                           4294967295)
+                                        (set! failure (Some (Limit)))
+                                        (do
+                                          (for arg supplied
+                                            (push! (mut (.arguments table)) arg))
+                                          (for parameter physical
+                                            (push! (mut (.parameters (.signatures table)))
+                                                   parameter))
+                                          (set! (.count concrete)
+                                                (cast u32 (len physical)))
+                                          (set! (.start concrete)
+                                                parameter-start)
+                                          (set! (.generics concrete) 0)
+                                          (set! (.flags concrete)
+                                                (p/iand (.flags sig)
+                                                        (if (signatures/code-macro? model
+                                                                                    source
+                                                                                    sig)
+                                                            (: 4294967292 u32)
+                                                            (: 4294967293 u32))))
+                                          (set! (.result concrete)
+                                                (get rewritten
+                                                     (cast i64 (.count sig))))
+                                          (set! (mut (.functions (.signatures table)))
+                                                id
+                                                concrete)
+                                          (match (get (.linkers source) owner)
+                                            (Some [site]
+                                                  (set! (mut (.linkers (.signatures table)))
+                                                        id
+                                                        site))
+                                            (None [] 0))
+                                          (push! (mut (.instances table))
+                                                 (Instance
+                                                   :owner owner
+                                                   :start start
+                                                   :count
+                                                     (cast u32 (len supplied))
+                                                   :next
+                                                     (match (get (.buckets table)
+                                                                 hash)
+                                                       (Some [id] id)
+                                                       (None [] 0))))
+                                          (set! (mut (.buckets table)) hash id)
+                                          (set! result (Ready id))))
+                                    (free! (mut physical)))))
+                            (free! (mut rewritten)))))))))))
+    (free! (mut supplied))
+    (free! (mut roots))
+    (free! (mut replacements))
+    (match failure (Some [error] (Err error)) (None [] (Ok result)))))
+
+; A published tuple already passed binding against these immutable source/kind
+; tables. Repeated requests return its ID without allocating traversal scratch.
+(defn request-context! [(table (mut Table))
+                        (model (mut types/Table))
+                        (source signatures/Table)
+                        (parameters kinds/Table)
+                        (env resolver/Environment)
+                        (owner u32)
+                        (args (slice u32))
+                        (caller u32)]
+  (-> (Result Request Error))
+  (let [prior (find table owner args (types/fingerprint owner 0 args))]
+    (if (!= prior 0)
+        (Ok (Ready prior))
+        (append-context! (mut table)
+                         (mut model)
+                         source
+                         parameters
+                         env
+                         owner
+                         args
+                         caller))))
+
+; Binding readiness and native concreteness are separate. Follow the entire
+; canonical argument DAG, including parameters hidden below opaque pointers.
+(defn concrete? [(table Table) (model types/Table) (id u32)] (-> bool)
+  (let [a (.alc (.instances table))
+        (mut work) (ArrayList::new [u32] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        (mut ready) true]
+    (for arg (arguments table id) (push! (mut work) arg))
+    (loop (when (or (not ready) (= (len work) 0)) (break))
+      (let [id (get work (- (len work) 1))]
+        (pop! (mut work))
+        (when (not (contains? seen id))
+          (set! (mut seen) id true)
+          (let [kind (.kind (get (.nodes model) (cast i64 id)))]
+            (when (or (= kind k/PARAMETER)
+                      (= kind k/PARAMETER-APPLICATION)
+                      (= kind k/PACK)
+                      (= kind k/UNRESOLVED-TYPE)
+                      (= kind k/UNRESOLVED-APPLICATION)
+                      (= kind k/UNRESOLVED-CONSTANT)
+                      (= kind k/CONSTANT-REFERENCE))
+              (set! ready false)))
+          (for child (types/arguments model id) (push! (mut work) child)))))
+    (free! (mut work))
+    (free! (mut seen))
+    ready))
+
+; Match the reference compiler's structural instantiation-depth guard. Nominal
+; applications remain structural here, so their growing names need no second
+; textual limit. Function depth follows its result, as in reference ty-depth.
+(defn bounded? [(model types/Table) (roots (slice u32))] (-> bool)
+  (let [a (.alc (.nodes model))
+        (mut work) (ArrayList::new [types/Work] a)
+        (mut depths) (HashMap::new-scalar [u32 u32] a)
+        (mut ready) true]
+    (for root roots
+      (push! (mut work) (types/Work :id root :cursor 0))
+      (loop (when (or (not ready) (= (len work) 0)) (break))
+        (let [position (- (len work) 1)
+              frame (get work position)
+              id (.id frame)
+              node (get (.nodes model) (cast i64 id))
+              function (= (.kind node) k/FUNCTION)
+              count
+                (if (and (> (.count node) 0)
+                         (or function
+                             (= (.kind node) k/ARRAY)
+                             (= (.kind node) k/VECTOR)))
+                    (: 1 u32)
+                    (.count node))]
+          (cond (contains? depths id) (pop! (mut work))
+                (< (.cursor frame) count)
+                  (let [child
+                          (get (types/arguments model id)
+                               (if function
+                                   (- (cast i64 (.count node)) 1)
+                                   (cast i64 (.cursor frame))))]
+                    (set! (.cursor (elem (mut work) position))
+                          (+ (.cursor frame) 1))
+                    (when (not (contains? depths child))
+                      (push! (mut work) (types/Work :id child :cursor 0))))
+                :else
+                  (let [(mut depth) (: 1 u32)]
+                    (for i (range 0 (cast i64 count))
+                      (let [child
+                              (get (types/arguments model id)
+                                   (if function
+                                       (- (cast i64 (.count node)) 1)
+                                       i))]
+                        (match (get depths child)
+                          (Some [value]
+                                (when (> (+ value 1) depth)
+                                  (set! depth (+ value 1))))
+                          (None [] 0))))
+                    (when (> depth 64) (set! ready false))
+                    (set! (mut depths) id depth)
+                    (pop! (mut work))))))
+      (when (not ready) (break)))
+    (free! (mut work))
+    (free! (mut depths))
+    ready))
+
+; A checked embedded root borrows an existing declaration's lexical context,
+; but is not a source callable and never enters the source-instance buckets.
+; Calls to its owner therefore request the ordinary declaration independently.
+(defn detached! [(table (mut Table)) (owner u32) (result u32) (site u32)]
+  (-> (Result u32 Error))
+  (if (or (= owner 0) (= result 0) (>= (len (.instances table)) 4294967295))
+      (Err (Metadata))
+      (let [id (cast u32 (len (.instances table)))]
+        (push! (mut (.instances table))
+               (Instance
+                 :owner owner
+                 :start (cast u32 (len (.arguments table)))
+                 :count 0
+                 :next 0))
+        (set! (mut (.functions (.signatures table)))
+              id
+              (signatures/Signature
+                :start 0
+                :count 0
+                :generics 0
+                :result result
+                :return-site 0
+                :body site
+                :convention 0
+                :flags 0))
+        (Ok id))))
+
+(defn append! [(table (mut Table))
+               (model (mut types/Table))
+               (source signatures/Table)
+               (parameters kinds/Table)
+               (env resolver/Environment)
+               (owner u32)
+               (args (slice u32))] (-> (Result Request Error))
+  (append-context! (mut table) (mut model) source parameters env owner args 0))
+
+(defn request! [(table (mut Table))
+                (model (mut types/Table))
+                (source signatures/Table)
+                (parameters kinds/Table)
+                (env resolver/Environment)
+                (owner u32)
+                (args (slice u32))] (-> (Result Request Error))
+  (request-context! (mut table) (mut model) source parameters env owner args 0))
+
+; Speculative overload resolution may publish signatures before argument
+; conversion fails. No instance from a rejected candidate may enter the build
+; queue. Checkpoints cover append-only requests, never detached expression roots.
+(defn checkpoint [(table Table)] (-> u32)
+  (cast u32 (len (.instances table))))
+
+(defn rollback! [(table (mut Table)) (mark u32)] (-> void)
+  (assert (and (> mark 0) (<= (cast i64 mark) (len (.instances table)))))
+  (loop (when (= (len (.instances table)) (cast i64 mark)) (break))
+    (let [id (cast u32 (- (len (.instances table)) 1))
+          entry (get (.instances table) (cast i64 id))
+          hash (types/fingerprint (.owner entry) 0 (arguments table id))
+          sig
+            (match (get (.functions (.signatures table)) id)
+              (Some [sig] sig)
+              (_ (do (assert false) (zeroed signatures/Signature))))]
+      (if (= (.next entry) 0)
+          (remove! (mut (.buckets table)) hash)
+          (set! (mut (.buckets table)) hash (.next entry)))
+      (remove! (mut (.functions (.signatures table))) id)
+      (remove! (mut (.linkers (.signatures table))) id)
+      (loop (when (<= (len (.parameters (.signatures table)))
+                      (cast i64 (.start sig)))
+              (break))
+        (pop! (mut (.parameters (.signatures table)))))
+      (loop (when (<= (len (.arguments table)) (cast i64 (.start entry)))
+              (break))
+        (pop! (mut (.arguments table))))
+      (pop! (mut (.instances table))))))

@@ -1,0 +1,135 @@
+(module rewrite.tests.type_fixtures)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.type_resolver" :as resolve)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.sources" :as sources)
+(import "rewrite.frontend" :as frontend)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+
+(defn from-source [(text (slice u8))] (-> loader/Session)
+  (let [a (malloc-allocator)
+        (mut s) (loader/new a)]
+    (match (sources/add! (mut (.store s))
+                         a
+                         "signature-fixture.coil"
+                         text
+                         (r/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [file]
+          (match (modules/scan-entry! (mut (.graph s))
+                                      (mut (.symbols s))
+                                      (.store s)
+                                      file)
+            (Err [_] (assert false))
+            (Ok [_] 0))))
+    (match (frontend/collect! (mut (.index s))
+                              (mut (.symbols s))
+                              (.graph s)
+                              (.store s))
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    (match (bindings/build a (mut (.symbols s)) (.graph s) (.store s))
+      (Err [_] (assert false))
+      (Ok [table] (set! (.table s) (Some table))))
+    s))
+
+(defn session [] (-> loader/Session)
+  (let [(mut session) (loader/new (malloc-allocator))]
+    (match (loader/discover! (mut session) "tests/fixtures/aliases" [])
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    (match (loader/run! (mut session) "tests/fixtures/aliases/app.coil" "")
+      (Err [_] (assert false))
+      (Ok [_] 0))
+    session))
+
+(defn environment [(session loader/Session)] (-> resolve/Environment)
+  (resolve/Environment
+    :bindings
+      (match (.table session)
+        (Some [table] table)
+        (None [] (do (assert false) (zeroed bindings/Table))))
+    :graph (.graph session)
+    :store (.store session)
+    :symbols (.symbols session)
+    :index (.index session)))
+
+(defn parse [(table (mut types/Table))
+             (session (mut loader/Session))
+             (module (slice u8))
+             (text (slice u8))] (-> u32)
+  (let [a (malloc-allocator)
+        (mut variables) (scopes/new a)
+        ctx
+          (reader/Context
+            :module
+              (modules/lookup (.graph session)
+                              (names/find (.symbols session) module))
+            :file 0
+            :word-bits 64
+            :variables variables)
+        result
+          (match (syntax/read-source a a text (r/default-reader-config))
+            (Err [_] (do (assert false) (: 0 u32)))
+            (Ok [tree]
+                (let [(mut owned) tree
+                      result
+                        (reader/parse! (mut table)
+                                       (mut (.symbols session))
+                                       tree
+                                       text
+                                       ctx
+                                       (.first (get (.nodes tree) 0)))]
+                  (syntax/free-tree! (mut owned))
+                  (match result
+                    (Ok [id] id)
+                    (Err [_] (do (assert false) (: 0 u32)))))))]
+    (scopes/free-scope! (mut variables))
+    result))
+
+(defn resolved [(table (mut types/Table)) (env resolve/Environment) (id u32)]
+  (-> u32)
+  (match (resolve/resolve-names! (mut table) env id)
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+; Model an introduced generic binder/reference tree without requiring the still
+; unfinished top-level macro expansion phase.
+(defn introduce-types! [(session (mut loader/Session))
+                        (text (slice u8))
+                        (identities (slice u64))] (-> void)
+  (let [a (malloc-allocator)
+        (mut tree)
+          (match (.tree (get (.files (.store session)) 0))
+            (Some [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        context
+          (match (lexical/create! a)
+            (Some [table] table)
+            (_ (do (assert false) (.context tree))))
+        (mut ordinal) 0]
+    (set! (.context tree) context)
+    (for i (range 1 (len (.nodes tree)))
+      (let [node (get (.nodes tree) i)]
+        (when (and (syntax/symbol? node) (= (syntax/text tree text node) "T"))
+          (assert (lexical/put! context
+                                (cast u32 i)
+                                (get identities ordinal)
+                                "app"
+                                0
+                                0
+                                false))
+          (set! ordinal (+ ordinal 1)))))
+    (assert-eq ordinal (len identities))
+    (set! (.tree (elem (mut (.files (.store session))) 0)) (Some tree))))

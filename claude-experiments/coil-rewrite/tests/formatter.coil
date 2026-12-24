@@ -1,0 +1,76 @@
+(module rewrite.tests.formatter)
+(import "rewrite.formatter_rules" :as formatter)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.reader" :as reader)
+
+(defstruct Case [(source (slice u8)) (expected (slice u8)) (width i64)])
+
+(deftest formatter-matches-reference-layout-goldens
+  (for case [(Case
+               :source "(defn main [] (-> i64) (+ 40 2))"
+               :expected "(defn main [] (-> i64)\n  (+ 40 2))\n"
+               :width 80)
+             (Case
+               :source "(let [a 1 b 2 c (+ a b)] (if true c 0))"
+               :expected
+                 "(let [a 1\n      b 2\n      c (+ a b)]\n  (if true c 0))\n"
+               :width 40)
+             (Case
+               :source
+                 "; leading\n(defn f [x] ; note\n(+ x 1))\n\n; section\n\n(defn g [] 2)\n"
+               :expected
+                 "; leading\n(defn f [x]  ; note\n  (+ x 1))\n\n; section\n\n(defn g []\n  2)\n"
+               :width 80)
+             (Case
+               :source "(do \"αβ🟩\" c\"hi\\n\" 0xff 1_234)"
+               :expected "(do \"αβ🟩\" c\"hi\\n\" 0xff 1_234)\n"
+               :width 40)]
+    (let [a (malloc-allocator)
+          (mut storage) (zeroed ScratchArena)
+          arena (ScratchArena::init (mut storage) a)
+          actual
+            (formatter/format-src (allocator arena)
+                                  (.source case)
+                                  (.width case))]
+      (assert-eq actual (.expected case))
+      (ScratchArena::close! arena))))
+
+(deftest formatter-is-idempotent-and-preserves-reader-forms
+  (for source ["(module app) (import \"coil.str\" :use [StrBuf]) (defn f [(x i64)] (-> i64) (+ x 1))"
+               "; comments\n'(a [1 2 3] \"αβ🟩\")\n`(a ~x ~@ys)"
+               "(let [a 1 b 2]\n\n(if true a b))"
+               "(do 0xff 1_234 1.25 c\"hello\\n\" \"world\")"]
+    (for width [20 40 80 100]
+      (let [a (malloc-allocator)
+            (mut storage) (zeroed ScratchArena)
+            arena (ScratchArena::init (mut storage) a)
+            memory (allocator arena)
+            formatted (formatter/format-src memory source width)
+            again (formatter/format-src memory formatted width)
+            (mut left)
+              (match (syntax/read-source memory
+                                         memory
+                                         source
+                                         (reader/default-reader-config))
+                (Ok [tree] tree)
+                (_ (do (assert false) (zeroed syntax/Tree))))
+            (mut right)
+              (match (syntax/read-source memory
+                                         memory
+                                         formatted
+                                         (reader/default-reader-config))
+                (Ok [tree] tree)
+                (_ (do (assert false) (zeroed syntax/Tree))))
+            (mut l) (.first (get (.nodes left) 0))
+            (mut r) (.first (get (.nodes right) 0))]
+        (assert-eq formatted again)
+        (loop (assert-eq (= l 0) (= r 0))
+          (when (= l 0) (break))
+          (assert (syntax/same-form? left source l right formatted r memory))
+          (set! l (.next (get (.nodes left) (cast i64 l))))
+          (set! r (.next (get (.nodes right) (cast i64 r)))))
+        (syntax/free-tree! (mut left))
+        (syntax/free-tree! (mut right))
+        (ScratchArena::close! arena)))))

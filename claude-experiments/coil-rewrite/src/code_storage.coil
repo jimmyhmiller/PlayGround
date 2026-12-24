@@ -1,0 +1,426 @@
+(module rewrite.code_storage)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :as alloc)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.primitive" :as p)
+
+; Opaque handles point into typed, immutable slabs. Source node layouts are
+; unchanged. payload holds atom bits, a stable payload/state address, or a
+; source-view index offset, according to the descriptor kind.
+(defstruct Node [(origin sources/Site) (tag u32) (count u32) (payload u64)])
+
+; Implicit zero-scope syntax identity, distinct from constructed datum.
+(const LEXICAL (: 1073741824 u32))
+
+(const UNLOCATED (: 2147483648 u32))
+
+(const BUILDER (: 16 u32))
+
+(const BUILDER-LIST (: 17 u32))
+
+(const SOURCE-VIEW (: 18 u32))
+
+(const ARRAY-VIEW (: 19 u32))
+
+(const VECTOR-SOURCE-VIEW (: 20 u32))
+
+(const VECTOR-ARRAY-VIEW (: 21 u32))
+
+(const JOINED (: 22 u32))
+
+(const QUASI-BUILDER (: 23 u32))
+
+(defstruct Join
+  [(parts (ptr (ptr i8))) (count u32) (total u32) (flat (ptr (ptr i8)))])
+
+(defstruct Builder [(items (ptr (ptr i8))) (count u32) (capacity u32)])
+
+(defstruct QuasiBuilder
+  [(run Builder) (parts Builder) (total u32) (sealed bool)])
+
+(defn kind [(node (ref Node))] (-> u32)
+  (p/iand (.tag node) (: 1073741823 u32)))
+
+(defn lexical? [(node (ref Node))] (-> bool)
+  (!= (p/iand (.tag node) LEXICAL) 0))
+
+(defn source-view? [(node (ref Node))] (-> bool)
+  (or (= (kind node) SOURCE-VIEW) (= (kind node) VECTOR-SOURCE-VIEW)))
+
+(defn tag [(node (ref Node))] (-> u32)
+  (cond (or (= (kind node) VECTOR-SOURCE-VIEW)
+            (= (kind node) VECTOR-ARRAY-VIEW))
+          6
+        (or (= (kind node) BUILDER-LIST)
+            (= (kind node) SOURCE-VIEW)
+            (= (kind node) ARRAY-VIEW)
+            (= (kind node) JOINED))
+          5
+        :else (kind node)))
+
+; A source view's child file is independent of its diagnostic origin.
+(defn source-payload [(file u32) (offset u32)] (-> u64)
+  (p/ior (p/ishl (cast u64 file) 32) (cast u64 offset)))
+
+(defn source-file [(node (ref Node))] (-> u32)
+  (cast u32 (p/udiv (.payload node) (: 4294967296 u64))))
+
+(defn source-offset [(node (ref Node))] (-> u32)
+  (cast u32 (.payload node)))
+
+(defn node-count [(node (ref Node))] (-> u32)
+  (if (= (kind node) BUILDER-LIST)
+      (.count (p/cast (ptr Builder) (.payload node)))
+      (.count node)))
+
+(defn node-items [(node (ref Node))] (-> (ptr (ptr i8)))
+  (cond (= (kind node) BUILDER-LIST)
+          (.items (p/cast (ptr Builder) (.payload node)))
+        (= (kind node) JOINED) (.flat (p/cast (ptr Join) (.payload node)))
+        :else (p/cast (ptr (ptr i8)) (.payload node))))
+
+(defn node-origin [(node (ref Node))] (-> (Option sources/Site))
+  (if (= (p/iand (.tag node) UNLOCATED) 0)
+      (Some (.origin node))
+      (None [sources/Site])))
+
+(defn record [(origin (Option sources/Site))
+              (tag u32)
+              (count u32)
+              (payload u64)] (-> Node)
+  (Node
+    :origin (match origin (Some [site] site) (_ (zeroed sources/Site)))
+    :tag (match origin (Some [_] tag) (_ (p/ior tag UNLOCATED)))
+    :count count
+    :payload payload))
+
+(const BLOCK-CAPACITY (: 128 i64))
+
+(defstruct Block
+  [(base (ptr Node)) (left u32) (right u32) (used u32) (height u32)])
+
+(defstruct Pool
+  [(blocks (ArrayList Block)) (root u32) (arena ScratchArena) (closed bool)])
+
+(defn new [(a (dyn alloc/Allocator))] (-> Pool)
+  (let [(mut arena) (zeroed ScratchArena)]
+    (ScratchArena::init (p/cast (ptr ScratchArena) (mut arena)) a)
+    (Pool
+      :blocks (ArrayList::new [Block] a)
+      :root 0
+      :arena arena
+      :closed false)))
+
+(defn close! [(pool (mut Pool))] (-> void)
+  (when (not (.closed pool))
+    (for block (.blocks pool)
+      (alloc/free [Node]
+                  (.alc (.blocks pool))
+                  (slice::new [Node] (.base block) BLOCK-CAPACITY)))
+    (free! (mut (.blocks pool)))
+    (set! (.root pool) 0)
+    (close! (p/cast (ptr ScratchArena) (mut (.arena pool))))
+    (set! (.closed pool) true)))
+
+(defn height [(pool (ref Pool)) (id u32)] (-> u32)
+  (if (= id 0) 0 (.height (get (.blocks pool) (- (cast i64 id) 1)))))
+
+(defn reheight! [(pool (mut Pool)) (id u32)] (-> void)
+  (let [node (elem (mut (.blocks pool)) (- (cast i64 id) 1))
+        left (height pool (.left node))
+        right (height pool (.right node))]
+    (set! (.height node) (+ (if (> left right) left right) 1))))
+
+(defn rotate! [(pool (mut Pool)) (id u32) (right bool)] (-> u32)
+  (let [node (elem (mut (.blocks pool)) (- (cast i64 id) 1))
+        pivot (if right (.left node) (.right node))
+        child (elem (mut (.blocks pool)) (- (cast i64 pivot) 1))]
+    (if right
+        (do (set! (.left node) (.right child)) (set! (.right child) id))
+        (do (set! (.right node) (.left child)) (set! (.left child) id)))
+    (reheight! (mut pool) id)
+    (reheight! (mut pool) pivot)
+    pivot))
+
+; Tree IDs are one-based; zero denotes an empty subtree. Recursion is bounded
+; by AVL height. No block/vector allocation occurs while links are borrowed.
+(defn insert! [(pool (mut Pool)) (root u32) (id u32)] (-> u32)
+  (if (= root 0)
+      id
+      (let [node (elem (mut (.blocks pool)) (- (cast i64 root) 1))
+            address
+              (p/cast u64 (.base (get (.blocks pool) (- (cast i64 id) 1))))]
+        (if (< address (p/cast u64 (.base node)))
+            (set! (.left node) (insert! (mut pool) (.left node) id))
+            (set! (.right node) (insert! (mut pool) (.right node) id)))
+        (reheight! (mut pool) root)
+        (let [balance
+                (- (cast i64 (height pool (.left node)))
+                   (cast i64 (height pool (.right node))))]
+          (cond (> balance 1)
+                  (do
+                    (when (> address
+                             (p/cast u64
+                                     (.base (get (.blocks pool)
+                                                 (- (cast i64 (.left node)) 1)))))
+                      (set! (.left node)
+                            (rotate! (mut pool) (.left node) false)))
+                    (rotate! (mut pool) root true))
+                (< balance -1)
+                  (do
+                    (when (< address
+                             (p/cast u64
+                                     (.base (get (.blocks pool)
+                                                 (- (cast i64 (.right node)) 1)))))
+                      (set! (.right node)
+                            (rotate! (mut pool) (.right node) true)))
+                    (rotate! (mut pool) root false))
+                :else root)))))
+
+; Validate range, initialized length and exact stride before loading a handle.
+(defn lookup [(pool (ref Pool)) (handle (ptr i8))] (-> (Option (ptr Node)))
+  (block :find
+    (when (.closed pool) (break :find (None [(ptr Node)])))
+    (let [address (p/cast u64 handle)
+          (mut id) (.root pool)]
+      (loop (when (= id 0) (break))
+        (let [node (get (.blocks pool) (- (cast i64 id) 1))
+              base (p/cast u64 (.base node))]
+          (if (< address base)
+              (set! id (.left node))
+              (let [offset (- address base)]
+                (when (< offset
+                         (* (cast u64 (.used node)) (cast u64 (sizeof Node))))
+                  (break
+                    :find
+                      (if (= (p/urem offset (cast u64 (sizeof Node))) 0)
+                          (Some (p/cast (ptr Node) handle))
+                          (None [(ptr Node)]))))
+                (set! id (.right node))))))
+      (None [(ptr Node)]))))
+
+(defn code-node [(pool (ref Pool)) (handle (ptr i8))] (-> (Option (ptr Node)))
+  (match (lookup pool handle)
+    (Some [node]
+          (if (or (= (kind node) BUILDER) (= (kind node) QUASI-BUILDER))
+              (None [(ptr Node)])
+              (Some node)))
+    (_ (None [(ptr Node)]))))
+
+(defn append! [(pool (mut Pool)) (value Node)] (-> (Option (ptr i8)))
+  (block :append
+    (when (.closed pool) (break :append (None [(ptr i8)])))
+    (when (or (= (len (.blocks pool)) 0)
+              (= (cast i64
+                       (.used (get (.blocks pool) (- (len (.blocks pool)) 1))))
+                 BLOCK-CAPACITY))
+      (when (>= (len (.blocks pool)) 4294967295)
+        (break :append (None [(ptr i8)])))
+      (let [memory
+              (match (alloc/alloc [Node] (.alc (.blocks pool)) BLOCK-CAPACITY)
+                (Some [memory] memory)
+                (_ (break :append (None [(ptr i8)]))))
+            id (cast u32 (+ (len (.blocks pool)) 1))]
+        (push! (mut (.blocks pool))
+               (Block
+                 :base (data memory)
+                 :left 0
+                 :right 0
+                 :used 0
+                 :height 1))
+        (set! (.root pool) (insert! (mut pool) (.root pool) id))))
+    (let [block (elem (mut (.blocks pool)) (- (len (.blocks pool)) 1))
+          node (p/index (.base block) (cast i64 (.used block)))]
+      (store! node value)
+      (set! (.used block) (+ (.used block) 1))
+      (Some (p/cast (ptr i8) node)))))
+
+(defn text! [(pool (mut Pool)) (text (slice u8))] (-> (Option (ptr u8)))
+  (if (.closed pool)
+      (None [(ptr u8)])
+      (match (alloc/alloc [u8]
+                          (allocator (p/cast (ptr ScratchArena)
+                                             (mut (.arena pool))))
+                          (len text))
+        (None [] (None [(ptr u8)]))
+        (Some [memory]
+              (for i (range 0 (len text))
+                (store! (p/index (data memory) i) (get text i)))
+              (Some (data memory))))))
+
+(defn children! [(pool (mut Pool)) (items (slice (ptr i8)))]
+  (-> (Option (ptr (ptr i8))))
+  (if (.closed pool)
+      (None [(ptr (ptr i8))])
+      (match (alloc/alloc [(ptr i8)]
+                          (allocator (p/cast (ptr ScratchArena)
+                                             (mut (.arena pool))))
+                          (len items))
+        (None [] (None [(ptr (ptr i8))]))
+        (Some [memory]
+              (for i (range 0 (len items))
+                (store! (p/index (data memory) i) (get items i)))
+              (Some (data memory))))))
+
+; Roll back transient payload storage if descriptor publication fails.
+(defn atom! [(pool (mut Pool))
+             (origin (Option sources/Site))
+             (tag u32)
+             (value (slice u8))] (-> (Option (ptr i8)))
+  (if (or (.closed pool) (> (len value) 4294967295))
+      (None [(ptr i8)])
+      (let [arena (p/cast (ptr ScratchArena) (mut (.arena pool)))
+            checkpoint (mark arena)
+            result
+              (match (text! (mut pool) value)
+                (None [] (None [(ptr i8)]))
+                (Some [text]
+                      (append! (mut pool)
+                               (record origin
+                                       tag
+                                       (cast u32 (len value))
+                                       (p/cast u64 text)))))]
+        (match result (Some [_] 0) (_ (reset-to! arena checkpoint)))
+        result)))
+
+(defn list! [(pool (mut Pool))
+             (origin (Option sources/Site))
+             (tag u32)
+             (value (slice (ptr i8)))] (-> (Option (ptr i8)))
+  (if (or (.closed pool) (> (len value) 4294967295))
+      (None [(ptr i8)])
+      (let [arena (p/cast (ptr ScratchArena) (mut (.arena pool)))
+            checkpoint (mark arena)
+            result
+              (match (children! (mut pool) value)
+                (None [] (None [(ptr i8)]))
+                (Some [children]
+                      (append! (mut pool)
+                               (record origin
+                                       tag
+                                       (cast u32 (len value))
+                                       (p/cast u64 children)))))]
+        (match result (Some [_] 0) (_ (reset-to! arena checkpoint)))
+        result)))
+
+(defn builder-state [(pool (ref Pool)) (handle (ptr i8))]
+  (-> (Option (ptr Builder)))
+  (match (lookup pool handle)
+    (Some [node]
+          (if (= (tag node) BUILDER)
+              (Some (p/cast (ptr Builder) (.payload node)))
+              (None [(ptr Builder)])))
+    (_ (None [(ptr Builder)]))))
+
+(defn builder! [(pool (mut Pool))] (-> (Option (ptr i8)))
+  (if (.closed pool)
+      (None [(ptr i8)])
+      (let [arena (p/cast (ptr ScratchArena) (mut (.arena pool)))
+            checkpoint (mark arena)
+            result
+              (match (alloc/alloc [Builder] (allocator arena) 1)
+                (None [] (None [(ptr i8)]))
+                (Some [memory]
+                      (store! (data memory) (zeroed Builder))
+                      (append! (mut pool)
+                               (record (None [sources/Site])
+                                       BUILDER
+                                       0
+                                       (p/cast u64 (data memory))))))]
+        (match result (Some [_] 0) (_ (reset-to! arena checkpoint)))
+        result)))
+
+; Done lists alias this state, matching the original language. Old buffers stay
+; live on growth so immutable windows into earlier prefixes remain safe.
+(defn push! [(pool (mut Pool)) (builder (ptr Builder)) (item (ptr i8))]
+  (-> bool)
+  (block :push
+    (when (or (.closed pool) (= (.count builder) 4294967295))
+      (break :push false))
+    (when (= (.count builder) (.capacity builder))
+      (let [capacity
+              (if (= (.capacity builder) 0)
+                  4
+                  (if (> (.capacity builder) 2147483647)
+                      4294967295
+                      (* (cast i64 (.capacity builder)) 2)))
+            memory
+              (match (alloc/alloc [(ptr i8)]
+                                  (allocator (p/cast (ptr ScratchArena)
+                                                     (mut (.arena pool))))
+                                  capacity)
+                (Some [memory] memory)
+                (_ (break :push false)))]
+        (for i (range 0 (cast i64 (.count builder)))
+          (store! (p/index (data memory) i) (load (p/index (.items builder) i))))
+        (set! (.items builder) (data memory))
+        (set! (.capacity builder) (cast u32 capacity))))
+    (store! (p/index (.items builder) (cast i64 (.count builder))) item)
+    (set! (.count builder) (+ (.count builder) 1))
+    true))
+
+(defn freeze! [(pool (mut Pool)) (builder (ptr Builder))] (-> (Option (ptr i8)))
+  (append! (mut pool)
+           (record (None [sources/Site]) BUILDER-LIST 0 (p/cast u64 builder))))
+
+(defn array! [(pool (mut Pool)) (count u32)] (-> (Option (ptr (ptr i8))))
+  (if (.closed pool)
+      (None [(ptr (ptr i8))])
+      (match (alloc/alloc [(ptr i8)]
+                          (allocator (p/cast (ptr ScratchArena)
+                                             (mut (.arena pool))))
+                          (cast i64 count))
+        (Some [items] (Some (data items)))
+        (_ (None [(ptr (ptr i8))])))))
+
+(defn join! [(pool (mut Pool)) (parts (ptr (ptr i8))) (count u32) (total u32)]
+  (-> (Option (ptr i8)))
+  (if (.closed pool)
+      (None [(ptr i8)])
+      (let [arena (p/cast (ptr ScratchArena) (mut (.arena pool)))
+            checkpoint (mark arena)
+            result
+              (match (alloc/create [Join] (allocator arena))
+                (None [] (None [(ptr i8)]))
+                (Some [state]
+                      (store! state
+                              (Join
+                                :parts parts
+                                :count count
+                                :total total
+                                :flat (p/cast (ptr (ptr i8)) 0)))
+                      (append! (mut pool)
+                               (record (None [sources/Site])
+                                       JOINED
+                                       total
+                                       (p/cast u64 state)))))]
+        (match result (Some [_] 0) (_ (reset-to! arena checkpoint)))
+        result)))
+
+(defn quasi! [(pool (mut Pool))] (-> (Option (ptr i8)))
+  (if (.closed pool)
+      (None [(ptr i8)])
+      (let [arena (p/cast (ptr ScratchArena) (mut (.arena pool)))
+            checkpoint (mark arena)
+            result
+              (match (alloc/create [QuasiBuilder] (allocator arena))
+                (None [] (None [(ptr i8)]))
+                (Some [state]
+                      (store! state (zeroed QuasiBuilder))
+                      (append! (mut pool)
+                               (record (None [sources/Site])
+                                       QUASI-BUILDER
+                                       0
+                                       (p/cast u64 state)))))]
+        (match result (Some [_] 0) (_ (reset-to! arena checkpoint)))
+        result)))
+
+(defn quasi-state [(pool (ref Pool)) (handle (ptr i8))]
+  (-> (Option (ptr QuasiBuilder)))
+  (match (lookup pool handle)
+    (Some [node]
+          (if (= (kind node) QUASI-BUILDER)
+              (Some (p/cast (ptr QuasiBuilder) (.payload node)))
+              (None [(ptr QuasiBuilder)])))
+    (_ (None [(ptr QuasiBuilder)]))))

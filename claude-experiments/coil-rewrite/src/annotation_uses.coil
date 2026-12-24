@@ -1,0 +1,378 @@
+(module rewrite.annotation_uses)
+(import "rewrite.annotation_values" :as annotations)
+(import "rewrite.constant_values" :as values)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.sources" :as sources)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.str" :use [StrBuf format!])
+
+(defsum Error (Source [(site sources/Site) (message (slice u8))]) (Invalid))
+
+; Messages outlive the scan that builds them.
+(defn copy-text [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)] (push-str! (mut out) text) (str out)))
+
+(defn keyed-message [(a (dyn Allocator)) (lead (slice u8)) (key (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (format! (mut out) "{}{}'" lead key)
+    (str out)))
+
+; Schema declarations and annotation values retain distinct source contexts.
+; Built-in annotations/header options stay with their existing semantic passes.
+; A declaration's malformed annotation is that declaration's own error, as the
+; reference's check reports it: its uses are left out and every other
+; declaration's are collected. ERRORS, when given, receives each such error.
+(defstruct Rejected [(owner u32) (error Error)])
+
+(defn collect! [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Result annotations/Table Error))
+  (let [(mut errors) (ArrayList::new [Rejected] a)
+        result
+          (collect-rejecting! env
+                              a
+                              (p/cast (ptr (ArrayList Rejected)) (mut errors))
+                              0)]
+    (free! (mut errors))
+    result))
+
+(defn rejected! [(env resolver/Environment) (a (dyn Allocator))]
+  (-> (Result (ArrayList Rejected) Error))
+  (let [(mut errors) (ArrayList::new [Rejected] a)]
+    (match (collect-rejecting! env
+                               a
+                               (p/cast (ptr (ArrayList Rejected)) (mut errors))
+                               0)
+      (Ok [table]
+          (let [(mut owned) table] (annotations/free-table! (mut owned)))
+          (Ok errors))
+      (Err [error] (free! (mut errors)) (Err error)))))
+
+(defn declaration-owner [(env resolver/Environment)
+                         (decl declarations/Declaration)] (-> u32)
+  (block :owner
+    (for id (range 1 (len (.declarations (.index env))))
+      (let [other (get (.declarations (.index env)) id)]
+        (when (and (= (.file other) (.file decl))
+                   (= (.node other) (.node decl))
+                   (= (.kind other) (.kind decl)))
+          (break :owner (cast u32 id)))))
+    (: 0 u32)))
+
+;; Does DECL's own annotation syntax already fail, as its rejected diagnostic?
+(defn rejected-declaration? [(env resolver/Environment)
+                             (decl declarations/Declaration)
+                             (a (dyn Allocator))] (-> bool)
+  (let [owner (declaration-owner env decl)
+        (mut errors) (ArrayList::new [Rejected] a)
+        found
+          (and (!= owner 0)
+               (match (collect-rejecting! env
+                                          a
+                                          (p/cast (ptr (ArrayList Rejected))
+                                                  (mut errors))
+                                          owner)
+                 (Ok [table]
+                     (let [(mut owned) table]
+                       (annotations/free-table! (mut owned)))
+                     (> (len errors) 0))
+                 (_ false)))]
+    (free! (mut errors))
+    found))
+
+(defn owner-noun [(kind u32)] (-> (slice u8))
+  (cond (= kind 9) "def" (or (= kind 4) (= kind 5)) "types" :else "functions"))
+
+(defn collect-rejecting! [(env resolver/Environment)
+                          (a (dyn Allocator))
+                          (errors (ptr (ArrayList Rejected)))
+                          (only u32)] (-> (Result annotations/Table Error))
+  (let [(mut table) (annotations/new a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)
+        (mut failure) (None [Error])
+        (mut wording) (StrBuf::new a)]
+    (for owner (range 1 (len (.declarations (.index env))))
+      (let [decl (get (.declarations (.index env)) owner)
+            kind (.kind decl)]
+        (when (not (or (= kind 1)
+                       (= kind 15)
+                       (= kind 17)
+                       (= kind 4)
+                       (= kind 5)
+                       (= kind 9)))
+          (continue))
+        (when (and (!= only 0) (!= (cast u32 owner) only)) (continue))
+        (let [file (get (.files (.store env)) (cast i64 (.file decl)))
+              tree (match (.tree file) (Some [tree] tree) (_ (continue)))
+              text (slice (.bytes file))
+              head (.first (s/at tree (.node decl)))
+              (mut at)
+                (s/next tree
+                        (if (or (= kind 15) (= kind 17))
+                            head
+                            (s/next tree head)))
+              (mut builtin) (: 0 u32)
+              ; A function's convention is :cc as its first option only.
+              convention
+                (if (and (or (= kind 1) (= kind 17))
+                         (!= at 0)
+                         (= (.tag (s/at tree at)) 10)
+                         (= (s/symbol-name tree text at) "cc"))
+                    at
+                    (: 0 u32))]
+          (clear! (mut seen))
+          (let [first-use (len (.uses table))]
+            (loop (when (or (= at 0) (!= (.tag (s/at tree at)) 10)) (break))
+              (let [next (s/next tree at)
+                    key (s/symbol-name tree text at)
+                    site (sources/Site :file (.file decl) :node at)
+                    ; The reference names an annotation by its value, where the
+                    ; reader records it.
+                    value-site (sources/Site :file (.file decl) :node next)]
+                ; def reserves its trailing value, including a keyword literal.
+                (when (and (= kind 9) (or (= next 0) (= (s/next tree next) 0)))
+                  (break))
+                (when (= next 0)
+                  (set! failure
+                        (Some (Source site "annotation is missing its value")))
+                  (break))
+                (when (or (= key "inline") (= key "params"))
+                  (when (or (and (= key "inline")
+                                 (not (or (= kind 1) (= kind 15) (= kind 17))))
+                            (and (= key "params") (!= kind 9)))
+                    (clear! (mut (.bytes wording)))
+                    (format! (mut wording)
+                             "annotation ':{}' applies to {}, not {}"
+                             key
+                             (if (= key "params") "def" "functions")
+                             (owner-noun kind))
+                    (set! failure
+                          (Some (Source value-site (copy-text a (str wording)))))
+                    (break))
+                  (let [bit (if (= key "inline") (: 1 u32) 2)]
+                    (when (!= (p/iand builtin bit) 0)
+                      (set! failure
+                            (Some (Source value-site
+                                          (keyed-message a
+                                                         "duplicate annotation ':"
+                                                         key))))
+                      (break))
+                    (set! builtin (p/ior builtin bit))))
+                (when (not (or (= key "inline")
+                               (= key "params")
+                               (= at convention)
+                               (and (= kind 4)
+                                    (or (= key "layout")
+                                        (= key "size")
+                                        (= key "align")
+                                        (= key "backing")))))
+                  (let [name (names/find (.symbols env) key)
+                        schema
+                          (match (get (.annotations (.index env)) name)
+                            (Some [schema] schema)
+                            (_ (set! failure
+                                     (Some (Source value-site
+                                                   (keyed-message a
+                                                                  "unknown annotation ':"
+                                                                  key))))
+                               (break)))]
+                    (when (contains? seen name)
+                      (set! failure
+                            (Some (Source value-site
+                                          (keyed-message a
+                                                         "duplicate annotation ':"
+                                                         key))))
+                      (break))
+                    (when (>= (len (.uses table)) 4294967295)
+                      (set! failure (Some (Invalid)))
+                      (break))
+                    (set! (mut seen) name true)
+                    (push! (mut (.uses table))
+                           (annotations/Use
+                             :owner (cast u32 owner)
+                             :scope (.node decl)
+                             :file (.file decl)
+                             :key name
+                             :site at
+                             :value next
+                             :schema schema))))
+                (set! at (s/next tree next))))
+            (match failure
+              (Some [(Source [site message])]
+                    (when (!= (p/cast u64 errors) 0)
+                      (loop (when (<= (len (.uses table)) first-use) (break))
+                        (pop! (mut (.uses table))))
+                      (push! errors
+                             (Rejected
+                               :owner (cast u32 owner)
+                               :error (Source site message)))
+                      (set! failure (None [Error]))))
+              (_ 0)))))
+      (when (match failure (Some [_] true) (_ false)) (break)))
+    (free! (mut seen))
+    (free! (mut wording))
+    (match failure
+      (Some [error] (annotations/free-table! (mut table)) (Err error))
+      (_ (Ok table)))))
+
+; Within one retained session/type model, prepared generations only relocate
+; existing headers and append declarations. Reuse a folded prefix after proving
+; its owner/key/schema and exact expression (including lexical context) survive.
+; Validate the whole prefix before copying any values; changed metadata is an
+; error, never a reason to replay a possibly effectful initializer.
+; Validate a use against an actual current declaration. Source preparation may
+; relocate a header, so proof follows exact lexical syntax rather than offsets.
+(defn validate-use! [(env resolver/Environment)
+                     (old annotations/Use)
+                     (next annotations/Use)
+                     (a (dyn Allocator))] (-> (Result bool Error))
+  (block
+    :validate
+      (let [site (sources/Site :file (.file next) :node (.site next))]
+        (when (or (!= (.owner old) (.owner next))
+                  (!= (.key old) (.key next))
+                  (!= (.schema old) (.schema next))
+                  (= (.owner next) 0)
+                  (>= (cast i64 (.owner next))
+                      (len (.declarations (.index env)))))
+          (break
+            :validate
+              (Err (Source site
+                           "prepared generation changed an evaluated annotation"))))
+        (when (or (>= (cast i64 (.file old)) (len (.files (.store env))))
+                  (>= (cast i64 (.file next)) (len (.files (.store env)))))
+          (break :validate (Err (Invalid))))
+        (let [decl (get (.declarations (.index env)) (cast i64 (.owner next)))
+              left (get (.files (.store env)) (cast i64 (.file old)))
+              right (get (.files (.store env)) (cast i64 (.file next)))
+              lt
+                (match (.tree left)
+                  (Some [tree] tree)
+                  (_ (break :validate (Err (Invalid)))))
+              rt
+                (match (.tree right)
+                  (Some [tree] tree)
+                  (_ (break :validate (Err (Invalid)))))]
+          (when (or (>= (cast i64 (.value old)) (len (.nodes lt)))
+                    (>= (cast i64 (.value next)) (len (.nodes rt))))
+            (break :validate (Err (Invalid))))
+          (when (or (!= (.file decl) (.file next))
+                    (!= (.node decl) (.scope next))
+                    (not (match (get (.annotations (.index env)) (.key next))
+                           (Some [schema] (= schema (.schema next)))
+                           (_ false)))
+                    (not (syntax/same-form? lt
+                                            (slice (.bytes left))
+                                            (.value old)
+                                            rt
+                                            (slice (.bytes right))
+                                            (.value next)
+                                            a)))
+            (break
+              :validate
+                (Err (Source site
+                             "prepared generation changed an evaluated annotation")))))
+        (Ok true))))
+
+(defn reuse-prefix! [(env resolver/Environment)
+                     (previous annotations/Table)
+                     (candidate (mut annotations/Table))]
+  (-> (Result u32 Error))
+  (block :reuse
+    (when (or (not (annotations/complete? previous))
+              (!= (len (.values candidate)) 0)
+              (> (len (.uses previous)) (len (.uses candidate))))
+      (break :reuse (Err (Invalid))))
+    (for i (range 0 (len (.uses previous)))
+      (match (validate-use! env
+                            (get (.uses previous) i)
+                            (get (.uses candidate) i)
+                            (.alc (.uses candidate)))
+        (Err [error] (break :reuse (Err error)))
+        (_ 0)))
+    (for value (.values previous) (push! (mut (.values candidate)) value))
+    (Ok (cast u32 (len (.values candidate))))))
+
+; Native lowering may consume a folded annotation, but only with the active
+; declaration, schema, lexical expression and destination-model type as proof.
+; A missing publication still needs checking; an invalid one is never replayed.
+(defn published-use! [(env resolver/Environment)
+                      (table annotations/Table)
+                      (use annotations/Use)
+                      (expected u32)]
+  (-> (Result bool Error))
+  (block :published
+    (when (or (= expected 0) (not (annotations/complete? table)))
+      (break :published (Err (Invalid))))
+    (for i (range 0 (len (.uses table)))
+      (let [published (get (.uses table) i)]
+        (when (and (= (.owner published) (.owner use))
+                   (= (.key published) (.key use)))
+          (match (validate-use! env use published (.alc (.uses table)))
+            (Err [error] (break :published (Err error)))
+            (_ 0))
+          (break
+            :published
+              (if (= (.type (get (.values table) i)) expected)
+                  (Ok true)
+                  (Err (Invalid)))))))
+    (Ok false)))
+
+; A metaprogram closure can acquire an earlier source declaration later. Keep
+; already published uses as a prefix, then append newly selected uses in source
+; order. reuse-prefix! validates every retained expression before any effects.
+; This is publication order within one checking phase, not source reordering.
+(defn select! [(previous annotations/Table)
+               (available annotations/Table)
+               (selected (ptr (HashMap u32 bool)))]
+  (-> (Result annotations/Table Error))
+  (let [a (.alc (.uses available))
+        (mut positions) (HashMap::new-scalar [u64 u32] a)
+        (mut seen) (HashMap::new-scalar [u64 bool] a)
+        (mut ordered) (ArrayList::new [annotations/Use] a)
+        result
+          (block :order
+            (when (or (not (annotations/complete? previous))
+                      (!= (len (.values available)) 0))
+              (break :order (Err [bool Error] (Invalid))))
+            (for i (range 0 (len (.uses available)))
+              (let [use (get (.uses available) i)]
+                (set! (mut positions)
+                      (declarations/key (.owner use) (.key use))
+                      (cast u32 (+ i 1)))))
+            (for old (.uses previous)
+              (let [key (declarations/key (.owner old) (.key old))
+                    position
+                      (match (get positions key)
+                        (Some [position] position)
+                        (_ (: 0 u32)))]
+                (when (= position 0)
+                  (break :order (Err [bool Error] (Invalid))))
+                (push! (mut ordered)
+                       (get (.uses available) (- (cast i64 position) 1)))
+                (set! (mut seen) key true)))
+            (for use (.uses available)
+              (let [key (declarations/key (.owner use) (.key use))]
+                (when (contains? seen key) (continue))
+                (when (or (= (p/cast u64 selected) 0)
+                          (match (get (load selected) (.owner use))
+                            (Some [wanted] wanted)
+                            (_ false)))
+                  (push! (mut ordered) use))))
+            (Ok [bool Error] true))]
+    (free! (mut seen))
+    (free! (mut positions))
+    (match result
+      (Err [error] (free! (mut ordered)) (Err error))
+      (Ok [_]
+          (Ok (annotations/Table
+                :uses ordered
+                :values (ArrayList::new [values/Value] a)
+                :failures (ArrayList::new [annotations/Failure] a)))))))

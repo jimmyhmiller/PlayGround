@@ -1,0 +1,1051 @@
+(module rewrite.reporting)
+(import "rewrite.source_reader" :as reader)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.loader" :as loader)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as imports)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.code" :as code)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.macro_engine" :as macro-engine)
+(import "rewrite.llvm_bodies" :as emit)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.trait_contracts" :as contracts)
+(import "rewrite.ownership_legality" :as ownership-legality)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.specialization_bodies" :as instance-bodies)
+(import "rewrite.unresolved_names" :as unresolved)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.declaration_setup" :as declaration-setup)
+(import "rewrite.type_resolver" :as resolver)
+(import "coil.reader" :as r)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.io" :as io :use [stderr])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.arraylist" :use [ArrayList])
+(import "rewrite.artifact_names" :as artifact-names)
+
+(defn reported-errors? [(session loader/Session)] (-> bool)
+  (and (!= (cast u64 (.diagnostics session)) 0)
+       (> (.errors (.diagnostics session)) 0)))
+
+(defn compilation-reported! [(session loader/Session)] (-> void)
+  (diagnostics/flush! (.diagnostics session))
+  (unless (diagnostics/dumping?)
+    (fmt (stderr)
+         "error: compilation failed: checker reported error(s) above\n")))
+
+; Where a reported error goes: printed now, or collected into SINK's LIST for
+; the checked program's report, at source RANK and program-order KEY.
+(defstruct Destination
+  [(sink (ptr diagnostics/Sink)) (list u8) (rank u32) (key u64)])
+
+(defn immediate [] (-> Destination)
+  (Destination
+    :sink (cast (ptr diagnostics/Sink) 0)
+    :list diagnostics/IMMEDIATE
+    :rank 0
+    :key 0))
+
+(defn collecting [(sink (ptr diagnostics/Sink)) (list u8) (rank u32) (key u64)]
+  (-> Destination)
+  (Destination
+    :sink sink
+    :list list
+    :rank rank
+    :key key))
+
+; The form that defines the macro QUALIFIED, where its expansion note points.
+(defn macro-definition [(session loader/Session)
+                        (store (ptr sources/Store))
+                        (qualified (slice u8))] (-> diagnostics/Located)
+  (let [env (compiler/environment session)
+        a (.alc (.files (.store session)))
+        (mut text) (StrBuf::new a)
+        (mut dot) (len qualified)
+        decls (.declarations (.index session))]
+    (for i (range 0 (len qualified))
+      (when (= (get qualified i) 46) (set! dot i)))
+    (let [short
+            (if (< dot (len qualified))
+                (subslice qualified (+ dot 1) (len qualified))
+                qualified)
+          found
+            (block :found
+              (for id (range 1 (len decls))
+                (let [decl (get decls id)]
+                  (when (and (!= (.name decl) 0)
+                             (= (names/spelling (.symbols session) (.name decl))
+                                short))
+                    (set! (.len (.bytes text)) 0)
+                    (match (artifact-names/qualified! (mut text)
+                                                      env
+                                                      (cast u32 id))
+                      (Ok [_]
+                          (when (= (str text) qualified)
+                            (break :found (cast u32 id))))
+                      (_ 0)))))
+              (: 0 u32))]
+      (free! (mut text))
+      (if (= found 0)
+          (diagnostics/nowhere)
+          (let [decl (get decls (cast i64 found))]
+            (match (sources/node (.store session)
+                                 (sources/Site
+                                   :file (.file decl)
+                                   :node (.node decl)))
+              (Some [node]
+                    (let [(mut ignored) (ArrayList::new [(slice u8)] a)
+                          at
+                            (diagnostics/authored (diagnostics/Located
+                                                    :store store
+                                                    :file
+                                                      (cast i64 (.file decl))
+                                                    :lo (cast i64 (.lo node))
+                                                    :hi (cast i64 (.hi node)))
+                                                  (mut ignored))]
+                      (free! (mut ignored))
+                      at))
+              (_ (diagnostics/nowhere))))))))
+
+(defn print-record! [(store (ptr sources/Store))
+                     (at diagnostics/Located)
+                     (label (slice u8))
+                     (message (slice u8))
+                     (arrow (slice u8))] (-> void)
+  (if (diagnostics/dumping?)
+      (when (= label "error")
+        (if (= (cast u64 (.store at)) 0)
+            (diagnostics/dump-error! -1 (.lo at) (.hi at) message)
+            (diagnostics/dump-located! (load (.store at))
+                                       (.file at)
+                                       (.lo at)
+                                       (.hi at)
+                                       message)))
+      (let [(mut text) (StrBuf::new (malloc-allocator))]
+        (fmt (stderr) "{}: {}\n" label message)
+        (when (and (!= (cast u64 (.store at)) 0) (>= (.file at) 0))
+          (diagnostics/frame-arrow! (mut text)
+                                    (load (.store at))
+                                    (diagnostics/Record
+                                      :source (.file at)
+                                      :lo (.lo at)
+                                      :hi (.hi at)
+                                      :start 0
+                                      :count 0
+                                      :error true
+                                      :list diagnostics/IMMEDIATE
+                                      :note false
+                                      :rank 0
+                                      :key 0)
+                                    arrow))
+        (when (> (len (str text)) 0) (fmt (stderr) "{}" (str text)))
+        (free! (mut text)))))
+
+;; Report MESSAGE at START, written where the authored syntax is, with a note for
+;; each macro whose expansion produced it. A START without a store is in the
+;; session's own sources.
+(defn report-at! [(session loader/Session)
+                  (destination Destination)
+                  (start diagnostics/Located)
+                  (message (slice u8))] (-> void)
+  (report-noted! session destination start message true))
+
+(defn report-noted! [(session loader/Session)
+                     (destination Destination)
+                     (start diagnostics/Located)
+                     (message (slice u8))
+                     (notes bool)] (-> void)
+  (let [a (malloc-allocator)
+        (mut macros) (ArrayList::new [(slice u8)] a)
+        (mut own) (.store session)
+        store (cast (ptr sources/Store) (mut own))
+        at
+          (diagnostics/authored (if (= (cast u64 (.store start)) 0)
+                                    (diagnostics/Located
+                                      :store store
+                                      :file (.file start)
+                                      :lo (.lo start)
+                                      :hi (.hi start))
+                                    start)
+                                (mut macros))
+        (mut note) (StrBuf::new a)
+        sink (.sink destination)
+        collect
+          (and (!= (cast u64 sink) 0)
+               (!= (.list destination) diagnostics/IMMEDIATE))]
+    (if collect
+        (match (diagnostics/collect! (mut sink)
+                                     at
+                                     message
+                                     (.list destination)
+                                     (.rank destination)
+                                     (.key destination))
+          (Err [_] (fmt (stderr) "error: {}\n" message))
+          (_ 0))
+        (print-record! (.store at) at "error" message "-->"))
+    (for macro macros
+      (when (not notes) (break))
+      (set! (.len (.bytes note)) 0)
+      (format! (mut note) "in expansion of macro `{}`" macro)
+      (let [definition (macro-definition session store macro)
+            shown (if (< (.file definition) 0) at definition)]
+        (if collect
+            (match (diagnostics/note! (mut sink) shown (str note)) (_ 0))
+            (print-record! (.store shown) shown "note" (str note) ":::"))))
+    (free! (mut note))
+    (free! (mut macros))))
+
+(defn located [(source i64) (lo i64) (hi i64)] (-> diagnostics/Located)
+  (diagnostics/Located
+    :store (cast (ptr sources/Store) 0)
+    :file source
+    :lo lo
+    :hi hi))
+
+(defn diagnostic-to [(session loader/Session)
+                     (destination Destination)
+                     (diag r/Diag)] (-> void)
+  (report-noted! session
+                 destination
+                 (located (.source diag) (.lo diag) (.hi diag))
+                 (.msg diag)
+                 (!= (.ctxt diag) imports/PLAIN-CONTEXT)))
+
+(defn diagnostic [(session loader/Session) (diag r/Diag)] (-> void)
+  (diagnostic-to session (immediate) diag))
+
+(defn failure [(session loader/Session) (error loader/Failure)] (-> void)
+  (let [symbols (.symbols session)]
+    (match error
+      (loader/Reader [report] (reader/report! report))
+      (loader/Diagnostic [diag] (diagnostic session diag))
+      (loader/Io [path error]
+                 (fmt (stderr) "{}: {}\n" (names/spelling symbols path) error))
+      ; The reference's loader message, which names the universe searched.
+      (loader/Missing [namespace site]
+                      (let [(mut text) (StrBuf::new (malloc-allocator))]
+                        (format! (mut text)
+                                 "namespace '{}' was not found in {}"
+                                 (names/spelling symbols namespace)
+                                 (if (.bundled (.language session))
+                                     "the project, its dependencies, or the bundled standard library"
+                                     "the no-stdlib compilation universe"))
+                        (match (sources/node (.store session) site)
+                          (None [] (fmt (stderr) "{}\n" (str text)))
+                          (Some [node]
+                                (diagnostic session
+                                            (r/mk-diag-src (cast i64
+                                                                 (.file site))
+                                                           (cast i64 (.lo node))
+                                                           (cast i64 (.hi node))
+                                                           (str text)))))
+                        (free! (mut text))))
+      (loader/ImportPath [site]
+                         (site-error session
+                                     (.file site)
+                                     (.node site)
+                                     "import paths are not supported; import the target's declared namespace (run `coil lint --fix` to migrate legacy imports)"))
+      (loader/Unavailable [namespace site]
+                          (let [(mut text) (StrBuf::new (malloc-allocator))]
+                            (format! (mut text)
+                                     "namespace '{}' is unavailable under stdlib profile 'hermetic'"
+                                     (names/spelling symbols namespace))
+                            (site-error session
+                                        (.file site)
+                                        (.node site)
+                                        (str text))
+                            (free! (mut text))))
+      (loader/RootConflict [file other name implicit]
+                           (let [(mut text) (StrBuf::new (malloc-allocator))
+                                 path
+                                   (slice (.path (get (.files (.store session))
+                                                      (cast i64 file))))]
+                             (if implicit
+                                 (format! (mut text)
+                                          "test file {} declares no (module …), and another test file already has its module name; add (module <name>) as its first form"
+                                          path)
+                                 (format! (mut text)
+                                          "test files {} and {} both declare (module {}); a module is one file, so give one of them another name"
+                                          (slice (.path (get (.files (.store session))
+                                                             (cast i64 other))))
+                                          path
+                                          (names/spelling symbols name)))
+                             (diagnostic session
+                                         (r/mk-diag-src (cast i64 file)
+                                                        0
+                                                        0
+                                                        (str text)))
+                             (free! (mut text))))
+      (loader/NoModule [path site]
+                       (let [(mut text) (StrBuf::new (malloc-allocator))
+                             source
+                               (get (.files (.store session))
+                                    (cast i64 (.file site)))]
+                         (format! (mut text)
+                                  "import '{}': file has no (module …) declaration — add (module <name>) as its first form"
+                                  (names/spelling symbols path))
+                         (match (.tree source)
+                           (Some [tree]
+                                 (diagnostic session
+                                             (imports/diagnostic tree
+                                                                 (.file site)
+                                                                 (.node site)
+                                                                 (str text))))
+                           (_ (fmt (stderr) "error: {}\n" (str text))))
+                         (free! (mut text))))
+      (loader/Mismatch [namespace file]
+                       (fmt (stderr)
+                            "file {} no longer declares namespace {}\n"
+                            file
+                            (names/spelling symbols namespace)))
+      (loader/Discovery [error]
+                        (match error
+                          (catalog/Workspace [namespace path prefix]
+                                             (fmt (stderr)
+                                                  "error: module '{}' in {} must be named '{}.<name>' — every module in a package begins with the package name and adds at least one segment\n"
+                                                  (names/spelling symbols
+                                                                  namespace)
+                                                  (names/spelling symbols path)
+                                                  (names/spelling symbols
+                                                                  prefix)))
+                          (catalog/Io [path error]
+                                      (fmt (stderr)
+                                           "{}: {}\n"
+                                           (names/spelling symbols path)
+                                           error))
+                          (catalog/Duplicate [namespace first second]
+                                             (fmt (stderr)
+                                                  "namespace {} is declared by both {} and {}\n"
+                                                  (names/spelling symbols
+                                                                  namespace)
+                                                  (names/spelling symbols first)
+                                                  (names/spelling symbols
+                                                                  second)))
+                          (catalog/Header [diag]
+                                          (fmt (stderr) "{}\n" (.msg diag)))
+                          (catalog/Limit []
+                                         (fmt (stderr)
+                                              "namespace catalog storage limit reached\n"))))
+      (loader/State []
+                    (fmt (stderr)
+                         "a compilation session can only be started once\n"))
+      (loader/Limit [] (fmt (stderr) "compiler ID storage limit reached\n")))))
+
+(defn site-error-to [(session loader/Session)
+                     (destination Destination)
+                     (file u32)
+                     (site u32)
+                     (message (slice u8))] (-> void)
+  (let [source (get (.files (.store session)) (cast i64 file))]
+    (match (.tree source)
+      (Some [tree]
+            (diagnostic-to session
+                           destination
+                           (imports/diagnostic tree file site message)))
+      (None [] (fmt (stderr) "{}: {}\n" (slice (.path source)) message)))))
+
+(defn site-error [(session loader/Session)
+                  (file u32)
+                  (site u32)
+                  (message (slice u8))] (-> void)
+  (site-error-to session (immediate) file site message))
+
+;; MESSAGE at node SITE of FILE, where its author wrote it, with no expansion
+;; notes: the reference's located resolution diagnostics (derr-at-src).
+(defn authored-error-to [(session loader/Session)
+                         (destination Destination)
+                         (file u32)
+                         (site u32)
+                         (message (slice u8))] (-> void)
+  (let [source (get (.files (.store session)) (cast i64 file))]
+    (match (.tree source)
+      (Some [tree]
+            (diagnostic-to session
+                           destination
+                           (imports/plain-diagnostic tree file site message)))
+      (None [] (fmt (stderr) "{}: {}\n" (slice (.path source)) message)))))
+
+(defn owner-error-to [(session loader/Session)
+                      (destination Destination)
+                      (owner u32)
+                      (site u32)
+                      (message (slice u8))] (-> void)
+  (let [decl (get (.declarations (.index session)) (cast i64 owner))]
+    (site-error-to session
+                   destination
+                   (.file decl)
+                   (if (= site 0) (.node decl) site)
+                   message)))
+
+(defn owner-error [(session loader/Session)
+                   (owner u32)
+                   (site u32)
+                   (message (slice u8))] (-> void)
+  (owner-error-to session (immediate) owner site message))
+
+(defn compile-error-to [(session loader/Session)
+                        (destination Destination)
+                        (error compiler/Error)] (-> void)
+  (match error
+    (compiler/Checked [errors] (checked-report session (load errors)))
+    (compiler/Resolution [error]
+                         (compile-error-to session
+                                           destination
+                                           (compiler/Body error)))
+    ; At the generic function, with no expansion notes (the reference's dwspan).
+    (compiler/Expansion [owner message]
+                        (let [decl
+                                (get (.declarations (.index session))
+                                     (cast i64 owner))
+                              source
+                                (get (.files (.store session))
+                                     (cast i64 (.file decl)))]
+                          (match (.tree source)
+                            (Some [tree]
+                                  (diagnostic-to session
+                                                 destination
+                                                 (imports/plain-diagnostic tree
+                                                                           (.file decl)
+                                                                           (.node decl)
+                                                                           message)))
+                            (None [] (fmt (stderr) "error: {}\n" message)))))
+    (compiler/Quote [owner site error]
+                    (owner-error-to session
+                                    destination
+                                    owner
+                                    site
+                                    (match error
+                                      (code/Capacity []
+                                                     "quote template registry capacity exhausted")
+                                      (code/Closed []
+                                                   "quote Code context is closed")
+                                      (code/MissingSource []
+                                                          "quote literal has no parsed source")
+                                      (_ "quote template capture failed"))))
+    (compiler/Traits [error]
+                     (match error
+                       (traits/Build [error]
+                                     (compile-error-to session
+                                                       destination
+                                                       (compiler/Signatures error)))
+                       (traits/Contract [owner error]
+                                        (match error
+                                          (contracts/Build [error]
+                                                           (compile-error-to session
+                                                                             destination
+                                                                             (compiler/Signatures error)))
+                                          (contracts/MissingSignature [method]
+                                                                      (owner-error-to session
+                                                                                      destination
+                                                                                      method
+                                                                                      0
+                                                                                      "trait contract member has no resolved signature"))
+                                          (contracts/Signature [method]
+                                                               (let [env
+                                                                       (compiler/environment session)
+                                                                     (mut text)
+                                                                       (StrBuf::new (malloc-allocator))
+                                                                     impl
+                                                                       (match (get (.members (.index session))
+                                                                                   method)
+                                                                         (Some [key]
+                                                                               (cast u32
+                                                                                     (/ key
+                                                                                        4294967296)))
+                                                                         (_ owner))]
+                                                                 (declaration-setup/impl-heading! (mut text)
+                                                                                                  env
+                                                                                                  impl
+                                                                                                  false)
+                                                                 (format! (mut text)
+                                                                          "method '{}' signature doesn't match the trait"
+                                                                          (names/spelling (.symbols session)
+                                                                                          (.name (get (.declarations (.index session))
+                                                                                                      (cast i64
+                                                                                                            method)))))
+                                                                 (owner-error-to session
+                                                                                 destination
+                                                                                 impl
+                                                                                 0
+                                                                                 (str text))))
+                                          (contracts/MissingMethod [name]
+                                                                   (let [(mut text)
+                                                                           (StrBuf::new (malloc-allocator))]
+                                                                     (declaration-setup/impl-heading! (mut text)
+                                                                                                      (compiler/environment session)
+                                                                                                      owner
+                                                                                                      false)
+                                                                     (format! (mut text)
+                                                                              "missing method '{}'"
+                                                                              (names/spelling (.symbols session)
+                                                                                              name))
+                                                                     (diagnostic-to session
+                                                                                    destination
+                                                                                    (r/mk-diag-src -1
+                                                                                                   0
+                                                                                                   0
+                                                                                                   (str text)))))
+                                          (_ (fmt (stderr)
+                                                  "trait contract checking failed\n"))))
+                       (traits/MissingSignature [method]
+                                                (owner-error-to session
+                                                                destination
+                                                                method
+                                                                0
+                                                                "trait member has no resolved signature"))
+                       ; A method with no parameter of its trait's Self type, as the
+                       ; reference registers the trait.
+                       (traits/MissingSelf [method]
+                                           (match (declaration-setup/self-error (compiler/environment session)
+                                                                                (.alc (.files (.store session))))
+                                             (Some [diag]
+                                                   (diagnostic-to session
+                                                                  destination
+                                                                  diag))
+                                             (_ (owner-error-to session
+                                                                destination
+                                                                method
+                                                                0
+                                                                "trait member has no resolved Self type"))))
+                       (traits/UnusedParameter [owner _]
+                                               (owner-error-to session
+                                                               destination
+                                                               owner
+                                                               0
+                                                               "implementation parameter cannot be inferred from its head"))
+                       (traits/InherentBlanket [owner]
+                                               (owner-error-to session
+                                                               destination
+                                                               owner
+                                                               0
+                                                               "blanket inherent implementation is unsupported"))
+                       (traits/CircularBlanket [owner _]
+                                               (owner-error-to session
+                                                               destination
+                                                               owner
+                                                               0
+                                                               "blanket implementation has a circular trait requirement"))
+                       (traits/Supertrait [owner required]
+                                          (let [env
+                                                  (compiler/environment session)
+                                                (mut text)
+                                                  (StrBuf::new (malloc-allocator))]
+                                            (declaration-setup/impl-heading! (mut text)
+                                                                             env
+                                                                             owner
+                                                                             true)
+                                            (push-str! (mut text)
+                                                       "requires an impl of supertrait '")
+                                            (match (artifact-names/qualified! (mut text)
+                                                                              env
+                                                                              required)
+                                              (Err [_]
+                                                   (push-str! (mut text)
+                                                              "<internal compiler error: trait has no name>"))
+                                              (_ 0))
+                                            (push-str! (mut text)
+                                                       "' for the same type (declared by ':requires' on the trait)")
+                                            (owner-error-to session
+                                                            destination
+                                                            owner
+                                                            0
+                                                            (str text))))
+                       (traits/PendingSupertrait [owner _]
+                                                 (owner-error-to session
+                                                                 destination
+                                                                 owner
+                                                                 0
+                                                                 "implementation supertrait remains unresolved"))
+                       (_ (fmt (stderr) "trait contract checking failed\n"))))
+    (compiler/State [] (fmt (stderr) "compilation state is not ready\n"))
+    (compiler/Entry [message] (fmt (stderr) "{}\n" message))
+    (compiler/Unsupported [file site]
+                          (site-error-to session
+                                         destination
+                                         file
+                                         site
+                                         "this source form requires an unfinished compiler phase"))
+    (compiler/Target [error]
+                     (if (= (.phase error) "verify")
+                         (fmt (stderr)
+                              "error: LLVM module verification failed after lowering:\n{}"
+                              (.message error))
+                         (fmt (stderr)
+                              "{}: {}\n"
+                              (.phase error)
+                              (.message error))))
+    (compiler/Layout [owner site error]
+                     (owner-error-to session
+                                     destination
+                                     owner
+                                     site
+                                     "type layout is invalid or requires an unfinished compiler phase"))
+    (compiler/Phase [owner site _]
+                    (owner-error-to session
+                                    destination
+                                    owner
+                                    site
+                                    "runtime function reaches compile-time-only code"))
+    (compiler/Legality [error]
+                       (match error
+                         (ownership-legality/Bounds [owner _]
+                                                    (owner-error-to session
+                                                                    destination
+                                                                    owner
+                                                                    0
+                                                                    "Copy implementation requires Copy bounds for its generic parameters"))
+                         (ownership-legality/Destructor [owner _]
+                                                        (owner-error-to session
+                                                                        destination
+                                                                        owner
+                                                                        0
+                                                                        "Copy implementation cannot contain or implement Drop"))
+                         (_ (fmt (stderr)
+                                 "Copy implementation legality could not be established\n"))))
+    (compiler/Cleanup [owner _]
+                      (owner-error-to session
+                                      destination
+                                      owner
+                                      0
+                                      "destructor instance discovery failed"))
+    (compiler/Drop [owner _]
+                   (owner-error-to session
+                                   destination
+                                   owner
+                                   0
+                                   "native destructor generation failed"))
+    (compiler/Types [_] (fmt (stderr) "LLVM type lowering failed\n"))
+    (compiler/Lowering [owner error]
+                       (match error
+                         (emit/Template [site error]
+                                        (if (= (.phase error) "llvm-ir parse")
+                                            ; At the llvm-ir form, as the reference's codegen site reports it.
+                                            (let [(mut text)
+                                                    (StrBuf::new (malloc-allocator))]
+                                              (format! (mut text)
+                                                       "llvm-ir: {}"
+                                                       (.message error))
+                                              (owner-error-to session
+                                                              destination
+                                                              owner
+                                                              site
+                                                              (str text))
+                                              (free! (mut text)))
+                                            (owner-error-to session
+                                                            destination
+                                                            owner
+                                                            site
+                                                            (.message error))))
+                         (emit/Vector [site message]
+                                      (owner-error-to session
+                                                      destination
+                                                      owner
+                                                      site
+                                                      message))
+                         (_ (owner-error-to session
+                                            destination
+                                            owner
+                                            0
+                                            "unsupported or invalid LLVM function signature/body"))))
+    (compiler/Signatures [error]
+                         (match error
+                           (signatures/Source [diag]
+                                              (diagnostic-to session
+                                                             destination
+                                                             diag))
+                           ; A type naming nothing, as the reference's validate-type reports it
+                           ; for the declaration that writes it.
+                           (signatures/Resolution [owner site resolution]
+                                                  (match (match resolution
+                                                           (resolver/Missing [_
+                                                                              name
+                                                                              _]
+                                                                             (declaration-setup/unknown-type-diagnostic (compiler/environment session)
+                                                                                                                        owner
+                                                                                                                        site
+                                                                                                                        name))
+                                                           (_ (None [r/Diag])))
+                                                    (Some [diag]
+                                                          (diagnostic-to session
+                                                                         destination
+                                                                         diag))
+                                                    (_ (owner-error-to session
+                                                                       destination
+                                                                       owner
+                                                                       site
+                                                                       "signature name resolution failed"))))
+                           (_ (fmt (stderr) "signature checking failed\n"))))
+    (compiler/Request [owner _]
+                      (owner-error-to session
+                                      destination
+                                      owner
+                                      0
+                                      "generic instance argument binding failed"))
+    (compiler/Instance [owner error]
+                       (match error
+                         ; A body that fails for one instance reports as the body error it is.
+                         (instance-bodies/Body [error]
+                                               (compile-error-to session
+                                                                 destination
+                                                                 (compiler/Body error)))
+                         (_ (owner-error-to session
+                                            destination
+                                            owner
+                                            0
+                                            "generic instance body binding failed"))))
+    (compiler/Body [error]
+                   (match error
+                     (bodies/Source [diag]
+                                    (diagnostic-to session destination diag))
+                     (bodies/Annotation [error]
+                                        (compile-error-to session
+                                                          destination
+                                                          (compiler/Signatures error)))
+                     (bodies/Unsupported [owner site]
+                                         (owner-error-to session
+                                                         destination
+                                                         owner
+                                                         site
+                                                         "unsupported expression; compilation is incomplete"))
+                     (bodies/Unresolved [owner site head function]
+                                        (let [decl
+                                                (get (.declarations (.index session))
+                                                     (cast i64 owner))
+                                              described
+                                                (unresolved/describe (malloc-allocator)
+                                                                     session
+                                                                     owner
+                                                                     site
+                                                                     head
+                                                                     function)
+                                              ; The reference's resolver reports a module-level name error on
+                                              ; its resolve list, in source order, not with the function's.
+                                              target
+                                                (if (and (.resolution described)
+                                                         (= (.list destination)
+                                                            diagnostics/CHECK))
+                                                    (collecting (.sink destination)
+                                                                diagnostics/RESOLVE
+                                                                (.file decl)
+                                                                0)
+                                                    destination)]
+                                          (authored-error-to session
+                                                             target
+                                                             (.file decl)
+                                                             site
+                                                             (.text described))))
+                     (bodies/Unknown [owner site head context function]
+                                     (let [decl
+                                             (get (.declarations (.index session))
+                                                  (cast i64 owner))
+                                           described
+                                             (unresolved/describe-unknown (malloc-allocator)
+                                                                          session
+                                                                          owner
+                                                                          head
+                                                                          context
+                                                                          function)
+                                           target
+                                             (if (and (.resolution described)
+                                                      (= (.list destination)
+                                                         diagnostics/CHECK))
+                                                 (collecting (.sink destination)
+                                                             diagnostics/RESOLVE
+                                                             (.file decl)
+                                                             0)
+                                                 destination)]
+                                       (authored-error-to session
+                                                          target
+                                                          (.file decl)
+                                                          site
+                                                          (.text described))))
+                     (bodies/Authored [file site message]
+                                      (authored-error-to session
+                                                         destination
+                                                         file
+                                                         site
+                                                         message))
+                     (bodies/ConstantDependency [owner site _]
+                                                (owner-error-to session
+                                                                destination
+                                                                owner
+                                                                site
+                                                                "constant requires compile-time evaluation"))
+                     (bodies/ConstantCycle [owner site _]
+                                           (owner-error-to session
+                                                           destination
+                                                           owner
+                                                           site
+                                                           "cyclic constant dependency"))
+                     (bodies/MacroCall [owner site _]
+                                       (owner-error-to session
+                                                       destination
+                                                       owner
+                                                       site
+                                                       "metaprogram call requires source expansion; compilation is incomplete"))
+                     (bodies/Conversion [owner site _ _]
+                                        (owner-error-to session
+                                                        destination
+                                                        owner
+                                                        site
+                                                        "expression cannot be converted to its expected type"))
+                     (bodies/InvalidSignature [owner]
+                                              (owner-error-to session
+                                                              destination
+                                                              owner
+                                                              0
+                                                              "invalid function signature"))
+                     (bodies/TraitMetadata [owner site]
+                                           (owner-error-to session
+                                                           destination
+                                                           owner
+                                                           site
+                                                           "trait metadata is not ready for this expression"))
+                     (_ (fmt (stderr) "body checking failed\n"))))))
+
+(defn compile-error [(session loader/Session) (error compiler/Error)] (-> void)
+  (compile-error-to session (immediate) error))
+
+;; A collected error's place in program order: its owner, a later failure last.
+(defn entry-key [(decls (ArrayList declarations/Declaration))
+                 (entry compiler/Collected)] (-> u64)
+  (let [owner (.owner entry)]
+    (if (and (> owner 0) (< (cast i64 owner) (len decls)))
+        (cast u64 owner)
+        (: 18446744073709551615 u64))))
+
+; Every function's diagnostic, in the reference's program order and form.
+(defn checked-report [(session loader/Session)
+                      (errors (ArrayList compiler/Collected))] (-> void)
+  (let [a (malloc-allocator)
+        (mut sink) (diagnostics/new a)
+        target (cast (ptr diagnostics/Sink) (mut sink))
+        decls (.declarations (.index session))
+        (mut text) (StrBuf::new a)]
+    ; The module-level resolution diagnostics, in the order the reference's
+    ; resolver reports them, then the functions' in program order.
+    (for entry errors
+      (match (.error entry)
+        (compiler/Resolution [error]
+                             (let [rank
+                                     (match error
+                                       (bodies/Source [diag]
+                                                      (cast u32 (.source diag)))
+                                       (_ (: 4294967295 u32)))]
+                               (compile-error-to session
+                                                 (collecting target
+                                                             diagnostics/RESOLVE
+                                                             rank
+                                                             0)
+                                                 (.error entry))))
+        (_ 0)))
+    (let [(mut order) (ArrayList::new [u32] a)]
+      (for i (range 0 (len errors))
+        (match (.error (get errors i))
+          (compiler/Resolution [_] 0)
+          (_ (push! (mut order) (cast u32 i)))))
+      ; Stable by owner: a function's own diagnostics keep their order.
+      (for i (range 1 (len order))
+        (let [value (get order i)
+              key (entry-key decls (get errors (cast i64 value)))
+              (mut j) i]
+          (loop (when (or (= j 0)
+                          (<= (entry-key decls
+                                         (get errors
+                                              (cast i64 (get order (- j 1)))))
+                              key))
+                  (break))
+            (set! (mut order) j (get order (- j 1)))
+            (set! j (- j 1)))
+          (set! (mut order) j value)))
+      (for i order
+        (let [entry (get errors (cast i64 i))
+              owner (.owner entry)
+              known (and (> owner 0) (< (cast i64 owner) (len decls)))
+              rank
+                (if known
+                    (.file (get decls (cast i64 owner)))
+                    (: 4294967295 u32))]
+          (compile-error-to session
+                            (collecting target
+                                        diagnostics/CHECK
+                                        rank
+                                        (entry-key decls entry))
+                            (.error entry))))
+      (free! (mut order)))
+    (diagnostics/render-collected! (mut text) target)
+    (fmt (stderr) "{}" (str text))
+    (free! (mut text))
+    (sources/free-store! (mut (.files sink)))
+    (free! (mut (.records sink)))
+    (free! (mut (.text sink)))))
+
+(defn macro-code-message [(error code/Error)] (-> (slice u8))
+  (match error
+    (code/NoCallSite []
+                     "code-call-site: there is no call site outside a macro expansion")
+    (code/Reported [message] (.text message))
+    (code/SessionRequired []
+                          "retained Code state requires a compiler SDK session")
+    (code/SessionCondition []
+                           "session condition kind must be a positive integer")
+    (code/Answer [_ _]
+                 "primitive result sum lacks the selected variant with the required payload")
+    (code/Index [_ _ _] "metaprogram Code index is out of bounds")
+    (code/Read [diag] (.msg diag))
+    (code/MissingEnvironment []
+                             "metaprogram compiler environment is unavailable")
+    (code/ReflectionIndexWide [] "field reflection index is out of bounds")
+    (code/ReflectionIndex [_ _] "field reflection index is out of bounds")
+    (code/ReflectionName [] "field-index: struct has no field with that name")
+    (code/Slice [_ _ _ _] "metaprogram Code slice is out of bounds")
+    (code/Expected [_] "metaprogram Code operand has the wrong shape")
+    (code/Unscoped [_ _ _]
+                   "comptime: a reflected type names no struct or sum in scope")
+    (code/Splice [] "metaprogram splice expects a list or vector")
+    (code/SpliceContext [] "splice is only valid inside a list or vector")
+    (code/Unquote [] "metaprogram operand cannot be converted to Code")
+    (code/Cyclic [_] "macro returned cyclic Code")
+    (code/Capacity [] "metaprogram Code storage capacity exhausted")
+    (code/InvalidHandle []
+                        "metaprogram returned or used an invalid Code handle")
+    (code/InvalidBuilder [] "metaprogram used an invalid Code builder")
+    (_ "native metaprogram Code operation failed")))
+
+;; The reference's "comptime: 'X' names no struct or sum in scope in module
+;; 'M'", naming a struct or sum of that name elsewhere that is not imported.
+(defn unscoped-message [(session loader/Session) (name u32) (module u32)]
+  (-> (slice u8))
+  (let [a (.alc (.files (.store session)))
+        (mut text) (StrBuf::new a)
+        spelled (if (= name 0) "" (names/spelling (.symbols session) name))
+        module-name
+          (if (or (= module 0)
+                  (>= (cast i64 module) (len (.modules (.graph session)))))
+              0
+              (get (.modules (.graph session)) (cast i64 module)))]
+    (format! (mut text) "comptime: '{}' names no struct or sum" spelled)
+    (if (= module-name 0)
+        (format! (mut text) " in scope here")
+        (format! (mut text)
+                 " in scope in module '{}'"
+                 (names/spelling (.symbols session) module-name)))
+    (when (!= name 0)
+      (block
+        :elsewhere
+          (for id (range 1 (len (.declarations (.index session))))
+            (let [decl (get (.declarations (.index session)) id)]
+              (when (and (or (= (.kind decl) 4) (= (.kind decl) 5))
+                         (= (.name decl) name)
+                         (!= (.module decl) module)
+                         (!= (get (.modules (.graph session))
+                                  (cast i64 (.module decl)))
+                             0))
+                (format! (mut text)
+                         "; {}.{} is not imported there"
+                         (names/spelling (.symbols session)
+                                         (get (.modules (.graph session))
+                                              (cast i64 (.module decl))))
+                         spelled)
+                (break :elsewhere))))))
+    (str text)))
+
+(defn macro-code-error [(session loader/Session)
+                        (site sources/Site)
+                        (error code/Error)] (-> void)
+  (match error
+    (code/Read [diag] (diagnostic session diag))
+    ; A metaprogram's own error is reported at the macro call it expands.
+    (code/Reported [message]
+                   (if (= (.node site) 0)
+                       (fmt (stderr) "error: {}\n" (.text message))
+                       (site-error session
+                                   (.file site)
+                                   (.node site)
+                                   (.text message))))
+    (code/Unscoped [_ name module]
+                   (site-error session
+                               (.file site)
+                               (.node site)
+                               (unscoped-message session name module)))
+    (_ (site-error session (.file site) (.node site) (macro-code-message error)))))
+
+(defn expansion-error [(session loader/Session) (error expand/Error)] (-> void)
+  (match error
+    (expand/InSession [source error]
+                      (expansion-error (load source) (load error)))
+    (expand/Load [error] (failure session error))
+    (expand/Unlocated [message] (fmt (stderr) "error: {}\n" message))
+    (expand/Build [error] (compile-error session error))
+    (expand/At [site message]
+               (site-error session (.file site) (.node site) message))
+    (expand/Incomplete [site message]
+                       (site-error session (.file site) (.node site) message))
+    (expand/Invocation [site error]
+                       (match error
+                         (macro-engine/Build [error]
+                                             (compile-error session error))
+                         (macro-engine/Arity [expected actual]
+                                             (site-error session
+                                                         (.file site)
+                                                         (.node site)
+                                                         "macro argument count mismatch")
+                                             (fmt (stderr)
+                                                  "expected {}, got {}\n"
+                                                  expected
+                                                  actual))
+                         (macro-engine/MinimumArity [minimum actual]
+                                                    (site-error session
+                                                                (.file site)
+                                                                (.node site)
+                                                                "macro argument count mismatch")
+                                                    (fmt (stderr)
+                                                         "expected at least {}, got {}\n"
+                                                         minimum
+                                                         actual))
+                         (macro-engine/Fault [fault]
+                                             (macro-code-error session
+                                                               site
+                                                               (.cause fault)))
+                         (macro-engine/Syntax [error]
+                                              (macro-code-error session
+                                                                site
+                                                                error))
+                         (macro-engine/NotMacro []
+                                                (site-error session
+                                                            (.file site)
+                                                            (.node site)
+                                                            "expected a monomorphic Code-to-Code macro"))))))
+
+;; ERROR from running an entry (a Code main, a registered metaprogram) directly:
+;; no call ran it, so a message it raised has no location, as the reference
+;; prints it.
+(defn entry-error [(session loader/Session) (error expand/Error)] (-> void)
+  (match error
+    (expand/InSession [source error] (entry-error (load source) (load error)))
+    (expand/Invocation [_ (macro-engine/Fault [fault])]
+                       (match (.cause fault)
+                         (code/Reported [message]
+                                        (fmt (stderr)
+                                             "error: {}\n"
+                                             (.text message)))
+                         (_ (expansion-error session error))))
+    (expand/Invocation [_ (macro-engine/Syntax [(code/Reported [message])])]
+                       (fmt (stderr) "error: {}\n" (.text message)))
+    (_ (expansion-error session error))))
+
+(defn input-io-error [(path (slice u8)) (error io/IoError)] (-> void)
+  (match error
+    (io/Errno [number]
+              (if (= number 2)
+                  (fmt (stderr) "error: no such file: '{}'\n" path)
+                  (do
+                    (fmt (stderr) "error: cannot read '{}': " path)
+                    (io/write-os-error (stderr) number)
+                    (fmt (stderr) "\n"))))
+    (_ (fmt (stderr) "error: cannot read '{}': out of memory\n" path))))

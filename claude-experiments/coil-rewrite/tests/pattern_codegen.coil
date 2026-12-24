@@ -1,0 +1,198 @@
+(module rewrite.tests.pattern_codegen)
+(import "rewrite.pattern_leaf" :as leaf)
+(import "rewrite.pattern_bind" :as bind)
+(import "rewrite.pattern_syntax" :as patterns)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.pattern_emit" :as emit)
+(import "rewrite.code" :as code)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.sources" :as sources)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.frontend" :as frontend)
+(import "rewrite.bindings" :as bindings)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.reporting" :as cli)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.reader" :as reader)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defn cv [T] [(result (Result T code/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+(defn sv [T] [(result (Result T patterns/Error))] (-> T)
+  (match result (Ok [value] value) (_ (do (assert false) (zeroed T)))))
+
+; Run without --debug-checks: native ORC allocations are rejected by the
+; original compiler's dladdr-based debug callptr check.
+(deftest emitted-nested-patterns-execute-with-borrowed-binders-and-shared-dispatch
+  (for level [(: 0 u32) 2]
+    (for expression ["(match true (true 42) (false 0))"
+                     "(match 9 (0 0) (9 42) (_ 0))"
+                     "(match (Pair (Some 40) (Some 2)) (Pair [(Some [x]) (Some [y])] (add x y)) (Pair [_ _] 0) (Empty [] 0))"
+                     "(match (Pair (Some 40) (None)) (Pair [(Some [x]) (Some [y])] 0) (Pair [(as whole (Some [x])) _] (add x 2)) (Pair [_ _] 42) (Empty [] 0))"
+                     "(match (Pair (None) (Some 2)) (Pair [(Some [x]) (Some [y])] 0) (Pair [_ _] 42) (Empty [] 0))"]
+      (let [a (malloc-allocator)
+            (mut store) (sources/new a)
+            file
+              (match (sources/add! (mut store)
+                                   a
+                                   "pattern-native"
+                                   expression
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            header
+              (match (sources/add! (mut store)
+                                   a
+                                   "header"
+                                   "[match let* if do block* break equal _ fail fallback]
+               (module app) (defprimitive integer-equal :icmp-eq) (defprimitive add :iadd)
+               (defn equal [(a bool) (b bool)] (-> bool) (if a b (if b false true)))
+               (defprimitive fail :pattern-fail) (defprimitive fallback :pattern-default)
+               (defsum Inner (Some [(value i64)]) (None))
+               (defsum Outer (Pair [(left Inner) (right Inner)]) (Empty))
+               (module coil.binding.runtime) (extern abort [] (-> never)) (defn match-fail [] (-> never) (abort))
+               (module app) (defn main [] (-> i64))"
+                                   (reader/default-reader-config))
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            (mut context) (code/new (p/cast (ptr sources/Store) (mut store)) a)
+            root (cv (code/admit! (mut context) file))
+            form (cv (code/nth! (mut context) root 0))
+            declarations (cv (code/admit! (mut context) header))
+            vocabulary (cv (code/nth! (mut context) declarations 0))
+            (mut input) (sv (patterns/read! (mut context) form a))
+            (mut program)
+              (match (matrix/compile! (.schema input)
+                                      1
+                                      (slice (.patterns input)))
+                (Ok [value] value)
+                (_ (do (assert false) (zeroed matrix/Program))))
+            (mut layout) (sv (emit/prepare! (mut context) program vocabulary a))
+            _equality
+              (when (!= (get (.modes input) 1) 2)
+                (set! (mut (.words layout))
+                      6
+                      (cv (code/atom! (mut context)
+                                      vocabulary
+                                      1
+                                      "integer-equal"))))
+            (mut plans)
+              (sv (leaf/plans! (mut context) input program (mut layout)))
+            (mut bodies) (ArrayList::new [(ptr i8)] a)
+            (mut resolved) (ArrayList::new [(ptr i8)] a)
+            (mut forest) (ArrayList::new [(ptr i8)] a)
+            (mut function) (ArrayList::new [(ptr i8)] a)]
+        (for i (range 0 (len (.arms input)))
+          (clear! (mut resolved))
+          (let [plan (get plans i)
+                arm (get (.arms input) i)
+                body
+                  (cv (code/nth! (mut context)
+                                 (.source arm)
+                                 (cast i64 (.body arm))))]
+            (for wrapper (.wrappers plan)
+              (assert (!= (.kind wrapper) 1))
+              (push! (mut resolved) (p/cast (ptr i8) 0)))
+            (push! (mut bodies)
+                   (sv (bind/apply! (mut context)
+                                    layout
+                                    plan
+                                    (slice resolved)
+                                    body
+                                    form)))))
+        (let [lowered
+                (sv (emit/emit! (mut context)
+                                input
+                                program
+                                layout
+                                (slice bodies)
+                                (cv (code/nth! (mut context) form 1))
+                                form))
+              n (cv (code/count! (mut context) declarations))
+              main (cv (code/nth! (mut context) declarations (- n 1)))]
+          (for i (range 1 (- n 1))
+            (push! (mut forest) (cv (code/nth! (mut context) declarations i))))
+          (for i (range 0 (cv (code/count! (mut context) main)))
+            (push! (mut function) (cv (code/nth! (mut context) main i))))
+          (push! (mut function) lowered)
+          (push! (mut forest)
+                 (cv (code/list! (mut context) main (slice function) false)))
+          (let [forms (cv (code/list! (mut context) form (slice forest) false))
+                document
+                  (cv (material/materialize-forms! (mut context) forms a 100000))
+                (mut source) (loader/new a)
+                file
+                  (match (sources/adopt-tree! (mut (.store source))
+                                              "lowered"
+                                              (.source document)
+                                              (.tree document))
+                    (Some [id] id)
+                    (_ (do (assert false) 0)))
+                (mut executable) (zeroed jit/Session)
+                (mut machine) (zeroed target/Machine)]
+            (match (modules/scan-entry! (mut (.graph source))
+                                        (mut (.symbols source))
+                                        (.store source)
+                                        file)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (frontend/collect! (mut (.index source))
+                                      (mut (.symbols source))
+                                      (.graph source)
+                                      (.store source))
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (bindings/build a
+                                   (mut (.symbols source))
+                                   (.graph source)
+                                   (.store source))
+              (Ok [table] (set! (.table source) (Some table)))
+              (_ (assert false)))
+            (match (target/open-native! (mut machine) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (jit/open-native! (mut executable) a level)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (match (compiler/jit! (mut source) 0 machine executable)
+              (Ok [_] 0)
+              (Err [error]
+                   (println "pattern expression: {}" expression)
+                   (println "lowered: {}"
+                            (slice (.bytes (get (.files (.store source))
+                                                (cast i64 file)))))
+                   (cli/compile-error source error)
+                   (compiler/free-error! a error)
+                   (assert false)))
+            (loader/free-session! (mut source))
+            (let [address
+                    (match (jit/lookup! executable a c"main")
+                      (Ok [value] value)
+                      (_ (do (assert false) (: 0 u64))))]
+              (assert-eq (p/call-ptr (p/cast (fnptr (cc/C)
+                                                    [i32 (ptr (ptr i8))]
+                                                    i32)
+                                             (p/cast (ptr i8) address))
+                                     0
+                                     (p/cast (ptr (ptr i8)) 0))
+                         (: 42 i32)))
+            (match (jit/close! (mut executable) a)
+              (Ok [_] 0)
+              (_ (assert false)))
+            (target/close! (mut machine))))
+        (free! (mut forest))
+        (free! (mut function))
+        (free! (mut bodies))
+        (free! (mut resolved))
+        (leaf/free-plans! (mut plans))
+        (emit/free-layout! (mut layout))
+        (matrix/free-program! (mut program))
+        (patterns/free-input! (mut input))
+        (code/close! (mut context))
+        (sources/free-store! (mut store))))))

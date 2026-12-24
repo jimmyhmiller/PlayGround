@@ -1,0 +1,910 @@
+(module rewrite.stage_dump)
+
+; `coil dump-ast|dump-load|dump-expand|dump-hygiene|dump-resolved|dump-checked|
+; dump-mono`: one stage of this compiler's own pipeline, printed as S-expressions
+; in the notation of the reference's dumps. Everything is named by its IDs and
+; source spans, in ID order, so a dump never depends on addresses or hash order.
+;
+;   dump-ast       the entry file's syntax tree as read: (list@FILE:LO:HI ...)
+;   dump-load      (load-order (file ID PATH) ...), then each module of the graph:
+;                  (module ID NAME (files ID ...) (imports (import TARGET ...)))
+;   dump-expand    (forms (form MODULE NODE) ...): the program after expansion
+;   dump-hygiene   the same nodes once checked, each annotated with its lexical
+;                  identity and what it binds: #scope=..,module=..,decl=..|local=..
+;   dump-resolved  each declaration, its signature and its fields:
+;                  (fn ID NAME @SPAN (sig [GENERICS] [(param NAME TYPE) ...] RESULT))
+;   dump-checked   each checked body: (fn ID NAME (sig ...) BODY), a body node
+;                  (KIND TYPE DETAIL... OPERAND...), and each generic template
+;   dump-mono      each generic instance: (instance ID MONO-NAME [ARGS] (sig ...) BODY)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.imports" :as s)
+(import "rewrite.names" :as names)
+(import "rewrite.source_emit" :as source-emit)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.compiler_lowering" :as lowering)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.semantic_model" :as semantic)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.bodies" :as bodies)
+(import "rewrite.types" :as types)
+(import "rewrite.type_text" :as type-text)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.artifact_names" :as artifact-names)
+(import "rewrite.llvm_target" :as target)
+(import "coil.reader" :as r)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf format!])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+(const AST (: 1 u32))
+
+(const LOAD (: 2 u32))
+
+(const EXPAND (: 3 u32))
+
+(const HYGIENE (: 4 u32))
+
+(const RESOLVED (: 5 u32))
+
+(const CHECKED (: 6 u32))
+
+(const MONO (: 7 u32))
+
+;; Whether STAGE is printed from the checked program: as the reference's are,
+;; hygiene's bindings are the checker's, so a program that does not check fails it.
+(defn checked? [(stage u32)] (-> bool)
+  (or (= stage HYGIENE) (>= stage CHECKED)))
+
+;; The stage COMMAND dumps; 0 for any other command.
+(defn stage [(command (slice u8))] (-> u32)
+  (cond (= command "dump-ast") AST
+        (= command "dump-load") LOAD
+        (= command "dump-expand") EXPAND
+        (= command "dump-hygiene") HYGIENE
+        (= command "dump-resolved") RESOLVED
+        (= command "dump-checked") CHECKED
+        (= command "dump-mono") MONO
+        :else 0))
+
+(defn quoted! [(out (mut StrBuf)) (text (slice u8))] (-> void)
+  (push-str! (mut out) "\"")
+  (diagnostics/dump-escaped! (mut out) text)
+  (push-str! (mut out) "\""))
+
+(defn span! [(out (mut StrBuf)) (file u32) (node syntax/Node)] (-> void)
+  (format! (mut out) "@{}:{}:{}" file (.lo node) (.hi node)))
+
+;;; Syntax. Tags as rewrite.syntax numbers them; a prefix symbol is its name.
+(defn provenance [(value u8)] (-> (slice u8))
+  (cond (= value lexical/AUTHORED) "authored"
+        (= value lexical/FRESH) "fresh"
+        (= value lexical/DATUM) "datum"
+        (= value lexical/DERIVED) "derived"
+        (= value lexical/STRIPPED) "stripped"
+        :else "source"))
+
+;; What dump-hygiene adds to each node: its lexical identity, the macro whose
+;; expansion synthesized it, and the declaration or local the checker bound it to.
+(defstruct Annotate [(view View) (facts (ptr semantic/Table))])
+
+(defn mark! [(out (mut StrBuf)) (start i64)] (-> void)
+  (push-str! (mut out) (if (= (len (.bytes out)) start) "#" ",")))
+
+(defn hygiene! [(out (mut StrBuf))
+                (annotate Annotate)
+                (tree syntax/Tree)
+                (file u32)
+                (node u32)] (-> void)
+  (let [start (len (.bytes out))]
+    (match (lexical/identity (.context tree) node)
+      (Some [id]
+            (format! (mut out) "#scope={},module=" (.scope id))
+            (quoted! (mut out) (lexical/module-name (.context tree) id))
+            (format! (mut out)
+                     ",provenance={},flags={}"
+                     (provenance (.provenance id))
+                     (.flags id))
+            (when (.datum id) (push-str! (mut out) ",datum"))
+            (match (get (.expansions (load (.context tree))) node)
+              (Some [macro]
+                    (push-str! (mut out) ",macro=")
+                    (quoted! (mut out)
+                             (names/spelling (.modules (load (.context tree)))
+                                             macro)))
+              (_ 0)))
+      (_ 0))
+    (match (semantic/find (load (.facts annotate))
+                          (.store (.session (.view annotate)))
+                          (sources/Site :file file :node node))
+      (Some [fact]
+            (when (!= (.decl fact) 0)
+              (mark! (mut out) start)
+              (push-str! (mut out) "decl=")
+              (declaration-name! (mut out) (.view annotate) (.decl fact)))
+            (when (!= (.local fact) 0)
+              (mark! (mut out) start)
+              (format! (mut out) "local={}" (.local fact))))
+      (_ 0))))
+
+(defn node! [(out (mut StrBuf))
+             (tree syntax/Tree)
+             (src (slice u8))
+             (file u32)
+             (id u32)
+             (annotate (ptr Annotate))] (-> void)
+  (let [node (s/at tree id)
+        tag (.tag node)]
+    (push-str! (mut out)
+               (cond (syntax/symbol? node) "(sym"
+                     (= tag 2) "(str"
+                     (= tag 3) "(cstr"
+                     (= tag 5) "(list"
+                     (= tag 6) "(vec"
+                     (= tag 8) "(int"
+                     (= tag 9) "(float"
+                     (= tag 10) "(kw"
+                     :else "(node"))
+    (span! (mut out) file node)
+    (when (!= (p/cast u64 annotate) 0)
+      (hygiene! (mut out) (load annotate) tree file id))
+    (cond (or (= tag 5) (= tag 6))
+            (let [(mut child) (.first node)]
+              (while (!= child 0)
+                (push-str! (mut out) " ")
+                (node! (mut out) tree src file child annotate)
+                (set! child (s/next tree child))))
+          (= tag 8) (format! (mut out) " {}" (syntax/number tree node))
+          (= tag 9)
+            (format! (mut out) " 0x{:x}" (p/cast u64 (syntax/number tree node)))
+          (or (syntax/symbol? node) (= tag 2) (= tag 3) (= tag 10))
+            (do
+              (push-str! (mut out) " ")
+              (quoted! (mut out) (syntax/text tree src node)))
+          :else (format! (mut out) " {}" tag))
+    (push-str! (mut out) ")")))
+
+;; NODE inline as source text, as an import clause is written.
+(defn written! [(out (mut StrBuf)) (tree syntax/Tree) (src (slice u8)) (id u32)]
+  (-> void)
+  (let [node (s/at tree id)]
+    (if (not (or (= (.tag node) 5) (= (.tag node) 6)))
+        (source-emit/atom! (mut out) tree src node)
+        (do
+          (push-str! (mut out) (if (= (.tag node) 6) "[" "("))
+          (let [(mut child) (.first node)]
+            (while (!= child 0)
+              (when (!= child (.first node)) (push-str! (mut out) " "))
+              (written! (mut out) tree src child)
+              (set! child (s/next tree child))))
+          (push-str! (mut out) (if (= (.tag node) 6) "]" ")"))))))
+
+;; `coil dump-ast`: the entry file read into a syntax tree, one form per line.
+;; A file that does not read is its reader error, as the reference's is.
+(defn ast! [(out (mut StrBuf))
+            (a (dyn Allocator))
+            (path (slice u8))
+            (bytes (slice u8))] (-> void)
+  (let [(mut store) (sources/new a)]
+    (match (sources/add! (mut store) a path bytes (r/default-reader-config))
+      (Err [diag]
+           (diagnostics/dump-error! (.source diag)
+                                    (.lo diag)
+                                    (.hi diag)
+                                    (.msg diag)))
+      (Ok [file]
+          (let [source (get (.files store) (cast i64 file))]
+            (match (.tree source)
+              (Some [tree]
+                    (let [(mut form) (.first (s/at tree 0))]
+                      (while (!= form 0)
+                        (node! (mut out)
+                               tree
+                               (slice (.bytes source))
+                               file
+                               form
+                               (p/cast (ptr Annotate) 0))
+                        (push-str! (mut out) "\n")
+                        (set! form (s/next tree form)))))
+              (_ (panic "dump-ast: a source that read has no syntax tree"))))))
+    (sources/free-store! (mut store))))
+
+;;; The loaded module graph.
+(defn module-name [(session loader/Session) (module u32) (file u32)]
+  (-> (slice u8))
+  (modules/definition-name (.graph session)
+                           (.symbols session)
+                           (.store session)
+                           module
+                           file))
+
+(defn clause! [(out (mut StrBuf))
+               (tree syntax/Tree)
+               (src (slice u8))
+               (keyword (slice u8))
+               (node u32)] (-> void)
+  (when (!= node 0)
+    (push-str! (mut out) keyword)
+    (written! (mut out) tree src node)))
+
+(defn import! [(out (mut StrBuf))
+               (session loader/Session)
+               (edge modules/Edge)
+               (hygiene bool)] (-> void)
+  (let [import (.import edge)
+        file (get (.files (.store session)) (cast i64 (.file import)))
+        src (slice (.bytes file))]
+    (push-str! (mut out) (if hygiene "(hygiene-import " "(import "))
+    (quoted! (mut out) (names/spelling (.symbols session) (.target import)))
+    (when (!= (.alias import) 0)
+      (push-str! (mut out) " :as ")
+      (quoted! (mut out) (names/spelling (.symbols session) (.alias import))))
+    (match (.tree file)
+      (Some [tree]
+            (clause! (mut out) tree src " :use " (.use import))
+            (clause! (mut out) tree src " :exclude " (.exclude import))
+            (clause! (mut out) tree src " :rename " (.rename import))
+            (span! (mut out) (.file import) (s/at tree (.node import))))
+      (_ 0))
+    (when (.reexport import) (push-str! (mut out) " :reexport"))
+    (push-str! (mut out) ")")))
+
+(defn load! [(out (mut StrBuf)) (session loader/Session)] (-> void)
+  (let [graph (.graph session)
+        a (.alc (.bytes out))]
+    (push-str! (mut out) "(load-order")
+    (for file (range 0 (len (.files (.store session))))
+      (format! (mut out) "\n (file {} " file)
+      (quoted! (mut out)
+               (loader/display-path session
+                                    a
+                                    (slice (.path (get (.files (.store session))
+                                                       file)))))
+      (push-str! (mut out) ")"))
+    (push-str! (mut out) ")\n")
+    (for module (range 0 (len (.modules graph)))
+      (let [(mut files) (ArrayList::new [u32] a)]
+        (for form (.forms graph)
+          (when (and (= (cast i64 (.module form)) module)
+                     (block :new
+                       (for file files
+                         (when (= file (.file form)) (break :new false)))
+                       true))
+            (push! (mut files) (.file form))))
+        (format! (mut out) "(module {} " module)
+        (quoted! (mut out)
+                 (module-name session
+                              (cast u32 module)
+                              (if (> (len files) 0) (get files 0) (: 0 u32))))
+        (push-str! (mut out) " (files")
+        (for file files (format! (mut out) " {}" file))
+        (push-str! (mut out) ") (imports")
+        (for edge (.edges graph)
+          (when (= (cast i64 (.module edge)) module)
+            (push-str! (mut out) "\n  ")
+            (import! (mut out) session edge false)))
+        (for edge (.hygiene-edges graph)
+          (when (= (cast i64 (.module edge)) module)
+            (push-str! (mut out) "\n  ")
+            (import! (mut out) session edge true)))
+        (push-str! (mut out) "))\n")
+        (free! (mut files))))))
+
+;; `coil dump-expand` and `dump-hygiene`: the program's forms once expanded,
+;; each with the module it is in; ANNOTATE (null for none) as dump-hygiene's.
+(defn forms! [(out (mut StrBuf))
+              (session loader/Session)
+              (annotate (ptr Annotate))] (-> void)
+  (push-str! (mut out) "(forms")
+  (for form (.forms (.graph session))
+    (let [file (get (.files (.store session)) (cast i64 (.file form)))]
+      (format! (mut out) "\n (form {} " (.module form))
+      (quoted! (mut out) (module-name session (.module form) (.file form)))
+      (match (.tree file)
+        (Some [tree]
+              (push-str! (mut out) " ")
+              (node! (mut out)
+                     tree
+                     (slice (.bytes file))
+                     (.file form)
+                     (.node form)
+                     annotate))
+        (_ (push-str! (mut out) " (unread)")))
+      (push-str! (mut out) ")")))
+  (push-str! (mut out) ")\n"))
+
+;;; Declarations, signatures and types.
+(defstruct View
+  [(session loader/Session) (env resolver/Environment) (model types/Table)])
+
+(defn type! [(out (mut StrBuf)) (view View) (type u32)] (-> void)
+  (if (= type 0)
+      (push-str! (mut out) "_")
+      (let [mark (len (.bytes out))]
+        (match (type-text/write! (mut out) (.model view) (.env view) type)
+          (Ok [_] 0)
+          ; A type with no source spelling (a pack, a convention, an unresolved
+          ; key) is shown as its model node: kind, identity, arguments.
+          (Err [_]
+               (set! (.len (.bytes out)) mark)
+               (model-type! (mut out) view type))))))
+
+(defn model-type! [(out (mut StrBuf)) (view View) (type u32)] (-> void)
+  (if (>= (cast i64 type) (len (.nodes (.model view))))
+      (format! (mut out) "(type#{})" type)
+      (let [node (get (.nodes (.model view)) (cast i64 type))
+            kind (.kind node)]
+        (push-str! (mut out) "(")
+        (push-str! (mut out)
+                   (if (or (= kind 0) (> kind 38))
+                       "type"
+                       (get ["type"
+                             "signed"
+                             "unsigned"
+                             "float"
+                             "bool"
+                             "void"
+                             "never"
+                             "code"
+                             "code-builder"
+                             "externref"
+                             "ptr"
+                             "ref"
+                             "mut"
+                             "slice"
+                             "array"
+                             "vec"
+                             "fnptr"
+                             "nominal"
+                             "application"
+                             "parameter"
+                             "integer-constant"
+                             "boolean-constant"
+                             "keyword-constant"
+                             "constant-reference"
+                             "unresolved-constant"
+                             "unresolved-type"
+                             "unresolved-application"
+                             "written-convention-name"
+                             "written-convention-value"
+                             "resolved-convention"
+                             "pack"
+                             "error"
+                             "dynamic"
+                             "parameter-application"
+                             "float-constant"
+                             "dynamic-trait"
+                             "type-pack"
+                             "inference"
+                             "inference-scope"]
+                            (cast i64 kind))))
+        ; A nominal, an application or a trait object is its declaration.
+        (cond (or (= kind 17) (= kind 18) (= kind 35))
+                (do
+                  (push-str! (mut out) " ")
+                  (declaration-name! (mut out) view (cast u32 (.identity node))))
+              (!= (.identity node) 0) (format! (mut out) " {}" (.identity node))
+              :else 0)
+        (for arg (types/arguments (.model view) type)
+          (push-str! (mut out) " ")
+          (type! (mut out) view arg))
+        (push-str! (mut out) ")"))))
+
+(defn declaration-name! [(out (mut StrBuf)) (view View) (id u32)] (-> void)
+  (let [mark (len (.bytes out))]
+    (push-str! (mut out) "\"")
+    (match (artifact-names/qualified! (mut out) (.env view) id)
+      (Ok [_] (push-str! (mut out) "\""))
+      (Err [_] (set! (.len (.bytes out)) mark) (push-str! (mut out) "_")))))
+
+(defn binders! [(out (mut StrBuf)) (view View) (owner u32) (count u32)]
+  (-> void)
+  (push-str! (mut out) "[")
+  (for i (range 0 (cast i64 count))
+    (when (> i 0) (push-str! (mut out) " "))
+    (let [mark (len (.bytes out))]
+      (match (artifact-names/binder-name! (mut out)
+                                          (.env view)
+                                          (p/ior (p/ishl (cast u64 owner) 32)
+                                                 (cast u64 i)))
+        (Ok [_] 0)
+        (Err [_] (set! (.len (.bytes out)) mark) (format! (mut out) "#{}" i)))))
+  (push-str! (mut out) "]"))
+
+; A signature's generics are the binder vector's node in its declaration's file.
+(defn generic-count [(view View) (owner u32) (node u32)] (-> u32)
+  (let [decl (get (.declarations (.index (.session view))) (cast i64 owner))
+        (mut count) (: 0 u32)]
+    (when (!= node 0)
+      (match (.tree (get (.files (.store (.session view)))
+                         (cast i64 (.file decl))))
+        (Some [tree]
+              (let [(mut child) (.first (s/at tree node))]
+                (while (!= child 0)
+                  (set! count (+ count 1))
+                  (set! child (s/next tree child)))))
+        (_ 0)))
+    count))
+
+(defn sig! [(out (mut StrBuf))
+            (view View)
+            (table signatures/Table)
+            (owner u32)
+            (sig signatures/Signature)] (-> void)
+  (push-str! (mut out) "(sig ")
+  (binders! (mut out) view owner (generic-count view owner (.generics sig)))
+  (push-str! (mut out) " [")
+  (for i (range 0 (cast i64 (.count sig)))
+    (let [parameter (get (.parameters table) (+ (cast i64 (.start sig)) i))]
+      (when (> i 0) (push-str! (mut out) " "))
+      (push-str! (mut out) "(param ")
+      (if (= (.name parameter) 0)
+          (push-str! (mut out) "_")
+          (quoted! (mut out)
+                   (names/spelling (.symbols (.session view)) (.name parameter))))
+      (push-str! (mut out) " ")
+      (type! (mut out) view (.type parameter))
+      (when (!= (.flags parameter) 0)
+        (format! (mut out) " :flags {}" (.flags parameter)))
+      (push-str! (mut out) ")")))
+  (push-str! (mut out) "] ")
+  (type! (mut out) view (.result sig))
+  (when (!= (.convention sig) 0)
+    (let [mark (len (.bytes out))]
+      (push-str! (mut out) " :cc ")
+      (match (artifact-names/convention! (mut out)
+                                         (.model view)
+                                         (.env view)
+                                         (.convention sig))
+        (Ok [_] 0)
+        (Err [_]
+             (set! (.len (.bytes out)) mark)
+             (push-str! (mut out) " :cc ")
+             (type! (mut out) view (.convention sig))))))
+  (when (!= (.flags sig) 0) (format! (mut out) " :flags {}" (.flags sig)))
+  (push-str! (mut out) ")"))
+
+(defn kind-name [(kind u32)] (-> (slice u8))
+  (if (> kind 20)
+      "declaration"
+      (get ["declaration"
+            "fn"
+            "declare"
+            "extern"
+            "struct"
+            "sum"
+            "trait"
+            "alias"
+            "const"
+            "def"
+            "annotation"
+            "cc"
+            "storage"
+            "primitive"
+            "variant"
+            "trait-method"
+            "impl"
+            "impl-method"
+            "meta"
+            "static-assert"
+            "lambda"]
+           (cast i64 kind))))
+
+(defn fields! [(out (mut StrBuf))
+               (view View)
+               (table fields/Table)
+               (variant fields/Variant)] (-> void)
+  (push-str! (mut out) "[")
+  (for i (range 0 (cast i64 (.count variant)))
+    (let [field (get (fields/fields table variant) i)]
+      (when (> i 0) (push-str! (mut out) " "))
+      (push-str! (mut out) "(fld ")
+      (if (= (.name field) 0)
+          (push-str! (mut out) "_")
+          (quoted! (mut out)
+                   (names/spelling (.symbols (.session view)) (.name field))))
+      (push-str! (mut out) " ")
+      (type! (mut out) view (.type field))
+      (push-str! (mut out) ")")))
+  (push-str! (mut out) "]"))
+
+;; `coil dump-resolved`: every declaration in ID order, with the signature and
+;; the fields resolution gave it.
+(defn resolved! [(out (mut StrBuf))
+                 (view View)
+                 (sigs signatures/Table)
+                 (table fields/Table)] (-> void)
+  (let [declarations (.declarations (.index (.session view)))]
+    (for id (range 1 (len declarations))
+      (let [decl (get declarations id)
+            file (get (.files (.store (.session view))) (cast i64 (.file decl)))]
+        (format! (mut out) "({} {} " (kind-name (.kind decl)) id)
+        (declaration-name! (mut out) view (cast u32 id))
+        (match (.tree file)
+          (Some [tree]
+                (push-str! (mut out) " ")
+                (span! (mut out) (.file decl) (s/at tree (.node decl))))
+          (_ 0))
+        (match (get (.functions sigs) (cast u32 id))
+          (Some [sig]
+                (push-str! (mut out) " ")
+                (sig! (mut out) view sigs (cast u32 id) sig))
+          (_ 0))
+        (match (get (.definitions table) (cast u32 id))
+          (Some [definition]
+                (push-str! (mut out) " ")
+                (binders! (mut out)
+                          view
+                          (cast u32 id)
+                          (.arity (.header definition)))
+                (for v (range (cast i64 (.start definition))
+                              (+ (cast i64 (.start definition))
+                                 (cast i64 (.count definition))))
+                  (let [variant (get (.variants table) v)]
+                    (if (= (.kind decl) 5)
+                        (do
+                          (push-str! (mut out) " (variant ")
+                          (if (= (.name variant) 0)
+                              (push-str! (mut out) "_")
+                              (quoted! (mut out)
+                                       (names/spelling (.symbols (.session view))
+                                                       (.name variant))))
+                          (push-str! (mut out) " ")
+                          (fields! (mut out) view table variant)
+                          (push-str! (mut out) ")"))
+                        (do
+                          (push-str! (mut out) " ")
+                          (fields! (mut out) view table variant))))))
+          (_ 0))
+        (push-str! (mut out) ")\n")))))
+
+;;; Checked bodies: postorder IR, printed from each root as a tree.
+(defn ir-kind [(kind u32)] (-> (slice u8))
+  (cond (and (>= kind bodies/TYPE-QUERY) (< kind (+ bodies/TYPE-QUERY 8)))
+          "type-query"
+        (and (>= kind bodies/FIELD-QUERY) (< kind (+ bodies/FIELD-QUERY 4)))
+          "field-query"
+        (bodies/field-table? kind) "field-table"
+        (> kind 113) "unknown"
+        :else
+          (get ["unknown"
+                "integer"
+                "boolean"
+                "parameter"
+                "sequence"
+                "conditional"
+                "discard"
+                "let"
+                "local"
+                "call"
+                "float"
+                "ascription"
+                "cast"
+                "binary"
+                "logic"
+                "unary"
+                "load"
+                "store"
+                "alloc"
+                "borrow"
+                "mutate"
+                "loop"
+                "break"
+                "continue"
+                "block"
+                "cstring"
+                "string"
+                "llvm-ir"
+                "array"
+                "array-slice"
+                "empty-slice"
+                "index"
+                "generic-call"
+                "infer-call"
+                "retry-call"
+                "sizeof"
+                "alignof"
+                "offsetof"
+                "field"
+                "field-access"
+                "struct"
+                "zeroed"
+                "infer-struct"
+                "sum"
+                "infer-sum"
+                "match"
+                "match-arm"
+                "payload"
+                "function-address"
+                "generic-address"
+                "indirect-call"
+                "code-op"
+                "quote"
+                "unquote"
+                "quasi"
+                "quasi-scope"
+                "quasi-literal"
+                "quasi-container"
+                "quasi-splice"
+                "quasi-top-splice"
+                "code-call"
+                "method-call"
+                "constant"
+                "static"
+                "heap"
+                "free"
+                "bit-get"
+                "bit-set"
+                "volatile-load"
+                "volatile-store"
+                "alias-load"
+                "alias-store"
+                "fence"
+                "make-dyn"
+                "dynamic-method"
+                "dynamic-data"
+                "linker-address"
+                "machine-code"
+                "type-query"
+                "type-query"
+                "type-query"
+                "type-query"
+                "type-query"
+                "type-query"
+                "type-query"
+                "type-query"
+                "field-query"
+                "field-query"
+                "field-query"
+                "field-query"
+                "field-table"
+                "field-table"
+                "field-table"
+                "field-table"
+                "inherent-call"
+                "c-promotion"
+                "parameter-pack"
+                "pending-struct"
+                "pending-sum"
+                "pending-coerce"
+                "candidate-call"
+                "candidate-generic"
+                "candidate-infer"
+                "retry-ordinary"
+                "wide-integer"
+                "captured-constant"
+                "keyword"
+                "const-parameter"
+                "computed-set"
+                "named-call"
+                "pattern"
+                "defer"
+                "static-elements"
+                "vector"]
+               (cast i64 kind))))
+
+(defstruct Program [(view View) (facts (ptr semantic/Table))])
+
+;; Instance ID's name as mono artifacts spell it: its declaration's, then each
+;; type argument's key.
+(defn instance-name! [(out (mut StrBuf)) (program Program) (id u32)] (-> void)
+  (let [registry (.instances (load (.facts program)))
+        view (.view program)]
+    (if (or (= id 0) (>= (cast i64 id) (len (.instances registry))))
+        (format! (mut out) "#{}" id)
+        (let [owner (.owner (get (.instances registry) (cast i64 id)))
+              mark (len (.bytes out))
+              named
+                (match (.traits (load (.facts program)))
+                  (Some [context]
+                        (match (artifact-names/source! (mut out)
+                                                       (.model view)
+                                                       (.env view)
+                                                       (.impls context)
+                                                       owner)
+                          (Ok [_] true)
+                          (_ false)))
+                  (_ (match (artifact-names/qualified! (mut out)
+                                                       (.env view)
+                                                       owner)
+                       (Ok [_] true)
+                       (_ false))))]
+          (when (not named)
+            (set! (.len (.bytes out)) mark)
+            (format! (mut out) "#{}" owner))
+          (for arg (instances/arguments registry id)
+            (push-str! (mut out) "__")
+            (let [at (len (.bytes out))]
+              (match (artifact-names/key! (mut out)
+                                          (.model view)
+                                          (.env view)
+                                          arg)
+                (Ok [_] 0)
+                (Err [_]
+                     (set! (.len (.bytes out)) at)
+                     (format! (mut out) "type#{}" arg)))))))))
+
+(defn ir! [(out (mut StrBuf))
+           (program Program)
+           (body bodies/Body)
+           (table signatures/Table)
+           (sig signatures/Signature)
+           (id u32)] (-> void)
+  (let [node (get (.nodes body) (cast i64 id))
+        kind (.kind node)
+        view (.view program)
+        payload (.payload node)
+        model (.model view)]
+    (format! (mut out) "({} " (ir-kind kind))
+    (type! (mut out) view (.type node))
+    (cond (or (= kind bodies/INTEGER) (= kind bodies/FLOAT))
+            (if (and (> payload 0) (< (cast i64 payload) (len (.nodes model))))
+                (let [value (.identity (get (.nodes model) (cast i64 payload)))]
+                  (if (= kind bodies/INTEGER)
+                      (format! (mut out) " {}" (p/cast i64 value))
+                      (format! (mut out) " 0x{:x}" value)))
+                (format! (mut out) " #{}" payload))
+          (= kind bodies/BOOLEAN)
+            (push-str! (mut out) (if (= payload 0) " false" " true"))
+          (= kind bodies/PARAMETER)
+            (let [parameter
+                    (if (< payload (.count sig))
+                        (get (.parameters table)
+                             (+ (cast i64 (.start sig)) (cast i64 payload)))
+                        (zeroed signatures/Parameter))]
+              (if (!= (.name parameter) 0)
+                  (do
+                    (push-str! (mut out) " ")
+                    (quoted! (mut out)
+                             (names/spelling (.symbols (.session view))
+                                             (.name parameter))))
+                  (format! (mut out) " #{}" payload)))
+          (= kind bodies/LOCAL) (format! (mut out) " ${}" payload)
+          (or (= kind bodies/STRING) (= kind bodies/CSTRING))
+            (if (< (cast i64 payload) (len (.texts body)))
+                (let [range (get (.texts body) (cast i64 payload))]
+                  (push-str! (mut out) " ")
+                  (quoted! (mut out)
+                           (subslice (.bytes body)
+                                     (cast i64 (.offset range))
+                                     (+ (cast i64 (.offset range))
+                                        (cast i64 (.size range))))))
+                (format! (mut out) " #{}" payload))
+          (or (= kind bodies/CALL)
+              (= kind bodies/FUNCTION-ADDRESS)
+              (= kind bodies/GENERIC-ADDRESS))
+            (do
+              (push-str! (mut out) " \"")
+              (instance-name! (mut out) program payload)
+              (push-str! (mut out) "\""))
+          (!= payload 0) (format! (mut out) " #{}" payload)
+          :else 0)
+    ; A let names each initializer by its node ID, which its locals read.
+    (for i (range 0 (cast i64 (.count node)))
+      (let [operand (get (.operands body) (+ (cast i64 (.start node)) i))]
+        (push-str! (mut out) " ")
+        (when (and (= kind bodies/LET) (< (+ i 1) (cast i64 (.count node))))
+          (format! (mut out) "${}=" operand))
+        (ir! (mut out) program body table sig operand)))
+    (push-str! (mut out) ")")))
+
+(defn body! [(out (mut StrBuf))
+             (program Program)
+             (body bodies/Body)
+             (table signatures/Table)
+             (sig signatures/Signature)] (-> void)
+  (if (= (.root body) 0)
+      (push-str! (mut out) " (empty)")
+      (do
+        (push-str! (mut out) "\n  ")
+        (ir! (mut out) program body table sig (.root body)))))
+
+;; `coil dump-checked`: each function the checker checked, by its instance ID,
+;; then each generic template, by its declaration. `dump-mono`: every instance a
+;; generic declaration was specialized to, with its type arguments.
+(defn checked! [(out (mut StrBuf)) (program Program) (mono bool)] (-> void)
+  (let [facts (load (.facts program))
+        registry (.instances facts)
+        view (.view program)]
+    (for id (range 1 (len (.instances registry)))
+      (let [args (instances/arguments registry (cast u32 id))
+            owner (.owner (get (.instances registry) id))]
+        (when (= (> (len args) 0) mono)
+          (match (get (.functions (.signatures registry)) (cast u32 id))
+            (Some [sig]
+                  (format! (mut out) "({} {} \"" (if mono "instance" "fn") id)
+                  (instance-name! (mut out) program (cast u32 id))
+                  (push-str! (mut out) "\"")
+                  (when mono
+                    (push-str! (mut out) " [")
+                    (for i (range 0 (len args))
+                      (when (> i 0) (push-str! (mut out) " "))
+                      (type! (mut out) view (get args i)))
+                    (push-str! (mut out) "]"))
+                  (push-str! (mut out) " ")
+                  (sig! (mut out) view (.signatures registry) owner sig)
+                  (match (get (.checked facts) (cast u32 id))
+                    (Some [body]
+                          (body! (mut out)
+                                 program
+                                 body
+                                 (.signatures registry)
+                                 sig))
+                    (_ 0))
+                  (push-str! (mut out) ")\n"))
+            (_ 0)))))
+    (when (not mono)
+      (for owner (range 1 (len (.declarations (.index (.session view)))))
+        (match (get (.templates facts) (cast u32 owner))
+          (Some [body]
+                (format! (mut out) "(template {} " owner)
+                (declaration-name! (mut out) view (cast u32 owner))
+                (match (get (.functions (load (.sigs facts))) (cast u32 owner))
+                  (Some [sig]
+                        (push-str! (mut out) " ")
+                        (sig! (mut out)
+                              view
+                              (load (.sigs facts))
+                              (cast u32 owner)
+                              sig)
+                        (body! (mut out) program body (load (.sigs facts)) sig))
+                  (_ (push-str! (mut out) " (unsigned)")))
+                (push-str! (mut out) ")\n"))
+          (_ 0))))))
+
+;; Write STAGE of the compilation SESSION and PREPARED have reached to OUT; an
+;; error when the program's struct and sum fields do not resolve.
+(defn write! [(out (mut StrBuf))
+              (stage u32)
+              (session (mut loader/Session))
+              (prepared (mut compiler/Prepared))
+              (machine target/Machine)] (-> (Result bool signatures/Error))
+  (cond (= stage LOAD) (do (load! (mut out) (load session)) (Ok true))
+        (= stage EXPAND)
+          (do
+            (forms! (mut out) (load session) (p/cast (ptr Annotate) 0))
+            (Ok true))
+        (= stage RESOLVED)
+          ; Building the fields interns names and types: the view is taken after.
+          (match (fields/build-mode! (mut (.model prepared))
+                                     (mut (.symbols session))
+                                     (lowering/environment (load session))
+                                     (target/word-bits machine)
+                                     false)
+            (Ok [table]
+                (let [(mut owned) table]
+                  (resolved! (mut out)
+                             (View
+                               :session (load session)
+                               :env (lowering/environment (load session))
+                               :model (.model prepared))
+                             (.sigs prepared)
+                             owned)
+                  (fields/free-table! (mut owned))
+                  (Ok true)))
+            (Err [error] (Err error)))
+        :else
+          (let [facts (.semantic prepared)]
+            (when (or (= (p/cast u64 facts) 0) (not (.complete (load facts))))
+              (panic "stage dump: the program was checked without retaining its facts"))
+            (let [view
+                    (View
+                      :session (load session)
+                      :env (lowering/environment (load session))
+                      :model (.model prepared))]
+              (if (= stage HYGIENE)
+                  (let [(mut annotate) (Annotate :view view :facts facts)]
+                    (forms! (mut out)
+                            (load session)
+                            (p/cast (ptr Annotate) (mut annotate))))
+                  (checked! (mut out)
+                            (Program :view view :facts facts)
+                            (= stage MONO))))
+            (Ok true))))

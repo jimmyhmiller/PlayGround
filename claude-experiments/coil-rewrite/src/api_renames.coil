@@ -1,0 +1,2814 @@
+; The standard-library names that were removed when a namespace's module-prefixed
+; functions became methods and traits (`hm-put!` -> `set!`), and what each became.
+; It is data: rewrite.api_migration rewrites a program from it (the syntax
+; preflight of `coil lint --fix`), rewrite.breaking_changes asks it whether a build
+; should point at that fix, and the resolver's diagnostics for a missing name say
+; what replaced it.
+;
+; ---- Renaming a stdlib API? Add rows to API-RENAMES below. ----------------------
+;
+; One row per public name the namespace no longer has, and nothing else: nothing
+; outside this table changes. A row says which module the old name lived in, what a
+; call to it becomes, and whether an explicit type-argument vector written right
+; after the old name is dropped:
+;
+;   (ApiRename :module "coil.hashmap" :old "hm-put!"
+;              :change (TraitCall "coil.core" "Set" "set!") :drop-type-args true)
+;
+; The change is one of:
+;
+;   (TraitCall HOME TRAIT NAME)  a trait method: `(hm-put! m k v)` -> `(set! m k v)`.
+;   (MethodCall HOME TYPE NAME)  a method on a type: `(hm-free! (mut m))` -> `(free! (mut m))`.
+;   (TypeCall HOME TYPE NAME)    a method with no receiver: `(hm-new [K V] a ops)` ->
+;                                `(HashMap::new [K V] a ops)`. TYPE is brought into
+;                                scope where it is needed.
+;   (Renamed NAME)               the same function or macro under a new name in the
+;                                same module: `(hm-for [k v m] …)` -> `(for-entries [k v m] …)`.
+;   (FunctionCall HOME NAME)     a function, macro or type another module declares:
+;                                `(al-empty? xs)` -> `(empty? xs)`. NAME is brought into
+;                                scope where it is needed, and is written the same way
+;                                where the old name is a value or a type.
+;
+; HOME is the module that declares TRAIT, TYPE or NAME ("coil.core" for the ambient
+; traits and functions), or "" for a built-in type such as `slice`, which no module
+; declares and every module can name. A trait or method call is written with the bare NAME, which the receiver
+; dispatches; where a binding around the call, a definition of the file's own, or
+; an import could capture that name, it is written `TRAIT::NAME` or `TYPE::NAME`.
+; Set `:drop-type-args` when the old function took explicit type arguments that the
+; receiver now supplies (trait and method calls of a generic function, or a generic
+; function that infers them); leave it false for a TypeCall, whose type takes them,
+; for a Renamed function, and for a macro, whose first argument may be a vector.
+;
+; A removed name its module provided to coil.core (its `provide-core` list) was in
+; every module's scope with no import. List it in API-AMBIENT as well as giving it a
+; row, so that the migration rewrites its bare uses in files that never import the
+; module.
+;
+; A module that re-exports another's names (`(import "FROM" … :reexport)`) gives a
+; file that imports it the removed names of FROM as well, and the rows of FROM apply
+; through it. API-REEXPORTS records every such import in the library: a re-export
+; passes on only what its import refers, so a row holds the import's `:use` list in
+; `names`, empty for `:use *` or no `:use`, which pass on every name. It is
+; generated from the library's own imports: after changing a `:reexport`, run
+; the original's `scripts/compiler/gen-stdlib-manifest.py`; this is its table for
+; the bundled library at c228dd539b4d.
+;
+; A module whose replacement names are generic words (`int`, `map`) is listed in
+; API-ALIASES with the alias it reads best through. Where a migrated call needs one
+; of its names and no import of the module reaches it, the migration adds
+; `(import "MODULE" :as ALIAS)` and writes `ALIAS/NAME`, rather than an import that
+; lists NAME, which would shadow core's function of that name in the whole file.
+;
+; A name that was removed with no public replacement has no row: there is nothing to
+; rewrite it to. When a namespace's names are removed, also delete any
+; coil.lint.modernize rule that rewrites them: this table replaces it.
+;
+; Check a new batch by running the candidate's `coil lint --fix` on code written
+; against the old names (`git show <commit>^:<file>`) and building the result.
+;
+; Ported from the original's src/compiler/api_renames.coil at c228dd539b4d; the
+; table is the original's, row for row.
+(module rewrite.api_renames)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :as str)
+
+;;; X then Y in fresh bytes from A. Running out of memory is fatal here: a message
+;;; or a rewrite that silently lost its text would be wrong rather than missing.
+(defn sconcat [(a (dyn Allocator)) (x (slice u8)) (y (slice u8))]
+  (-> (slice u8))
+  (match (str/concat a x y)
+    (Some [v] v)
+    (None []
+          (panic "rewrite.api_renames: out of memory joining {} and {} bytes"
+                 (len x)
+                 (len y)))))
+
+(defn sconcat3 [(a (dyn Allocator))
+                (x (slice u8))
+                (y (slice u8))
+                (z (slice u8))] (-> (slice u8))
+  (sconcat a (sconcat a x y) z))
+
+;;; What a call to a removed name becomes. See the header.
+(defsum ApiChange
+  (TraitCall [(home (slice u8)) (trait (slice u8)) (name (slice u8))])
+  (MethodCall [(home (slice u8)) (type (slice u8)) (name (slice u8))])
+  (TypeCall [(home (slice u8)) (type (slice u8)) (name (slice u8))])
+  (Renamed [(name (slice u8))])
+  (FunctionCall [(home (slice u8)) (name (slice u8))]))
+
+;;; One removed public name. See the header.
+(defstruct ApiRename
+  [(module (slice u8))
+   (old (slice u8))
+   (change ApiChange)
+   (drop-type-args bool)])
+
+(def API-RENAMES ; ---- coil.hashmap (05ef88ca) ----
+[(ApiRename
+   :module "coil.hashmap"
+   :old "hm-new"
+   :change (TypeCall "coil.hashmap" "HashMap" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-new-scalar"
+   :change (TypeCall "coil.hashmap" "HashMap" "new-scalar")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-put!"
+   :change (TraitCall "coil.core" "Set" "set!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-get"
+   :change (TraitCall "coil.core" "Get" "get")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-contains?"
+   :change (MethodCall "coil.hashmap" "HashMap" "contains?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-remove!"
+   :change (MethodCall "coil.hashmap" "HashMap" "remove!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-clear!"
+   :change (MethodCall "coil.hashmap" "HashMap" "clear!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-free!"
+   :change (MethodCall "coil.hashmap" "HashMap" "free!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-cap"
+   :change (MethodCall "coil.hashmap" "HashMap" "cap")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-grow!"
+   :change (MethodCall "coil.hashmap" "HashMap" "grow!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-header-valid?"
+   :change (MethodCall "coil.hashmap" "HashMap" "header-valid?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "hm-for"
+   :change (Renamed "for-entries")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "keyops-valid?"
+   :change (MethodCall "coil.hashmap" "KeyOps" "valid?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "ko-hash"
+   :change (MethodCall "coil.hashmap" "KeyOps" "hash")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "ko-eq"
+   :change (MethodCall "coil.hashmap" "KeyOps" "eq")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "ko-owns?"
+   :change (MethodCall "coil.hashmap" "KeyOps" "owns?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "ko-keycopy"
+   :change (MethodCall "coil.hashmap" "KeyOps" "copy-key!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.hashmap"
+   :old "ko-keyfree"
+   :change (MethodCall "coil.hashmap" "KeyOps" "free-key!")
+   :drop-type-args false)
+ ; ---- coil.arraylist ----
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-new"
+   :change (TypeCall "coil.arraylist" "ArrayList" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-get"
+   :change (TraitCall "coil.core" "Get" "get")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-set!"
+   :change (TraitCall "coil.core" "Set" "set!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-push!"
+   :change (TraitCall "coil.core" "Push" "push!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-pop!"
+   :change (TraitCall "coil.core" "Pop" "pop!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-empty?"
+   :change (FunctionCall "coil.core" "empty?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-for"
+   :change (FunctionCall "coil.core" "for-in")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-cap"
+   :change (MethodCall "coil.arraylist" "ArrayList" "cap")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-elem"
+   :change (MethodCall "coil.arraylist" "ArrayList" "elem")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-reserve!"
+   :change (MethodCall "coil.arraylist" "ArrayList" "reserve!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-extend!"
+   :change (MethodCall "coil.arraylist" "ArrayList" "extend!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-extend-zeroed!"
+   :change (MethodCall "coil.arraylist" "ArrayList" "extend-zeroed!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-slice"
+   :change (MethodCall "coil.arraylist" "ArrayList" "slice")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-into-slice"
+   :change (MethodCall "coil.arraylist" "ArrayList" "into-slice")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-clear!"
+   :change (MethodCall "coil.arraylist" "ArrayList" "clear!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "al-free!"
+   :change (MethodCall "coil.arraylist" "ArrayList" "free!")
+   :drop-type-args true)
+ ; ---- coil.fixedlist ----
+ (ApiRename
+   :module "coil.fixedlist"
+   :old "fixed-list"
+   :change (TypeCall "coil.fixedlist" "FixedList" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fixedlist"
+   :old "inline-list"
+   :change (TypeCall "coil.fixedlist" "InlineList" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fixedlist"
+   :old "fixed-used"
+   :change (MethodCall "coil.fixedlist" "FixedList" "used")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.fixedlist"
+   :old "inline-used"
+   :change (MethodCall "coil.fixedlist" "InlineList" "used")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.fixedlist"
+   :old "inline-storage"
+   :change (Renamed "storage-view")
+   :drop-type-args false)
+ ; ---- coil.slice ----
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-new"
+   :change (TypeCall "" "slice" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-get"
+   :change (TraitCall "coil.core" "Get" "get")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-data"
+   :change (MethodCall "" "slice" "data")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-set!"
+   :change (MethodCall "" "slice" "set!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-empty?"
+   :change (FunctionCall "coil.core" "empty?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.slice"
+   :old "slice-for"
+   :change (FunctionCall "coil.core" "for-in")
+   :drop-type-args false)
+ ; ---- coil.str: StrBuf ----
+ (ApiRename
+   :module "coil.str"
+   :old "sb-new"
+   :change (TypeCall "coil.str" "StrBuf" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-push-str!"
+   :change (MethodCall "coil.str" "StrBuf" "push-str!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-push-byte!"
+   :change (TraitCall "coil.core" "Push" "push!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-push-i64!"
+   :change (MethodCall "coil.str" "StrBuf" "push-i64!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-str"
+   :change (MethodCall "coil.str" "StrBuf" "str")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-free!"
+   :change (MethodCall "coil.str" "StrBuf" "free!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-finish!"
+   :change (MethodCall "coil.str" "StrBuf" "finish!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-writer"
+   :change (TypeCall "coil.str" "StrBuf" "writer")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "sb-format!"
+   :change (Renamed "format!")
+   :drop-type-args false)
+ ; ---- coil.str: String, StringView, StringIndex, Rune, Utf8Error ----
+ (ApiRename
+   :module "coil.str"
+   :old "string-new"
+   :change (TypeCall "coil.str" "String" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-from-view"
+   :change (TypeCall "coil.str" "String" "from-view")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-from-utf8"
+   :change (TypeCall "coil.str" "String" "from-utf8")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-clone"
+   :change (TypeCall "coil.str" "String" "clone")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-as-view"
+   :change (TraitCall "coil.str" "Text" "as-string-view")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-push-view!"
+   :change (TraitCall "coil.str" "TextWrite" "write-view!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-push-rune!"
+   :change (TraitCall "coil.core" "Push" "push!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-pop-rune!"
+   :change (TraitCall "coil.core" "Pop" "pop!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-free!"
+   :change (MethodCall "coil.str" "String" "free!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-clear!"
+   :change (MethodCall "coil.str" "String" "clear!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-take!"
+   :change (MethodCall "coil.str" "String" "take-all!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-into-bytes!"
+   :change (MethodCall "coil.str" "String" "into-bytes!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-byte-len"
+   :change (MethodCall "coil.str" "String" "byte-len")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-capacity"
+   :change (MethodCall "coil.str" "String" "capacity")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-reserve!"
+   :change (MethodCall "coil.str" "String" "reserve!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-boundary?"
+   :change (MethodCall "coil.str" "String" "boundary?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-truncate!"
+   :change (MethodCall "coil.str" "String" "truncate!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-remove!"
+   :change (MethodCall "coil.str" "String" "remove!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-from-utf8"
+   :change (TypeCall "coil.str" "StringView" "from-utf8")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-unchecked"
+   :change (TypeCall "coil.str" "StringView" "unchecked")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-bytes"
+   :change (MethodCall "coil.str" "StringView" "bytes")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-byte-len"
+   :change (MethodCall "coil.str" "StringView" "byte-len")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-empty?"
+   :change (MethodCall "coil.str" "StringView" "empty?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-start"
+   :change (MethodCall "coil.str" "StringView" "start")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-end"
+   :change (MethodCall "coil.str" "StringView" "end")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-slice"
+   :change (MethodCall "coil.str" "StringView" "slice")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-next-rune-index"
+   :change (MethodCall "coil.str" "StringView" "next-rune-index")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-starts-with?"
+   :change (MethodCall "coil.str" "StringView" "starts-with?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-ends-with?"
+   :change (MethodCall "coil.str" "StringView" "ends-with?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-find"
+   :change (MethodCall "coil.str" "StringView" "find")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-contains?"
+   :change (MethodCall "coil.str" "StringView" "contains?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-trim-ascii"
+   :change (MethodCall "coil.str" "StringView" "trim-ascii")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-split"
+   :change (MethodCall "coil.str" "StringView" "split")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-rune-at"
+   :change (MethodCall "coil.str" "StringView" "rune-at")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-index-at-byte"
+   :change (MethodCall "coil.str" "StringView" "index-at-byte")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-index-byte-offset"
+   :change (MethodCall "coil.str" "StringIndex" "byte-offset")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "utf8-error-offset"
+   :change (MethodCall "coil.str" "Utf8Error" "offset")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "utf8-error-len"
+   :change (MethodCall "coil.str" "Utf8Error" "error-len")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "rune-new"
+   :change (TypeCall "coil.str" "Rune" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "rune-valid?"
+   :change (TypeCall "coil.str" "Rune" "valid?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "rune-value"
+   :change (MethodCall "coil.str" "Rune" "value")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "rune-encode-utf8"
+   :change (MethodCall "coil.str" "Rune" "encode-utf8")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "utf8-cont?"
+   :change (Renamed "continuation-byte?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "utf8-scalar-width"
+   :change (Renamed "scalar-width")
+   :drop-type-args false)
+ ; ---- coil.str: (slice u8) text, C strings, keyops ----
+ (ApiRename
+   :module "coil.str"
+   :old "str-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-eq"
+   :change (TraitCall "coil.core" "Eq" "=")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-hash"
+   :change (TraitCall "coil.core" "Hash" "hash")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-find"
+   :change (MethodCall "" "slice" "find")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-find-from"
+   :change (MethodCall "" "slice" "find-from")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-cmp"
+   :change (Renamed "cmp")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-trim"
+   :change (Renamed "trim")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-ws?"
+   :change (Renamed "ws?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-parse-int"
+   :change (Renamed "parse-int")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-split"
+   :change (Renamed "split")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-concat"
+   :change (Renamed "concat")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-key-hash-bytes"
+   :change (Renamed "key-hash")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str->cstr"
+   :change (Renamed "to-cstr")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "cstr->str"
+   :change (Renamed "from-cstr")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "cstr-len"
+   :change (Renamed "length-of-cstr")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "cstr-free"
+   :change (Renamed "free-cstr")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-keyops"
+   :change (Renamed "keyops")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "str-keyops-borrowed"
+   :change (Renamed "keyops-borrowed")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-keyops"
+   :change (TypeCall "coil.str" "StringView" "keyops")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-view-keyops-borrowed"
+   :change (TypeCall "coil.str" "StringView" "keyops-borrowed")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.str"
+   :old "string-keyops-owned"
+   :change (TypeCall "coil.str" "String" "keyops")
+   :drop-type-args false)
+ ; ---- coil.pmap ----
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-new"
+   :change (TypeCall "coil.pmap" "PMap" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-new-scalar"
+   :change (TypeCall "coil.pmap" "PMap" "new-scalar")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-empty?"
+   :change (FunctionCall "coil.core" "empty?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-get"
+   :change (TraitCall "coil.core" "Get" "get")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-assoc!"
+   :change (TraitCall "coil.core" "Set" "set!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-iter"
+   :change (TraitCall "coil.core" "Iterable" "iter")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-get-ptr"
+   :change (MethodCall "coil.pmap" "PMap" "get-ptr")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-contains?"
+   :change (MethodCall "coil.pmap" "PMap" "contains?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-same?"
+   :change (MethodCall "coil.pmap" "PMap" "same?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-dissoc!"
+   :change (MethodCall "coil.pmap" "PMap" "dissoc!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-assoc"
+   :change (MethodCall "coil.pmap" "PMap" "assoc")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-dissoc"
+   :change (MethodCall "coil.pmap" "PMap" "dissoc")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pmap"
+   :old "pm-diff"
+   :change (MethodCall "coil.pmap" "PMap" "diff")
+   :drop-type-args true)
+ ; ---- coil.pvec ----
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-new"
+   :change (TypeCall "coil.pvec" "PVec" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-empty?"
+   :change (FunctionCall "coil.core" "empty?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-get"
+   :change (TraitCall "coil.core" "Get" "get")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-set!"
+   :change (TraitCall "coil.core" "Set" "set!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-push!"
+   :change (TraitCall "coil.core" "Push" "push!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-pop!"
+   :change (TraitCall "coil.core" "Pop" "pop!")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-iter"
+   :change (TraitCall "coil.core" "Iterable" "iter")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-get-ptr"
+   :change (MethodCall "coil.pvec" "PVec" "get-ptr")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-same?"
+   :change (MethodCall "coil.pvec" "PVec" "same?")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-push"
+   :change (MethodCall "coil.pvec" "PVec" "conj")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-set"
+   :change (MethodCall "coil.pvec" "PVec" "assoc")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-pop"
+   :change (MethodCall "coil.pvec" "PVec" "pop")
+   :drop-type-args true)
+ ; ---- coil.scratch ----
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-init"
+   :change (TypeCall "coil.scratch" "ScratchArena" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-init-with-cap"
+   :change (TypeCall "coil.scratch" "ScratchArena" "init-with-capacity")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-allocator"
+   :change (MethodCall "coil.scratch" "ScratchArena" "allocator")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-owns-address?"
+   :change (MethodCall "coil.scratch" "ScratchArena" "owns-address?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-mark"
+   :change (MethodCall "coil.scratch" "ScratchArena" "mark")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-reset-to!"
+   :change (MethodCall "coil.scratch" "ScratchArena" "reset-to!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-reset!"
+   :change (MethodCall "coil.scratch" "ScratchArena" "reset!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-recycle!"
+   :change (MethodCall "coil.scratch" "ScratchArena" "recycle!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-close!"
+   :change (MethodCall "coil.scratch" "ScratchArena" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-closed?"
+   :change (MethodCall "coil.scratch" "ScratchArena" "closed?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-total"
+   :change (MethodCall "coil.scratch" "ScratchArena" "total")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-capacity"
+   :change (MethodCall "coil.scratch" "ScratchArena" "capacity")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-reserved-total"
+   :change (MethodCall "coil.scratch" "ScratchArena" "reserved-total")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-live"
+   :change (MethodCall "coil.scratch" "ScratchArena" "live")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.scratch"
+   :old "scratch-peak"
+   :change (MethodCall "coil.scratch" "ScratchArena" "peak")
+   :drop-type-args false)
+ ; ---- coil.region ----
+ (ApiRename
+   :module "coil.region"
+   :old "region-new"
+   :change (TypeCall "coil.region" "Region" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.region"
+   :old "region-init"
+   :change (TypeCall "coil.region" "Region" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.region"
+   :old "region-allocator"
+   :change (MethodCall "coil.region" "Region" "allocator")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.region"
+   :old "region-close!"
+   :change (MethodCall "coil.region" "Region" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.region"
+   :old "region-closed?"
+   :change (MethodCall "coil.region" "Region" "closed?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.region"
+   :old "region-ownership-probes"
+   :change (MethodCall "coil.region" "Region" "ownership-probes")
+   :drop-type-args false)
+ ; ---- coil.leased-region ----
+ (ApiRename
+   :module "coil.leased-region"
+   :old "leased-region-new"
+   :change (Renamed "new")
+   :drop-type-args false)
+ ; ---- coil.mem ----
+ (ApiRename
+   :module "coil.mem"
+   :old "mem-copy"
+   :change (Renamed "copy")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.mem"
+   :old "mem-move"
+   :change (Renamed "move")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.mem"
+   :old "mem-zero"
+   :change (Renamed "zero")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.mem"
+   :old "mem-fill"
+   :change (Renamed "fill")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.mem"
+   :old "mem-eql"
+   :change (Renamed "eql")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.mem"
+   :old "mem-find-byte"
+   :change (Renamed "find-byte")
+   :drop-type-args false)
+ ; ---- coil.atomic ----
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-add"
+   :change (Renamed "add")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-sub"
+   :change (Renamed "sub")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-load"
+   :change (Renamed "read")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-store"
+   :change (Renamed "store")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-xchg"
+   :change (Renamed "xchg")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-cas"
+   :change (Renamed "cas")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-load-ptr"
+   :change (Renamed "read-ptr")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-store-ptr"
+   :change (Renamed "store-ptr")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.atomic"
+   :old "atomic-cas-ptr"
+   :change (Renamed "cas-ptr")
+   :drop-type-args false)
+ ; ---- coil.args ----
+ (ApiRename
+   :module "coil.args"
+   :old "args-set!"
+   :change (Renamed "init!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.args"
+   :old "args-count"
+   :change (Renamed "count")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.args"
+   :old "args-nth"
+   :change (Renamed "nth")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.args"
+   :old "args-has?"
+   :change (Renamed "has?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.args"
+   :old "args-value"
+   :change (Renamed "value")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.args"
+   :old "args-int"
+   :change (Renamed "int")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.args"
+   :old "args-level"
+   :change (Renamed "level")
+   :drop-type-args false)
+ ; ---- coil.temp ----
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-path"
+   :change (Renamed "path")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-dir"
+   :change (Renamed "dir")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-sibling"
+   :change (Renamed "sibling")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-keep-for!"
+   :change (Renamed "keep-for!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-remove!"
+   :change (Renamed "remove!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-free"
+   :change (Renamed "free")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-cleanup!"
+   :change (Renamed "cleanup!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-error-text"
+   :change (MethodCall "coil.temp" "TempError" "text")
+   :drop-type-args false)
+ ; ---- coil.arc ----
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-new"
+   :change (TypeCall "coil.arc" "Arc" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-new-in"
+   :change (TypeCall "coil.arc" "Arc" "new-in")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-new!"
+   :change (TypeCall "coil.arc" "Arc" "new!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-new-in!"
+   :change (TypeCall "coil.arc" "Arc" "new-in!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arc"
+   :old "unsafe-arc-from-raw"
+   :change (TypeCall "coil.arc" "Arc" "from-raw-unsafe")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-borrow"
+   :change (MethodCall "coil.arc" "Arc" "borrow")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-strong-count"
+   :change (MethodCall "coil.arc" "Arc" "strong-count")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-weak-count"
+   :change (MethodCall "coil.arc" "Arc" "weak-count")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-get-mut"
+   :change (MethodCall "coil.arc" "Arc" "get-mut")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-downgrade"
+   :change (MethodCall "coil.arc" "Arc" "downgrade")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-try-unwrap"
+   :change (MethodCall "coil.arc" "Arc" "try-unwrap")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-into-inner"
+   :change (MethodCall "coil.arc" "Arc" "into-inner")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "arc-into-raw"
+   :change (MethodCall "coil.arc" "Arc" "into-raw")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.arc"
+   :old "weak-upgrade"
+   :change (MethodCall "coil.arc" "Weak" "upgrade")
+   :drop-type-args true)
+ ; ---- coil.rc ----
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-new"
+   :change (TypeCall "coil.rc" "Rc" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-new-in"
+   :change (TypeCall "coil.rc" "Rc" "new-in")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-new!"
+   :change (TypeCall "coil.rc" "Rc" "new!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-new-in!"
+   :change (TypeCall "coil.rc" "Rc" "new-in!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.rc"
+   :old "unsafe-rc-from-raw"
+   :change (TypeCall "coil.rc" "Rc" "from-raw-unsafe")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-borrow"
+   :change (MethodCall "coil.rc" "Rc" "borrow")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-strong-count"
+   :change (MethodCall "coil.rc" "Rc" "strong-count")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-weak-count"
+   :change (MethodCall "coil.rc" "Rc" "weak-count")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-get-mut"
+   :change (MethodCall "coil.rc" "Rc" "get-mut")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-downgrade"
+   :change (MethodCall "coil.rc" "Rc" "downgrade")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-try-unwrap"
+   :change (MethodCall "coil.rc" "Rc" "try-unwrap")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-into-inner"
+   :change (MethodCall "coil.rc" "Rc" "into-inner")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "rc-into-raw"
+   :change (MethodCall "coil.rc" "Rc" "into-raw")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.rc"
+   :old "weak-rc-upgrade"
+   :change (MethodCall "coil.rc" "WeakRc" "upgrade")
+   :drop-type-args true)
+ ; ---- coil.os ----
+ (ApiRename
+   :module "coil.os"
+   :old "os-errno"
+   :change (Renamed "errno")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "os-set-errno!"
+   :change (Renamed "set-errno!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "env-get"
+   :change (Renamed "get-env")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "env-set"
+   :change (Renamed "set-env!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "env-unset"
+   :change (Renamed "unset-env!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "owned-string-slice"
+   :change (MethodCall "coil.os" "OwnedString" "slice")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "owned-string-free"
+   :change (TypeCall "coil.os" "OwnedString" "free!")
+   :drop-type-args false)
+ ; ---- coil.fs ----
+ ; coil.os's os-pick names Linux, Darwin and wasm: three forms, not two.
+ (ApiRename
+   :module "coil.fs"
+   :old "os-pick"
+   :change (FunctionCall "coil.os" "os-pick")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "file-open"
+   :change (TypeCall "coil.fs" "File" "open")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "file-open-at"
+   :change (TypeCall "coil.fs" "File" "open-at")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "file-close"
+   :change (MethodCall "coil.fs" "File" "close")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "file-fd"
+   :change (MethodCall "coil.fs" "File" "fd")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "file-reader"
+   :change (TypeCall "coil.fs" "File" "reader")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "file-writer"
+   :change (TypeCall "coil.fs" "File" "writer")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "directory-open"
+   :change (TypeCall "coil.fs" "Directory" "open")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "directory-next!"
+   :change (MethodCall "coil.fs" "Directory" "next!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "directory-close!"
+   :change (MethodCall "coil.fs" "Directory" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "dir-list"
+   :change (TypeCall "coil.fs" "Directory" "list")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fs"
+   :old "dir-list-free"
+   :change (TypeCall "coil.fs" "Directory" "free-list")
+   :drop-type-args false)
+ ; ---- coil.time ----
+ (ApiRename
+   :module "coil.time"
+   :old "duration-parts"
+   :change (TypeCall "coil.time" "Duration" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "duration-seconds"
+   :change (TypeCall "coil.time" "Duration" "seconds")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "duration-millis"
+   :change (TypeCall "coil.time" "Duration" "millis")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "duration-micros"
+   :change (TypeCall "coil.time" "Duration" "micros")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "duration-nanos"
+   :change (TypeCall "coil.time" "Duration" "nanos")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "duration-valid?"
+   :change (MethodCall "coil.time" "Duration" "valid?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "instant-add"
+   :change (MethodCall "coil.time" "Instant" "add")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "deadline-after"
+   :change (TypeCall "coil.time" "Instant" "from-now")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "deadline-remaining"
+   :change (MethodCall "coil.time" "Instant" "remaining")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "time-error-code"
+   :change (MethodCall "coil.time" "TimeError" "code")
+   :drop-type-args false)
+ ; ---- coil.sync ----
+ (ApiRename
+   :module "coil.sync"
+   :old "mutex-init"
+   :change (TypeCall "coil.sync" "Mutex" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "mutex-init-with-allocator"
+   :change (TypeCall "coil.sync" "Mutex" "init-with-allocator")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "mutex-lock!"
+   :change (MethodCall "coil.sync" "Mutex" "lock!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "mutex-try-lock!"
+   :change (MethodCall "coil.sync" "Mutex" "try-lock!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "mutex-unlock!"
+   :change (MethodCall "coil.sync" "Mutex" "unlock!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "mutex-destroy!"
+   :change (MethodCall "coil.sync" "Mutex" "destroy!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-init"
+   :change (TypeCall "coil.sync" "Condition" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-init-with-allocator"
+   :change (TypeCall "coil.sync" "Condition" "init-with-allocator")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-wait!"
+   :change (MethodCall "coil.sync" "Condition" "wait!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-wait-for!"
+   :change (MethodCall "coil.sync" "Condition" "wait-for!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-notify-one!"
+   :change (MethodCall "coil.sync" "Condition" "notify-one!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-notify-all!"
+   :change (MethodCall "coil.sync" "Condition" "notify-all!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "condition-destroy!"
+   :change (MethodCall "coil.sync" "Condition" "destroy!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "once-init"
+   :change (TypeCall "coil.sync" "Once" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "once-init-with-allocator"
+   :change (TypeCall "coil.sync" "Once" "init-with-allocator")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "once-call!"
+   :change (MethodCall "coil.sync" "Once" "call!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "once-destroy!"
+   :change (MethodCall "coil.sync" "Once" "destroy!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-init"
+   :change (TypeCall "coil.sync" "Event" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-init-with-allocator"
+   :change (TypeCall "coil.sync" "Event" "init-with-allocator")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-new"
+   :change (TypeCall "coil.sync" "Event" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-generation"
+   :change (MethodCall "coil.sync" "Event" "generation")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-notify-all!"
+   :change (MethodCall "coil.sync" "Event" "notify-all!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-wait!"
+   :change (MethodCall "coil.sync" "Event" "wait!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-wait-for!"
+   :change (MethodCall "coil.sync" "Event" "wait-for!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.sync"
+   :old "event-destroy!"
+   :change (MethodCall "coil.sync" "Event" "destroy!")
+   :drop-type-args false)
+ ; ---- coil.thread ----
+ (ApiRename
+   :module "coil.thread"
+   :old "thread-config"
+   :change (TypeCall "coil.thread" "ThreadConfig" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.thread"
+   :old "thread-spawn"
+   :change (TypeCall "coil.thread" "Thread" "spawn")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.thread"
+   :old "thread-spawn-configured"
+   :change (TypeCall "coil.thread" "Thread" "spawn-configured")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.thread"
+   :old "thread-join"
+   :change (MethodCall "coil.thread" "Thread" "join")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.thread"
+   :old "thread-current-id"
+   :change (Renamed "current-id")
+   :drop-type-args false)
+ ; ---- coil.signals ----
+ (ApiRename
+   :module "coil.signals"
+   :old "signal-subscribe"
+   :change (TypeCall "coil.signals" "SignalSubscription" "subscribe")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.signals"
+   :old "signal-watch"
+   :change (MethodCall "coil.signals" "SignalSubscription" "watch")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.signals"
+   :old "signal-read"
+   :change (MethodCall "coil.signals" "SignalSubscription" "read")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.signals"
+   :old "signal-close!"
+   :change (MethodCall "coil.signals" "SignalSubscription" "close!")
+   :drop-type-args false)
+ ; ---- coil.cancellation ----
+ (ApiRename
+   :module "coil.cancellation"
+   :old "cancellation-init"
+   :change (TypeCall "coil.cancellation" "Cancellation" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.cancellation"
+   :old "cancellation-request!"
+   :change (MethodCall "coil.cancellation" "Cancellation" "request!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.cancellation"
+   :old "cancellation-requested?"
+   :change (MethodCall "coil.cancellation" "Cancellation" "requested?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.cancellation"
+   :old "cancellation-watch"
+   :change (MethodCall "coil.cancellation" "Cancellation" "watch")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.cancellation"
+   :old "cancellation-close!"
+   :change (MethodCall "coil.cancellation" "Cancellation" "close!")
+   :drop-type-args false)
+ ; ---- coil.io ----
+ (ApiRename
+   :module "coil.io"
+   :old "fd-writer"
+   :change (TypeCall "coil.io" "Writer" "from-fd")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "fd-reader"
+   :change (TypeCall "coil.io" "Reader" "from-fd")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "null-writer"
+   :change (TypeCall "coil.io" "Writer" "null")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-writer"
+   :change (TypeCall "coil.io" "BufferedWriter" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-flush"
+   :change (MethodCall "coil.io" "BufferedWriter" "flush")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-output-writer"
+   :change (TypeCall "coil.io" "BufferedOutput" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-output-flush"
+   :change (MethodCall "coil.io" "BufferedOutput" "flush")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "fixed-buffer-writer"
+   :change (TypeCall "coil.io" "FixBuf" "writer")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-reader"
+   :change (TypeCall "coil.io" "BufferedReader" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-input-reader"
+   :change (TypeCall "coil.io" "BufferedInput" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "owned-bytes-slice"
+   :change (MethodCall "coil.io" "OwnedBytes" "slice")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "owned-bytes-free"
+   :change (TypeCall "coil.io" "OwnedBytes" "free")
+   :drop-type-args false)
+ ; ---- coil.fmt ----
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-init"
+   :change (TypeCall "coil.fmt" "Formatter" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-set-spec!"
+   :change (MethodCall "coil.fmt" "Formatter" "set-spec!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-clear-spec!"
+   :change (MethodCall "coil.fmt" "Formatter" "clear-spec!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-take-spec!"
+   :change (MethodCall "coil.fmt" "Formatter" "take-spec!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-disarm!"
+   :change (MethodCall "coil.fmt" "Formatter" "disarm!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-write"
+   :change (MethodCall "coil.fmt" "Formatter" "write")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-pretty?"
+   :change (MethodCall "coil.fmt" "Formatter" "pretty?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-writer"
+   :change (MethodCall "coil.fmt" "Formatter" "writer")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "formatter-set-alternate!"
+   :change (MethodCall "coil.fmt" "Formatter" "set-alternate!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "debug-indent-writer"
+   :change (TypeCall "coil.fmt" "DebugIndentWriter" "init")
+   :drop-type-args false)
+ ; ---- coil.socket ----
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-listen"
+   :change (TypeCall "coil.socket" "TcpListener" "listen")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-listener-port"
+   :change (MethodCall "coil.socket" "TcpListener" "port")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-listener-watch"
+   :change (MethodCall "coil.socket" "TcpListener" "watch")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-accept"
+   :change (MethodCall "coil.socket" "TcpListener" "accept")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-accept-for"
+   :change (MethodCall "coil.socket" "TcpListener" "accept-for")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-listener-close!"
+   :change (MethodCall "coil.socket" "TcpListener" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-connect"
+   :change (TypeCall "coil.socket" "TcpConnection" "connect")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-connection-watch"
+   :change (MethodCall "coil.socket" "TcpConnection" "watch")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-read"
+   :change (MethodCall "coil.socket" "TcpConnection" "read")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-write"
+   :change (MethodCall "coil.socket" "TcpConnection" "write")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "tcp-connection-close!"
+   :change (MethodCall "coil.socket" "TcpConnection" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-listen"
+   :change (TypeCall "coil.socket" "UnixListener" "listen")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-listener-watch"
+   :change (MethodCall "coil.socket" "UnixListener" "watch")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-accept"
+   :change (MethodCall "coil.socket" "UnixListener" "accept")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-accept-for"
+   :change (MethodCall "coil.socket" "UnixListener" "accept-for")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-listener-close!"
+   :change (MethodCall "coil.socket" "UnixListener" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-connect"
+   :change (TypeCall "coil.socket" "UnixConnection" "connect")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-connection-watch"
+   :change (MethodCall "coil.socket" "UnixConnection" "watch")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-read"
+   :change (MethodCall "coil.socket" "UnixConnection" "read")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-write"
+   :change (MethodCall "coil.socket" "UnixConnection" "write")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "unix-connection-close!"
+   :change (MethodCall "coil.socket" "UnixConnection" "close!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "socket-error-code"
+   :change (MethodCall "coil.socket" "SocketError" "code")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.socket"
+   :old "socket-accept-timeout?"
+   :change (MethodCall "coil.socket" "SocketError" "accept-timeout?")
+   :drop-type-args false)
+ ; ---- coil.subprocess ----
+ (ApiRename
+   :module "coil.subprocess"
+   :old "spawn"
+   :change (TypeCall "coil.subprocess" "Child" "spawn")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "spawn-with-options"
+   :change (TypeCall "coil.subprocess" "Child" "spawn-with-options")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "spawn-options"
+   :change (TypeCall "coil.subprocess" "SpawnOptions" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-id"
+   :change (MethodCall "coil.subprocess" "Child" "id")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-stdin-writer"
+   :change (TypeCall "coil.subprocess" "Child" "stdin-writer")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-stdout-reader"
+   :change (TypeCall "coil.subprocess" "Child" "stdout-reader")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-stderr-reader"
+   :change (TypeCall "coil.subprocess" "Child" "stderr-reader")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-close-stdin"
+   :change (MethodCall "coil.subprocess" "Child" "close-stdin")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-try-wait"
+   :change (MethodCall "coil.subprocess" "Child" "try-wait")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-wait"
+   :change (MethodCall "coil.subprocess" "Child" "wait")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-wait-until"
+   :change (MethodCall "coil.subprocess" "Child" "wait-until")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-terminate"
+   :change (MethodCall "coil.subprocess" "Child" "terminate")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-kill"
+   :change (MethodCall "coil.subprocess" "Child" "kill")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-kill-and-wait"
+   :change (MethodCall "coil.subprocess" "Child" "kill-and-wait")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "child-close"
+   :change (MethodCall "coil.subprocess" "Child" "close")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "run-options"
+   :change (TypeCall "coil.subprocess" "RunOptions" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.subprocess"
+   :old "run-result-free"
+   :change (TypeCall "coil.subprocess" "RunResult" "free")
+   :drop-type-args false)
+ ; ---- coil.prop.rng ----
+ (ApiRename
+   :module "coil.prop.rng"
+   :old "rng-seed"
+   :change (TypeCall "coil.prop.rng" "Rng" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.rng"
+   :old "rng-next!"
+   :change (MethodCall "coil.prop.rng" "Rng" "next!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.rng"
+   :old "rng-split!"
+   :change (MethodCall "coil.prop.rng" "Rng" "split!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.rng"
+   :old "rng-below!"
+   :change (MethodCall "coil.prop.rng" "Rng" "below!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.rng"
+   :old "rng-range!"
+   :change (MethodCall "coil.prop.rng" "Rng" "range!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.rng"
+   :old "rng-chance!"
+   :change (MethodCall "coil.prop.rng" "Rng" "chance!")
+   :drop-type-args false)
+ ; ---- coil.prop.gen ----
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-int"
+   :change (Renamed "int")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-int-toward"
+   :change (Renamed "int-toward")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-bool-p"
+   :change (Renamed "bool-p")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-bool"
+   :change (Renamed "bool")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-const"
+   :change (Renamed "constant")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-elem-of"
+   :change (Renamed "elem-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-map"
+   :change (Renamed "map")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-list-map"
+   :change (Renamed "list-map")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-filter"
+   :change (Renamed "filter")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-list-filter"
+   :change (Renamed "list-filter")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-alts"
+   :change (Renamed "alts")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-alt!"
+   :change (Renamed "alt!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-one-of"
+   :change (Renamed "one-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-list-of"
+   :change (Renamed "list-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-env"
+   :change (Renamed "env")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-draw"
+   :change (MethodCall "coil.prop.gen" "Gen" "draw")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-mark"
+   :change (MethodCall "coil.prop.source" "Source" "mark")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.gen"
+   :old "gen-rewind!"
+   :change (MethodCall "coil.prop.source" "Source" "rewind!")
+   :drop-type-args false)
+ ; coil.prop re-exported coil.prop.gen, and no longer does: these are reached
+ ; through coil.prop.gen itself
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-int"
+   :change (FunctionCall "coil.prop.gen" "int")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-int-toward"
+   :change (FunctionCall "coil.prop.gen" "int-toward")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-bool-p"
+   :change (FunctionCall "coil.prop.gen" "bool-p")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-bool"
+   :change (FunctionCall "coil.prop.gen" "bool")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-const"
+   :change (FunctionCall "coil.prop.gen" "constant")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-elem-of"
+   :change (FunctionCall "coil.prop.gen" "elem-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-map"
+   :change (FunctionCall "coil.prop.gen" "map")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-list-map"
+   :change (FunctionCall "coil.prop.gen" "list-map")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-filter"
+   :change (FunctionCall "coil.prop.gen" "filter")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-list-filter"
+   :change (FunctionCall "coil.prop.gen" "list-filter")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-alts"
+   :change (FunctionCall "coil.prop.gen" "alts")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-alt!"
+   :change (FunctionCall "coil.prop.gen" "alt!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-one-of"
+   :change (FunctionCall "coil.prop.gen" "one-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-list-of"
+   :change (FunctionCall "coil.prop.gen" "list-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-env"
+   :change (FunctionCall "coil.prop.gen" "env")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-draw"
+   :change (MethodCall "coil.prop.gen" "Gen" "draw")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-mark"
+   :change (MethodCall "coil.prop.source" "Source" "mark")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "gen-rewind!"
+   :change (MethodCall "coil.prop.source" "Source" "rewind!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "Gen"
+   :change (FunctionCall "coil.prop.gen" "Gen")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "GenAlt"
+   :change (FunctionCall "coil.prop.gen" "GenAlt")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "GenMark"
+   :change (FunctionCall "coil.prop.gen" "GenMark")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "mk-gen"
+   :change (FunctionCall "coil.prop.gen" "mk-gen")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "defgen-const"
+   :change (FunctionCall "coil.prop.gen" "defgen-const")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "defgen-elem-of"
+   :change (FunctionCall "coil.prop.gen" "defgen-elem-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "defgen-map"
+   :change (FunctionCall "coil.prop.gen" "defgen-map")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "defgen-filter"
+   :change (FunctionCall "coil.prop.gen" "defgen-filter")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "defgen-one-of"
+   :change (FunctionCall "coil.prop.gen" "defgen-one-of")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "defgen-list-of"
+   :change (FunctionCall "coil.prop.gen" "defgen-list-of")
+   :drop-type-args false)
+ ; ---- coil.prop ----
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-target!"
+   :change (Renamed "target!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-note"
+   :change (Renamed "note")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-note-value!"
+   :change (Renamed "note-value!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-draw"
+   :change (Renamed "draw-noted")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-src"
+   :change (Renamed "source")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-enter-source!"
+   :change (Renamed "enter-source!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop"
+   :old "prop-current-source"
+   :change (Renamed "current-source")
+   :drop-type-args false)
+ ; ---- coil.prop.arbitrary ----
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "arb-bytes"
+   :change (Renamed "bytes")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "arb-string"
+   :change (Renamed "string")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "arb-int-range"
+   :change (Renamed "int-range")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "arb-int-toward"
+   :change (Renamed "int-toward")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "arb-choice"
+   :change (Renamed "choice")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "arb-list-n"
+   :change (Renamed "list-n")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.prop.arbitrary"
+   :old "prop-alloc"
+   :change (MethodCall "coil.prop.source" "Source" "alloc")
+   :drop-type-args false)
+ ; ---- coil.unicode ----
+ (ApiRename
+   :module "coil.unicode"
+   :old "unicode-version"
+   :change (Renamed "version")
+   :drop-type-args false)
+ ; ---- coil.alloc ----
+ (ApiRename
+   :module "coil.alloc"
+   :old "alloc-slice-new"
+   :change (TypeCall "" "slice" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.alloc"
+   :old "alloc-slice-data"
+   :change (MethodCall "" "slice" "data")
+   :drop-type-args true)
+ (ApiRename
+   :module "coil.alloc"
+   :old "alloc-slice-len"
+   :change (TraitCall "coil.core" "Len" "len")
+   :drop-type-args true)
+ ; ---- coil.debug-allocator ----
+ (ApiRename
+   :module "coil.debug-allocator"
+   :old "debug-allocator-init"
+   :change (TypeCall "coil.debug-allocator" "DebugAllocator" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-allocator"
+   :old "debug-allocator-view"
+   :change (MethodCall "coil.debug-allocator" "DebugAllocator" "view")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-allocator"
+   :old "debug-allocator-deinit!"
+   :change (MethodCall "coil.debug-allocator" "DebugAllocator" "deinit!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-allocator"
+   :old "debug-allocator-set-quarantine-limit!"
+   :change
+     (MethodCall "coil.debug-allocator"
+                 "DebugAllocator"
+                 "set-quarantine-limit!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-allocator"
+   :old "debug-allocator-report-leaks!"
+   :change (MethodCall "coil.debug-allocator" "DebugAllocator" "report-leaks!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-allocator"
+   :old "debug-allocator-global"
+   :change (TypeCall "coil.debug-allocator" "DebugAllocator" "global")
+   :drop-type-args false)
+ ; ---- coil.tracealloc ----
+ (ApiRename
+   :module "coil.tracealloc"
+   :old "tracing-allocator-init"
+   :change (TypeCall "coil.tracealloc" "TracingAllocator" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.tracealloc"
+   :old "tracing-allocator-view"
+   :change (MethodCall "coil.tracealloc" "TracingAllocator" "view")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.tracealloc"
+   :old "tracing-allocator-stats"
+   :change (MethodCall "coil.tracealloc" "TracingAllocator" "stats")
+   :drop-type-args false)
+ ; ---- coil.debug-runtime ----
+ (ApiRename
+   :module "coil.debug-runtime"
+   :old "debug-runtime-install!"
+   :change (Renamed "install!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-runtime"
+   :old "debug-runtime-install-artifact!"
+   :change (Renamed "install-artifact!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-runtime"
+   :old "debug-runtime-event!"
+   :change (Renamed "event!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.debug-runtime"
+   :old "debug-runtime-set-event-capacity!"
+   :change (Renamed "set-event-capacity!")
+   :drop-type-args false)
+ ; ---- coil.crash ----
+ (ApiRename
+   :module "coil.crash"
+   :old "crash-install!"
+   :change (Renamed "install!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.crash"
+   :old "crash-install-memory-faults!"
+   :change (Renamed "install-memory-faults!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.crash"
+   :old "crash-install-artifact!"
+   :change (Renamed "install-artifact!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.crash"
+   :old "crash-event!"
+   :change (Renamed "event!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.crash"
+   :old "crash-set-event-capacity!"
+   :change (Renamed "set-event-capacity!")
+   :drop-type-args false)
+ ; ---- coil.jit.environment ----
+ (ApiRename
+   :module "coil.jit.environment"
+   :old "environment-new"
+   :change (TypeCall "coil.jit.environment" "EnvironmentBuilder" "new")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.jit.environment"
+   :old "environment-text!"
+   :change (MethodCall "coil.jit.environment" "EnvironmentBuilder" "text!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.jit.environment"
+   :old "environment-address!"
+   :change (MethodCall "coil.jit.environment" "EnvironmentBuilder" "address!")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.jit.environment"
+   :old "environment-finish"
+   :change (MethodCall "coil.jit.environment" "EnvironmentBuilder" "finish")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.jit.environment"
+   :old "environment-free!"
+   :change (Renamed "free!")
+   :drop-type-args false)
+ ; ---- coil.async-runtime ----
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-init"
+   :change (TypeCall "coil.async-runtime" "Runtime" "init")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-close"
+   :change (MethodCall "coil.async-runtime" "Runtime" "close")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-arm-deadline"
+   :change (MethodCall "coil.async-runtime" "Runtime" "arm-deadline")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-timeout"
+   :change (MethodCall "coil.async-runtime" "Runtime" "timeout")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-context"
+   :change (TypeCall "coil.async-runtime" "Runtime" "context")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-parker"
+   :change (TypeCall "coil.async-runtime" "Runtime" "parker")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-park"
+   :change (Renamed "park")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-event-ready"
+   :change (Renamed "event-ready")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime--explicit-public-name"
+   :change (Renamed "explicit-public-name")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-backend-open"
+   :change (Renamed "backend-open")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-backend-register"
+   :change (Renamed "backend-register")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-backend-unregister"
+   :change (Renamed "backend-unregister")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.async-runtime"
+   :old "runtime-backend-park"
+   :change (Renamed "backend-park")
+   :drop-type-args false)
+ ; ---- names hidden by an export list, public again (see the export audit) ----
+ (ApiRename
+   :module "coil.args"
+   :old "args--exit"
+   :change (Renamed "exit-now")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "dbg-al-header"
+   :change (Renamed "dbg-header")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.arraylist"
+   :old "dbg-al-index"
+   :change (Renamed "dbg-index")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "fmt-display-padded"
+   :change (Renamed "display-padded")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.fmt"
+   :old "fmt-debug-padded"
+   :change (Renamed "debug-padded")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-fill"
+   :change (Renamed "fill-buffer")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered--take"
+   :change (Renamed "take-buffered")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-reader?"
+   :change (Renamed "buffered?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-read-line"
+   :change (Renamed "read-line-buffered")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.io"
+   :old "buffered-read-line-alloc"
+   :change (Renamed "read-line-alloc-buffered")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "os--errno-cell"
+   :change (Renamed "errno-cell")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.os"
+   :old "env-name-valid?"
+   :change (Renamed "valid-env-name?")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.pvec"
+   :old "pv-tail-offset"
+   :change (Renamed "tail-offset")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-base"
+   :change (Renamed "base-dir")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.temp"
+   :old "temp-root"
+   :change (Renamed "root-dir")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "clock-ms"
+   :change (Renamed "now-ms")
+   :drop-type-args false)
+ (ApiRename
+   :module "coil.time"
+   :old "clock-timespec"
+   :change (Renamed "now-timespec")
+   :drop-type-args false)])
+
+(defn api-renames [] (-> (slice ApiRename))
+  API-RENAMES)
+
+;;; A removed name its module provided to coil.core. See the header.
+(defstruct ApiAmbient [(module (slice u8)) (old (slice u8))])
+
+(def API-AMBIENT [(ApiAmbient :module "coil.fmt" :old "formatter-write")
+                  (ApiAmbient :module "coil.fmt" :old "formatter-writer")
+                  (ApiAmbient :module "coil.fmt" :old "formatter-pretty?")
+                  (ApiAmbient :module "coil.fmt" :old "formatter-disarm!")
+                  (ApiAmbient :module "coil.fmt" :old "formatter-take-spec!")])
+
+(defn api-ambient [] (-> (slice ApiAmbient))
+  API-AMBIENT)
+
+;;; Where a fully dotted name, `coil.mod.name`, divides its module from its name:
+;;; the index of its last `.`, or -1 for any other symbol. A template writes a
+;;; module's function this way to name it from whatever module expands it, with no
+;;; import there. A `/`-qualified name, an `Owner::name`, a field accessor `.x`
+;;; and a name ending in `.` are not dotted names.
+(defn api-module-dot [(text (slice u8))] (-> i64)
+  (let [n (len text)
+        (mut dot) -1
+        (mut other) false]
+    (for [i 0 n]
+      (let [c (cast i64 (get text i))]
+        (cond (= c 46) (set! dot i)
+              (= c 47) (set! other true)
+              (and (= c 58) (< (+ i 1) n) (= (cast i64 (get text (+ i 1))) 58))
+                (set! other true)
+              :else 0))
+      0)
+    (if (or other (<= dot 0) (= dot (- n 1))) -1 dot)))
+
+;;; The row of the removed name TEXT spells fully dotted (`api-module-dot`), or -1.
+(defn api-dotted-rename-index [(text (slice u8))] (-> i64)
+  (let [dot (api-module-dot text)]
+    (if (< dot 0)
+        -1
+        (api-rename-index (subslice text 0 dot)
+                          (subslice text (+ dot 1) (len text))))))
+
+;;; The row for MODULE's removed NAME, as an index into `api-renames`, or -1.
+(defn api-rename-index [(module (slice u8)) (name (slice u8))] (-> i64)
+  (let [rows (api-renames)
+        (mut at) -1]
+    (for [i 0 (len rows)]
+      (let [r (get rows i)]
+        (when (and (< at 0)
+                   (= (.old r) name)
+                   (api-module-reaches? module (.module r) name))
+          (set! at i)
+          0))
+      0)
+    at))
+
+;;; A module that re-exports another's names. See the header.
+(defstruct ApiReexport
+  [(module (slice u8)) (from (slice u8)) (names (slice (slice u8)))])
+
+;; BEGIN GENERATED API-REEXPORTS -- the original's, generated by its scripts/compiler/gen-stdlib-manifest.py
+(def API-REEXPORTS [(ApiReexport
+                      :module "coil.debug"
+                      :from "coil.fmt"
+                      :names [])
+                    (ApiReexport
+                      :module "coil.debug"
+                      :from "coil.derive"
+                      :names [])
+                    (ApiReexport
+                      :module "coil.http.parser"
+                      :from "coil.http.parser.types"
+                      :names ["Parser" "Settings"])
+                    (ApiReexport
+                      :module "coil.jit"
+                      :from "coil.compiler.jit_api"
+                      :names [])
+                    (ApiReexport
+                      :module "coil.process"
+                      :from "coil.subprocess"
+                      :names [])
+                    (ApiReexport
+                      :module "coil.prop"
+                      :from "coil.prop.source"
+                      :names
+                        ["Source"
+                         "src-alloc"
+                         "src-size"
+                         "src-depth"
+                         "src-max-depth"
+                         "src-fuel"
+                         "src-spend-fuel!"
+                         "src-restore-fuel!"
+                         "src-reject!"
+                         "src-target!"
+                         "src-showing?"
+                         "span-open!"
+                         "span-close!"
+                         "draw-int!"
+                         "draw-int-origin!"
+                         "draw-int-any!"
+                         "draw-len!"
+                         "draw-tag!"
+                         "draw-bool!"
+                         "draw-bool-p!"
+                         "draw-float!"
+                         "SPAN-PLAIN"
+                         "SPAN-ELEM"
+                         "SPAN-NODE"
+                         "SPAN-ATOMIC"])
+                    (ApiReexport
+                      :module "coil.prop"
+                      :from "coil.prop.arbitrary"
+                      :names [])
+                    (ApiReexport
+                      :module "coil.prop"
+                      :from "coil.prop.stateful"
+                      :names ["defprop-stateful"])
+                    (ApiReexport
+                      :module "coil.prop.derive"
+                      :from "coil.derive"
+                      :names
+                        ["derive-impl" "derive-type-name" "derive-type-param?"])
+                    (ApiReexport
+                      :module "coil.serde.derive"
+                      :from "coil.derive"
+                      :names ["derive-impl" "derive-type-name"])])
+
+;; END GENERATED API-REEXPORTS
+
+;;; Does the re-export R pass on FROM's NAME?
+(defn api-reexport-passes? [(r ApiReexport) (name (slice u8))] (-> bool)
+  (let [(mut passes) (= (len (.names r)) 0)]
+    (for [i 0 (len (.names r))]
+      (when (= (get (.names r) i) name) (set! passes true) 0)
+      0)
+    passes))
+
+;;; A module whose names a migrated call writes through an alias. See the header.
+(defstruct ApiAlias [(module (slice u8)) (alias (slice u8))])
+
+(def API-ALIASES [(ApiAlias :module "coil.prop.gen" :alias "gen")])
+
+;;; The alias MODULE's names are written through when an import has to be added for
+;;; them, or "" for a module whose names are brought in by name.
+(defn api-module-alias [(module (slice u8))] (-> (slice u8))
+  (let [(mut out) ""]
+    (for [i 0 (len API-ALIASES)]
+      (let [r (get API-ALIASES i)]
+        (when (and (= (len out) 0) (= (.module r) module))
+          (set! out (.alias r))
+          0))
+      0)
+    out))
+
+;;; Does an import of MODULE reach TARGET's NAME: is MODULE TARGET, or a module that
+;;; re-exports NAME from it?
+(defn api-module-reaches? [(module (slice u8))
+                           (target (slice u8))
+                           (name (slice u8))] (-> bool)
+  (let [(mut reaches) (= module target)]
+    (for [i 0 (len API-REEXPORTS)]
+      (let [r (get API-REEXPORTS i)]
+        (when (and (= (.module r) module)
+                   (= (.from r) target)
+                   (api-reexport-passes? r name))
+          (set! reaches true)
+          0))
+      0)
+    reaches))
+
+;;; The modules that lost names, each once.
+(defn api-renamed-modules [(a (dyn Allocator))]
+  (-> (ptr (ArrayList (slice u8))))
+  (let [out (box! a (ArrayList (slice u8)) (ArrayList::new [(slice u8)] a))
+        rows (api-renames)]
+    (for [i 0 (len rows)]
+      (let [m (.module (get rows i))
+            (mut seen) false]
+        ; rows come grouped by module, so the last one seen is nearly always it
+        (for [k 0 (len (load out))]
+          (when (and (not seen)
+                     (= (get (load out) (- (- (len (load out)) 1) k)) m))
+            (set! seen true)
+            0)
+          0)
+        (unless seen (push! out m) 0))
+      0)
+    ; and the modules that re-export one of the removed names
+    (for [i 0 (len API-REEXPORTS)]
+      (let [r (get API-REEXPORTS i)
+            (mut lost) false]
+        (for [k 0 (len rows)]
+          (let [row (get rows k)]
+            (when (and (= (.module row) (.from r))
+                       (api-reexport-passes? r (.old row)))
+              (set! lost true)
+              0))
+          0)
+        (when lost (push! out (.module r)) 0))
+      0)
+    out))
+
+;;; What the removed name is now, for messages.
+(defn api-rename-describe [(a (dyn Allocator)) (row ApiRename)] (-> (slice u8))
+  (match (.change row)
+    (Renamed [name] (sconcat3 a "`" name "`"))
+    (TraitCall [_ trait name]
+               (sconcat3 a
+                         (sconcat3 a "`" name "`, the method of the ")
+                         trait
+                         " trait"))
+    (MethodCall [_ type name]
+                (sconcat3 a (sconcat3 a "`" name "`, a method on ") type ""))
+    (TypeCall [_ type name] (sconcat3 a (sconcat3 a "`" type "::") name "`"))
+    (FunctionCall [home name]
+                  (sconcat3 a (sconcat3 a "`" name "` from ") home ""))))
+
+(defn api-rename-note [(a (dyn Allocator)) (row ApiRename)] (-> (slice u8))
+  (sconcat3 a
+            (sconcat3 a "`" (.old row) "` was removed from ")
+            (.module row)
+            (sconcat a "; it is " (api-rename-describe a row))))
+
+;;; The note a diagnostic about MODULE's missing NAME adds when the table says it was
+;;; removed, or "". An empty MODULE matches a removed NAME of any module, and a NAME
+;;; written fully dotted (`coil.mod.old`) the module it names.
+(defn api-rename-hint [(a (dyn Allocator))
+                       (module (slice u8))
+                       (name (slice u8))] (-> (slice u8))
+  (let [rows (api-renames)
+        dotted (if (= (len module) 0) (api-dotted-rename-index name) -1)
+        (mut at) dotted]
+    (for [i 0 (len rows)]
+      (let [r (get rows i)]
+        (when (and (< at 0)
+                   (= (.old r) name)
+                   (or (= (len module) 0)
+                       (api-module-reaches? module (.module r) name)))
+          (set! at i)
+          0))
+      0)
+    (if (< at 0)
+        ""
+        (sconcat a
+                 (api-rename-note a (get rows at))
+                 "; `coil lint --fix` rewrites the program to use it"))))

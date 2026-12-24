@@ -1,0 +1,13 @@
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+
+(defcc pinned :params [x9 x10] :ret x9 :clobber [x9 x10] :lower (cc/Shim))
+
+(defn* sub2 :cc pinned [(a i64) (b i64)] (-> i64)
+  (primitive/machine-code (Aarch64) 41 1 10 203))
+
+(defn* sub2-inline :cc pinned :inline (Always) [(a i64) (b i64)] (-> i64)
+  (primitive/machine-code (Aarch64) 41 1 10 203))
+
+(defn main [] (-> i64)
+  (let [x (+ 40 10)] (+ (sub2 x 8) (sub2-inline x 8))))

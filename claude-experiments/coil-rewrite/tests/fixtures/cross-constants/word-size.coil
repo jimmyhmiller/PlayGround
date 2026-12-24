@@ -1,0 +1,15 @@
+;; A compile-time constant computes with the target's words: isize is 4 bytes and truncates there.
+(module t.w4)
+
+(defn word [] (-> i64)
+  (cast i64 (sizeof isize)))
+
+(defn wide [(n i64)] (-> i64)
+  (cast i64 (cast isize n)))
+
+(const A (comptime (word)))
+
+(const B (comptime (wide 5000000000)))
+
+(defn main [] (-> i64)
+  (+ (* A 1000) (if (= B 5000000000) 1 0)))

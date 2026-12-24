@@ -1,0 +1,5 @@
+(defn result-of [T] [(r (Result T i64))] (-> i64)
+  (match r (Ok [_] 1) (Err [e] e)))
+
+(defn main [] (-> i64)
+  (result-of (Ok 7)))

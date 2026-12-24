@@ -1,0 +1,111 @@
+(defprimitive raw :llvm-ir)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive fetch :load)
+
+(defprimitive put :store!)
+
+(defprimitive allocate [T] (-> (ptr T)) :alloc-stack)
+
+(defn sum [(a (array i64 2))] (-> i64)
+  (raw i64
+       [a]
+       "%v = load [2 x i64], ptr $0, align 1\n%x = extractvalue [2 x i64] %v, 0\n%y = extractvalue [2 x i64] %v, 1\n%r = add i64 %x, %y\nret i64 %r"))
+
+(defn sum32 [(a (array i32 2))] (-> i64)
+  (raw i64
+       [a]
+       "%v = load [2 x i32], ptr $0, align 1\n%x = extractvalue [2 x i32] %v, 0\n%y = extractvalue [2 x i32] %v, 1\n%s = add i32 %x, %y\n%r = sext i32 %s to i64\nret i64 %r"))
+
+(defn size [(a (slice i64))] (-> i64)
+  (raw i64 [a] "%n = extractvalue $t0 $0, 1\nret i64 %n"))
+
+(defn read-size [(a (ref (slice i64)))] (-> i64)
+  (size a))
+
+(defn empty [(a (array i64 0))] (-> i64)
+  0)
+
+(defn take-array [] (-> (array i64 2))
+  [40 2])
+
+(defn nested [(a (array (array i64 2) 2))] (-> i64)
+  (raw i64
+       [a]
+       "%v = load [2 x [2 x i64]], ptr $0, align 1\n%x = extractvalue [2 x [2 x i64]] %v, 0, 0\n%y = extractvalue [2 x [2 x i64]] %v, 1, 1\n%r = add i64 %x, %y\nret i64 %r"))
+
+(defn mutate [(s (slice i64))] (-> i64)
+  (raw i64
+       [s]
+       "%p = extractvalue $t0 $0, 0\nstore i64 40, ptr %p, align 1\nret i64 0"))
+
+(defn borrow [(n (ref i64))] (-> (ref i64))
+  n)
+
+(defn bump [(n (mut i64))] (-> i64)
+  (set! n 42)
+  2)
+
+(defn reset [(a (mut (array i64 2)))] (-> i64)
+  (set! a [40 2]))
+
+(defn observe [(a (array i64 2)) (ignored i64)] (-> i64)
+  (sum a))
+
+(defn main [] (-> i64)
+  (let [(mut place) [10 2]
+        (mut order) 10
+        ordered [order (bump (mut order))]
+        (mut n) 10
+        a [n 2]
+        before (sum a)
+        typed (: [40 2] (array i32 2))
+        nested-values [[10 11] [20 32]]
+        returned (take-array)
+        zero (: [] (array i64 0))
+        slice (: [1 2 3] (slice i64))
+        slot (allocate (array i64 2))
+        bools [true false]
+        reference (: [(borrow n)] (array (ref i64) 1))]
+    (set! n 99)
+    (mutate a)
+    (put slot [1 2])
+    (mutate (fetch slot))
+    (if (and (same before 12)
+             (same (observe (do place) (reset (mut place))) 12)
+             (same (sum ordered) 12)
+             (same order 42)
+             (same (sum (fetch slot)) 42)
+             (same (size slot) 2)
+             (same (sum a) 42)
+             (same (sum returned) 42)
+             (same (sum [40 2]) 42)
+             (same (sum32 [40 2]) 42)
+             (same (sum32 (do [40 2])) 42)
+             (same (sum32 (if true [40 2] [1 2])) 42)
+             (same (sum32 typed) 42)
+             (same (nested nested-values) 42)
+             (same (size a) 2)
+             (same (size [1 2 3]) 3)
+             (same (read-size a) 2)
+             (same (read-size [1 2 3]) 3)
+             (same (size slice) 3)
+             (same (size []) 0)
+             (same (empty []) 0)
+             (same (empty zero) 0)
+             (same (empty (do [])) 0)
+             (same (empty (if true [] [])) 0)
+             (same (empty (loop (break []))) 0)
+             (same (read-size (do [])) 0)
+             (same (read-size (if true [1] [1 2])) 1)
+             (same (read-size (loop (if true (break [1]) (break [1 2])))) 1)
+             (same (size zero) 0)
+             (raw bool
+                  [reference]
+                  "%v = load [1 x ptr], ptr $0, align 1\n%p = extractvalue [1 x ptr] %v, 0\n%n = load i64, ptr %p, align 1\n%r = icmp eq i64 %n, 99\nret i1 %r")
+             (raw bool
+                  [bools]
+                  "%v = load [2 x i1], ptr $0, align 1\n%x = extractvalue [2 x i1] %v, 0\n%y = extractvalue [2 x i1] %v, 1\n%r = xor i1 %x, %y\nret i1 %r"))
+        42
+        1)))

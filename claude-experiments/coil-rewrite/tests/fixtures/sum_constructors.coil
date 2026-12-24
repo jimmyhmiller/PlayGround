@@ -1,0 +1,107 @@
+(defprimitive fetch :load)
+
+(defprimitive field :field)
+
+(defprimitive at :index)
+
+(defprimitive cast :cast)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive float-same :fcmp-eq)
+
+(defprimitive add :iadd)
+
+(defprimitive allocate :alloc-stack)
+
+(defprimitive put :store!)
+
+(extern puts [(ptr i8)] (-> i32))
+
+(defstruct PairData [(x i64) (y i64)])
+
+(defstruct Inspect [(tag i32) (words (array i64 2))])
+
+(defsum Choice
+  (Empty)
+  (Value [(number i64)])
+  (Pair [(x i64) (y i64)])
+  (Padded [(small u8) (wide i64)])
+  (Wrapped [(value PairData)])
+  (Float [(value f32)])
+  (Link [(value (ptr i64))]))
+
+(defalias Number Value)
+
+(defsum Maybe [T] (Absent) (Present [(value T)]))
+
+(defsum Token (Token [(number i64)]))
+
+(defn code [T] [(x (ref T))] (-> i32)
+  (fetch (cast (ptr i32) x)))
+
+(defn word [T] [(x (ref T)) (index i64)] (-> i64)
+  (fetch (at (field (cast (ptr Inspect) x) words) index)))
+
+(defn small [T] [(x (ref T))] (-> u8)
+  (fetch (cast (ptr u8) (field (cast (ptr Inspect) x) words))))
+
+(defn float-value [T] [(x (ref T))] (-> f32)
+  (fetch (cast (ptr f32) (field (cast (ptr Inspect) x) words))))
+
+(defn pointer-value [T] [(x (ref T))] (-> (ptr i64))
+  (fetch (cast (ptr (ptr i64)) (field (cast (ptr Inspect) x) words))))
+
+(defn none [T] [] (-> (Maybe T))
+  (Absent))
+
+(defn tick [(state (mut i64)) (value i64)] (-> i64)
+  (set! state (add state 1))
+  (puts c"tick")
+  (add value state))
+
+(defn main [] (-> i64)
+  (let [(mut state) (: 0 i64)
+        cell (allocate i64)
+        pair (Pair :y (tick (mut state) 0) :x (tick (mut state) 40))
+        empty (Empty)
+        value (Value 42)
+        padded (Padded :wide 41 :small 7)
+        wrapped (Wrapped (PairData :x 42 :y 7))
+        present
+          (Present
+            :value (PairData :x 42 :y 7))
+        absent (none [i64])
+        token (Token 42)
+        array (Present [40 2])
+        floating (Float 1.5)
+        pointer (Link cell)
+        aliased (Number 42)]
+    (put cell 42)
+    (if (and (same (code [Choice] empty) 0)
+             (same (code [Choice] value) 1)
+             (same (word [Choice] value 0) 42)
+             (same (code [Choice] pair) 2)
+             (same (word [Choice] pair 0) 42)
+             (same (word [Choice] pair 1) 1)
+             (same state 2)
+             (same (code [Choice] padded) 3)
+             (same (small [Choice] padded) 7)
+             (same (word [Choice] padded 1) 41)
+             (same (code [Choice] wrapped) 4)
+             (same (word [Choice] wrapped 0) 42)
+             (same (word [Choice] wrapped 1) 7)
+             (same (code [(Maybe PairData)] present) 1)
+             (same (word [(Maybe PairData)] present 0) 42)
+             (same (code [(Maybe i64)] absent) 0)
+             (same (code [Token] token) 0)
+             (same (word [Token] token 0) 42)
+             (same (word [(Maybe (array i64 2))] array 0) 40)
+             (same (word [(Maybe (array i64 2))] array 1) 2)
+             (same (code [Choice] floating) 5)
+             (float-same (float-value [Choice] floating) 1.5)
+             (same (word [Choice] aliased 0) 42)
+             (same (code [Choice] pointer) 6)
+             (same (fetch (pointer-value [Choice] pointer)) 42))
+        42
+        1)))

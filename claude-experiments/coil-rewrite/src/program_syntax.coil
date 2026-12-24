@@ -1,0 +1,282 @@
+(module rewrite.program_syntax)
+(import "rewrite.loader" :as loader)
+(import "rewrite.modules" :as modules)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.imports" :as s)
+(import "rewrite.code" :as code)
+(import "rewrite.syntax_context" :as lexical)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+; Whole-program passes see one record per namespace, even when dependency
+; loading interrupted that namespace's forms. Handles borrow the Code context;
+; no syntax is serialized, reparsed, or assigned a replacement identity here.
+(defstruct Bucket [(module u32) (items (ArrayList (ptr i8)))])
+
+(defsum Error (Syntax [(error code/Error)]) (Invalid [(message (slice u8))]))
+
+(defstruct Record [(name (ptr i8)) (forms (ptr i8))])
+
+(defn metadata? [(store sources/Store) (form modules/Form)] (-> bool)
+  (let [file (get (.files store) (cast i64 (.file form)))]
+    (match (.tree file)
+      (Some [tree]
+            (let [name
+                    (s/symbol-name tree
+                                   (slice (.bytes file))
+                                   (.first (s/at tree (.node form))))]
+              (or (= name "module") (= name "provide-core"))))
+      (_ false))))
+
+(defn encode-generation! [(context (mut code/Context))
+                          (graph modules/Graph)
+                          (symbols names/Names)
+                          (store (mut sources/Store))]
+  (-> (Result (ptr i8) Error))
+  (let [a (.alc (.files store))
+        (mut buckets) (ArrayList::new [Bucket] a)
+        (mut by-module) (HashMap::new-scalar [u32 u32] a)
+        (mut records) (ArrayList::new [(ptr i8)] a)
+        result
+          (block
+            :encode
+              (let [empty
+                      (match (code/arguments! (mut context) [])
+                        (Ok [value] value)
+                        (Err [error]
+                             (break
+                               :encode (Err [(ptr i8) Error] (Syntax error)))))]
+                (for form (.forms graph)
+                  (let [file (get (.files (load store)) (cast i64 (.file form)))
+                        tree
+                          (match (.tree file) (Some [tree] tree) (_ (continue)))
+                        head (.first (s/at tree (.node form)))
+                        text (slice (.bytes file))
+                        name (s/symbol-name tree text head)]
+                    (when (or (= name "module") (= name "provide-core"))
+                      (continue))
+                    (when (modules/accepted? graph (.file form)) (continue))
+                    (match (code/import-source! (mut context)
+                                                (mut store)
+                                                (.file form))
+                      (Err [error]
+                           (break :encode (Err [(ptr i8) Error] (Syntax error))))
+                      (_ 0))
+                    (let [at
+                            (match (get by-module (.module form))
+                              (Some [at] at)
+                              (_ (let [at (cast u32 (len buckets))
+                                       (mut items) (ArrayList::new [(ptr i8)] a)
+                                       name
+                                         (get (.modules graph)
+                                              (cast i64 (.module form)))
+                                       symbol
+                                         (match (code/atom! (mut context)
+                                                            empty
+                                                            1
+                                                            (if (= name 0)
+                                                                (modules/definition-name graph
+                                                                                         symbols
+                                                                                         (load store)
+                                                                                         (.module form)
+                                                                                         (.file form))
+                                                                (names/spelling symbols
+                                                                                name)))
+                                           (Ok [value] value)
+                                           (Err [error]
+                                                (break
+                                                  :encode
+                                                    (Err [(ptr i8) Error]
+                                                         (Syntax error)))))]
+                                   ; The name is ordinary syntax, not datum: an
+                                   ; identifier `datum->syntax` derives from it
+                                   ; is written in the module the transform places it.
+                                   (set! (mut (.identities context))
+                                         (p/cast u64 symbol)
+                                         (code/identity-record 0
+                                                               ""
+                                                               lexical/AUTHORED))
+                                   (push! (mut items) symbol)
+                                   (push! (mut buckets)
+                                          (Bucket
+                                            :module (.module form)
+                                            :items items))
+                                   (set! (mut by-module) (.module form) at)
+                                   at)))]
+                      (push! (mut (.items (elem (mut buckets) (cast i64 at))))
+                             (p/cast (ptr i8)
+                                     (p/index (.data (.nodes tree))
+                                              (cast i64 (.node form))))))))
+                (for bucket buckets
+                  (match (code/arguments! (mut context) (slice (.items bucket)))
+                    (Ok [value] (push! (mut records) value))
+                    (Err [error]
+                         (break :encode (Err [(ptr i8) Error] (Syntax error))))))
+                (match (code/arguments! (mut context) (slice records))
+                  (Ok [value] (Ok [(ptr i8) Error] value))
+                  (Err [error] (Err [(ptr i8) Error] (Syntax error))))))]
+    (for bucket buckets (let [(mut items) (.items bucket)] (free! (mut items))))
+    (free! (mut buckets))
+    (free! (mut by-module))
+    (free! (mut records))
+    result))
+
+(defn encode! [(context (mut code/Context)) (source (mut loader/Session))]
+  (-> (Result (ptr i8) Error))
+  (encode-generation! (mut context)
+                      (.graph source)
+                      (.symbols source)
+                      (mut (.store source))))
+
+; Normalize the public return protocol without changing the returned forms.
+; A list of records, one record, a do-wrapped forest, and the empty list are
+; accepted. The caller owns the returned array; its Code handles remain borrowed.
+(defn decode-limited! [(context (mut code/Context)) (root (ptr i8)) (limit u32)]
+  (-> (Result (ArrayList Record) Error))
+  (let [a (.alc (.regions context))
+        (mut records) (ArrayList::new [Record] a)
+        (mut pending) (ArrayList::new [(ptr i8)] a)
+        (mut children) (ArrayList::new [(ptr i8)] a)
+        (mut visited) (: 0 u32)
+        result
+          (block :decode
+            (let [tag
+                    (match (code/tag context root)
+                      (Ok [tag] tag)
+                      (Err [error]
+                           (break :decode (Err [bool Error] (Syntax error)))))
+                  count
+                    (match (code/count! (mut context) root)
+                      (Ok [count] count)
+                      (Err [error]
+                           (break :decode (Err [bool Error] (Syntax error)))))
+                  first
+                    (if (= count 0)
+                        root
+                        (match (code/nth! (mut context) root 0)
+                          (Ok [value] value)
+                          (Err [error]
+                               (break :decode (Err [bool Error] (Syntax error))))))]
+              (if (and (or (= tag 0) (= tag 5))
+                       (or (= count 0)
+                           (match (code/tag context first)
+                             (Ok [tag] (code/list? tag))
+                             (_ false))))
+                  (for i (range 0 count)
+                    (match (code/nth! (mut context) root (- (- count 1) i))
+                      (Ok [value] (push! (mut pending) value))
+                      (Err [error]
+                           (break :decode (Err [bool Error] (Syntax error))))))
+                  (push! (mut pending) root)))
+            (while (> (len pending) 0)
+              (when (>= visited limit)
+                (break :decode (Err [bool Error] (Syntax (code/Capacity)))))
+              (set! visited (+ visited 1))
+              (let [record (get pending (- (len pending) 1))]
+                (pop! (mut pending))
+                (let [tag
+                        (match (code/tag context record)
+                          (Ok [tag] tag)
+                          (Err [error]
+                               (break :decode (Err [bool Error] (Syntax error)))))]
+                  (when (not (code/list? tag))
+                    (break
+                      :decode
+                        (Err [bool Error]
+                             (Invalid "transform: each module must be a list (name form…)"))))
+                  (let [count
+                          (match (code/count! (mut context) record)
+                            (Ok [count] count)
+                            (Err [error]
+                                 (break
+                                   :decode (Err [bool Error] (Syntax error)))))
+                        head
+                          (if (= count 0)
+                              record
+                              (match (code/nth! (mut context) record 0)
+                                (Ok [value] value)
+                                (Err [error]
+                                     (break
+                                       :decode (Err [bool Error] (Syntax error))))))]
+                    (when (or (= count 0)
+                              (not (match (code/tag context head)
+                                     (Ok [tag] (code/symbol? tag))
+                                     (_ false))))
+                      (break
+                        :decode
+                          (Err [bool Error]
+                               (Invalid "transform: a module record's head must be its name symbol"))))
+                    (clear! (mut children))
+                    (for i (range 1 count)
+                      (match (code/nth! (mut context) record i)
+                        (Ok [value] (push! (mut children) value))
+                        (Err [error]
+                             (break :decode (Err [bool Error] (Syntax error))))))
+                    (if (and (!= tag 6)
+                             (match (code/text context head)
+                               (Ok [name] (= name "do"))
+                               (_ false)))
+                        (for i (range 0 (len children))
+                          (push! (mut pending)
+                                 (get children (- (- (len children) 1) i))))
+                        (match (code/arguments! (mut context) (slice children))
+                          (Ok [forms]
+                              (push! (mut records)
+                                     (Record :name head :forms forms)))
+                          (Err [error]
+                               (break :decode (Err [bool Error] (Syntax error))))))))))
+            (Ok [bool Error] true))]
+    (free! (mut pending))
+    (free! (mut children))
+    (match result
+      (Ok [_] (Ok records))
+      (Err [error] (free! (mut records)) (Err error)))))
+
+(defn decode! [(context (mut code/Context)) (root (ptr i8))]
+  (-> (Result (ArrayList Record) Error))
+  (decode-limited! (mut context) root 1000000))
+
+; Flat syntax is the convergence contract, independent of source storage and
+; grouping into module records. Loader-only metadata is not part of that view.
+(defn flat-generation! [(context (mut code/Context))
+                        (graph modules/Graph)
+                        (store (mut sources/Store))]
+  (-> (Result (ptr i8) Error))
+  (let [(mut forms) (ArrayList::new [(ptr i8)] (.alc (.files store)))
+        result
+          (block :flat
+            (for form (.forms graph)
+              (let [file (get (.files (load store)) (cast i64 (.file form)))
+                    tree (match (.tree file) (Some [tree] tree) (_ (continue)))
+                    name
+                      (s/symbol-name tree
+                                     (slice (.bytes file))
+                                     (.first (s/at tree (.node form))))]
+                (when (or (= name "module")
+                          (= name "provide-core")
+                          (and (not (.headers-in-program graph))
+                               (or (= name "import") (= name "export"))))
+                  (continue))
+                (when (modules/accepted? graph (.file form)) (continue))
+                (match (code/import-source! (mut context)
+                                            (mut store)
+                                            (.file form))
+                  (Err [error]
+                       (break :flat (Err [(ptr i8) Error] (Syntax error))))
+                  (_ 0))
+                (push! (mut forms)
+                       (p/cast (ptr i8)
+                               (p/index (.data (.nodes tree))
+                                        (cast i64 (.node form)))))))
+            (match (code/arguments! (mut context) (slice forms))
+              (Ok [value] (Ok [(ptr i8) Error] value))
+              (Err [error] (Err [(ptr i8) Error] (Syntax error)))))]
+    (free! (mut forms))
+    result))
+
+(defn flat! [(context (mut code/Context)) (source (mut loader/Session))]
+  (-> (Result (ptr i8) Error))
+  (flat-generation! (mut context) (.graph source) (mut (.store source))))

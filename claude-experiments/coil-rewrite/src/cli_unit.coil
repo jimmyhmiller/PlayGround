@@ -1,0 +1,1143 @@
+(module rewrite.cli_unit)
+
+;;; `coil build-unit ENTRY.coil -o DIR`: compile ENTRY's module ahead of time.
+;;; DIR receives `interface.coil` (what a consumer reads in place of the
+;;; module, see rewrite.unit_interface), `unit.o` (one object defining every
+;;; concrete function the interface declares under its Coil symbol) and
+;;; `unit.dylib`/`unit.so` (the same code as a shared library, so compile-time
+;;; evaluation in a consumer can call it). `unit.key` and `unit.sources` record
+;;; what it was built from, so an unchanged unit is not built again. A consumer
+;;; names the directory with `--unit DIR`.
+(import "rewrite.command_inputs" :as inputs)
+(import "rewrite.project_environment" :as environment)
+(import "rewrite.project_manifest" :as project)
+(import "rewrite.project_dependencies" :as dependencies)
+(import "rewrite.project_link" :as project-link)
+(import "rewrite.prebuilt_units" :as units)
+(import "rewrite.cli_options" :as options)
+(import "rewrite.cli_info" :as cli-info)
+(import "rewrite.cli_io" :as cli-io)
+(import "rewrite.toolchain_layout" :as toolchain)
+(import "rewrite.target_platform" :as platform)
+(import "rewrite.native_identity" :as identity)
+(import "rewrite.native_readers" :as readers)
+(import "rewrite.native_dependencies" :as native-links)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.diagnostics" :as diagnostics)
+(import "rewrite.reporting"
+        :use
+        [reported-errors? compilation-reported! diagnostic failure compile-error
+         expansion-error])
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.trace" :as trace)
+(import "rewrite.types" :as types)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.c_exports" :as c-exports)
+(import "rewrite.unit_render" :as render)
+(import "rewrite.unit_interface" :as interface)
+(import "rewrite.interp" :as interp)
+(import "rewrite.code_session" :as retained)
+(import "coil.reader" :as r :use [Sexp KSym KList])
+(import "coil.process" :as process)
+(import "coil.scratch" :as scratch)
+(import "coil.fs" :as fs)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format! from-cstr to-cstr starts-with])
+(import "coil.io" :use [stderr stdout])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(extern chdir :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern dlsym :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetDefaultTargetTriple :cc (cc/C) [] (-> (ptr i8)))
+
+(extern LLVMDisposeMessage :cc (cc/C) [(ptr i8)] (-> void))
+
+(defn argument [(argv (ptr (ptr i8))) (i i64)] (-> (slice u8))
+  (from-cstr (load (index argv i))))
+
+(defn exists? [(a (dyn Allocator)) (path (slice u8))] (-> bool)
+  (= (access (to-cstr a path) 0) (: 0 i32)))
+
+(defn join [(a (dyn Allocator)) (dir (slice u8)) (name (slice u8))]
+  (-> (slice u8))
+  (project/path-join a dir name))
+
+(defn dylib-name [] (-> (slice u8))
+  (if (options/me-host-linux?) "unit.so" "unit.dylib"))
+
+;; ---- the compiler's identity -------------------------------------------------
+;; A unit is current only for the compiler that built it, named by the content
+;; hash its linker recorded in its own image -- Mach-O's LC_UUID, ELF's GNU
+;; build-id -- read from memory. A binary linked without one is hashed.
+(defn read-u32 [(at (ptr u8))] (-> i64)
+  (cast i64 (load (p/cast (ptr u32) at))))
+
+(defn read-u64 [(at (ptr u8))] (-> i64)
+  (cast i64 (load (p/cast (ptr u64) at))))
+
+(defn hex! [(out (mut StrBuf)) (bytes (ptr u8)) (n i64)] (-> void)
+  (let [digits "0123456789abcdef"]
+    (for i (range 0 n)
+      (let [byte (cast i64 (load (index bytes i)))]
+        (push! (mut out) (get digits (p/ishr byte 4)))
+        (push! (mut out) (get digits (p/iand byte 15)))))))
+
+;; The LC_UUID of the Mach-O image whose 64-bit header is at HEADER.
+(defn macho-uuid [(a (dyn Allocator)) (header (ptr u8))] (-> (slice u8))
+  (if (or (= (p/cast i64 header) 0) (!= (read-u32 header) 4277009103))
+      ""
+      (let [ncmds (read-u32 (index header 16))
+            (mut at) 32
+            (mut found) (StrBuf::new a)]
+        (for _ (range 0 ncmds)
+          (let [cmd (index header at)]
+            (when (and (= (read-u32 cmd) 27) (= (len (.bytes found)) 0))
+              (hex! (mut found) (index cmd 8) 16))
+            (set! at (+ at (read-u32 (index cmd 4))))))
+        (str found))))
+
+;; The GNU build-id among the notes of the ELF executable whose PHNUM program
+;; headers are at PHDR.
+(defn elf-build-id [(a (dyn Allocator)) (phdr u64) (phnum u64)] (-> (slice u8))
+  (let [headers (p/cast (ptr u8) phdr)
+        n (cast i64 phnum)
+        (mut bias) 0
+        (mut found) (StrBuf::new a)]
+    (unless (= (p/cast i64 phdr) 0)
+      ; PT_PHDR says where the headers were linked; where they are says how far
+      ; a position-independent executable moved.
+      (for i (range 0 n)
+        (let [h (index headers (* i 56))]
+          (when (= (read-u32 h) 6)
+            (set! bias (- (p/cast i64 phdr) (read-u64 (index h 16)))))))
+      (for i (range 0 n)
+        (let [h (index headers (* i 56))]
+          (when (and (= (read-u32 h) 4) (= (len (.bytes found)) 0))
+            (let [start (+ bias (read-u64 (index h 16)))
+                  end (+ start (read-u64 (index h 40)))
+                  (mut at) start]
+              (loop (when (> (+ at 12) end) (break))
+                (let [note (p/cast (ptr u8) at)
+                      namesz (read-u32 note)
+                      descsz (read-u32 (index note 4))
+                      kind (read-u32 (index note 8))
+                      name-at (+ at 12)
+                      desc-at (+ name-at (p/iand (+ namesz 3) -4))]
+                  (when (and (= kind 3)
+                             (= namesz 4)
+                             (= (read-u32 (p/cast (ptr u8) name-at)) 5590599))
+                    (hex! (mut found) (p/cast (ptr u8) desc-at) descsz)
+                    (break))
+                  (set! at (+ desc-at (p/iand (+ descsz 3) -4))))))))))
+    (str found)))
+
+;; This compiler's own image's build id, as hex; "" when it has none. The
+;; loader entry points are looked up at run time: each exists on one system.
+(defn image-build-id [(a (dyn Allocator))] (-> (slice u8))
+  (let [default (p/cast (ptr i8) (if (options/me-host-linux?) 0 -2))]
+    (if (options/me-host-linux?)
+        (let [getauxval (dlsym default c"getauxval")]
+          (if (= (p/cast i64 getauxval) 0)
+              ""
+              (let [call (p/cast (fnptr (cc/C) [u64] u64) getauxval)]
+                ; AT_PHDR, AT_PHNUM
+                (elf-build-id a
+                              (p/call-ptr call (: 3 u64))
+                              (p/call-ptr call (: 5 u64))))))
+        (let [header (dlsym default c"_dyld_get_image_header")]
+          (if (= (p/cast i64 header) 0)
+              ""
+              (macho-uuid a
+                          (p/call-ptr (p/cast (fnptr (cc/C) [u32] (ptr u8))
+                                              header)
+                                      (: 0 u32))))))))
+
+(defn compiler-identity [(a (dyn Allocator)) (binary (slice u8))]
+  (-> (slice u8))
+  (let [linked (image-build-id a)]
+    (if (> (len linked) 0)
+        (project/sconcat a "build-id:" linked)
+        (match (identity/file! a binary) (Ok [digest] digest) (_ "?")))))
+
+;; ---- keys -----------------------------------------------------------------------
+
+(defn backend-name [(backend i64)] (-> (slice u8))
+  (options/unit-backend-name backend))
+
+;; The host's target, as `ARCH-OS`.
+(defn target-text [(a (dyn Allocator))] (-> (slice u8))
+  (let [triple (LLVMGetDefaultTargetTriple)
+        text (project/sconcat a (from-cstr triple) "")]
+    (LLVMDisposeMessage triple)
+    (project/sconcat3 a (platform/arch text) "-" (platform/os text))))
+
+;;; A unit's key's first lines: the compiler binary, target, optimization level
+;;; and backend, then the library and SDK it was compiled against.
+(defn key-header [(a (dyn Allocator))
+                  (command (slice u8))
+                  (layout (Option toolchain/Layout))
+                  (backend i64)
+                  (level u32)] (-> (slice u8))
+  (let [(mut key) (StrBuf::new a)]
+    (push-str! (mut key) (compiler-identity a command))
+    (push-str! (mut key) "\n")
+    (push-str! (mut key) (target-text a))
+    (push-str! (mut key) "\n")
+    (format! (mut key) "{}\n" level)
+    (push-str! (mut key) "backend ")
+    (push-str! (mut key) (backend-name backend))
+    (push-str! (mut key) "\n")
+    (push-str! (mut key) "sources-v2\n")
+    (match layout
+      (Some [found]
+            (push-str! (mut key) (.libs found))
+            (push-str! (mut key) "\n")
+            (push-str! (mut key) (.sdk found))
+            (push-str! (mut key) "\n"))
+      (_ (push-str! (mut key) "\n\n")))
+    (str key)))
+
+;;; True when the unit in DIR was built by this compiler for this target,
+;;; optimization level and backend, and every source it recorded still hashes
+;;; the same.
+(defn fresh? [(a (dyn Allocator)) (dir (slice u8)) (header (slice u8))]
+  (-> bool)
+  (let [keyp (join a dir "unit.key")
+        srcp (join a dir "unit.sources")]
+    (and (> (len dir) 0)
+         (exists? a keyp)
+         (exists? a srcp)
+         (= (project/read-file a (to-cstr a keyp)) header)
+         (let [text (project/read-file a (to-cstr a srcp))
+               (mut ok) true
+               (mut start) 0]
+           (for end (range 0 (+ (len text) 1))
+             (when (or (= end (len text)) (= (get text end) (: 10 u8)))
+               (let [line (subslice text start end)]
+                 (when (> (len line) 0)
+                   (let [(mut space) -1]
+                     (for k (range 0 (len line))
+                       (when (and (< space 0) (= (get line k) (: 32 u8)))
+                         (set! space k)))
+                     (if (< space 0)
+                         (set! ok false)
+                         (match (identity/file! a
+                                                (subslice line
+                                                          (+ space 1)
+                                                          (len line)))
+                           (Ok [digest]
+                               (unless (= digest (subslice line 0 space))
+                                 (set! ok false)))
+                           (_ (set! ok false)))))))
+               (set! start (+ end 1))))
+           ok))))
+
+;;; unit.key, then unit.sources: every real source file the build read, each
+;;; with its digest. A pseudo-source (a unit's interface, generated text) has
+;;; no file to compare and is skipped.
+(defn write-key! [(a (dyn Allocator))
+                  (dir (slice u8))
+                  (header (slice u8))
+                  (paths (ArrayList (slice u8)))] (-> i64)
+  (let [(mut src) (StrBuf::new a)
+        (mut seen) (ArrayList::new [(slice u8)] a)]
+    (for path paths
+      (when (and (> (len path) 0)
+                 (!= (get path 0) (: 60 u8))
+                 (exists? a path)
+                 (not (block :seen
+                        (for s seen (when (= s path) (break :seen true)))
+                        false)))
+        (push! (mut seen) path)
+        (match (identity/file! a path)
+          (Ok [digest]
+              (push-str! (mut src) digest)
+              (push-str! (mut src) " ")
+              (push-str! (mut src) path)
+              (push-str! (mut src) "\n"))
+          (_ 0))))
+    (if (or (!= (cli-io/d-write-file a (join a dir "unit.key") header) 0)
+            (!= (cli-io/d-write-file a (join a dir "unit.sources") (str src)) 0))
+        1
+        0)))
+
+;; ---- one build of the entry ---------------------------------------------------
+
+;; What a build of the entry produced: the interface, its object and the C
+;; symbols the object defines, and every file the build read.
+(defstruct Built
+  [(interface (slice u8))
+   (object (ptr i8))
+   (cexports (slice u8))
+   (sources (ArrayList (slice u8)))])
+
+(defsum Pass
+  (Failed)
+  (Again [(text (slice u8)) (public (ArrayList (slice u8)))])
+  (Done [(built Built)]))
+
+;; Load and expand the entry as `build` does, reading TEXT in place of it.
+(defn prepare-input! [(config inputs/Inputs)
+                      (session (mut loader/Session))
+                      (machine target/Machine)
+                      (text (slice u8))
+                      (prepared (mut compiler/Prepared))
+                      (reader-state (ptr readers/State))] (-> (Option u32))
+  (let [a (.alc (.files (.store session)))
+        (mut failed) false
+        (mut entry) (: 0 u32)]
+    (when (and (!= (cast u64 (.native config)) 0)
+               (> (len (.entries (.native config))) 0))
+      (set! (.packages session) (native-links/state (.native config))))
+    (set! (.units session) (.units config))
+    (match (loader/override! (mut session) (.entry config) text)
+      (Err [error] (failure session error) (set! failed true))
+      (_ 0))
+    (for root (.library-roots config)
+      (when failed (break))
+      (match (loader/discover-library! (mut session)
+                                       root
+                                       (slice (.exclusions config)))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (when (not failed)
+      (match (loader/configure-workspace! (mut session) (.workspace config))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (for mapping (.mappings config)
+      (when failed (break))
+      (match (loader/map-source! (mut session) (.key mapping) (.value mapping))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (for root (.roots config)
+      (when failed (break))
+      (match (if (catalog/coil-file? root)
+                 (loader/discover! (mut session)
+                                   root
+                                   (slice (.exclusions config)))
+                 (loader/discover-guest! (mut session) root))
+        (Err [error] (failure session error) (set! failed true))
+        (_ 0)))
+    (when (and (not failed) (!= (cast u64 reader-state) 0))
+      (when (not (readers/initialize! (mut reader-state) (mut session) machine))
+        (readers/report! reader-state)
+        (set! failed true)))
+    (when (not failed)
+      (match (loader/run-language-roots! (mut session)
+                                         (.entry config)
+                                         (loader/Language
+                                           :prelude
+                                             (if (> (len (.language-prelude (.manifest config)))
+                                                    0)
+                                                 (.language-prelude (.manifest config))
+                                                 "coil.core")
+                                           :bundled
+                                             (.language-stdlib (.manifest config))
+                                           :hermetic
+                                             (= (.language-stdlib-profile (.manifest config))
+                                                "hermetic")
+                                           :providers
+                                             (slice (load (.language-core-providers (.manifest config)))))
+                                         (slice (.extra config))
+                                         (if (= (cast u64 reader-state) 0)
+                                             (slice (.uses config))
+                                             (readers/uses (load reader-state)
+                                                           (slice (.uses config)))))
+        (Ok [file] (set! entry file))
+        (Err [error] (failure session error) (set! failed true))))
+    (when (not failed)
+      (match (expand/session-prepared! (mut session)
+                                       machine
+                                       (.expansion-limit config)
+                                       (p/cast (ptr retained/State) 0)
+                                       (mut prepared))
+        (Err [error]
+             (diagnostics/flush! (.diagnostics session))
+             (expansion-error session error)
+             (expand/free-error! a error)
+             (set! failed true))
+        (_ 0)))
+    (when (and (not failed) (reported-errors? (load session)))
+      (compilation-reported! (load session))
+      (set! failed true))
+    (if failed (None [u32]) (Some entry))))
+
+;; The declared module of FORMS, or None.
+(defn declared-module [(forms (ptr (ArrayList Sexp)))] (-> (Option (slice u8)))
+  (block :found
+    (for f (load forms)
+      (match (.kind f)
+        (KList [items]
+               (when (> (len (load items)) 0)
+                 (match (.kind (get (load items) 0))
+                   (KSym [head]
+                         (when (= head "module")
+                           (break
+                             :found
+                               (if (> (len (load items)) 1)
+                                   (match (.kind (get (load items) 1))
+                                     (KSym [name] (Some name))
+                                     (_ (None)))
+                                   (None)))))
+                   (_ 0))))
+        (_ 0)))
+    (None)))
+
+;; The C symbols the unit's object defines globally: every `export-c` with an
+;; explicit C name. A consumer leaves those symbols to the unit, their one owner.
+(defn cexports [(a (dyn Allocator))
+                (session loader/Session)
+                (prepared compiler/Prepared)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (match (c-exports/collect! (compiler/environment session)
+                               (.model prepared)
+                               (.sigs prepared)
+                               a)
+      (Ok [entries]
+          (for entry entries
+            (unless (.default entry)
+              (push-str! (mut out) (.symbol entry))
+              (push-str! (mut out) "\n"))))
+      (Err [(c-exports/Invalid [_ message])]
+           (panic "build-unit: export-c validated at checking failed again: {}"
+                  message)))
+    (str out)))
+
+;;; One build of the entry from TEXT. Without PUBLIC (the first build) it
+;;; finds the module's impls; when some are to be forwarded, it asks for a
+;;; second build of TEXT with their wrappers appended. Otherwise it renders the
+;;; interface and emits the unit's object.
+(defn pass! [(a (dyn Allocator))
+             (config inputs/Inputs)
+             (text (slice u8))
+             (ns (slice u8))
+             (forms (ptr (ArrayList Sexp)))
+             (backend u32)
+             (level u32)
+             (written (Option (ArrayList (slice u8))))] (-> Pass)
+  (let [(mut session) (loader/new-lazy a)
+        (mut machine) (zeroed target/Machine)
+        (mut prepared) (compiler/new-prepared session)
+        (mut reader-state) (readers/new config)
+        (mut result) (Failed)]
+    (block :pass
+      (match (target/open-native! (mut machine) a level)
+        (Err [error]
+             (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+             (target/free-error! a error)
+             (break :pass 0))
+        (_ 0))
+      (set! (.checks machine) (.checks config))
+      (set! (.meta-level machine) (.meta-level config))
+      (set! (.backend machine) backend)
+      (set! (.debug machine) false)
+      (let [entry
+              (match (prepare-input! config
+                                     (mut session)
+                                     machine
+                                     text
+                                     (mut prepared)
+                                     (p/cast (ptr readers/State)
+                                             (mut reader-state)))
+                (Some [file] file)
+                (_ (break :pass 0)))]
+        (diagnostics/flush! (.diagnostics session))
+        (match (compiler/ensure-prepared! (mut prepared) (mut session) machine)
+          (Err [error]
+               (diagnostics/flush! (.diagnostics session))
+               (compile-error session error)
+               (compiler/free-error! a error)
+               (break :pass 0))
+          (_ 0))
+        (let [env (compiler/environment session)
+              bits (target/word-bits machine)
+              module
+                (modules/lookup (.graph session)
+                                (names/find (.symbols session) ns))
+              fields
+                (match (fields/build-mode! (mut (.model prepared))
+                                           (mut (.symbols session))
+                                           env
+                                           bits
+                                           false)
+                  (Ok [table] table)
+                  (Err [error]
+                       (compile-error session (compiler/Signatures error))
+                       (break :pass 0)))
+              parameters
+                (match (kinds/build! (mut (.model prepared))
+                                     (mut (.symbols session))
+                                     env
+                                     bits)
+                  (Ok [table] table)
+                  (Err [error]
+                       (compile-error session
+                                      (compiler/Signatures (signatures/Scope error)))
+                       (break :pass 0)))
+              trait-context
+                (match (traits/build-mode! (mut (.model prepared))
+                                           (mut (.symbols session))
+                                           env
+                                           (p/cast (ptr signatures/Table)
+                                                   (mut (.sigs prepared)))
+                                           bits
+                                           false)
+                  (Ok [context] context)
+                  (Err [error]
+                       (compile-error session (compiler/Traits error))
+                       (break :pass 0)))
+              (mut fields) fields
+              (mut parameters) parameters
+              (mut trait-context) trait-context
+              (mut ownership) (own/new a env)
+              (mut bound) (fields/new-instances a)
+              view
+                (interface/View
+                  :a a
+                  :env env
+                  :model (p/cast (ptr types/Table) (mut (.model prepared)))
+                  :sigs (p/cast (ptr signatures/Table) (mut (.sigs prepared)))
+                  :fields (p/cast (ptr fields/Table) (mut fields))
+                  :traits (p/cast (ptr traits/Context) (mut trait-context))
+                  :ownership (p/cast (ptr own/Table) (mut ownership))
+                  :bound (p/cast (ptr fields/Instances) (mut bound))
+                  :parameters (p/cast (ptr kinds/Table) (mut parameters))
+                  :pool (.constants (.model prepared))
+                  :module module
+                  :ns ns
+                  :forms forms
+                  :text text)]
+          (when (= module 0)
+            (panic "build-unit: the entry's module '{}' was not loaded" ns))
+          (match (interface/forwards view)
+            (Err [message] (fmt (stderr) "error: {}\n" message) (break :pass 0))
+            (Ok [forwards]
+                (match written
+                  (None []
+                        (when (> (len forwards) 0)
+                          ; The wrappers join the module's source and it compiles again.
+                          (set! result
+                                (Again (project/sconcat a
+                                                        text
+                                                        (interface/wrapper-source view
+                                                                                  forwards))
+                                       (interface/own-public-names view module)))
+                          (break :pass 0)))
+                  (_ 0))
+                (let [public
+                        (match written
+                          (Some [names] names)
+                          (_ (interface/own-public-names view module)))
+                      reexported (interface/reexported-names view module)
+                      listed
+                        (match (interface/export-names view module)
+                          (Some [_] true)
+                          (_ false))
+                      (mut externals) (ArrayList::new [u32] a)]
+                  (match (interface/render view
+                                           forwards
+                                           reexported
+                                           public
+                                           listed
+                                           (mut externals))
+                    (Err [message]
+                         (fmt (stderr) "error: {}\n" message)
+                         (break :pass 0))
+                    (Ok [iface]
+                        ; The object exposes exactly what the interface declared; every
+                        ; other function stays local, so a consumer that also compiles
+                        ; a module this unit embeds does not collide with it.
+                        (let [(mut plan)
+                                (compiler/UnitPlan
+                                  :functions (HashMap::new-scalar [u32 bool] a)
+                                  :defs (ArrayList::new [u32] a))]
+                          (for owner externals
+                            (let [kind
+                                    (.kind (get (.declarations (.index session))
+                                                (cast i64 owner)))]
+                              (cond (= kind 1)
+                                      (set! (mut (.functions plan)) owner true)
+                                    (= kind 9) (push! (mut (.defs plan)) owner)
+                                    :else 0)))
+                          (match (compiler/run-prepared-purpose! (mut prepared)
+                                                                 (mut session)
+                                                                 entry
+                                                                 machine
+                                                                 (zeroed jit/Session)
+                                                                 0
+                                                                 false
+                                                                 false
+                                                                 (target/ObjectOutput)
+                                                                 (compiler/UnitEmission (p/cast (ptr compiler/UnitPlan)
+                                                                                                (mut plan))))
+                            (Err [error]
+                                 (diagnostics/flush! (.diagnostics session))
+                                 (compile-error session error)
+                                 (compiler/free-error! a error))
+                            (Ok [product]
+                                (diagnostics/flush! (.diagnostics session))
+                                (match product
+                                  (compiler/NativeOutput [buffer]
+                                                         (if (reported-errors? session)
+                                                             (do
+                                                               (compilation-reported! session)
+                                                               (target/LLVMDisposeMemoryBuffer buffer))
+                                                             (let [(mut paths)
+                                                                     (ArrayList::new [(slice u8)]
+                                                                                     a)]
+                                                               ; An expanded source stands for the file it was read from.
+                                                               (for id (range 0
+                                                                              (len (.files (.store session))))
+                                                                 (let [file
+                                                                         (get (.files (.store session))
+                                                                              (cast i64
+                                                                                    (modules/logical-file (.source-files (.graph session))
+                                                                                                          (cast u32
+                                                                                                                id))))]
+                                                                   (push! (mut paths)
+                                                                          (authored-path a
+                                                                                         (slice (.path file))))))
+                                                               (set! result
+                                                                     (Done (Built
+                                                                             :interface
+                                                                               iface
+                                                                             :object
+                                                                               buffer
+                                                                             :cexports
+                                                                               (cexports a
+                                                                                         session
+                                                                                         prepared)
+                                                                             :sources
+                                                                               paths))))))
+                                  (_ (panic "build-unit: a unit emission produced no object"))))))))))))))
+    (diagnostics/flush! (.diagnostics session))
+    (compiler/close-prepared! (mut prepared))
+    (loader/free-session! (mut session))
+    (when (not (readers/close! (mut reader-state)))
+      (match result
+        (Done [built] (target/LLVMDisposeMemoryBuffer (.object built)))
+        (_ 0))
+      (set! result (Failed)))
+    (target/close! (mut machine))
+    result))
+
+;; The file an expanded document stands for: `<expanded>/PATH` is PATH.
+(defn authored-path [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+  (project/sconcat a
+                   (if (starts-with path "<expanded>/")
+                       (subslice path 11 (len path))
+                       path)
+                   ""))
+
+;; Run ARGS and wait; its exit status.
+(defn spawn-wait [(a (dyn Allocator)) (args (slice (slice u8)))] (-> i64)
+  (let [(mut child) (zeroed process/Child)]
+    (match (process/Child::spawn a
+                                 (mut child)
+                                 (get args 0)
+                                 (subslice args 1 (len args))
+                                 (process/Inherit)
+                                 (process/Inherit)
+                                 (process/Inherit))
+      (Err [_] 127)
+      (Ok [_]
+          (let [code
+                  (match (process/Child::wait (mut child))
+                    (Ok [(process/Exited [code])] code)
+                    (Ok [(process/Signaled [signal])] (+ 128 signal))
+                    (_ (process/Child::kill-and-wait (mut child)) 1))]
+            (process/Child::close (mut child))
+            code)))))
+
+;;; Build the unit of the entry CONFIG names into DIR.
+(defn build! [(a (dyn Allocator))
+              (config inputs/Inputs)
+              (dir (slice u8))
+              (header (slice u8))
+              (backend u32)
+              (level u32)
+              (quiet bool)
+              (link-flags (slice (slice u8)))] (-> i64)
+  (block
+    :build
+      (let [text (options/read-src-rc a (to-cstr a (.entry config)) 1)
+            forms
+              (match (r/read-all a text 0)
+                (Ok [forms] forms)
+                (Err [_]
+                     ; Report the read error as every compilation reports it.
+                     (let [(mut session) (loader/new-lazy a)]
+                       (match (sources/add! (mut (.store session))
+                                            a
+                                            (.entry config)
+                                            text
+                                            (r/default-reader-config))
+                         (Err [diag] (diagnostic session diag))
+                         (Ok [_]
+                             (panic "build-unit: the reader refused '{}' but the compiler's reader accepts it"
+                                    (.entry config))))
+                       (loader/free-session! (mut session))
+                       (break :build 1))))
+            rendered (render/forms a forms)
+            unit-forms
+              (match (r/read-all a rendered 0)
+                (Ok [forms] forms)
+                (Err [_]
+                     (panic "build-unit: the displayed entry of '{}' does not read back"
+                            (.entry config))))
+            ns
+              (match (declared-module unit-forms)
+                (Some [ns] ns)
+                (_ (fmt (stderr)
+                        "error: build-unit: the entry file must declare a module; a unit is a module\n")
+                   (break :build 1)))
+            built
+              (match (pass! a
+                            config
+                            rendered
+                            ns
+                            unit-forms
+                            backend
+                            level
+                            (None [(ArrayList (slice u8))]))
+                (Failed [] (break :build 1))
+                (Done [built] built)
+                (Again [wrapped public]
+                       (match (r/read-all a wrapped 0)
+                         (Err [_]
+                              (panic "build-unit: the forwarding wrappers of '{}' do not read"
+                                     ns))
+                         (Ok [_]
+                             (match (pass! a
+                                           config
+                                           wrapped
+                                           ns
+                                           unit-forms
+                                           backend
+                                           level
+                                           (Some public))
+                               (Done [built] built)
+                               (_ (break :build 1)))))))
+            object (join a dir "unit.o")
+            dylib (join a dir (dylib-name))]
+        (when (or (!= (cli-io/d-write-file a
+                                           (join a dir "interface.coil")
+                                           (.interface built))
+                      0)
+                  (!= (cli-io/d-write-file a
+                                           (join a dir "unit.cexports")
+                                           (.cexports built))
+                      0))
+          (target/LLVMDisposeMemoryBuffer (.object built))
+          (break :build 1))
+        (let [written
+                (artifacts/publish-backend! a
+                                            (.object built)
+                                            object
+                                            true
+                                            "cc"
+                                            1
+                                            level)]
+          (target/LLVMDisposeMemoryBuffer (.object built))
+          (match written
+            (Err [error]
+                 (fmt (stderr) "{}: {}\n" (.phase error) (.message error))
+                 (target/free-error! a error)
+                 (break :build 1))
+            (_ 0)))
+        ; The same code as a shared library, for compile-time evaluation in a
+        ; consumer: undefined references stay undefined until it is loaded beside
+        ; the compiler.
+        (let [(mut args) (ArrayList::new [(slice u8)] a)]
+          (push! (mut args) "cc")
+          (push! (mut args)
+                 (if (options/me-host-linux?) "-shared" "-dynamiclib"))
+          (push! (mut args) object)
+          (push! (mut args) "-o")
+          (push! (mut args) dylib)
+          (for flag link-flags (push! (mut args) flag))
+          (unless (options/me-host-linux?)
+            (push! (mut args) "-Wl,-undefined,dynamic_lookup"))
+          (when (!= (spawn-wait a (slice args)) 0)
+            (fmt (stderr) "error: build-unit: linking {} failed\n" dylib)
+            (break :build 1)))
+        (when (!= (write-key! a dir header (.sources built)) 0)
+          (break :build 1))
+        (unless quiet
+          (fmt (stdout)
+               "wrote {}, {}, {}\n"
+               (join a dir "interface.coil")
+               object
+               dylib))
+        0)))
+
+;; ---- prebuilt dependencies -----------------------------------------------------
+
+;; The flags a unit's shared library links with: the package's [link] inputs
+;; and every dependency package's. It is loaded into the compiler, not linked as
+;; the target program, and is built before the compilation that would say which
+;; dependency packages the target loads, so it takes them all.
+(defn unit-link-flags [(a (dyn Allocator)) (m (ptr project/Manifest))]
+  (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)]
+    (project-link/append! a m (mut out))
+    (for package (load (.dep-packages m))
+      (project-link/append-set! a (.link (load package)) (mut out)))
+    out))
+
+;; The entry file of a dependency package: its Coil.toml `entry`, resolved
+;; against the package root; "" when it has no manifest or names no entry.
+(defn dep-entry-path [(a (dyn Allocator)) (root (slice u8))] (-> (slice u8))
+  (let [toml (join a root "Coil.toml")]
+    (if (not (exists? a toml))
+        ""
+        (let [m
+                (project/parse-manifest a
+                                        (project/read-file a (to-cstr a toml)))]
+          (if (= (len (.entry m)) 0) "" (join a root (.entry m)))))))
+
+;; Build ROOT's entry ENTRY as a unit into DIR, configured by ROOT's own
+;; manifest as its own build would be, with the consumer's backend and level.
+(defn build-dependency-unit! [(a (dyn Allocator))
+                              (root (slice u8))
+                              (entry (slice u8))
+                              (dir (slice u8))
+                              (command (slice u8))
+                              (header (slice u8))
+                              (backend u32)
+                              (level u32)] (-> i64)
+  (let [prior (project/cwd-slice a)
+        (mut scope) (environment/new a)]
+    (if (!= (chdir (to-cstr a root)) 0)
+        1
+        (let [status
+                (block
+                  :build
+                    (let [m
+                            (project/parse-manifest a
+                                                    (project/read-file a
+                                                                       c"Coil.toml"))]
+                      (dependencies/prepare! a m)
+                      (for pair [["COIL_NAMESPACE_ROOTS"
+                                  (environment/m-namespace-roots a m)]
+                                 ["COIL_NAMESPACE_EXCLUDES"
+                                  (project/m-excludes-env a m)]
+                                 ["COIL_READERS"
+                                  (environment/m-mappings-env a (.readers m))]
+                                 ["COIL_MODULE_MAP"
+                                  (environment/m-mappings-env a (.modules m))]
+                                 ["COIL_MANIFEST_PROVIDERS"
+                                  (environment/m-mappings-env a
+                                                              (.manifest-providers m))]
+                                 ["COIL_MANIFEST_PATH" "Coil.toml"]
+                                 ["COIL_PACKAGE_NAME" (.name m)]]
+                        (match (environment/put! (mut scope)
+                                                 (get pair 0)
+                                                 (get pair 1))
+                          (Err [error]
+                               (fmt (stderr) "error: {}\n" error)
+                               (break :build 1))
+                          (_ 0)))
+                      (let [(mut args) (ArrayList::new [(ptr i8)] a)
+                            (mut text) (StrBuf::new a)]
+                        (format! (mut text) "-O{}" level)
+                        (for arg [command
+                                  "build-unit"
+                                  entry
+                                  "-o"
+                                  dir
+                                  "--backend"
+                                  (backend-name (cast i64 backend))
+                                  (str text)
+                                  "--quiet"]
+                          (push! (mut args) (to-cstr a arg)))
+                        ; The package's declared metaprograms, as its own build loads them.
+                        (for namespace (load (.metaprograms m))
+                          (push! (mut args) c"--use")
+                          (push! (mut args) (to-cstr a namespace)))
+                        (push! (mut args) (p/cast (ptr i8) 0))
+                        (match (inputs/prepare! a
+                                                (cast i32 (- (len args) 1))
+                                                (.data args)
+                                                (mut scope))
+                          (Err [error]
+                               (fmt (stderr) "error: {}\n" (.message error))
+                               (.status error))
+                          (Ok [config]
+                              (build! a
+                                      config
+                                      dir
+                                      header
+                                      backend
+                                      level
+                                      true
+                                      (slice (unit-link-flags a m))))))))]
+          (unless (environment/close! (mut scope))
+            (fmt (stderr) "error: cannot restore project environment\n"))
+          (chdir (to-cstr a prior))
+          status))))
+
+(defn note! [(name (slice u8)) (rest (slice u8))] (-> void)
+  (fmt (stderr) "note: prebuilt dependency '{}'{}\n" name rest))
+
+;;; Build a unit for every `prebuilt = true` dependency into
+;;; `.coil/units/<backend>/<name>`, skipping one already fresh, and register each
+;;; so the build reads its interface in place of the dependency's source and
+;;; links its object; publish them in COIL_UNITS for any compiler child. A
+;;; dependency that cannot be prebuilt -- no entry, a backend that emits no unit
+;;; object, an export a unit cannot express -- is compiled from source with a
+;;; note, never a hard failure.
+(defn prebuilt-dirs! [(a (dyn Allocator))
+                      (m (ptr project/Manifest))
+                      (backend i64)
+                      (command (slice u8))
+                      (layout (Option toolchain/Layout))]
+  (-> (ArrayList (slice u8)))
+  (let [(mut dirs) (ArrayList::new [(slice u8)] a)]
+    (for d (load (.deps m))
+      (when (.prebuilt d)
+        (let [root (.resolved d)
+              entry (if (= (len root) 0) "" (dep-entry-path a root))]
+          (cond (= (len root) 0)
+                  (note! (.name d) " is not resolved; compiling it from source")
+                (= (len entry) 0)
+                  (note! (.name d)
+                         " has no Coil.toml entry; compiling it from source")
+                :else
+                  (let [bdir (join a ".coil/units" (backend-name backend))
+                        dir (join a bdir (.name d))]
+                    (fs/make-dir c".coil" 493)
+                    (fs/make-dir c".coil/units" 493)
+                    (fs/make-dir (to-cstr a bdir) 493)
+                    (fs/make-dir (to-cstr a dir) 493)
+                    (let [dirabs
+                            (match (project/m-realpath a dir)
+                              (Some [path] path)
+                              (_ dir))
+                          ; Built before the command's own -O applies, at the default level,
+                          ; as the reference builds them.
+                          header (key-header a command layout backend 3)
+                          ; LLVM and the native arm64 backend emit unit objects.
+                          (mut ok) (or (= backend 1) (= backend 2))]
+                      (unless ok
+                        (note! (.name d)
+                               (project/sconcat3 a
+                                                 " cannot be prebuilt for the "
+                                                 (backend-name backend)
+                                                 " backend; compiling it from source")))
+                      (when (and ok
+                                 (not (fresh? a dirabs header))
+                                 (!= (build-dependency-unit! a
+                                                             root
+                                                             entry
+                                                             dirabs
+                                                             command
+                                                             header
+                                                             (cast u32 backend)
+                                                             3)
+                                     0))
+                        (set! ok false)
+                        (note! (.name d)
+                               " could not be prebuilt; compiling it from source"))
+                      (when ok (push! (mut dirs) dirabs))))))))
+    dirs))
+
+;; Publish DIRS in COIL_UNITS, for every compiler child of this command.
+(defn publish-units! [(a (dyn Allocator))
+                      (dirs (ArrayList (slice u8)))
+                      (scope (mut environment/Scope))] (-> void)
+  (when (> (len dirs) 0)
+    (let [(mut text) (StrBuf::new a)]
+      (for dir dirs
+        (when (> (len (.bytes text)) 0) (push-str! (mut text) ":"))
+        (push-str! (mut text) dir))
+      (match (environment/put! (mut scope) "COIL_UNITS" (str text))
+        (Err [error] (fmt (stderr) "error: {}\n" error))
+        (_ 0)))))
+
+;;; The prebuilt dependencies of a command that compiles in this process:
+;;; registered on its inputs, ahead of `--unit`s, as COIL_UNITS is read first.
+(defn prebuilt! [(a (dyn Allocator))
+                 (config inputs/Inputs)
+                 (scope (mut environment/Scope))] (-> void)
+  (when (.configured config)
+    (let [backend (cast i64 (.backend config))
+          dirs
+            (prebuilt-dirs! a
+                            (.manifest config)
+                            backend
+                            (match (.toolchain config)
+                              (Some [layout] (.command layout))
+                              (_ ""))
+                            (.toolchain config))]
+      (when (> (len dirs) 0)
+        (let [(mut registered) (ArrayList::new [units/PrebuiltUnit] a)]
+          (for dir dirs
+            (options/register-unit-dir! a dir (mut registered) false backend))
+          ; The command's registry is shared by every copy of its inputs.
+          (when (= (p/cast u64 (.units config)) 0)
+            (panic "build: the command registered no unit list"))
+          (for unit (load (.units config)) (push! (mut registered) unit))
+          (store! (.units config) registered)))
+      (publish-units! a dirs (mut scope)))))
+
+;;; The prebuilt dependencies of a project command that compiles in children
+;;; (`coil test`): built once here and published to them in COIL_UNITS. The
+;;; backend is the one the command's flags select.
+(defn prebuilt-children! [(a (dyn Allocator))
+                          (m (ptr project/Manifest))
+                          (argc i32)
+                          (argv (ptr (ptr i8)))
+                          (scope (mut environment/Scope))] (-> void)
+  (let [backend
+          (if (or (.debug m)
+                  (options/argv-has-flag? argc argv "-g")
+                  (options/argv-has-flag? argc argv "--debug"))
+              2
+              (options/argv-backend argc argv 1))
+        layout (toolchain/find a (argument argv 0))]
+    (publish-units! a
+                    (prebuilt-dirs! a
+                                    m
+                                    backend
+                                    (match layout
+                                      (Some [found] (.command found))
+                                      (_ ""))
+                                    layout)
+                    (mut scope))))
+
+(defn run! [(a (dyn Allocator))
+            (argc i32)
+            (argv (ptr (ptr i8)))
+            (scope (mut environment/Scope))] (-> i64)
+  (block :command
+    (when (< (cast i64 argc) 5)
+      (fmt (stderr)
+           "usage: coil build-unit ENTRY.coil -o DIRECTORY [-O0..3] [--backend arm64] [build options]\n")
+      (break :command 1))
+    (when (interp/meta-requested?)
+      (fmt (stderr) "error: prebuilt units require a native compiler host\n")
+      (break :command 1))
+    (let [(mut output) ""
+          (mut backend) (: 1 u32)
+          (mut quiet) false
+          (mut level) (: 3 u32)
+          (mut i) 3]
+      (loop (when (>= i (cast i64 argc)) (break))
+        (let [arg (argument argv i)]
+          (when (and (options/flag-takes-value? arg)
+                     (>= (+ i 1) (cast i64 argc)))
+            (fmt (stderr) "error: build-unit flag requires a value\n")
+            (break :command 1))
+          (cond (= arg "-o") (set! output (argument argv (+ i 1)))
+                (= arg "--backend")
+                  (let [name (argument argv (+ i 1))]
+                    (cond (= name "arm64") (set! backend 2)
+                          (or (= name "x64") (= name "x86_64")) (set! backend 5)
+                          (= name "llvm") (set! backend 1)
+                          :else
+                            (do
+                              (fmt (stderr)
+                                   "error: build-unit: a unit is a native object; --backend must be llvm, arm64 or x64\n")
+                              (break :command 1))))
+                (and (= (len arg) 3)
+                     (starts-with arg "-O")
+                     (>= (get arg 2) (: 48 u8))
+                     (<= (get arg 2) (: 51 u8)))
+                  (set! level (cast u32 (- (get arg 2) (: 48 u8))))
+                (inputs/meta-opt? arg) 0
+                (or (= arg "--sanitize=address")
+                    (= arg "--sanitize=thread")
+                    (= arg "--sanitize=memory")
+                    (= arg "--sanitize=undefined"))
+                  0
+                (= arg "--debug-checks") 0
+                (= arg "-g") 0
+                (= arg "--quiet") (set! quiet true)
+                (or (= arg "--target")
+                    (= arg "--use")
+                    (= arg "--unit")
+                    (= arg "--link-flag")
+                    (and (> (len arg) 2) (starts-with arg "-l")))
+                  0
+                :else
+                  (do
+                    (fmt (stderr)
+                         "error: unsupported build-unit option '{}'\n"
+                         arg)
+                    (break :command 1)))
+          (set! i (+ i (if (options/flag-takes-value? arg) 2 1)))))
+      (when (= (len output) 0)
+        (fmt (stderr) "error: build-unit requires -o DIRECTORY\n")
+        (break :command 1))
+      ; The output directory and its immediate parent (a units cache dir like
+      ; `.../units/NAME` whose `units` parent may not exist yet).
+      (fs/make-dir (to-cstr a (toolchain/dirname output)) 493)
+      (fs/make-dir (to-cstr a output) 493)
+      (when (not (exists? a output))
+        (fmt (stderr) "error: build-unit: cannot create {}\n" output)
+        (break :command 1))
+      (let [command (toolchain/resolve-command a (argument argv 0))
+            header
+              (key-header a
+                          command
+                          (toolchain/find a (argument argv 0))
+                          (cast i64 backend)
+                          level)]
+        ; Nothing changed since the last build for this compiler, target and
+        ; optimization level: the unit already on disk is the answer.
+        (when (fresh? a output header)
+          (unless quiet (fmt (stdout) "up to date: {}\n" output))
+          (break :command 0))
+        (when (= backend 5)
+          (fmt (stderr)
+               "error: build-unit: the x64 backend cannot emit a unit object in this compiler yet; build the unit with --backend llvm or arm64\n")
+          (break :command 1))
+        (match (inputs/prepare! a argc argv (mut scope))
+          (Err [error]
+               (fmt (stderr) "error: {}\n" (.message error))
+               (.status error))
+          (Ok [config]
+              (build! a
+                      config
+                      output
+                      header
+                      backend
+                      level
+                      quiet
+                      (: [] (slice (slice u8))))))))))
+
+(defn command [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (cli-io/wants-help? argc argv)
+      (cli-info/command argc argv)
+      (let [(mut storage) (zeroed scratch/ScratchArena)
+            arena (scratch/ScratchArena::init (mut storage) (malloc-allocator))
+            a (allocator arena)
+            (mut scope) (environment/new a)]
+        (options/require-option-values! argc argv)
+        (options/reset-inherited-test-project-env! a)
+        (let [status (run! a argc argv (mut scope))]
+          (unless (environment/close! (mut scope))
+            (fmt (stderr) "error: cannot restore project environment\n"))
+          (scratch/ScratchArena::close! arena)
+          status))))

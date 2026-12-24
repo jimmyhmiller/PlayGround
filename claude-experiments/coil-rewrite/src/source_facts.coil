@@ -1,0 +1,191 @@
+(module rewrite.source_facts)
+(import "rewrite.code" :as code)
+(import "rewrite.code_authored" :as authored)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+
+;; What macro expansion learns about the author's program that no later phase can
+;; see again: which authored call forms were expanded as macro calls, and the
+;; macro each one's head resolved to. Expansion replaces those forms, so the
+;; source view (rewrite.source_view) reads their references here; everything
+;; else it reads from the checked program. Keys are authored occurrences
+;; (code_authored/key). A build records these only when the program registers a
+;; checker, the one reader of the view. Shared by a session's helper forks.
+(const AMBIGUOUS (: 18446744073709551615 u64))
+
+;; TYPES: each symbol the type reader read as a type while the program was
+;; checked, by its syntax node: the module it was read in, and whether it named
+;; a type parameter there (or is `dyn`, which names no declaration).
+(defstruct TypeSite [(module u32) (kind u8)])
+
+(const NAMED (: 0 u8))
+
+(const PARAMETER (: 1 u8))
+
+(const UNNAMED (: 2 u8))
+
+;; MACROS maps an authored head to its macro's qualified name, a range of TEXT
+;; (start << 32 | length; AMBIGUOUS when two expansions disagreed): declaration
+;; IDs do not survive expansion's rebuilt declaration index.
+;; OBSERVED: the authored spans a macro inspected rather than only transported,
+;; while expansion is OBSERVING: an edit there could change what it expanded to.
+(defstruct Observation [(file u64) (lo i64) (hi i64)])
+
+(defstruct Table
+  [(references u64)
+   (macros (HashMap u64 u64))
+   (calls (HashMap u64 bool))
+   (types (HashMap u64 TypeSite))
+   (text (ArrayList u8))
+   (observing bool)
+   (observed (ArrayList Observation))])
+
+(defn create! [(a (dyn Allocator))] (-> (Option (ptr Table)))
+  (match (alloc/create [Table] a)
+    (Some [table]
+          (store! table
+                  (Table
+                    :references 1
+                    :macros (HashMap::new-scalar [u64 u64] a)
+                    :calls (HashMap::new-scalar [u64 bool] a)
+                    :types (HashMap::new-scalar [u64 TypeSite] a)
+                    :text (ArrayList::new [u8] a)
+                    :observing true
+                    :observed (ArrayList::new [Observation] a)))
+          (Some table))
+    (_ (None))))
+
+(defn retain! [(table (ptr Table))] (-> bool)
+  (if (= (.references table) (: 18446744073709551615 u64))
+      false
+      (do (set! (.references table) (+ (.references table) 1)) true)))
+
+(defn release! [(table (ptr Table))] (-> void)
+  (set! (.references table) (- (.references table) 1))
+  (when (= (.references table) 0)
+    (let [a (.alc (.macros table))]
+      (free! (mut (.macros table)))
+      (free! (mut (.calls table)))
+      (free! (mut (.types table)))
+      (free! (mut (.text table)))
+      (free! (mut (.observed table)))
+      (alloc/destroy [Table] a table))))
+
+;; The expander expanded CALL, whose head HEAD resolved to the macro MODULE.NAME.
+;; A head two expansions resolved differently is ambiguous evidence, never
+;; last-wins.
+(defn macro! [(table (ptr Table))
+              (context (ref code/Context))
+              (call (ptr i8))
+              (head (ptr i8))
+              (module (slice u8))
+              (name (slice u8))] (-> void)
+  (when (!= (p/cast u64 table) 0)
+    (let [form (authored/key context call)
+          key (authored/key context head)]
+      (when (!= form 0) (set! (mut (.calls table)) form true))
+      (when (!= key 0)
+        (let [start (len (.text table))]
+          (when (> (len module) 0)
+            (extend! (mut (.text table)) (data module) (len module))
+            (push! (mut (.text table)) (: 46 u8)))
+          (extend! (mut (.text table)) (data name) (len name))
+          (let [range
+                  (p/ior (p/ishl (cast u64 start) 32)
+                         (cast u64 (- (len (.text table)) start)))]
+            (match (get (.macros table) key)
+              (Some [old]
+                    (when (and (!= old AMBIGUOUS)
+                               (!= (macro-text table old)
+                                   (macro-text table range)))
+                      (set! (mut (.macros table)) key AMBIGUOUS))
+                    ; the text is not needed twice
+                    (while (> (len (.text table)) start)
+                      (pop! (mut (.text table)))))
+              (_ (set! (mut (.macros table)) key range)))))))))
+
+(defn macro-text [(table (ptr Table)) (range u64)] (-> (slice u8))
+  (let [start (cast i64 (p/udiv range 4294967296))]
+    (subslice (slice (.text table)) start (+ start (cast i64 (cast u32 range))))))
+
+(defn macro-call? [(table (ptr Table))
+                   (context (ref code/Context))
+                   (node (ptr i8))] (-> bool)
+  (and (!= (p/cast u64 table) 0)
+       (let [form (authored/key context node)]
+         (and (!= form 0) (contains? (.calls table) form)))))
+
+;; What the authored head at KEY resolved to as a macro: "" for none, AMBIGUOUS-TEXT.
+(defn macro [(table (ptr Table)) (key u64)] (-> (Option u64))
+  (if (= (p/cast u64 table) 0) (None) (get (.macros table) key)))
+
+;; The table the type reader reports to while a checked program with a checker
+;; is built (as the original's source facts, one per process), or null.
+(defn observer-cell [] (-> (ptr (ptr Table)))
+  (p/alloc-static (ptr Table)))
+
+(defn observing [] (-> (ptr Table))
+  (load (observer-cell)))
+
+;; Observe through TABLE (null stops), answering the observer it replaces.
+(defn observe! [(table (ptr Table))] (-> (ptr Table))
+  (let [previous (load (observer-cell))]
+    (store! (observer-cell) table)
+    previous))
+
+;; The type reader read the symbol NODE (a syntax node's address) in MODULE.
+(defn type-site! [(node u64) (module u32) (kind u8)] (-> void)
+  (let [table (observing)]
+    (when (!= (p/cast u64 table) 0)
+      (set! (mut (.types table)) node (TypeSite :module module :kind kind)))))
+
+;; A metaprogram's Code operation read NODE beyond its structure (the original's
+;; source-observe!): file its span in an authored user file.
+(defn observe-node! [(table (ptr Table))
+                     (context (ref code/Context))
+                     (node (ptr i8))] (-> void)
+  (when (and (!= (p/cast u64 table) 0)
+             (.observing table)
+             (!= (p/cast u64 node) 0))
+    (match (authored/user-site context node)
+      (Some [site]
+            (match (authored/span context site)
+              (Some [range]
+                    (push! (mut (.observed table))
+                           (Observation
+                             :file
+                               (p/cast u64
+                                       (.data (.bytes (get (.files (.store context))
+                                                           (cast i64
+                                                                 (.file site))))))
+                             :lo (.lo range)
+                             :hi (.hi range))))
+              (_ 0)))
+      (_ 0))))
+
+;; Did a macro inspect the authored span of NODE?
+(defn observed? [(table (ptr Table))
+                 (context (ref code/Context))
+                 (node (ptr i8))] (-> bool)
+  (and (!= (p/cast u64 table) 0)
+       (match (authored/user-site context node)
+         (Some [site]
+               (match (authored/span context site)
+                 (Some [range]
+                       (let [file
+                               (p/cast u64
+                                       (.data (.bytes (get (.files (.store context))
+                                                           (cast i64
+                                                                 (.file site))))))]
+                         (block :found
+                           (for o (.observed table)
+                             (when (and (= (.file o) file)
+                                        (< (.lo range) (.hi o))
+                                        (< (.lo o) (.hi range)))
+                               (break :found true)))
+                           false)))
+                 (_ false)))
+         (_ false))))

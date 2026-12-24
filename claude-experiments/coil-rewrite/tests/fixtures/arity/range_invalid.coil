@@ -1,0 +1,6 @@
+(module rewriteRangeInvalid)
+
+(defstruct Narrow [(const N i7)] [])
+
+(defn bad [(value (Narrow 64))] (-> i64)
+  0)

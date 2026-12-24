@@ -1,0 +1,57 @@
+(module rewrite.tests.type_syntax)
+(import "rewrite.type_syntax" :as forms)
+(import "rewrite.loader" :as loader)
+(import "rewrite.imports" :as s)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf format!])
+
+(defn check [(source (slice u8)) (expected bool)] (-> void)
+  (let [(mut session) (from-source source)
+        file (get (.files (.store session)) 0)]
+    (match (.tree file)
+      (Some [tree]
+            (assert-eq (forms/arguments? tree
+                                         (slice (.bytes file))
+                                         (.first (s/at tree 0)))
+                       expected))
+      (None [] (assert false)))
+    (loader/free-session! (mut session))))
+
+(deftest call-vectors-retain-source-type-argument-disambiguation
+  (for source ["[]"
+               "[1 2]"
+               "[:a :b]"
+               "[true false]"
+               "[1.0 2.0]"
+               "[\"a\" \"b\"]"
+               "[(Box true)]"
+               "[[false]]"
+               "[(make 1) 2]"
+               "[(quote x)]"
+               "[`x]"
+               "[(array i64 :bad)]"
+               "[()]"]
+    (check source false))
+  (for source ["[T]"
+               "[T 4 :x]"
+               "[(array i64 4)]"
+               "[(vec i32 N)]"
+               "[(ptr i8)]"
+               "[(fnptr (cc/C) [i32] i64)]"
+               "[(const true)]"
+               "[(const :x)]"
+               "[(mask 4)]"
+               "[T true false]"
+               "[(make)]"]
+    (check source true)))
+
+(deftest deep-call-type-vector-classification-uses-an-explicit-worklist
+  (let [(mut text) (StrBuf::new (malloc-allocator))]
+    (push-str! (mut text) "[")
+    (for i (range 0 3000) (push-str! (mut text) "(ptr "))
+    (push-str! (mut text) "T")
+    (for i (range 0 3000) (push-str! (mut text) ")"))
+    (push-str! (mut text) "]")
+    (check (str text) true)
+    (free! (mut text))))

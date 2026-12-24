@@ -1,0 +1,23 @@
+(module rewrite.tests.target_platform)
+(import "rewrite.target_platform" :as platform)
+
+(deftest target-triples-normalize-platform-symbols-without-host-fallback
+  (for triple ["arm64-apple-darwin24.0.0"
+               "aarch64-apple-macos14"
+               "arm64-apple-ios18-simulator"
+               "aarch64-apple-tvos"
+               "arm64-apple-watchos"
+               "arm64-apple-xros"]
+    (assert-eq (platform/arch triple) "aarch64")
+    (assert-eq (platform/os triple) "darwin"))
+  (assert-eq (platform/arch "x86_64-pc-linux-gnu") "x86_64")
+  (assert-eq (platform/os "x86_64-pc-linux-gnu") "linux")
+  (for triple ["wasm32-unknown-unknown" "wasm64-unknown-unknown"]
+    (assert-eq (platform/os triple) "wasm"))
+  (assert-eq (platform/arch "wasm32-unknown-unknown") "wasm32")
+  (assert-eq (platform/arch "wasm64-unknown-unknown") "wasm64")
+  (assert-eq (platform/arch "riscv32-unknown-none-elf") "riscv32")
+  (assert-eq (platform/os "riscv32-unknown-none-elf") "none")
+  (assert-eq (platform/os "x86_64-pc-freebsd14-gnu") "freebsd14")
+  (assert-eq (platform/os "aarch64-haiku") "haiku")
+  (assert-eq (platform/arch "unknown-pc-linux") ""))

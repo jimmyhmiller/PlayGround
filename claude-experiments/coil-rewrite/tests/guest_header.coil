@@ -1,0 +1,110 @@
+(module rewrite.tests.guest_header)
+(import "rewrite.catalog" :as catalog)
+(import "rewrite.files" :as files)
+(import "rewrite.names" :as names)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.str" :use [StrBuf])
+
+(defn verify [(text (slice u8)) (expected (slice u8))] (-> i64)
+  (let [a (malloc-allocator)
+        (mut symbols) (names/new a)
+        (mut peak) 0
+        path
+          (match (temp/path "namespace.guest")
+            (Ok [path] path)
+            (_ (do (assert false) "")))]
+    (match (fs/write-file a path text) (Ok [_] 0) (_ (assert false)))
+    (let [id
+            (match (files/canonical! (mut symbols) path)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (for chunk [1 2 3 7 31 4096]
+        (match (catalog/guest-header (mut symbols) id chunk)
+          (Err [_] (assert false))
+          (Ok [header]
+              (when (> (.prefix-peak header) peak)
+                (set! peak (.prefix-peak header)))
+              (match (.namespace header)
+                (Some [name] (assert-eq (names/spelling symbols name) expected))
+                (_ (assert-eq expected ""))))))
+      (let [(mut index) (catalog/new a)]
+        (match (catalog/add-source! (mut index) (mut symbols) id true)
+          (Ok [count] (assert-eq count (if (= expected "") 0 1)))
+          (_ (assert false)))
+        (match (catalog/add-source! (mut index) (mut symbols) id true)
+          (Ok [count] (assert-eq count 0))
+          (_ (assert false)))
+        (when (!= expected "")
+          (assert-eq (catalog/lookup index (names/find symbols expected)) id))
+        (catalog/free-catalog! (mut index))))
+    (names/free-names! (mut symbols))
+    (temp/remove! path)
+    (temp/free path)
+    peak))
+
+(deftest guest-markers-cross-chunks-and-ignore-body-syntax
+  (for prefix ["// " "# " "; " "-- " "{{[\"opaque prefix "]
+    (let [a (malloc-allocator)
+          (mut text) (StrBuf::new a)]
+      (push-str! (mut text) prefix)
+      (push-str! (mut text)
+                 "coil-module: \tapp.guest \t\r\n{{[)unterminated \"")
+      (verify (str text) "app.guest")
+      (free! (mut text)))))
+
+(deftest only-first-line-and-last-marker-contribute
+  (verify "// coil-module: first coil-module: \tsecond\r\ncoil-module: third"
+          "second")
+  (verify "coil-module: first coil-module: \t \r\n" "")
+  (verify "coil-module: exact" "exact")
+  (verify "coil-module: \r" "")
+  (verify "opaque first line\ncoil-module: hidden" "")
+  (verify "" ""))
+
+(deftest opaque-prefix-is-not-retained-or-parsed
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)]
+    (for i (range 0 10000) (push-str! (mut text) "{[(\""))
+    (push-str! (mut text) " coil-module: app.tail\n)")
+    (assert (<= (verify (str text) "app.tail") 16))
+    (free! (mut text))))
+
+(deftest guest-names-use-the-shared-conflict-table
+  (let [a (malloc-allocator)
+        (mut symbols) (names/new a)
+        (mut index) (catalog/new a)
+        first
+          (match (temp/path "first.guest")
+            (Ok [path] path)
+            (_ (do (assert false) "")))
+        second
+          (match (temp/path "second.guest")
+            (Ok [path] path)
+            (_ (do (assert false) "")))]
+    (for path [first second]
+      (match (fs/write-file a path "// coil-module: app.same\n{ [ )")
+        (Ok [_] 0)
+        (_ (assert false))))
+    (let [one
+            (match (files/canonical! (mut symbols) first)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          two
+            (match (files/canonical! (mut symbols) second)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (match (catalog/add-source! (mut index) (mut symbols) one true)
+        (Ok [count] (assert-eq count 1))
+        (_ (assert false)))
+      (match (catalog/add-source! (mut index) (mut symbols) two true)
+        (Err [(catalog/Duplicate [name old new])]
+             (assert-eq (names/spelling symbols name) "app.same")
+             (assert-eq old one)
+             (assert-eq new two))
+        (_ (assert false)))
+      (assert-eq (catalog/lookup index (names/find symbols "app.same")) one))
+    (catalog/free-catalog! (mut index))
+    (names/free-names! (mut symbols))
+    (for path [first second] (temp/remove! path) (temp/free path))))

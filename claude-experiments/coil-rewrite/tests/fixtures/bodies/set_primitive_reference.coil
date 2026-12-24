@@ -1,0 +1,6 @@
+(module setPrimitiveReference)
+
+(defprimitive set! :iadd)
+
+(deftest primitive-dispatch-priority
+  (assert-eq (set! 1 41) 42))

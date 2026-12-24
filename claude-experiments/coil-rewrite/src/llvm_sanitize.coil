@@ -1,0 +1,370 @@
+(module rewrite.llvm_sanitize)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; --sanitize=undefined. UBSan is normally inserted by Clang's source-language
+; frontend; LLVM has no general `ubsan` IR pass. As the original compiler does,
+; the operation checks Coil defines as invalid are emitted while lowering: a
+; failing check writes `coil: undefined behavior: WHAT (--sanitize=undefined)`
+; to stderr and aborts (traps, with no OS) before LLVM evaluates the bad op.
+
+(const MODE-ADDRESS (: 1 u32))
+
+(const MODE-THREAD (: 2 u32))
+
+(const MODE-MEMORY (: 3 u32))
+
+(const MODE-UNDEFINED (: 4 u32))
+
+(extern LLVMGetInsertBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetBasicBlockParent :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildCondBr
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMConstStringInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMAddGlobal :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetInitializer :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMSetGlobalConstant :cc (cc/C) [(ptr i8) i32] (-> void))
+
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMGetNamedFunction :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAddFunction :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMFunctionType
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr (ptr i8)) u32 i32]
+        (-> (ptr i8)))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildUnreachable :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIntPtrTypeInContext :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetModuleDataLayout :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildSExt
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildTrunc
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildBinOp
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildICmp
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildAnd
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMIntTypeInContext :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMInt32TypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPointerTypeInContext :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMVoidTypeInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGlobalGetValueType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMTypeOf :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMConstInt :cc (cc/C) [(ptr i8) u64 i32] (-> (ptr i8)))
+
+(extern LLVMGetModuleContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetEnumAttributeKindForName :cc (cc/C) [(ptr i8) usize] (-> u32))
+
+(extern LLVMCreateEnumAttribute :cc (cc/C) [(ptr i8) u32 u64] (-> (ptr i8)))
+
+(extern LLVMAddAttributeAtIndex :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(defstruct Checks [(mode u32) (freestanding bool) (serial u64)])
+
+(defn off [] (-> Checks)
+  (Checks
+    :mode 0
+    :freestanding false
+    :serial 0))
+
+(defn undefined? [(checks Checks)] (-> bool)
+  (= (.mode checks) MODE-UNDEFINED))
+
+(defn present? [(value (ptr i8))] (-> bool)
+  (!= (p/cast u64 value) 0))
+
+(defn null [] (-> (ptr i8))
+  (p/cast (ptr i8) 0))
+
+(defn declared! [(module (ptr i8)) (name (ptr i8)) (type (ptr i8))]
+  (-> (ptr i8))
+  (let [existing (LLVMGetNamedFunction module name)]
+    (if (present? existing) existing (LLVMAddFunction module name type))))
+
+;; Write the private message GLOBAL of SIZE bytes to fd 2 (with an OS), then
+;; abort, or trap with none.
+(defn hard-fail! [(checks Checks)
+                  (module (ptr i8))
+                  (builder (ptr i8))
+                  (global (ptr i8))
+                  (size u64)] (-> void)
+  (let [context (LLVMGetModuleContext module)
+        stop-type
+          (LLVMFunctionType (LLVMVoidTypeInContext context)
+                            (p/cast (ptr (ptr i8)) 0)
+                            0
+                            0)
+        stop
+          (declared! module
+                     (if (.freestanding checks) c"llvm.trap" c"abort")
+                     stop-type)]
+    (when (not (.freestanding checks))
+      ; write(2) takes and returns the target's size_t/ssize_t, 32 bits on wasm32
+      (let [size-type
+              (LLVMIntPtrTypeInContext context (LLVMGetModuleDataLayout module))
+            parameters (p/alloc-stack (array (ptr i8) 3))
+            arguments (p/alloc-stack (array (ptr i8) 3))]
+        (store! parameters
+                [(LLVMInt32TypeInContext context)
+                 (LLVMPointerTypeInContext context 0)
+                 size-type])
+        (let [write-type
+                (LLVMFunctionType size-type
+                                  (p/cast (ptr (ptr i8)) parameters)
+                                  3
+                                  0)
+              write (declared! module c"write" write-type)]
+          (store! arguments
+                  [(LLVMConstInt (LLVMInt32TypeInContext context) 2 0)
+                   global
+                   (LLVMConstInt size-type size 0)])
+          (LLVMBuildCall2 builder
+                          write-type
+                          write
+                          (p/cast (ptr (ptr i8)) arguments)
+                          3
+                          c""))))
+    (LLVMBuildCall2 builder
+                    (LLVMGlobalGetValueType stop)
+                    stop
+                    (p/cast (ptr (ptr i8)) 0)
+                    0
+                    c"")
+    (LLVMBuildUnreachable builder)))
+
+;; Branch to a failure block reporting MESSAGE when BAD holds; continue after it.
+(defn fail-if! [(checks (mut Checks))
+                (a (dyn Allocator))
+                (module (ptr i8))
+                (builder (ptr i8))
+                (bad (ptr i8))
+                (message (slice u8))] (-> void)
+  (let [context (LLVMGetModuleContext module)
+        function (LLVMGetBasicBlockParent (LLVMGetInsertBlock builder))
+        fail (LLVMAppendBasicBlockInContext context function c"ubsan.fail")
+        good (LLVMAppendBasicBlockInContext context function c"ubsan.ok")
+        (mut text) (StrBuf::new a)
+        (mut name) (StrBuf::new a)]
+    (LLVMBuildCondBr builder bad fail good)
+    (LLVMPositionBuilderAtEnd builder fail)
+    (format! (mut text)
+             "coil: undefined behavior: {} (--sanitize=undefined)\n"
+             message)
+    (format! (mut name) "ubsan.message.{}" (.serial checks))
+    (push! (mut (.bytes name)) 0)
+    (set! (.serial checks) (+ (.serial checks) 1))
+    (let [full (str text)
+          bytes
+            (LLVMConstStringInContext context
+                                      (p/cast (ptr i8) (data full))
+                                      (cast u32 (len full))
+                                      0)
+          global
+            (LLVMAddGlobal module
+                           (LLVMTypeOf bytes)
+                           (p/cast (ptr i8) (data (str name))))]
+      (LLVMSetInitializer global bytes)
+      (LLVMSetGlobalConstant global 1)
+      (LLVMSetLinkage global 9)
+      (hard-fail! checks module builder global (cast u64 (len full))))
+    (free! (mut text))
+    (free! (mut name))
+    (LLVMPositionBuilderAtEnd builder good)))
+
+;; The checked integer operation OP (rewrite.scalar_ops numbering) of L and R,
+;; BITS wide, or null when OP needs no check: division and remainder by zero,
+;; signed division overflow, an out-of-range shift, and signed add/sub/mul
+;; overflow, computed in twice the width.
+(defn integer! [(checks (mut Checks))
+                (a (dyn Allocator))
+                (module (ptr i8))
+                (builder (ptr i8))
+                (op u32)
+                (signed bool)
+                (bits u32)
+                (opcode u32)
+                (l (ptr i8))
+                (r (ptr i8))] (-> (ptr i8))
+  (if (not (undefined? checks))
+      (null)
+      (do
+        (when (or (= op 3) (= op 4) (= op 5) (= op 6))
+          (fail-if! (mut checks)
+                    a
+                    module
+                    builder
+                    (LLVMBuildICmp builder
+                                   32
+                                   r
+                                   (LLVMConstInt (LLVMTypeOf r) 0 0)
+                                   c"ubsan.divzero")
+                    "integer division or remainder by zero"))
+        (when (and signed (<= bits 64) (or (= op 3) (= op 4)))
+          (let [minimum
+                  (LLVMBuildICmp builder
+                                 32
+                                 l
+                                 (LLVMConstInt (LLVMTypeOf l)
+                                               (<< (: 1 u64)
+                                                   (cast u64 (- bits 1)))
+                                               0)
+                                 c"ubsan.divmin")
+                negative-one
+                  (LLVMBuildICmp builder
+                                 32
+                                 r
+                                 (LLVMConstInt (LLVMTypeOf r)
+                                               (: 18446744073709551615 u64)
+                                               1)
+                                 c"ubsan.divnegone")]
+            (fail-if! (mut checks)
+                      a
+                      module
+                      builder
+                      (LLVMBuildAnd builder
+                                    minimum
+                                    negative-one
+                                    c"ubsan.divoverflow")
+                      "signed division overflow")))
+        (when (or (= op 10) (= op 11))
+          (fail-if! (mut checks)
+                    a
+                    module
+                    builder
+                    (LLVMBuildICmp builder
+                                   35
+                                   r
+                                   (LLVMConstInt (LLVMTypeOf r)
+                                                 (cast u64 bits)
+                                                 0)
+                                   c"ubsan.shift")
+                    "shift exponent is negative or too large"))
+        (if (and signed (or (= op 0) (= op 1) (= op 2)))
+            (let [context (LLVMGetModuleContext module)
+                  wide (LLVMIntTypeInContext context (* bits 2))
+                  lw (LLVMBuildSExt builder l wide c"ubsan.lwide")
+                  rw (LLVMBuildSExt builder r wide c"ubsan.rwide")
+                  full (LLVMBuildBinOp builder opcode lw rw c"ubsan.full")
+                  result
+                    (LLVMBuildTrunc builder full (LLVMTypeOf l) c"ubsan.result")
+                  restored (LLVMBuildSExt builder result wide c"ubsan.restored")
+                  bad (LLVMBuildICmp builder 33 full restored c"ubsan.overflow")]
+              (fail-if! (mut checks)
+                        a
+                        module
+                        builder
+                        bad
+                        "signed integer overflow")
+              result)
+            (null)))))
+
+;; Mark every function of MODULE for the address, thread or memory sanitizer
+;; pass MODE runs.
+(defn mark-functions! [(module (ptr i8)) (mode u32)] (-> void)
+  (let [name
+          (cond (= mode MODE-ADDRESS) "sanitize_address"
+                (= mode MODE-THREAD) "sanitize_thread"
+                (= mode MODE-MEMORY) "sanitize_memory"
+                :else "")]
+    (when (> (len name) 0)
+      (let [kind
+              (LLVMGetEnumAttributeKindForName (p/cast (ptr i8) (data name))
+                                               (cast usize (len name)))
+            attribute
+              (LLVMCreateEnumAttribute (LLVMGetModuleContext module) kind 0)
+            (mut function) (LLVMGetFirstFunction module)]
+        (while (present? function)
+          (LLVMAddAttributeAtIndex function (: 4294967295 u32) attribute)
+          (set! function (LLVMGetNextFunction function)))))))
+
+;; The sanitizer pass of MODE appended to the default pipeline at LEVEL.
+(defn pipeline [(mode u32) (level u32)] (-> (ptr i8))
+  (cond (= mode MODE-ADDRESS)
+          (cond (= level 0) c"default<O0>,asan"
+                (= level 1) c"default<O1>,asan"
+                (= level 2) c"default<O2>,asan"
+                :else c"default<O3>,asan")
+        (= mode MODE-THREAD)
+          (cond (= level 0) c"default<O0>,tsan-module,tsan"
+                (= level 1) c"default<O1>,tsan-module,tsan"
+                (= level 2) c"default<O2>,tsan-module,tsan"
+                :else c"default<O3>,tsan-module,tsan")
+        (= mode MODE-MEMORY)
+          (cond (= level 0) c"default<O0>,msan"
+                (= level 1) c"default<O1>,msan"
+                (= level 2) c"default<O2>,msan"
+                :else c"default<O3>,msan")
+        :else
+          (cond (= level 0) c"default<O0>"
+                (= level 1) c"default<O1>"
+                (= level 2) c"default<O2>"
+                :else c"default<O3>")))

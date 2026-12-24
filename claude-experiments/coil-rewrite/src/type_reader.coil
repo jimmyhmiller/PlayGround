@@ -1,0 +1,704 @@
+(module rewrite.type_reader)
+(import "rewrite.local_scopes" :as scopes)
+
+(export Context Primitive primitive parse! convention!)
+
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.syntax" :as s)
+(import "rewrite.names" :as names)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.source_facts" :as facts)
+(import "rewrite.imports" :as syntax)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as r)
+(import "coil.try" :use [try try!])
+(import "coil.primitive" :as p)
+
+(defstruct Context
+  [(module u32) (file u32) (word-bits u32) (variables scopes/Scope)])
+
+(defstruct Primitive [(kind u32) (identity u64)])
+
+(defstruct Child [(source u32) (type u32) (mode u32)])
+
+(defstruct Plan
+  [(kind u32)
+   (identity u64)
+   (start i64)
+   (count i64)
+   (progress i64)
+   (output i64)
+   (source u32)])
+
+(defn error [(tree s/Tree) (ctx Context) (site u32) (message (slice u8))]
+  (-> r/Diag)
+  (syntax/diagnostic tree (.file ctx) site message))
+
+(defn primitive [(name (slice u8)) (word-bits u32)] (-> (Option Primitive))
+  (let [kind
+          (cond (= name "f32") k/FLOAT
+                (= name "f64") k/FLOAT
+                (= name "bool") k/BOOL
+                (= name "void") k/VOID
+                (= name "never") k/NEVER
+                (= name "Code") k/CODE
+                (= name "CodeBuilder") k/CODE-BUILDER
+                (= name "externref") k/EXTERNREF
+                (= name "isize") k/SIGNED
+                (= name "usize") k/UNSIGNED
+                :else (: 0 u32))]
+    (if (!= kind 0)
+        (Some (Primitive
+                :kind kind
+                :identity
+                  (cond (= name "f32") 32
+                        (= name "f64") 64
+                        (or (= name "isize") (= name "usize"))
+                          (cast u64 word-bits)
+                        :else 0)))
+        (let [(mut bits) 0
+              (mut valid) (> (len name) 1)
+              prefix (if (> (len name) 0) (get name 0) (: 0 u8))]
+          (when (not (or (= prefix 105) (= prefix 117))) (set! valid false))
+          (when valid
+            (for i (range 1 (len name))
+              (let [byte (cast i64 (get name i))]
+                (if (or (< byte 48) (> byte 57))
+                    (do (set! valid false) (break))
+                    (when (<= bits 65535)
+                      (set! bits (+ (* bits 10) (- byte 48))))))))
+          (if (and valid (> bits 0) (<= bits 65535))
+              (Some (Primitive
+                      :kind (if (= prefix 105) k/SIGNED k/UNSIGNED)
+                      :identity (cast u64 bits)))
+              (None [Primitive]))))))
+
+(defn key! [(table (mut types/Table))
+            (kind u32)
+            (identity u64)
+            (args (slice u32))
+            (tree s/Tree)
+            (ctx Context)
+            (site u32)] (-> (Result u32 r/Diag))
+  (match (types/intern! (mut table) kind identity args)
+    (Ok [id] (Ok id))
+    (Err [_]
+         (Err (error tree
+                     ctx
+                     site
+                     "type storage limit or invalid type reference")))))
+
+(defn name! [(symbols (mut names/Names))
+             (text (slice u8))
+             (tree s/Tree)
+             (ctx Context)
+             (site u32)]
+  (-> (Result u32 r/Diag))
+  (match (if (s/symbol? (syntax/at tree site))
+             (declarations/intern-name! (mut symbols) tree site text)
+             (names/intern! (mut symbols) text))
+    (Some [id] (Ok id))
+    (None []
+          (Err (error tree ctx site "type name storage exceeds 32-bit limit")))))
+
+;; Report the symbol at SITE, read as a type, to the source facts observer.
+(defn observe! [(tree s/Tree) (ctx Context) (site u32) (kind u8)] (-> void)
+  (when (!= (p/cast u64 (facts/observing)) 0)
+    (facts/type-site! (p/cast u64
+                              (p/index (.data (.nodes tree)) (cast i64 site)))
+                      (.module ctx)
+                      kind)))
+
+(defn type-site [(ctx Context) (name u32)] (-> u64)
+  ; Keep the use-site module; resolution checks introduced binders there before
+  ; following the canonical name's definition-module identity.
+  (p/ior (p/ishl (cast u64 (.module ctx)) 32) (cast u64 name)))
+
+(defn named! [(table (mut types/Table))
+              (symbols (mut names/Names))
+              (src (slice u8))
+              (text (slice u8))
+              (kind u32)
+              (tree s/Tree)
+              (ctx Context)
+              (site u32)] (-> (Result u32 r/Diag))
+  (try (let [name (try! (name! (mut symbols) text tree ctx site))]
+         (when (= kind k/UNRESOLVED-TYPE)
+           (observe! tree
+                     ctx
+                     site
+                     (match (scopes/find-type (.variables ctx)
+                                              tree
+                                              src
+                                              site
+                                              text)
+                       (Some [_] facts/PARAMETER)
+                       (_ facts/NAMED))))
+         (match (scopes/find-type (.variables ctx) tree src site text)
+           (Some [binding]
+                 (let [id (.type binding)]
+                   (if (or (= id 0) (>= (cast i64 id) (len (.nodes table))))
+                       (Err (error tree
+                                   ctx
+                                   site
+                                   "generic parameter has an invalid type identity"))
+                       (Ok id))))
+           (None []
+                 (key! (mut table) kind (type-site ctx name) [] tree ctx site))))))
+
+(defn constant! [(table (mut types/Table))
+                 (symbols (mut names/Names))
+                 (tree s/Tree)
+                 (src (slice u8))
+                 (ctx Context)
+                 (site u32)] (-> (Result u32 r/Diag))
+  (let [node (syntax/at tree site)
+        tag (.tag node)]
+    (cond (= tag 8)
+            (key! (mut table)
+                  k/INTEGER-CONSTANT
+                  (p/cast u64 (s/number tree node))
+                  []
+                  tree
+                  ctx
+                  site)
+          (= tag 10)
+            (try (let [name
+                         (try! (name! (mut symbols)
+                                      (s/text tree src node)
+                                      tree
+                                      ctx
+                                      site))]
+                   (key! (mut table)
+                         k/KEYWORD-CONSTANT
+                         (cast u64 name)
+                         []
+                         tree
+                         ctx
+                         site)))
+          (s/symbol? node)
+            (let [text (s/text tree src node)]
+              (if (or (= text "true") (= text "false"))
+                  (key! (mut table)
+                        k/BOOLEAN-CONSTANT
+                        (if (= text "true") 1 0)
+                        []
+                        tree
+                        ctx
+                        site)
+                  (named! (mut table)
+                          (mut symbols)
+                          src
+                          text
+                          k/UNRESOLVED-CONSTANT
+                          tree
+                          ctx
+                          site)))
+          :else
+            (Err (error tree
+                        ctx
+                        site
+                        "constant generic argument expects (const VALUE) with an integer, true, false, a keyword or a constant's name")))))
+
+(defn extent! [(table (mut types/Table))
+               (symbols (mut names/Names))
+               (tree s/Tree)
+               (src (slice u8))
+               (ctx Context)
+               (site u32)
+               (parent u32)
+               (array bool)
+               (message (slice u8))]
+  (-> (Result u32 r/Diag))
+  (let [node (syntax/at tree site)]
+    (cond (= (.tag node) 8)
+            (let [value (s/number tree node)]
+              (if (if array (>= value 0) (> value 0))
+                  (key! (mut table)
+                        k/INTEGER-CONSTANT
+                        (p/cast u64 value)
+                        []
+                        tree
+                        ctx
+                        site)
+                  (Err (error tree
+                              ctx
+                              parent
+                              (if array
+                                  "array type: a length cannot be negative"
+                                  message)))))
+          (s/symbol? node)
+            (named! (mut table)
+                    (mut symbols)
+                    src
+                    (s/text tree src node)
+                    k/UNRESOLVED-CONSTANT
+                    tree
+                    ctx
+                    site)
+          :else (Err (error tree ctx parent message)))))
+
+(defn convention! [(table (mut types/Table))
+                   (symbols (mut names/Names))
+                   (tree s/Tree)
+                   (src (slice u8))
+                   (ctx Context)
+                   (site u32)] (-> (Result u32 r/Diag))
+  (let [node (syntax/at tree site)
+        head (if (= (.tag node) 5) (.first node) 0)
+        value
+          (and (!= head 0)
+               (= (syntax/next tree head) 0)
+               (s/symbol? (syntax/at tree head)))
+        name-site (if value head site)]
+    (if (or value (s/symbol? node))
+        (try (let [name
+                     (try! (name! (mut symbols)
+                                  (s/text tree src (syntax/at tree name-site))
+                                  tree
+                                  ctx
+                                  name-site))]
+               (key! (mut table)
+                     (if value
+                         k/WRITTEN-CONVENTION-VALUE
+                         k/WRITTEN-CONVENTION-NAME)
+                     (type-site ctx name)
+                     []
+                     tree
+                     ctx
+                     site)))
+        (Err (error tree
+                    ctx
+                    site
+                    "fnptr type: a calling convention is a coil.cc.NativeCc value, such as (cc/C), or the name of a defcc")))))
+
+(defn required [(tree s/Tree)
+                (ctx Context)
+                (site u32)
+                (id u32)
+                (message (slice u8))]
+  (-> (Result u32 r/Diag))
+  (if (= id 0) (Err (error tree ctx site message)) (Ok id)))
+
+(defn child! [(children (mut (ArrayList Child))) (site u32) (type u32)]
+  (-> void)
+  (push! (mut children)
+         (Child
+           :source site
+           :type type
+           :mode 0)))
+
+(defn special-child! [(children (mut (ArrayList Child))) (site u32) (mode u32)]
+  (-> void)
+  (push! (mut children)
+         (Child
+           :source site
+           :type 0
+           :mode mode)))
+
+(defn plan! [(table (mut types/Table))
+             (symbols (mut names/Names))
+             (tree s/Tree)
+             (src (slice u8))
+             (ctx Context)
+             (site u32)
+             (children (mut (ArrayList Child)))
+             (output i64)] (-> (Result Plan r/Diag))
+  (try (let [node (syntax/at tree site)
+             start (len children)
+             (mut kind) (: 0 u32)
+             (mut identity) (: 0 u64)]
+         (cond (or (= (.tag node) 8) (= (.tag node) 10))
+                 (set! identity
+                       (cast u64
+                             (try! (constant! (mut table)
+                                              (mut symbols)
+                                              tree
+                                              src
+                                              ctx
+                                              site))))
+               (s/symbol? node)
+                 (let [text (s/text tree src node)]
+                   (if (or (= text "true") (= text "false"))
+                       (set! identity
+                             (cast u64
+                                   (try! (constant! (mut table)
+                                                    (mut symbols)
+                                                    tree
+                                                    src
+                                                    ctx
+                                                    site))))
+                       (match (primitive text (.word-bits ctx))
+                         (Some [primitive]
+                               (set! kind (.kind primitive))
+                               (set! identity (.identity primitive)))
+                         (None []
+                               (let [id
+                                       (try! (named! (mut table)
+                                                     (mut symbols)
+                                                     src
+                                                     text
+                                                     k/UNRESOLVED-TYPE
+                                                     tree
+                                                     ctx
+                                                     site))]
+                                 (if (and (>= (len text) 3)
+                                          (= (subslice text
+                                                       (- (len text) 3)
+                                                       (len text))
+                                             "..."))
+                                     (do
+                                       (set! kind k/PACK)
+                                       (child! (mut children) 0 id))
+                                     (set! identity (cast u64 id))))))))
+               (= (.tag node) 5)
+                 (let [head
+                         (try! (required tree
+                                         ctx
+                                         site
+                                         (.first node)
+                                         "type list: expected a symbol head"))
+                       _check
+                         (if (s/symbol? (syntax/at tree head))
+                             0
+                             (break
+                               :try
+                                 (Err (error tree
+                                             ctx
+                                             head
+                                             "type list: expected a symbol head"))))
+                       text (s/text tree src (syntax/at tree head))
+                       first (syntax/next tree head)
+                       second (if (= first 0) 0 (syntax/next tree first))]
+                   (cond (= text "const")
+                           (if (and (!= first 0) (= second 0))
+                               (set! identity
+                                     (cast u64
+                                           (try! (constant! (mut table)
+                                                            (mut symbols)
+                                                            tree
+                                                            src
+                                                            ctx
+                                                            first))))
+                               (break
+                                 :try
+                                   (Err (error tree
+                                               ctx
+                                               site
+                                               "constant generic argument expects (const VALUE) with an integer, true, false, a keyword or a constant's name"))))
+                         (or (= text "ptr")
+                             (= text "ref")
+                             (= text "mut")
+                             (= text "slice"))
+                           (do
+                             (set! kind
+                                   (cond (= text "ptr") k/POINTER
+                                         (= text "ref") k/REFERENCE
+                                         (= text "mut") k/MUTABLE-REFERENCE
+                                         :else k/SLICE))
+                             (if (and (= text "ptr") (= first 0))
+                                 (child! (mut children)
+                                         0
+                                         (try! (key! (mut table)
+                                                     k/SIGNED
+                                                     64
+                                                     []
+                                                     tree
+                                                     ctx
+                                                     site)))
+                                 (child! (mut children)
+                                         (try! (required tree
+                                                         ctx
+                                                         site
+                                                         first
+                                                         (cond (= text "ref")
+                                                                 "ref: expects (ref TYPE)"
+                                                               (= text "mut")
+                                                                 "mut: expects (mut TYPE)"
+                                                               :else
+                                                                 "slice type: missing element type")))
+                                         0)))
+                         (or (= text "array") (= text "vec") (= text "mask"))
+                           (let [array (= text "array")
+                                 mask (= text "mask")]
+                             (set! kind (if array k/ARRAY k/VECTOR))
+                             (if mask
+                                 (child! (mut children)
+                                         0
+                                         (try! (key! (mut table)
+                                                     k/BOOL
+                                                     0
+                                                     []
+                                                     tree
+                                                     ctx
+                                                     site)))
+                                 (child! (mut children)
+                                         (try! (required tree
+                                                         ctx
+                                                         site
+                                                         first
+                                                         (if array
+                                                             "array type: missing element type"
+                                                             "vec type: missing element type")))
+                                         0))
+                             (special-child! (mut children)
+                                             (if mask first second)
+                                             (if array 1 (if mask 6 2))))
+                         (or (= text "struct") (= text "dyn"))
+                           (let [target
+                                   (try! (required tree
+                                                   ctx
+                                                   site
+                                                   first
+                                                   (if (= text "struct")
+                                                       "struct type: missing name"
+                                                       "dyn type: expected (dyn Trait)")))]
+                             (when (not (s/symbol? (syntax/at tree target)))
+                               (break
+                                 :try
+                                   (Err (error tree
+                                               ctx
+                                               target
+                                               "type declaration name must be a symbol"))))
+                             (if (= text "struct")
+                                 (set! identity
+                                       (cast u64
+                                             (try! (named! (mut table)
+                                                           (mut symbols)
+                                                           src
+                                                           (s/text tree
+                                                                   src
+                                                                   (syntax/at tree
+                                                                              target))
+                                                           k/UNRESOLVED-TYPE
+                                                           tree
+                                                           ctx
+                                                           target))))
+                                 (let [name
+                                         (try! (name! (mut symbols)
+                                                      (s/text tree
+                                                              src
+                                                              (syntax/at tree
+                                                                         target))
+                                                      tree
+                                                      ctx
+                                                      target))]
+                                   (observe! tree ctx head facts/UNNAMED)
+                                   (observe! tree ctx target facts/NAMED)
+                                   (set! kind k/DYNAMIC)
+                                   (set! identity (type-site ctx name)))))
+                         (= text "fnptr")
+                           (let [cc
+                                   (try! (required tree
+                                                   ctx
+                                                   site
+                                                   first
+                                                   "fnptr type: missing convention"))
+                                 ret
+                                   (if (= second 0) 0 (syntax/next tree second))]
+                             (set! kind k/FUNCTION)
+                             (special-child! (mut children) cc 3)
+                             (special-child! (mut children) second 4)
+                             (when (and (!= second 0)
+                                        (= (.tag (syntax/at tree second)) 6))
+                               (let [(mut parameter)
+                                       (.first (syntax/at tree second))]
+                                 (loop (when (= parameter 0) (break))
+                                   (child! (mut children) parameter 0)
+                                   (set! parameter (syntax/next tree parameter)))))
+                             (special-child! (mut children) ret 5))
+                         :else
+                           (let [name
+                                   (try! (name! (mut symbols)
+                                                text
+                                                tree
+                                                ctx
+                                                head))]
+                             (observe! tree
+                                       ctx
+                                       head
+                                       (match (scopes/find-type (.variables ctx)
+                                                                tree
+                                                                src
+                                                                head
+                                                                text)
+                                         (Some [_] facts/PARAMETER)
+                                         (_ facts/NAMED)))
+                             (match (scopes/find-type (.variables ctx)
+                                                      tree
+                                                      src
+                                                      head
+                                                      text)
+                               (Some [binding]
+                                     (let [id (.type binding)]
+                                       (when (or (= id 0)
+                                                 (>= (cast i64 id)
+                                                     (len (.nodes table))))
+                                         (break
+                                           :try
+                                             (Err (error tree
+                                                         ctx
+                                                         head
+                                                         "generic parameter has an invalid type identity"))))
+                                       (set! kind k/PARAMETER-APPLICATION)
+                                       (child! (mut children) 0 id)))
+                               (None []
+                                     (set! kind k/UNRESOLVED-APPLICATION)
+                                     (set! identity (type-site ctx name))))
+                             (let [(mut argument) first]
+                               (loop (when (= argument 0) (break))
+                                 (child! (mut children) argument 0)
+                                 (set! argument (syntax/next tree argument)))))))
+               :else
+                 (break
+                   :try (Err (error tree ctx site "unsupported type syntax"))))
+         (Ok (Plan
+               :kind kind
+               :identity identity
+               :start start
+               :count (- (len children) start)
+               :progress 0
+               :output output
+               :source site)))))
+
+(defn special! [(table (mut types/Table))
+                (symbols (mut names/Names))
+                (tree s/Tree)
+                (src (slice u8))
+                (ctx Context)
+                (parent u32)
+                (child Child)]
+  (-> (Result u32 r/Diag))
+  (let [site (.source child)
+        mode (.mode child)]
+    (cond (= mode 3) (convention! (mut table) (mut symbols) tree src ctx site)
+          (= mode 4)
+            (if (and (!= site 0) (= (.tag (syntax/at tree site)) 6))
+                (Ok 0)
+                (Err (error tree
+                            ctx
+                            parent
+                            "fnptr type: expected a vector of parameter types")))
+          :else
+            (try (let [width
+                         (try! (required tree
+                                         ctx
+                                         parent
+                                         site
+                                         (cond (= mode 1)
+                                                 "array type: missing length; write (array T N) with N a non-negative integer, an integer constant or an integer value parameter"
+                                               (= mode 6)
+                                                 "mask type: missing lane count"
+                                               :else
+                                                 "vec type: missing lane count")))]
+                   (extent! (mut table)
+                            (mut symbols)
+                            tree
+                            src
+                            ctx
+                            width
+                            parent
+                            (= mode 1)
+                            (cond (= mode 1)
+                                    "array length must be a non-negative integer, an integer constant or an integer value parameter"
+                                  (= mode 6)
+                                    "mask type requires a positive width or generic parameter"
+                                  :else
+                                    "vec type: expected a positive lane count or generic width parameter")))))))
+
+;;; Parse retained syntax without native recursion or one child-list allocation
+;;; per type. Frames share a temporary child pool; a completed frame rewinds it.
+(defn parse! [(table (mut types/Table))
+              (symbols (mut names/Names))
+              (tree s/Tree)
+              (src (slice u8))
+              (ctx Context)
+              (root u32)] (-> (Result u32 r/Diag))
+  (let [a (.alc (.nodes table))
+        (mut children) (ArrayList::new [Child] a)
+        (mut stack) (ArrayList::new [Plan] a)
+        (mut args) (ArrayList::new [u32] a)
+        (mut failure) (None [r/Diag])
+        (mut answer) (: 0 u32)]
+    (if (or (= root 0)
+            (>= (cast i64 root) (len (.nodes tree)))
+            (and (!= (.word-bits ctx) 32) (!= (.word-bits ctx) 64)))
+        (set! failure
+              (Some (r/mk-diag-src (cast i64 (.file ctx))
+                                   0
+                                   0
+                                   "invalid type syntax root or target word size")))
+        (match (plan! (mut table)
+                      (mut symbols)
+                      tree
+                      src
+                      ctx
+                      root
+                      (mut children)
+                      -1)
+          (Err [diag] (set! failure (Some diag)))
+          (Ok [plan] (push! (mut stack) plan))))
+    (loop (when (or (= (len stack) 0)
+                    (match failure (Some [_] true) (None [] false)))
+            (break))
+      (let [position (- (len stack) 1)
+            frame (get stack position)]
+        (if (< (.progress frame) (.count frame))
+            (let [slot (+ (.start frame) (.progress frame))
+                  child (get children slot)]
+              (set! (.progress (elem (mut stack) position))
+                    (+ (.progress frame) 1))
+              (when (= (.type child) 0)
+                (if (or (= (.mode child) 0) (= (.mode child) 5))
+                    (if (= (.source child) 0)
+                        (set! failure
+                              (Some (error tree
+                                           ctx
+                                           (.source frame)
+                                           "fnptr type: missing return type")))
+                        (match (plan! (mut table)
+                                      (mut symbols)
+                                      tree
+                                      src
+                                      ctx
+                                      (.source child)
+                                      (mut children)
+                                      slot)
+                          (Err [diag] (set! failure (Some diag)))
+                          (Ok [plan] (push! (mut stack) plan))))
+                    (match (special! (mut table)
+                                     (mut symbols)
+                                     tree
+                                     src
+                                     ctx
+                                     (.source frame)
+                                     child)
+                      (Err [diag] (set! failure (Some diag)))
+                      (Ok [id] (set! (.type (elem (mut children) slot)) id))))))
+            (do
+              (clear! (mut args))
+              (for i (range 0 (.count frame))
+                (let [child (get children (+ (.start frame) i))]
+                  (when (!= (.mode child) 4) (push! (mut args) (.type child)))))
+              (match (if (= (.kind frame) 0)
+                         (Ok [u32 r/Diag] (cast u32 (.identity frame)))
+                         (key! (mut table)
+                               (.kind frame)
+                               (.identity frame)
+                               (slice args)
+                               tree
+                               ctx
+                               (.source frame)))
+                (Err [diag] (set! failure (Some diag)))
+                (Ok [id]
+                    (if (< (.output frame) 0)
+                        (set! answer id)
+                        (set! (.type (elem (mut children) (.output frame))) id))))
+              (set! (.len children) (.start frame))
+              (pop! (mut stack))))))
+    (free! (mut children))
+    (free! (mut stack))
+    (free! (mut args))
+    (match failure (Some [diag] (Err diag)) (None [] (Ok answer)))))

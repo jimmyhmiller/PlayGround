@@ -1,0 +1,1994 @@
+(module rewrite.interp_ir)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format! starts-with])
+(import "coil.atomic" :as atomic)
+(import "coil.mem" :use [bits->f64 f64-bits])
+(import "coil.cc" :as cc)
+(import "rewrite.interp_memory" :as mem)
+
+;; Inline LLVM IR bodies, `(primitive/llvm-ir T [args] "text")`, interpreted
+;; against the interpreter's real memory, ported from the original compiler's
+;; interp.coil. A body is straight-line SSA over the subset the original
+;; implements (aggregate and vector element access, integer and float
+;; arithmetic, comparisons, casts, atomics, loads and stores, address
+;; arithmetic, and the float math intrinsics); anything else stops with the line.
+;; Each body is parsed once, on its first run, into instructions whose operands
+;; name SSA values, arguments or literals; a run evaluates them into an array of
+;; cells. Scalars are cells (integers sign-extended from their width); vectors
+;; and aggregates are addresses of scratch storage private to the run.
+
+(extern ir.sqrt :as "sqrt" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.sqrtf :as "sqrtf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.fabs :as "fabs" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.floor :as "floor" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.floorf :as "floorf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.ceil :as "ceil" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.ceilf :as "ceilf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.trunc :as "trunc" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.truncf :as "truncf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.round :as "round" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.nearbyint :as "nearbyint" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.fma :as "fma" :cc (cc/C) [f64 f64 f64] (-> f64))
+
+(extern ir.fmaf :as "fmaf" :cc (cc/C) [f32 f32 f32] (-> f32))
+
+(extern ir.copysign :as "copysign" :cc (cc/C) [f64 f64] (-> f64))
+
+(extern ir.sin :as "sin" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.sinf :as "sinf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.cos :as "cos" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.cosf :as "cosf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.tan :as "tan" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.tanf :as "tanf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.asin :as "asin" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.asinf :as "asinf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.acos :as "acos" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.acosf :as "acosf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.atan :as "atan" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.atanf :as "atanf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.atan2 :as "atan2" :cc (cc/C) [f64 f64] (-> f64))
+
+(extern ir.atan2f :as "atan2f" :cc (cc/C) [f32 f32] (-> f32))
+
+(extern ir.sinh :as "sinh" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.sinhf :as "sinhf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.cosh :as "cosh" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.coshf :as "coshf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.tanh :as "tanh" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.tanhf :as "tanhf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.exp :as "exp" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.expf :as "expf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.exp2 :as "exp2" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.exp2f :as "exp2f" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.log :as "log" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.logf :as "logf" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.log2 :as "log2" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.log2f :as "log2f" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.log10 :as "log10" :cc (cc/C) [f64] (-> f64))
+
+(extern ir.log10f :as "log10f" :cc (cc/C) [f32] (-> f32))
+
+(extern ir.pow :as "pow" :cc (cc/C) [f64 f64] (-> f64))
+
+(extern ir.powf :as "powf" :cc (cc/C) [f32 f32] (-> f32))
+
+;; ============================ types ==========================================
+;; kind: 0 void, 1 integer, 2 float, 3 pointer, 4 vector, 5 array, 6 struct.
+;; A vector or array has `count` lanes of `element`; a struct's members are
+;; (type, offset) pairs at `start` in the site's member list.
+(const VOID 0)
+
+(const INT 1)
+
+(const FLOAT 2)
+
+(const PTR 3)
+
+(const VECTOR 4)
+
+(const ARRAY 5)
+
+(const STRUCT 6)
+
+(defstruct Type
+  [(kind i64)
+   (bits i64)
+   (size i64)
+   (align i64)
+   (count i64)
+   (element i64)
+   (start i64)
+   (signed bool)])
+
+;; One operand: kind 0 an SSA value, 1 an argument, 2 an immediate cell,
+;; 3 bytes in the site's constant data (a vector or wide literal, or the zero
+;; bytes of an undefined or zeroed aggregate).
+(defstruct Operand [(kind i64) (value i64)])
+
+(defstruct Instr
+  [(op i64)
+   (dst i64)
+   (type i64)
+   (type2 i64)
+   (sub i64)
+   (o0 Operand)
+   (o1 Operand)
+   (o2 Operand)
+   (o3 Operand)
+   (index i64)
+   (scratch i64)
+   (start i64)
+   (count i64)
+   (line (slice u8))])
+
+;; A body as a call site: its text, argument and result types, and its
+;; compiled form. `types` starts with the argument types and the result.
+(defstruct Site
+  [(text (slice u8))
+   (types (ArrayList Type))
+   (members (ArrayList i64))
+   (args (ArrayList i64))
+   (result i64)
+   (state (ptr i64))
+   (code (ArrayList Instr))
+   (names (ArrayList (slice u8)))
+   (ints (ArrayList i64))
+   (data (ArrayList u8))
+   (scratch i64)])
+
+(defn new-site [(a (dyn Allocator)) (text (slice u8))] (-> Site)
+  (Site
+    :text text
+    :types (ArrayList::new [Type] a)
+    :members (ArrayList::new [i64] a)
+    :args (ArrayList::new [i64] a)
+    :result 0
+    :state (p/cast (ptr i64) (mem/calloc! 8))
+    :code (ArrayList::new [Instr] a)
+    :names (ArrayList::new [(slice u8)] a)
+    :ints (ArrayList::new [i64] a)
+    :data (ArrayList::new [u8] a)
+    :scratch 0))
+
+(defn add-type! [(site (mut Site)) (t Type)] (-> i64)
+  (push! (mut (.types site)) t)
+  (- (len (.types site)) 1))
+
+(defn int-type [(bits i64) (signed bool)] (-> Type)
+  (let [size
+          (cond (<= bits 8) 1
+                (<= bits 16) 2
+                (<= bits 32) 4
+                (<= bits 64) 8
+                :else 16)]
+    (Type
+      :kind INT
+      :bits bits
+      :size size
+      :align (if (> size 8) 16 size)
+      :count 0
+      :element 0
+      :start 0
+      :signed signed)))
+
+(defn float-type [(bits i64)] (-> Type)
+  (Type
+    :kind FLOAT
+    :bits bits
+    :size (/ bits 8)
+    :align (/ bits 8)
+    :count 0
+    :element 0
+    :start 0
+    :signed false))
+
+(defn pointer-type [] (-> Type)
+  (Type
+    :kind PTR
+    :bits 64
+    :size 8
+    :align 8
+    :count 0
+    :element 0
+    :start 0
+    :signed false))
+
+(defn void-type [] (-> Type)
+  (Type
+    :kind VOID
+    :bits 0
+    :size 0
+    :align 1
+    :count 0
+    :element 0
+    :start 0
+    :signed false))
+
+;; A vector or array of `count` lanes of type `element` (an index in `site`).
+(defn sequence-type! [(site (mut Site)) (kind i64) (element i64) (count i64)]
+  (-> i64)
+  (let [e (get (.types site) element)
+        size (* (.size e) count)
+        align
+          (if (= kind VECTOR)
+              (let [s (mem/align-up size 1)]
+                (cond (>= s 16) 16 (>= s 8) 8 (>= s 4) 4 (>= s 2) 2 :else 1))
+              (.align e))]
+    (add-type! (mut site)
+               (Type
+                 :kind kind
+                 :bits 0
+                 :size (if (= kind VECTOR) (mem/align-up size align) size)
+                 :align align
+                 :count count
+                 :element element
+                 :start 0
+                 :signed false))))
+
+;; A struct whose members are already listed as (type, offset) pairs from `start`.
+(defn struct-type! [(site (mut Site))
+                    (start i64)
+                    (count i64)
+                    (size i64)
+                    (align i64)] (-> i64)
+  (add-type! (mut site)
+             (Type
+               :kind STRUCT
+               :bits 0
+               :size size
+               :align align
+               :count count
+               :element 0
+               :start start
+               :signed false)))
+
+(defn add-member! [(site (mut Site)) (type i64) (offset i64)] (-> void)
+  (push! (mut (.members site)) type)
+  (push! (mut (.members site)) offset))
+
+(defn ty [(site (ref Site)) (i i64)] (-> Type)
+  (get (.types site) i))
+
+(defn aggregate? [(site (ref Site)) (i i64)] (-> bool)
+  (let [kind (.kind (ty site i))]
+    (or (= kind VECTOR)
+        (= kind ARRAY)
+        (= kind STRUCT)
+        (and (= kind INT) (> (.bits (ty site i)) 64)))))
+
+(defn fail [(message (slice u8)) (what (slice u8))] (-> i64)
+  (mem/idie2 (concat "llvm-ir: " message) what))
+
+(defn concat [(left (slice u8)) (right (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (malloc-alloc))]
+    (push-str! (mut out) left)
+    (push-str! (mut out) right)
+    (str out)))
+
+(defn malloc-alloc [] (-> (dyn Allocator))
+  (malloc-allocator))
+
+;; ============================ tokens ==========================================
+;; Split on whitespace and commas; `{ } ( ) < > [ ]` stand alone.
+(defn tokens [(a (dyn Allocator)) (line (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)
+        n (len line)
+        (mut start) -1]
+    (for i (range 0 n)
+      (let [c (get line i)]
+        (cond (or (= c 32) (= c 9) (= c 44) (= c 13))
+                (do
+                  (when (>= start 0) (push! (mut out) (subslice line start i)))
+                  (set! start -1))
+              (or (= c 123)
+                  (= c 125)
+                  (= c 40)
+                  (= c 41)
+                  (= c 60)
+                  (= c 62)
+                  (= c 91)
+                  (= c 93))
+                (do
+                  (when (>= start 0) (push! (mut out) (subslice line start i)))
+                  (push! (mut out) (subslice line i (+ i 1)))
+                  (set! start -1))
+              :else (when (< start 0) (set! start i)))))
+    (when (>= start 0) (push! (mut out) (subslice line start n)))
+    out))
+
+;; A cursor over one line's tokens.
+(defstruct Cursor [(toks (ArrayList (slice u8))) (at i64) (line (slice u8))])
+
+(defn peek [(c (ref Cursor))] (-> (slice u8))
+  (if (< (.at c) (len (.toks c))) (get (.toks c) (.at c)) ""))
+
+(defn next! [(c (mut Cursor))] (-> (slice u8))
+  (let [t (peek c)] (set! (.at c) (+ (.at c) 1)) t))
+
+(defn expect! [(c (mut Cursor)) (text (slice u8))] (-> void)
+  (when (!= (next! (mut c)) text) (fail "unsupported line: " (.line c))))
+
+(defn skip-if! [(c (mut Cursor)) (text (slice u8))] (-> bool)
+  (if (= (peek c) text) (do (next! (mut c)) true) false))
+
+(defn decimal [(s (slice u8))] (-> i64)
+  (let [n (len s)
+        negative (and (> n 0) (= (get s 0) 45))
+        (mut v) 0]
+    (when (or (= n 0) (and negative (= n 1))) (fail "not an integer token: " s))
+    (for i (range (if negative 1 0) n)
+      (let [c (cast i64 (get s i))]
+        (when (or (< c 48) (> c 57)) (fail "not an integer token: " s))
+        (set! v (+ (* v 10) (- c 48)))))
+    (if negative (- 0 v) v)))
+
+;; A float literal: plain decimal, or LLVM's 0x hex of the double's bits.
+(defn float-literal [(s (slice u8))] (-> f64)
+  (if (and (> (len s) 2) (= (get s 0) 48) (= (get s 1) 120))
+      (let [(mut v) 0]
+        (for i (range 2 (len s))
+          (let [c (cast i64 (get s i))
+                d
+                  (cond (and (>= c 48) (<= c 57)) (- c 48)
+                        (and (>= c 97) (<= c 102)) (+ 10 (- c 97))
+                        (and (>= c 65) (<= c 70)) (+ 10 (- c 65))
+                        :else (do (fail "not a float token: " s) 0))]
+            (set! v (p/ior (p/ishl v 4) d))))
+        (bits->f64 v))
+      (let [n (len s)
+            negative (and (> n 0) (= (get s 0) 45))
+            (mut whole) 0.0
+            (mut frac) 0.0
+            (mut scale) 1.0
+            (mut fraction) false
+            (mut exponent) 0
+            (mut eneg) false
+            (mut in-exp) false]
+        (for i (range (if negative 1 0) n)
+          (let [c (cast i64 (get s i))]
+            (cond (and (not in-exp) (= c 46)) (set! fraction true)
+                  (and (not in-exp) (or (= c 101) (= c 69))) (set! in-exp true)
+                  (and in-exp (= c 45)) (set! eneg true)
+                  (and in-exp (= c 43)) 0
+                  (or (< c 48) (> c 57)) (fail "not a float token: " s)
+                  in-exp (set! exponent (+ (* exponent 10) (- c 48)))
+                  fraction
+                    (do
+                      (set! scale (* scale 10.0))
+                      (set! frac (+ frac (/ (cast f64 (- c 48)) scale))))
+                  :else (set! whole (+ (* whole 10.0) (cast f64 (- c 48)))))))
+        (let [(mut v) (+ whole frac)]
+          (for _ (range 0 exponent) (set! v (if eneg (/ v 10.0) (* v 10.0))))
+          (if negative (- 0.0 v) v)))))
+
+;; ============================ parsing ==========================================
+(defn parse-type! [(site (mut Site)) (c (mut Cursor))] (-> i64)
+  (let [tk (next! (mut c))]
+    (cond (= tk "$ret") (.result site)
+          (and (> (len tk) 2) (= (get tk 0) 36) (= (get tk 1) 116))
+            (let [index (decimal (subslice tk 2 (len tk)))]
+              (when (>= index (len (.args site)))
+                (fail "unsupported type token: " tk))
+              (get (.args site) index))
+          (= tk "void") (add-type! (mut site) (void-type))
+          (= tk "ptr") (add-type! (mut site) (pointer-type))
+          (= tk "float") (add-type! (mut site) (float-type 32))
+          (= tk "double") (add-type! (mut site) (float-type 64))
+          (and (> (len tk) 1) (= (get tk 0) 105))
+            (add-type! (mut site)
+                       (int-type (decimal (subslice tk 1 (len tk))) true))
+          (= tk "<")
+            (let [count (decimal (next! (mut c)))]
+              (expect! (mut c) "x")
+              (let [element (parse-type! (mut site) (mut c))]
+                (expect! (mut c) ">")
+                (sequence-type! (mut site) VECTOR element count)))
+          (= tk "[")
+            (let [count (decimal (next! (mut c)))]
+              (expect! (mut c) "x")
+              (let [element (parse-type! (mut site) (mut c))]
+                (expect! (mut c) "]")
+                (sequence-type! (mut site) ARRAY element count)))
+          (= tk "{")
+            (let [(mut parts) (ArrayList::new [i64] (malloc-alloc))]
+              (loop (when (skip-if! (mut c) "}") (break))
+                (push! (mut parts) (parse-type! (mut site) (mut c))))
+              (let [start (len (.members site))
+                    (mut at) 0
+                    (mut align) 1]
+                (for part parts
+                  (let [t (ty site part)]
+                    (set! at (mem/align-up at (.align t)))
+                    (add-member! (mut site) part at)
+                    (set! at (+ at (.size t)))
+                    (when (> (.align t) align) (set! align (.align t)))))
+                (free! (mut parts))
+                (struct-type! (mut site)
+                              start
+                              (/ (- (len (.members site)) start) 2)
+                              (mem/align-up at align)
+                              align)))
+          :else (do (fail "unsupported type token: " tk) 0))))
+
+(defn name-index! [(site (mut Site)) (name (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (len (.names site)))
+      (when (= (get (.names site) i) name) (break :found i)))
+    (push! (mut (.names site)) name)
+    (- (len (.names site)) 1)))
+
+(defn find-name [(site (ref Site)) (name (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (len (.names site)))
+      (when (= (get (.names site) i) name) (break :found i)))
+    (fail "unknown value: " name)))
+
+;; Constant bytes for a literal of aggregate type `t`, at an offset in `data`.
+(defn literal-data! [(site (mut Site)) (size i64)] (-> i64)
+  (let [at (mem/align-up (len (.data site)) 16)]
+    (loop (when (>= (len (.data site)) (+ at size)) (break))
+      (push! (mut (.data site)) (: 0 u8)))
+    at))
+
+(defn data-store! [(site (mut Site)) (at i64) (value i64) (size i64)] (-> void)
+  (for k (range 0 size)
+    (set! (mut (.data site))
+          (+ at k)
+          (p/cast u8 (p/iand (mem/lshr value (* k 8)) 255)))))
+
+;; A value operand of type `t`, advancing past it.
+(defn parse-value! [(site (mut Site)) (c (mut Cursor)) (t i64)] (-> Operand)
+  (let [tk (peek c)
+        tt (ty site t)]
+    (cond (= tk "<")
+            ; an inline vector literal: < TY V0, TY V1, ... >
+            (do
+              (next! (mut c))
+              (when (!= (.kind tt) VECTOR)
+                (fail "vector literal on non-vector type: " (.line c)))
+              (let [lane (ty site (.element tt))
+                    at (literal-data! (mut site) (.size tt))]
+                (for k (range 0 (.count tt))
+                  (let [lt (parse-type! (mut site) (mut c))
+                        v (scalar-literal (mut site) (mut c) lt)]
+                    (data-store! (mut site)
+                                 (+ at (* k (.size lane)))
+                                 v
+                                 (.size lane))))
+                (expect! (mut c) ">")
+                (Operand :kind 3 :value at)))
+          (= (get tk 0) 37)
+            (do (next! (mut c)) (Operand :kind 0 :value (find-name site tk)))
+          (= (get tk 0) 36)
+            (do
+              (next! (mut c))
+              (let [index (decimal (subslice tk 1 (len tk)))]
+                (when (>= index (len (.args site)))
+                  (fail "unknown argument: " tk))
+                (Operand :kind 1 :value index)))
+          (or (= tk "undef") (= tk "poison") (= tk "zeroinitializer"))
+            ; an undefined or zeroed aggregate reads as zero bytes
+            (do
+              (next! (mut c))
+              (if (aggregate? site t)
+                  (Operand :kind 3 :value (literal-data! (mut site) (.size tt)))
+                  (Operand :kind 2 :value 0)))
+          (and (= (.kind tt) INT) (> (.bits tt) 64))
+            ; a literal wider than a cell: the low word and its sign extension above it
+            (let [value (decimal (next! (mut c)))
+                  at (literal-data! (mut site) (.size tt))]
+              (data-store! (mut site) at value 8)
+              (data-store! (mut site) (+ at 8) (if (< value 0) -1 0) 8)
+              (Operand :kind 3 :value at))
+          :else (Operand :kind 2 :value (scalar-literal (mut site) (mut c) t)))))
+
+(defn scalar-literal [(site (mut Site)) (c (mut Cursor)) (t i64)] (-> i64)
+  (let [tk (next! (mut c))
+        tt (ty site t)]
+    (cond (= tk "true") 1
+          (= tk "false") 0
+          (= tk "null") 0
+          (or (= tk "undef") (= tk "poison") (= tk "zeroinitializer")) 0
+          (= (.kind tt) FLOAT)
+            (let [v (float-literal tk)]
+              (if (= (.bits tt) 32) (mem/f32->bits (cast f32 v)) (f64-bits v)))
+          :else (decimal tk))))
+
+;; A typed operand: TYPE VALUE.
+(defn typed! [(site (mut Site)) (c (mut Cursor))] (-> Operand)
+  (let [t (parse-type! (mut site) (mut c))] (parse-value! (mut site) (mut c) t)))
+
+(defn no-operand [] (-> Operand)
+  (Operand :kind 2 :value 0))
+
+(defn instr [(op i64) (dst i64) (line (slice u8))] (-> Instr)
+  (Instr
+    :op op
+    :dst dst
+    :type 0
+    :type2 0
+    :sub 0
+    :o0 (no-operand)
+    :o1 (no-operand)
+    :o2 (no-operand)
+    :o3 (no-operand)
+    :index 0
+    :scratch -1
+    :start 0
+    :count 0
+    :line line))
+
+;; Instruction codes.
+(const I-RET 1)
+
+(const I-RETVOID 2)
+
+(const I-TRAP 3)
+
+(const I-UNREACHABLE 4)
+
+(const I-STORE 5)
+
+(const I-ATOMIC-STORE 6)
+
+(const I-LOAD 7)
+
+(const I-ATOMIC-LOAD 8)
+
+(const I-EXTRACTVALUE 9)
+
+(const I-INSERTVALUE 10)
+
+(const I-ATOMICRMW 11)
+
+(const I-CMPXCHG 12)
+
+(const I-EXTRACTELEMENT 13)
+
+(const I-INSERTELEMENT 14)
+
+(const I-SHUFFLE 15)
+
+(const I-FBIN 16)
+
+(const I-FNEG 17)
+
+(const I-BITCAST 18)
+
+(const I-ICMP 19)
+
+(const I-FCMP 20)
+
+(const I-SELECT 21)
+
+(const I-EXTEND 22)
+
+(const I-FCONV 23)
+
+(const I-IBIN 24)
+
+(const I-GEP 25)
+
+(const I-MATH 26)
+
+(const I-VFMA 27)
+
+(const I-REDUCE-FADD 28)
+
+(const I-VSQRT 29)
+
+(const I-GATHER 30)
+
+(defn binary-code [(op (slice u8))] (-> i64)
+  (cond (= op "add") 0
+        (= op "sub") 1
+        (= op "mul") 2
+        (= op "sdiv") 3
+        (= op "srem") 4
+        (= op "udiv") 5
+        (= op "urem") 6
+        (= op "and") 7
+        (= op "or") 8
+        (= op "xor") 9
+        (= op "shl") 10
+        (= op "ashr") 11
+        (= op "lshr") 12
+        :else -1))
+
+(defn float-code [(op (slice u8))] (-> i64)
+  (cond (= op "fadd") 0
+        (= op "fsub") 1
+        (= op "fmul") 2
+        (= op "fdiv") 3
+        (= op "frem") 4
+        :else -1))
+
+(defn conversion-code [(op (slice u8))] (-> i64)
+  (cond (= op "fptosi") 0
+        (= op "fptoui") 1
+        (= op "sitofp") 2
+        (= op "uitofp") 3
+        (= op "fptrunc") 4
+        (= op "fpext") 5
+        :else -1))
+
+(defn skip-flags! [(c (mut Cursor))] (-> i64)
+  (loop (let [t (peek c)]
+          (when (not (or (= t "nuw")
+                         (= t "nsw")
+                         (= t "exact")
+                         (= t "disjoint")
+                         (= t "inbounds")
+                         (= t "nnan")
+                         (= t "ninf")
+                         (= t "nsz")
+                         (= t "arcp")
+                         (= t "contract")
+                         (= t "afn")
+                         (= t "reassoc")
+                         (= t "fast")
+                         (= t "volatile")
+                         (= t "weak")
+                         (= t "samesign")
+                         (= t "nneg")))
+            (break))
+          (next! (mut c))))
+  0)
+
+;; Scratch storage for an aggregate result of type `t`.
+(defn scratch! [(site (mut Site)) (t i64)] (-> i64)
+  (let [at (mem/align-up (.scratch site) 16)]
+    (set! (.scratch site)
+          (+ at (if (< (.size (ty site t)) 1) 1 (.size (ty site t)))))
+    at))
+
+(defn compile-line! [(site (mut Site)) (line (slice u8))] (-> void)
+  (let [a (malloc-alloc)
+        (mut c)
+          (Cursor
+            :toks (tokens a line)
+            :at 0
+            :line line)
+        t0 (peek c)]
+    (cond (= (len (.toks c)) 0) 0
+          (= t0 "declare") 0
+          (and (= t0 "call")
+               (block :trap
+                 (for t (.toks c) (when (= t "@llvm.trap") (break :trap true)))
+                 false))
+            (push! (mut (.code site)) (instr I-TRAP -1 line))
+          (= t0 "unreachable")
+            (push! (mut (.code site)) (instr I-UNREACHABLE -1 line))
+          (= t0 "ret")
+            (do
+              (next! (mut c))
+              (if (= (peek c) "void")
+                  (push! (mut (.code site)) (instr I-RETVOID -1 line))
+                  (let [t (parse-type! (mut site) (mut c))
+                        v (parse-value! (mut site) (mut c) t)
+                        (mut i) (instr I-RET -1 line)]
+                    (set! (.type i) t)
+                    (set! (.o0 i) v)
+                    (set! (.scratch i) 0)
+                    (push! (mut (.code site)) i))))
+          (= t0 "store")
+            (do
+              (next! (mut c))
+              (let [atomic (skip-if! (mut c) "atomic")
+                    _ (skip-flags! (mut c))
+                    t (parse-type! (mut site) (mut c))
+                    v (parse-value! (mut site) (mut c) t)
+                    pt (parse-type! (mut site) (mut c))
+                    pv (parse-value! (mut site) (mut c) pt)
+                    (mut i) (instr (if atomic I-ATOMIC-STORE I-STORE) -1 line)]
+                (set! (.type i) t)
+                (set! (.o0 i) v)
+                (set! (.o1 i) pv)
+                (push! (mut (.code site)) i)))
+          (and (= (get t0 0) 37) (>= (len (.toks c)) 3))
+            (let [dst (name-index! (mut site) t0)]
+              (next! (mut c))
+              (expect! (mut c) "=")
+              (compile-assignment! (mut site) (mut c) dst line))
+          :else (fail "unsupported line: " line))
+    (free! (mut (.toks c)))))
+
+(defn compile-assignment! [(site (mut Site))
+                           (c (mut Cursor))
+                           (dst i64)
+                           (line (slice u8))] (-> void)
+  (let [op (next! (mut c))]
+    (cond (= op "extractvalue")
+            (let [t (parse-type! (mut site) (mut c))
+                  v (parse-value! (mut site) (mut c) t)
+                  (mut i) (instr I-EXTRACTVALUE dst line)
+                  start (len (.ints site))]
+              (loop (when (>= (.at c) (len (.toks c))) (break))
+                (push! (mut (.ints site)) (decimal (next! (mut c)))))
+              (set! (.type i) t)
+              (set! (.o0 i) v)
+              (set! (.start i) start)
+              (set! (.count i) (- (len (.ints site)) start))
+              (set! (.type2 i)
+                    (member-path-type (load site)
+                                      t
+                                      (subslice (slice (.ints site))
+                                                start
+                                                (len (.ints site)))))
+              (when (aggregate? site (.type2 i))
+                (set! (.scratch i) (scratch! (mut site) (.type2 i))))
+              (push! (mut (.code site)) i))
+          (= op "insertvalue")
+            (let [t (parse-type! (mut site) (mut c))
+                  v (parse-value! (mut site) (mut c) t)
+                  et (parse-type! (mut site) (mut c))
+                  e (parse-value! (mut site) (mut c) et)
+                  (mut i) (instr I-INSERTVALUE dst line)
+                  start (len (.ints site))]
+              (loop (when (>= (.at c) (len (.toks c))) (break))
+                (push! (mut (.ints site)) (decimal (next! (mut c)))))
+              (set! (.type i) t)
+              (set! (.type2 i) et)
+              (set! (.o0 i) v)
+              (set! (.o1 i) e)
+              (set! (.start i) start)
+              (set! (.count i) (- (len (.ints site)) start))
+              (set! (.scratch i) (scratch! (mut site) t))
+              (push! (mut (.code site)) i))
+          (= op "atomicrmw")
+            (do
+              (skip-flags! (mut c))
+              (let [sub (next! (mut c))
+                    pt (parse-type! (mut site) (mut c))
+                    pv (parse-value! (mut site) (mut c) pt)
+                    t (parse-type! (mut site) (mut c))
+                    v (parse-value! (mut site) (mut c) t)
+                    (mut i) (instr I-ATOMICRMW dst line)]
+                (set! (.sub i) (rmw-code sub))
+                (set! (.type i) t)
+                (set! (.o0 i) pv)
+                (set! (.o1 i) v)
+                (push! (mut (.code site)) i)))
+          (= op "cmpxchg")
+            (do
+              (skip-flags! (mut c))
+              (let [pt (parse-type! (mut site) (mut c))
+                    pv (parse-value! (mut site) (mut c) pt)
+                    t (parse-type! (mut site) (mut c))
+                    e (parse-value! (mut site) (mut c) t)
+                    nt (parse-type! (mut site) (mut c))
+                    n (parse-value! (mut site) (mut c) nt)
+                    (mut i) (instr I-CMPXCHG dst line)]
+                (set! (.type i) t)
+                (set! (.o0 i) pv)
+                (set! (.o1 i) e)
+                (set! (.o2 i) n)
+                (set! (.scratch i) (scratch-bytes! (mut site) 16))
+                (push! (mut (.code site)) i)))
+          (= op "load")
+            (let [atomic (skip-if! (mut c) "atomic")
+                  _ (skip-flags! (mut c))
+                  t (parse-type! (mut site) (mut c))
+                  pt (parse-type! (mut site) (mut c))
+                  pv (parse-value! (mut site) (mut c) pt)
+                  (mut i) (instr (if atomic I-ATOMIC-LOAD I-LOAD) dst line)]
+              (set! (.type i) t)
+              (set! (.o0 i) pv)
+              (when (aggregate? site t)
+                (set! (.scratch i) (scratch! (mut site) t)))
+              (push! (mut (.code site)) i))
+          (= op "extractelement")
+            (let [t (parse-type! (mut site) (mut c))
+                  v (parse-value! (mut site) (mut c) t)
+                  idx (typed! (mut site) (mut c))
+                  (mut i) (instr I-EXTRACTELEMENT dst line)]
+              (when (!= (.kind (ty site t)) VECTOR)
+                (fail "extractelement on a non-vector: " line))
+              (set! (.type i) t)
+              (set! (.o0 i) v)
+              (set! (.o1 i) idx)
+              (push! (mut (.code site)) i))
+          (= op "insertelement")
+            (let [t (parse-type! (mut site) (mut c))
+                  v (parse-value! (mut site) (mut c) t)
+                  e (typed! (mut site) (mut c))
+                  idx (typed! (mut site) (mut c))
+                  (mut i) (instr I-INSERTELEMENT dst line)]
+              (when (!= (.kind (ty site t)) VECTOR)
+                (fail "insertelement on a non-vector: " line))
+              (set! (.type i) t)
+              (set! (.o0 i) v)
+              (set! (.o1 i) e)
+              (set! (.o2 i) idx)
+              (set! (.scratch i) (scratch! (mut site) t))
+              (push! (mut (.code site)) i))
+          (= op "shufflevector")
+            (let [t (parse-type! (mut site) (mut c))
+                  v (parse-value! (mut site) (mut c) t)
+                  t2 (parse-type! (mut site) (mut c))
+                  v2 (parse-value! (mut site) (mut c) t2)
+                  mt (parse-type! (mut site) (mut c))
+                  (mut i) (instr I-SHUFFLE dst line)
+                  start (len (.ints site))]
+              (when (or (!= (.kind (ty site t)) VECTOR)
+                        (!= (.kind (ty site mt)) VECTOR))
+                (fail "shufflevector on non-vector: " line))
+              (let [lanes (.count (ty site mt))]
+                (if (= (peek c) "zeroinitializer")
+                    (do
+                      (next! (mut c))
+                      (for _ (range 0 lanes) (push! (mut (.ints site)) 0)))
+                    (do
+                      (expect! (mut c) "<")
+                      (for _ (range 0 lanes)
+                        (next! (mut c))
+                        (let [tk (next! (mut c))]
+                          (push! (mut (.ints site))
+                                 (if (or (= tk "undef") (= tk "poison"))
+                                     0
+                                     (decimal tk)))))
+                      (expect! (mut c) ">")))
+                (set! (.type i) t)
+                (set! (.type2 i)
+                      (sequence-type! (mut site)
+                                      VECTOR
+                                      (.element (ty site t))
+                                      lanes))
+                (set! (.o0 i) v)
+                (set! (.o1 i) v2)
+                (set! (.start i) start)
+                (set! (.count i) lanes)
+                (set! (.scratch i) (scratch! (mut site) (.type2 i)))
+                (push! (mut (.code site)) i)))
+          (>= (float-code op) 0)
+            (do
+              (skip-flags! (mut c))
+              (let [t (parse-type! (mut site) (mut c))
+                    l (parse-value! (mut site) (mut c) t)
+                    r (parse-value! (mut site) (mut c) t)
+                    (mut i) (instr I-FBIN dst line)]
+                (set! (.sub i) (float-code op))
+                (set! (.type i) t)
+                (set! (.o0 i) l)
+                (set! (.o1 i) r)
+                (when (aggregate? site t)
+                  (set! (.scratch i) (scratch! (mut site) t)))
+                (push! (mut (.code site)) i)))
+          (= op "fneg")
+            (do
+              (skip-flags! (mut c))
+              (let [t (parse-type! (mut site) (mut c))
+                    v (parse-value! (mut site) (mut c) t)
+                    (mut i) (instr I-FNEG dst line)]
+                (set! (.type i) t)
+                (set! (.o0 i) v)
+                (when (aggregate? site t)
+                  (set! (.scratch i) (scratch! (mut site) t)))
+                (push! (mut (.code site)) i)))
+          (or (= op "bitcast") (= op "ptrtoint") (= op "inttoptr"))
+            (let [t (parse-type! (mut site) (mut c))
+                  v (parse-value! (mut site) (mut c) t)]
+              (expect! (mut c) "to")
+              (let [dt (parse-type! (mut site) (mut c))
+                    (mut i) (instr I-BITCAST dst line)]
+                (when (and (= op "bitcast")
+                           (!= (.size (ty site t)) (.size (ty site dt))))
+                  (fail "bitcast between different-size types" ""))
+                (set! (.type i) t)
+                (set! (.type2 i) dt)
+                (set! (.o0 i) v)
+                (set! (.sub i) (if (= op "bitcast") 0 1))
+                (push! (mut (.code site)) i)))
+          (= op "icmp")
+            (do
+              (skip-flags! (mut c))
+              (let [pred (icmp-code (next! (mut c)))
+                    t (parse-type! (mut site) (mut c))
+                    l (parse-value! (mut site) (mut c) t)
+                    r (parse-value! (mut site) (mut c) t)
+                    (mut i) (instr I-ICMP dst line)]
+                (set! (.sub i) pred)
+                (set! (.type i) t)
+                (set! (.o0 i) l)
+                (set! (.o1 i) r)
+                (when (= (.kind (ty site t)) VECTOR)
+                  (set! (.type2 i)
+                        (sequence-type! (mut site)
+                                        VECTOR
+                                        (add-type! (mut site)
+                                                   (int-type 1 false))
+                                        (.count (ty site t))))
+                  (set! (.scratch i) (scratch! (mut site) (.type2 i))))
+                (push! (mut (.code site)) i)))
+          (= op "fcmp")
+            (do
+              (skip-flags! (mut c))
+              (let [pred (fcmp-code (next! (mut c)))
+                    t (parse-type! (mut site) (mut c))
+                    l (parse-value! (mut site) (mut c) t)
+                    r (parse-value! (mut site) (mut c) t)
+                    (mut i) (instr I-FCMP dst line)]
+                (set! (.sub i) pred)
+                (set! (.type i) t)
+                (set! (.o0 i) l)
+                (set! (.o1 i) r)
+                (when (= (.kind (ty site t)) VECTOR)
+                  (set! (.type2 i)
+                        (sequence-type! (mut site)
+                                        VECTOR
+                                        (add-type! (mut site)
+                                                   (int-type 1 false))
+                                        (.count (ty site t))))
+                  (set! (.scratch i) (scratch! (mut site) (.type2 i))))
+                (push! (mut (.code site)) i)))
+          (= op "select")
+            (let [ct (parse-type! (mut site) (mut c))
+                  cv (parse-value! (mut site) (mut c) ct)
+                  t (parse-type! (mut site) (mut c))
+                  l (parse-value! (mut site) (mut c) t)
+                  t2 (parse-type! (mut site) (mut c))
+                  r (parse-value! (mut site) (mut c) t2)
+                  (mut i) (instr I-SELECT dst line)]
+              (set! (.type i) t)
+              (set! (.type2 i) ct)
+              (set! (.o0 i) cv)
+              (set! (.o1 i) l)
+              (set! (.o2 i) r)
+              (when (and (= (.kind (ty site ct)) VECTOR) (aggregate? site t))
+                (set! (.scratch i) (scratch! (mut site) t)))
+              (push! (mut (.code site)) i))
+          (or (= op "sext") (= op "zext") (= op "trunc"))
+            (do
+              (skip-flags! (mut c))
+              (let [t (parse-type! (mut site) (mut c))
+                    v (parse-value! (mut site) (mut c) t)]
+                (expect! (mut c) "to")
+                (let [dt (parse-type! (mut site) (mut c))
+                      (mut i) (instr I-EXTEND dst line)]
+                  (set! (.sub i) (cond (= op "sext") 0 (= op "zext") 1 :else 2))
+                  (set! (.type i) t)
+                  (set! (.type2 i) dt)
+                  (set! (.o0 i) v)
+                  (when (aggregate? site dt)
+                    (set! (.scratch i) (scratch! (mut site) dt)))
+                  (push! (mut (.code site)) i))))
+          (>= (conversion-code op) 0)
+            (do
+              (skip-flags! (mut c))
+              (let [t (parse-type! (mut site) (mut c))
+                    v (parse-value! (mut site) (mut c) t)]
+                (expect! (mut c) "to")
+                (let [dt (parse-type! (mut site) (mut c))
+                      (mut i) (instr I-FCONV dst line)]
+                  (set! (.sub i) (conversion-code op))
+                  (set! (.type i) t)
+                  (set! (.type2 i) dt)
+                  (set! (.o0 i) v)
+                  (when (aggregate? site dt)
+                    (set! (.scratch i) (scratch! (mut site) dt)))
+                  (push! (mut (.code site)) i))))
+          (>= (binary-code op) 0)
+            (do
+              (skip-flags! (mut c))
+              (let [t (parse-type! (mut site) (mut c))
+                    l (parse-value! (mut site) (mut c) t)
+                    r (parse-value! (mut site) (mut c) t)
+                    (mut i) (instr I-IBIN dst line)]
+                (when (and (= (.kind (ty site t)) VECTOR)
+                           (>= (binary-code op) 3)
+                           (<= (binary-code op) 6))
+                  (fail "vector int div/rem not supported: " op))
+                (when (and (= (.kind (ty site t)) INT)
+                           (> (.bits (ty site t)) 64))
+                  (fail "unsupported i128 operation: " op))
+                (set! (.sub i) (binary-code op))
+                (set! (.type i) t)
+                (set! (.o0 i) l)
+                (set! (.o1 i) r)
+                (when (aggregate? site t)
+                  (set! (.scratch i) (scratch! (mut site) t)))
+                (push! (mut (.code site)) i)))
+          (= op "getelementptr")
+            (do
+              (skip-flags! (mut c))
+              (let [et (parse-type! (mut site) (mut c))
+                    pt (parse-type! (mut site) (mut c))
+                    base (parse-value! (mut site) (mut c) pt)
+                    (mut i) (instr I-GEP dst line)
+                    it (parse-type! (mut site) (mut c))
+                    idx (parse-value! (mut site) (mut c) it)
+                    start (len (.ints site))]
+                ; further constant indices step into the aggregate
+                (loop (when (>= (.at c) (len (.toks c))) (break))
+                  (parse-type! (mut site) (mut c))
+                  (push! (mut (.ints site)) (decimal (next! (mut c)))))
+                (set! (.type i) et)
+                (set! (.type2 i) it)
+                (set! (.o0 i) base)
+                (set! (.o1 i) idx)
+                (set! (.start i) start)
+                (set! (.count i) (- (len (.ints site)) start))
+                (when (= (.kind (ty site it)) VECTOR)
+                  (set! (.scratch i)
+                        (scratch-bytes! (mut site) (* 8 (.count (ty site it))))))
+                (push! (mut (.code site)) i)))
+          (= op "call") (compile-call! (mut site) (mut c) dst line)
+          :else (fail "unsupported op: " op))))
+
+(defn scratch-bytes! [(site (mut Site)) (size i64)] (-> i64)
+  (let [at (mem/align-up (.scratch site) 16)]
+    (set! (.scratch site) (+ at size))
+    at))
+
+(defn rmw-code [(op (slice u8))] (-> i64)
+  (cond (= op "xchg") 0
+        (= op "add") 1
+        (= op "sub") 2
+        (= op "and") 3
+        (= op "or") 4
+        (= op "xor") 5
+        (= op "nand") 6
+        (= op "max") 7
+        (= op "min") 8
+        (= op "umax") 9
+        (= op "umin") 10
+        (= op "uinc_wrap") 11
+        (= op "udec_wrap") 12
+        (= op "fadd") 13
+        (= op "fsub") 14
+        (= op "fmax") 15
+        (= op "fmin") 16
+        :else (do (fail "unsupported atomicrmw op: " op) 0)))
+
+(defn icmp-code [(op (slice u8))] (-> i64)
+  (cond (= op "eq") 0
+        (= op "ne") 1
+        (= op "slt") 2
+        (= op "sle") 3
+        (= op "sgt") 4
+        (= op "sge") 5
+        (= op "ult") 6
+        (= op "ule") 7
+        (= op "ugt") 8
+        (= op "uge") 9
+        :else (do (fail "unsupported icmp predicate: " op) 0)))
+
+;; Only the ordered predicates: "one" is lt or gt, both false for a NaN.
+(defn fcmp-code [(op (slice u8))] (-> i64)
+  (cond (= op "oeq") 0
+        (= op "one") 1
+        (= op "olt") 2
+        (= op "ole") 3
+        (= op "ogt") 4
+        (= op "oge") 5
+        :else (do (fail "unsupported fcmp predicate: " op) 0)))
+
+;; The type at a constant index path into an aggregate.
+(defn member-path-type [(site (ref Site)) (t i64) (path (slice i64))] (-> i64)
+  (let [(mut at) t]
+    (for index path
+      (let [tt (ty site at)]
+        (cond (= (.kind tt) STRUCT)
+                (do
+                  (when (>= index (.count tt))
+                    (fail "extractvalue index out of range" ""))
+                  (set! at (get (.members site) (+ (.start tt) (* index 2)))))
+              (or (= (.kind tt) ARRAY) (= (.kind tt) VECTOR))
+                (set! at (.element tt))
+              :else (fail "extract/insert on unsupported aggregate" ""))))
+    at))
+
+(defn member-path-offset [(site (ref Site)) (t i64) (path (slice i64))] (-> i64)
+  (let [(mut at) t
+        (mut offset) 0]
+    (for index path
+      (let [tt (ty site at)]
+        (cond (= (.kind tt) STRUCT)
+                (do
+                  (set! offset
+                        (+ offset
+                           (get (.members site)
+                                (+ (+ (.start tt) (* index 2)) 1))))
+                  (set! at (get (.members site) (+ (.start tt) (* index 2)))))
+              :else
+                (do
+                  (set! offset
+                        (+ offset (* index (.size (ty site (.element tt))))))
+                  (set! at (.element tt))))))
+    offset))
+
+;; Intrinsic calls: the scalar float math intrinsics, and the vector ones the
+;; original implements.
+(defn math-code [(name (slice u8))] (-> i64)
+  (cond (= name "sqrt") 0
+        (= name "fabs") 1
+        (= name "floor") 2
+        (= name "ceil") 3
+        (= name "trunc") 4
+        (= name "round") 5
+        (= name "roundeven") 6
+        (= name "fma") 7
+        (= name "minimum") 8
+        (= name "maximum") 9
+        (= name "copysign") 10
+        (= name "sin") 11
+        (= name "cos") 12
+        (= name "tan") 13
+        (= name "asin") 14
+        (= name "acos") 15
+        (= name "atan") 16
+        (= name "atan2") 17
+        (= name "sinh") 18
+        (= name "cosh") 19
+        (= name "tanh") 20
+        (= name "exp") 21
+        (= name "exp2") 22
+        (= name "log") 23
+        (= name "log2") 24
+        (= name "log10") 25
+        (= name "pow") 26
+        :else -1))
+
+(defn math-arity [(code i64)] (-> i64)
+  (cond (= code 7) 3
+        (or (= code 8) (= code 9) (= code 10) (= code 17) (= code 26)) 2
+        :else 1))
+
+(defn compile-call! [(site (mut Site))
+                     (c (mut Cursor))
+                     (dst i64)
+                     (line (slice u8))] (-> void)
+  (skip-flags! (mut c))
+  (let [rt (parse-type! (mut site) (mut c))
+        callee (next! (mut c))
+        n (len callee)
+        scalar
+          (and (starts-with callee "@llvm.")
+               (> n 10)
+               (let [suffix (subslice callee (- n 4) n)]
+                 (or (= suffix ".f32") (= suffix ".f64"))))
+        code (if scalar (math-code (subslice callee 6 (- n 4))) -1)]
+    (expect! (mut c) "(")
+    (cond (>= code 0)
+            (let [(mut i) (instr I-MATH dst line)]
+              (set! (.sub i) code)
+              (set! (.type i) rt)
+              (set! (.index i)
+                    (if (= (subslice callee (- n 4) n) ".f32") 32 64))
+              (when (>= (math-arity code) 1)
+                (set! (.o0 i) (typed! (mut site) (mut c))))
+              (when (>= (math-arity code) 2)
+                (set! (.o1 i) (typed! (mut site) (mut c))))
+              (when (>= (math-arity code) 3)
+                (set! (.o2 i) (typed! (mut site) (mut c))))
+              (push! (mut (.code site)) i))
+          (= callee "@llvm.fma.v4f32")
+            (let [(mut i) (instr I-VFMA dst line)]
+              (set! (.type i) rt)
+              (set! (.o0 i) (typed! (mut site) (mut c)))
+              (set! (.o1 i) (typed! (mut site) (mut c)))
+              (set! (.o2 i) (typed! (mut site) (mut c)))
+              (set! (.scratch i) (scratch! (mut site) rt))
+              (push! (mut (.code site)) i))
+          (= callee "@llvm.vector.reduce.fadd.v4f32")
+            (let [(mut i) (instr I-REDUCE-FADD dst line)
+                  st (parse-type! (mut site) (mut c))]
+              (when (!= (peek c) "0.0")
+                (fail "reduce.fadd start must be 0.0: " line))
+              (next! (mut c))
+              (let [vt (parse-type! (mut site) (mut c))]
+                (set! (.type i) vt)
+                (set! (.o0 i) (parse-value! (mut site) (mut c) vt))
+                (push! (mut (.code site)) i)))
+          (= callee "@llvm.sqrt.v4f32")
+            (let [(mut i) (instr I-VSQRT dst line)]
+              (set! (.type i) rt)
+              (set! (.o0 i) (typed! (mut site) (mut c)))
+              (set! (.scratch i) (scratch! (mut site) rt))
+              (push! (mut (.code site)) i))
+          (= callee "@llvm.masked.gather.v4i8.v4p0")
+            (let [(mut i) (instr I-GATHER dst line)]
+              (set! (.type i) rt)
+              (set! (.o0 i) (typed! (mut site) (mut c)))
+              (typed! (mut site) (mut c))  ; the immarg alignment
+              (set! (.o1 i) (typed! (mut site) (mut c)))
+              (set! (.o2 i) (typed! (mut site) (mut c)))
+              (set! (.scratch i) (scratch! (mut site) rt))
+              (push! (mut (.code site)) i))
+          :else (fail "unsupported intrinsic: " callee))))
+
+(defn compile! [(site (mut Site))] (-> void)
+  (let [body (.text site)
+        n (len body)
+        (mut start) 0]
+    (for i (range 0 (+ n 1))
+      (when (or (= i n) (= (get body i) 10))
+        (let [line (subslice body start i)]
+          (when (> (len line) 0) (compile-line! (mut site) line)))
+        (set! start (+ i 1))))))
+
+;; Release a site's parsed form and tables.
+(defn free-site! [(site (mut Site))] (-> void)
+  (free! (mut (.types site)))
+  (free! (mut (.members site)))
+  (free! (mut (.args site)))
+  (free! (mut (.code site)))
+  (free! (mut (.names site)))
+  (free! (mut (.ints site)))
+  (free! (mut (.data site)))
+  (mem/free! (p/cast i64 (.state site))))
+
+;; A body is parsed on its first run. Threads may run one body at once: the
+;; first to arrive parses it while the others wait (state 0 unparsed,
+;; 1 parsing, 2 parsed).
+(defn ensure-compiled! [(site (mut Site))] (-> void)
+  (let [state (.state site)]
+    (when (!= (atomic/read state) 2)
+      (if (= (atomic/cas state 0 1) 0)
+          (do (compile! (mut site)) (atomic/store state 2))
+          (loop (when (= (atomic/read state) 2) (break)))))))
+
+;; ============================ atomics ===========================================
+;; Interpreted programs run real threads, so the IR's atomics are performed
+;; atomically. Every width is done on the naturally aligned 8-byte word that
+;; contains it, with a compare-and-swap loop: correct for any mix of widths, since
+;; the hardware's atomics are coherent per byte. An aligned word never crosses a
+;; page, so reading the bytes beside a value is always safe.
+(defn ia-word [(at i64)] (-> i64)
+  (p/iand at -8))
+
+(defn ia-mask [(size i64)] (-> i64)
+  (if (>= size 8) -1 (- (p/ishl 1 (* size 8)) 1)))
+
+(defn ia-extract [(word i64) (at i64) (size i64) (signed bool)] (-> i64)
+  (if (>= size 8)
+      word
+      (let [shift (* (- at (ia-word at)) 8)
+            v (p/iand (mem/lshr word shift) (ia-mask size))
+            bits (* size 8)]
+        (if signed (p/ishr (p/ishl v (- 64 bits)) (- 64 bits)) v))))
+
+(defn ia-insert [(word i64) (at i64) (size i64) (v i64)] (-> i64)
+  (if (>= size 8)
+      v
+      (let [shift (* (- at (ia-word at)) 8)
+            m (p/ishl (ia-mask size) shift)]
+        (p/ior (p/iand word (p/ixor m -1)) (p/iand (p/ishl v shift) m)))))
+
+(defn ia-load [(at i64) (size i64) (signed bool)] (-> i64)
+  (ia-extract (atomic/read (p/cast (ptr i64) (ia-word at))) at size signed))
+
+(defn ia-minmax [(maximum bool) (x f64) (y f64)] (-> f64)
+  (minmax64 maximum x y))
+
+(defn ia-combine [(op i64) (old i64) (v i64) (size i64) (float bool)] (-> i64)
+  (if float
+      (if (= size 4)
+          (let [a (mem/bits->f32 old)
+                b (mem/bits->f32 v)]
+            (mem/f32->bits (cond (= op 0) b
+                                 (= op 13) (+ a b)
+                                 (= op 14) (- a b)
+                                 (= op 15) (minmax32 true a b)
+                                 (= op 16) (minmax32 false a b)
+                                 :else
+                                   (do
+                                     (fail "unsupported atomicrmw op on a float"
+                                           "")
+                                     a))))
+          (let [a (bits->f64 old)
+                b (bits->f64 v)]
+            (f64-bits (cond (= op 0) b
+                            (= op 13) (+ a b)
+                            (= op 14) (- a b)
+                            (= op 15) (minmax64 true a b)
+                            (= op 16) (minmax64 false a b)
+                            :else
+                              (do
+                                (fail "unsupported atomicrmw op on a float" "")
+                                a)))))
+      (let [m (ia-mask size)
+            uold (p/iand old m)
+            uv (p/iand v m)
+            bits (* size 8)
+            sold
+              (if (>= size 8) old (p/ishr (p/ishl old (- 64 bits)) (- 64 bits)))
+            sv (if (>= size 8) v (p/ishr (p/ishl v (- 64 bits)) (- 64 bits)))
+            flip (p/ishl 1 63)]
+        (cond (= op 0) v
+              (= op 1) (+ old v)
+              (= op 2) (- old v)
+              (= op 3) (p/iand old v)
+              (= op 4) (p/ior old v)
+              (= op 5) (p/ixor old v)
+              (= op 6) (p/ixor (p/iand old v) -1)
+              (= op 7) (if (> sold sv) old v)
+              (= op 8) (if (< sold sv) old v)
+              (= op 9) (if (> (p/ixor uold flip) (p/ixor uv flip)) old v)
+              (= op 10) (if (< (p/ixor uold flip) (p/ixor uv flip)) old v)
+              (= op 11)
+                (if (>= (p/ixor uold flip) (p/ixor uv flip)) 0 (+ old 1))
+              (= op 12)
+                (if (or (= uold 0) (> (p/ixor uold flip) (p/ixor uv flip)))
+                    v
+                    (- old 1))
+              :else (do (fail "unsupported atomicrmw op on an integer" "") 0)))))
+
+;; Atomically replace the value at `at` with (op old v); return the old value.
+(defn ia-rmw [(op i64) (at i64) (v i64) (size i64) (signed bool) (float bool)]
+  (-> i64)
+  (let [wp (p/cast (ptr i64) (ia-word at))
+        (mut result) 0]
+    (loop (let [w (atomic/read wp)
+                old (ia-extract w at size signed)
+                new (ia-combine op old v size float)]
+            (when (= (atomic/cas wp w (ia-insert w at size new)) w)
+              (set! result old)
+              (break))))
+    result))
+
+;; cmpxchg: store `desired` when the value equals `expected`; return the old value.
+(defn ia-cmpxchg [(at i64)
+                  (expected i64)
+                  (desired i64)
+                  (size i64)
+                  (signed bool)] (-> i64)
+  (let [wp (p/cast (ptr i64) (ia-word at))
+        m (ia-mask size)
+        (mut result) 0]
+    (loop (let [w (atomic/read wp)
+                old (ia-extract w at size signed)]
+            (if (!= (p/iand old m) (p/iand expected m))
+                (do (set! result old) (break))
+                (when (= (atomic/cas wp w (ia-insert w at size desired)) w)
+                  (set! result old)
+                  (break)))))
+    result))
+
+;; IEEE minimum/maximum: a NaN propagates; for equal operands the bit patterns are
+;; OR'd (minimum: -0 wins) or AND'd (maximum: +0 wins).
+(defn minmax64 [(maximum bool) (x f64) (y f64)] (-> f64)
+  (cond (or (not (p/fcmp-eq x x)) (not (p/fcmp-eq y y))) (p/fadd x y)
+        (p/fcmp-lt x y) (if maximum y x)
+        (p/fcmp-gt x y) (if maximum x y)
+        maximum (bits->f64 (p/iand (f64-bits x) (f64-bits y)))
+        :else (bits->f64 (p/ior (f64-bits x) (f64-bits y)))))
+
+(defn minmax32 [(maximum bool) (x f32) (y f32)] (-> f32)
+  (cond (or (not (p/fcmp-eq x x)) (not (p/fcmp-eq y y))) (p/fadd x y)
+        (p/fcmp-lt x y) (if maximum y x)
+        (p/fcmp-gt x y) (if maximum x y)
+        maximum (mem/bits->f32 (p/iand (mem/f32->bits x) (mem/f32->bits y)))
+        :else (mem/bits->f32 (p/ior (mem/f32->bits x) (mem/f32->bits y)))))
+
+;; The f32 roundings, fabs and copysign go through f64, which is exact for them;
+;; the transcendentals call the f32 function the native backends call.
+;; Ties-to-even is nearbyint: C23 roundeven does not exist in macOS libm.
+(defn math64 [(op i64) (x f64) (y f64) (z f64)] (-> f64)
+  (cond (= op 0) (ir.sqrt x)
+        (= op 1) (ir.fabs x)
+        (= op 2) (ir.floor x)
+        (= op 3) (ir.ceil x)
+        (= op 4) (ir.trunc x)
+        (= op 5) (ir.round x)
+        (= op 6) (ir.nearbyint x)
+        (= op 7) (ir.fma x y z)
+        (= op 8) (minmax64 false x y)
+        (= op 9) (minmax64 true x y)
+        (= op 10) (ir.copysign x y)
+        (= op 11) (ir.sin x)
+        (= op 12) (ir.cos x)
+        (= op 13) (ir.tan x)
+        (= op 14) (ir.asin x)
+        (= op 15) (ir.acos x)
+        (= op 16) (ir.atan x)
+        (= op 17) (ir.atan2 x y)
+        (= op 18) (ir.sinh x)
+        (= op 19) (ir.cosh x)
+        (= op 20) (ir.tanh x)
+        (= op 21) (ir.exp x)
+        (= op 22) (ir.exp2 x)
+        (= op 23) (ir.log x)
+        (= op 24) (ir.log2 x)
+        (= op 25) (ir.log10 x)
+        :else (ir.pow x y)))
+
+(defn math32 [(op i64) (x f32) (y f32) (z f32)] (-> f32)
+  (cond (= op 0) (ir.sqrtf x)
+        (= op 1) (cast f32 (ir.fabs (cast f64 x)))
+        (= op 2) (ir.floorf x)
+        (= op 3) (ir.ceilf x)
+        (= op 4) (ir.truncf x)
+        (= op 5) (cast f32 (ir.round (cast f64 x)))
+        (= op 6) (cast f32 (ir.nearbyint (cast f64 x)))
+        (= op 7) (ir.fmaf x y z)
+        (= op 8) (minmax32 false x y)
+        (= op 9) (minmax32 true x y)
+        (= op 10) (cast f32 (ir.copysign (cast f64 x) (cast f64 y)))
+        (= op 11) (ir.sinf x)
+        (= op 12) (ir.cosf x)
+        (= op 13) (ir.tanf x)
+        (= op 14) (ir.asinf x)
+        (= op 15) (ir.acosf x)
+        (= op 16) (ir.atanf x)
+        (= op 17) (ir.atan2f x y)
+        (= op 18) (ir.sinhf x)
+        (= op 19) (ir.coshf x)
+        (= op 20) (ir.tanhf x)
+        (= op 21) (ir.expf x)
+        (= op 22) (ir.exp2f x)
+        (= op 23) (ir.logf x)
+        (= op 24) (ir.log2f x)
+        (= op 25) (ir.log10f x)
+        :else (ir.powf x y)))
+
+;; ============================ running ===========================================
+(defstruct Run [(vals (ptr i64)) (args (ptr i64)) (scratch i64) (data i64)])
+
+(defn value [(r (ref Run)) (o Operand) (size i64)] (-> i64)
+  (cond (= (.kind o) 0) (load (p/index (.vals r) (.value o)))
+        (= (.kind o) 1) (load (p/index (.args r) (.value o)))
+        (= (.kind o) 2) (.value o)
+        (= (.kind o) 3) (+ (.data r) (.value o))
+        :else (do (fail "an undefined aggregate operand" "") 0)))
+
+(defn set-val! [(r (ref Run)) (dst i64) (v i64)] (-> void)
+  (store! (p/index (.vals r) dst) v))
+
+(defn icmp [(pred i64) (bits i64) (l i64) (r i64)] (-> i64)
+  (let [sl (mem/canon-int l bits true)
+        sr (mem/canon-int r bits true)
+        ul (mem/canon-int l bits false)
+        ur (mem/canon-int r bits false)]
+    (mem/b01 (cond (= pred 0) (= sl sr)
+                   (= pred 1) (!= sl sr)
+                   (= pred 2) (< sl sr)
+                   (= pred 3) (<= sl sr)
+                   (= pred 4) (> sl sr)
+                   (= pred 5) (>= sl sr)
+                   (= pred 6) (mem/ult ul ur)
+                   (= pred 7) (mem/ule ul ur)
+                   (= pred 8) (mem/ult ur ul)
+                   :else (mem/ule ur ul)))))
+
+(defn fcmp [(pred i64) (bits i64) (l i64) (r i64)] (-> i64)
+  (if (= bits 32)
+      (let [x (mem/bits->f32 l)
+            y (mem/bits->f32 r)]
+        (mem/b01 (cond (= pred 0) (p/fcmp-eq x y)
+                       (= pred 1) (or (p/fcmp-lt x y) (p/fcmp-gt x y))
+                       (= pred 2) (p/fcmp-lt x y)
+                       (= pred 3) (p/fcmp-le x y)
+                       (= pred 4) (p/fcmp-gt x y)
+                       :else (p/fcmp-ge x y))))
+      (let [x (bits->f64 l)
+            y (bits->f64 r)]
+        (mem/b01 (cond (= pred 0) (p/fcmp-eq x y)
+                       (= pred 1) (or (p/fcmp-lt x y) (p/fcmp-gt x y))
+                       (= pred 2) (p/fcmp-lt x y)
+                       (= pred 3) (p/fcmp-le x y)
+                       (= pred 4) (p/fcmp-gt x y)
+                       :else (p/fcmp-ge x y))))))
+
+(defn ibin [(op i64) (bits i64) (l i64) (r i64)] (-> i64)
+  (if (= op 12)
+      (mem/canon-int (mem/lshr (mem/canon-int l bits false) (p/iand r 63))
+                     bits
+                     true)
+      (mem/int-binary op bits true l r)))
+
+(defn fconv [(op i64) (v i64) (from i64) (to i64)] (-> i64)
+  (cond (= op 0) (mem/float->int v from (* to 8) true)
+        (= op 1) (mem/float->int v from (* to 8) false)
+        (= op 2) (mem/int->float (mem/canon-int v (* from 8) true) to true)
+        (= op 3) (mem/int->float (mem/canon-int v (* from 8) false) to false)
+        :else (mem/float->float v to from)))
+
+(defn extend [(mode i64) (from i64) (v i64) (to i64)] (-> i64)
+  (cond (= mode 0) (mem/canon-int v from true)
+        (= mode 1) (mem/canon-int v from false)
+        :else (mem/canon-int v to true)))
+
+(defn lane-at [(base i64) (k i64) (size i64)] (-> i64)
+  (mem/mem-load (+ base (* k size)) size false))
+
+(defn set-lane! [(base i64) (k i64) (size i64) (v i64)] (-> void)
+  (mem/mem-store (+ base (* k size)) v size))
+
+;; Store cell `v` of type `t` at `at`.
+(defn store-value! [(site (ref Site)) (at i64) (v i64) (t i64)] (-> void)
+  (let [tt (ty site t)]
+    (cond (= (.kind tt) VOID) 0
+          (aggregate? site t) (mem/memcopy at v (.size tt))
+          :else (mem/mem-store at v (.size tt)))))
+
+(defn load-value [(site (ref Site)) (at i64) (t i64) (dst i64)] (-> i64)
+  (let [tt (ty site t)]
+    (if (aggregate? site t)
+        (do (mem/memcopy dst at (.size tt)) dst)
+        (mem/mem-load at (.size tt) (and (= (.kind tt) INT) (.signed tt))))))
+
+;; Run a body: its result cell (an aggregate result copied to `retbuf`).
+(defn run! [(site (mut Site)) (args (ptr i64)) (retbuf i64)] (-> i64)
+  (ensure-compiled! (mut site))
+  (let [nvals (if (< (len (.names site)) 1) 1 (len (.names site)))
+        ; values and scratch live on this call's stack: they die with the run
+        vals (p/cast (ptr i64) (p/alloc-stack-bytes (cast u64 (* nvals 8))))
+        scratch
+          (p/cast i64 (p/alloc-stack-bytes (cast u64 (+ (.scratch site) 16))))
+        r
+          (Run
+            :vals vals
+            :args args
+            :scratch scratch
+            :data (p/cast i64 (.data (.data site))))
+        (mut result) 0
+        (mut done) false]
+    (for i (.code site)
+      (when done (fail "code after ret: " (.line i)))
+      (let [op (.op i)
+            t (.type i)
+            tt (ty site t)
+            dst (.dst i)
+            out (+ scratch (.scratch i))]
+        (cond (= op I-RET)
+                (do
+                  (set! result
+                        (if (aggregate? site t)
+                            (let [src (operand-value site r (.o0 i) t out)]
+                              (mem/memcopy retbuf src (.size tt))
+                              retbuf)
+                            (let [v (value r (.o0 i) 8)
+                                  rt (ty site (.result site))]
+                              ; the Coil result keeps its own extension
+                              (if (= (.kind rt) INT)
+                                  (mem/canon-int v (.bits rt) (.signed rt))
+                                  v))))
+                  (set! done true))
+              (= op I-RETVOID) (set! done true)
+              (= op I-UNREACHABLE) (set! done true)
+              (= op I-TRAP) (mem/idie "llvm.trap: the program reached a trap")
+              (or (= op I-STORE) (= op I-ATOMIC-STORE))
+                (let [at (value r (.o1 i) 8)
+                      v (operand-value site r (.o0 i) t out)]
+                  (if (= op I-ATOMIC-STORE)
+                      (ia-rmw 0 at v (.size tt) false false)
+                      (store-value! site at v t)))
+              (= op I-LOAD)
+                (set-val! r dst (load-value site (value r (.o0 i) 8) t out))
+              (= op I-ATOMIC-LOAD)
+                (set-val! r
+                          dst
+                          (ia-load (value r (.o0 i) 8) (.size tt) (.signed tt)))
+              (= op I-EXTRACTVALUE)
+                (let [base (operand-value site r (.o0 i) t out)
+                      path
+                        (subslice (slice (.ints site))
+                                  (.start i)
+                                  (+ (.start i) (.count i)))
+                      at (+ base (member-path-offset site t path))]
+                  (set-val! r dst (load-value site at (.type2 i) out)))
+              (= op I-INSERTVALUE)
+                (let [base (operand-value site r (.o0 i) t out)
+                      path
+                        (subslice (slice (.ints site))
+                                  (.start i)
+                                  (+ (.start i) (.count i)))
+                      element (operand-value site r (.o1 i) (.type2 i) out)]
+                  (when (!= base out) (mem/memcopy out base (.size tt)))
+                  (store-value! site
+                                (+ out (member-path-offset site t path))
+                                element
+                                (.type2 i))
+                  (set-val! r dst out))
+              (= op I-ATOMICRMW)
+                (set-val! r
+                          dst
+                          (ia-rmw (.sub i)
+                                  (value r (.o0 i) 8)
+                                  (value r (.o1 i) 8)
+                                  (.size tt)
+                                  (.signed tt)
+                                  (= (.kind tt) FLOAT)))
+              (= op I-CMPXCHG)
+                (let [expected (value r (.o1 i) 8)
+                      old
+                        (ia-cmpxchg (value r (.o0 i) 8)
+                                    expected
+                                    (value r (.o2 i) 8)
+                                    (.size tt)
+                                    (.signed tt))]
+                  (mem/mem-store out old 8)
+                  (mem/mem-store (+ out 8)
+                                 (mem/b01 (= (p/iand old (ia-mask (.size tt)))
+                                             (p/iand expected
+                                                     (ia-mask (.size tt)))))
+                                 8)
+                  (set-val! r dst out))
+              (= op I-EXTRACTELEMENT)
+                (let [lane (ty site (.element tt))
+                      base (operand-value site r (.o0 i) t out)]
+                  (set-val! r
+                            dst
+                            (mem/mem-load (+ base
+                                             (* (value r (.o1 i) 8)
+                                                (.size lane)))
+                                          (.size lane)
+                                          (and (= (.kind lane) INT)
+                                               (.signed lane)))))
+              (= op I-INSERTELEMENT)
+                (let [lane (ty site (.element tt))
+                      base (operand-value site r (.o0 i) t out)]
+                  (when (!= base out) (mem/memcopy out base (.size tt)))
+                  (mem/mem-store (+ out (* (value r (.o2 i) 8) (.size lane)))
+                                 (value r (.o1 i) 8)
+                                 (.size lane))
+                  (set-val! r dst out))
+              (= op I-SHUFFLE)
+                (let [lanes (.count tt)
+                      lb (.size (ty site (.element tt)))
+                      v1 (operand-value site r (.o0 i) t out)
+                      v2 (operand-value site r (.o1 i) t out)]
+                  (for k (range 0 (.count i))
+                    (let [index (get (.ints site) (+ (.start i) k))]
+                      (mem/memcopy (+ out (* k lb))
+                                   (if (< index lanes)
+                                       (+ v1 (* index lb))
+                                       (+ v2 (* (- index lanes) lb)))
+                                   lb)))
+                  (set-val! r dst out))
+              (= op I-FBIN)
+                (if (= (.kind tt) VECTOR)
+                    (let [lb (.size (ty site (.element tt)))
+                          a (operand-value site r (.o0 i) t out)
+                          b (operand-value site r (.o1 i) t out)]
+                      (for k (range 0 (.count tt))
+                        (set-lane! out
+                                   k
+                                   lb
+                                   (mem/float-binary (.sub i)
+                                                     (* lb 8)
+                                                     (lane-at a k lb)
+                                                     (lane-at b k lb))))
+                      (set-val! r dst out))
+                    (if (= (.kind tt) FLOAT)
+                        (set-val! r
+                                  dst
+                                  (mem/float-binary (.sub i)
+                                                    (.bits tt)
+                                                    (value r (.o0 i) 8)
+                                                    (value r (.o1 i) 8)))
+                        (fail "float op on unsupported type: " (.line i))))
+              (= op I-FNEG)
+                (if (= (.kind tt) VECTOR)
+                    (let [lb (.size (ty site (.element tt)))
+                          a (operand-value site r (.o0 i) t out)]
+                      (for k (range 0 (.count tt))
+                        (set-lane! out
+                                   k
+                                   lb
+                                   (p/ixor (lane-at a k lb)
+                                           (p/ishl 1 (- (* lb 8) 1)))))
+                      (set-val! r dst out))
+                    (set-val! r
+                              dst
+                              (p/ixor (value r (.o0 i) 8)
+                                      (p/ishl 1 (- (.bits tt) 1)))))
+              (= op I-BITCAST)
+                ; a value here is an address (aggregate or vector) or a raw bit pattern
+                ; (scalar): a same-size bitcast is a relabel; ptrtoint and inttoptr
+                ; take the destination's width
+                (let [v (value r (.o0 i) 8)
+                      dt (ty site (.type2 i))]
+                  (set-val! r
+                            dst
+                            (if (and (= (.sub i) 1) (= (.kind dt) INT))
+                                (mem/canon-int v (.bits dt) true)
+                                v)))
+              (= op I-ICMP)
+                (if (= (.kind tt) VECTOR)
+                    (let [lane (ty site (.element tt))
+                          lb (.size lane)
+                          a (operand-value site r (.o0 i) t out)
+                          b (operand-value site r (.o1 i) t out)]
+                      (for k (range 0 (.count tt))
+                        (set-lane! out
+                                   k
+                                   1
+                                   (icmp (.sub i)
+                                         (.bits lane)
+                                         (lane-at a k lb)
+                                         (lane-at b k lb))))
+                      (set-val! r dst out))
+                    (if (and (= (.kind tt) INT) (> (.bits tt) 64))
+                        (let [a (operand-value site r (.o0 i) t out)
+                              b (operand-value site r (.o1 i) t out)]
+                          (when (> (.sub i) 1)
+                            (fail "unsupported i128 icmp predicate (only eq/ne supported): "
+                                  (.line i)))
+                          (let [eq
+                                  (and (= (mem/mem-load a 8 false)
+                                          (mem/mem-load b 8 false))
+                                       (= (mem/mem-load (+ a 8) 8 false)
+                                          (mem/mem-load (+ b 8) 8 false)))]
+                            (set-val! r
+                                      dst
+                                      (mem/b01 (if (= (.sub i) 0) eq (not eq))))))
+                        (set-val! r
+                                  dst
+                                  (icmp (.sub i)
+                                        (if (= (.kind tt) PTR) 64 (.bits tt))
+                                        (value r (.o0 i) 8)
+                                        (value r (.o1 i) 8)))))
+              (= op I-FCMP)
+                (if (= (.kind tt) VECTOR)
+                    (let [lb (.size (ty site (.element tt)))
+                          a (operand-value site r (.o0 i) t out)
+                          b (operand-value site r (.o1 i) t out)]
+                      (for k (range 0 (.count tt))
+                        (set-lane! out
+                                   k
+                                   1
+                                   (fcmp (.sub i)
+                                         (* lb 8)
+                                         (lane-at a k lb)
+                                         (lane-at b k lb))))
+                      (set-val! r dst out))
+                    (if (= (.kind tt) FLOAT)
+                        (set-val! r
+                                  dst
+                                  (fcmp (.sub i)
+                                        (.bits tt)
+                                        (value r (.o0 i) 8)
+                                        (value r (.o1 i) 8)))
+                        (fail "fcmp on non-float type: " (.line i))))
+              (= op I-SELECT)
+                (if (= (.kind (ty site (.type2 i))) VECTOR)
+                    (let [lb (.size (ty site (.element tt)))
+                          mask (operand-value site r (.o0 i) (.type2 i) out)
+                          a (operand-value site r (.o1 i) t out)
+                          b (operand-value site r (.o2 i) t out)]
+                      (for k (range 0 (.count tt))
+                        (mem/memcopy (+ out (* k lb))
+                                     (if (!= (lane-at mask k 1) 0)
+                                         (+ a (* k lb))
+                                         (+ b (* k lb)))
+                                     lb))
+                      (set-val! r dst out))
+                    (set-val! r
+                              dst
+                              (if (!= (p/iand (value r (.o0 i) 8) 1) 0)
+                                  (operand-value site r (.o1 i) t out)
+                                  (operand-value site r (.o2 i) t out))))
+              (= op I-EXTEND)
+                (let [dt (ty site (.type2 i))]
+                  (if (= (.kind dt) VECTOR)
+                      (let [st
+                              (if (= (.kind tt) VECTOR)
+                                  (ty site (.element tt))
+                                  tt)
+                            lt (ty site (.element dt))
+                            src (operand-value site r (.o0 i) t out)]
+                        (for k (range 0 (.count dt))
+                          (set-lane! out
+                                     k
+                                     (.size lt)
+                                     (extend (.sub i)
+                                             (.bits st)
+                                             (lane-at src k (.size st))
+                                             (.bits lt))))
+                        (set-val! r dst out))
+                      (set-val! r
+                                dst
+                                (extend (.sub i)
+                                        (.bits tt)
+                                        (value r (.o0 i) 8)
+                                        (.bits dt)))))
+              (= op I-FCONV)
+                (let [dt (ty site (.type2 i))]
+                  (if (= (.kind dt) VECTOR)
+                      (let [st
+                              (if (= (.kind tt) VECTOR)
+                                  (ty site (.element tt))
+                                  tt)
+                            lt (ty site (.element dt))
+                            src (operand-value site r (.o0 i) t out)]
+                        (for k (range 0 (.count dt))
+                          (set-lane! out
+                                     k
+                                     (.size lt)
+                                     (fconv (.sub i)
+                                            (lane-at src k (.size st))
+                                            (.size st)
+                                            (.size lt))))
+                        (set-val! r dst out))
+                      (set-val! r
+                                dst
+                                (fconv (.sub i)
+                                       (value r (.o0 i) 8)
+                                       (.size tt)
+                                       (.size dt)))))
+              (= op I-IBIN)
+                (if (= (.kind tt) VECTOR)
+                    (let [lane (ty site (.element tt))
+                          lb (.size lane)
+                          a (operand-value site r (.o0 i) t out)
+                          b (operand-value site r (.o1 i) t out)]
+                      (for k (range 0 (.count tt))
+                        (set-lane! out
+                                   k
+                                   lb
+                                   (ibin (.sub i)
+                                         (.bits lane)
+                                         (lane-at a k lb)
+                                         (lane-at b k lb))))
+                      (set-val! r dst out))
+                    (set-val! r
+                              dst
+                              (ibin (.sub i)
+                                    (if (= (.kind tt) PTR) 64 (.bits tt))
+                                    (value r (.o0 i) 8)
+                                    (value r (.o1 i) 8))))
+              (= op I-GEP)
+                (let [base (value r (.o0 i) 8)
+                      esize (.size tt)
+                      it (ty site (.type2 i))
+                      path
+                        (subslice (slice (.ints site))
+                                  (.start i)
+                                  (+ (.start i) (.count i)))
+                      inner (member-path-offset site t path)]
+                  (if (= (.kind it) VECTOR)
+                      (let [lane (ty site (.element it))
+                            indices
+                              (operand-value site r (.o1 i) (.type2 i) out)]
+                        (for k (range 0 (.count it))
+                          (mem/mem-store (+ out (* k 8))
+                                         (+ base
+                                            (+ inner
+                                               (* (mem/mem-load (+ indices
+                                                                   (* k
+                                                                      (.size lane)))
+                                                                (.size lane)
+                                                                (.signed lane))
+                                                  esize)))
+                                         8))
+                        (set-val! r dst out))
+                      (set-val! r
+                                dst
+                                (+ base
+                                   (+ inner
+                                      (* (mem/canon-int (value r (.o1 i) 8)
+                                                        (.bits it)
+                                                        true)
+                                         esize))))))
+              (= op I-MATH)
+                (let [x (value r (.o0 i) 8)
+                      y (value r (.o1 i) 8)
+                      z (value r (.o2 i) 8)]
+                  (set-val! r
+                            dst
+                            (if (= (.index i) 32)
+                                (mem/f32->bits (math32 (.sub i)
+                                                       (mem/bits->f32 x)
+                                                       (mem/bits->f32 y)
+                                                       (mem/bits->f32 z)))
+                                (f64-bits (math64 (.sub i)
+                                                  (bits->f64 x)
+                                                  (bits->f64 y)
+                                                  (bits->f64 z))))))
+              (= op I-VFMA)
+                (let [lb (.size (ty site (.element tt)))
+                      a (value r (.o0 i) 8)
+                      b (value r (.o1 i) 8)
+                      c (value r (.o2 i) 8)]
+                  (for k (range 0 (.count tt))
+                    (set-lane! out
+                               k
+                               lb
+                               (if (= lb 4)
+                                   (mem/f32->bits (ir.fmaf (mem/bits->f32 (lane-at a
+                                                                                   k
+                                                                                   4))
+                                                           (mem/bits->f32 (lane-at b
+                                                                                   k
+                                                                                   4))
+                                                           (mem/bits->f32 (lane-at c
+                                                                                   k
+                                                                                   4))))
+                                   (f64-bits (ir.fma (bits->f64 (lane-at a k 8))
+                                                     (bits->f64 (lane-at b k 8))
+                                                     (bits->f64 (lane-at c k 8)))))))
+                  (set-val! r dst out))
+              (= op I-REDUCE-FADD)
+                (let [lb (.size (ty site (.element tt)))
+                      v (operand-value site r (.o0 i) t out)
+                      (mut acc)
+                        (if (= lb 4)
+                            (mem/f32->bits (cast f32 0.0))
+                            (f64-bits 0.0))]
+                  (for k (range 0 (.count tt))
+                    (set! acc
+                          (mem/float-binary 0 (* lb 8) acc (lane-at v k lb))))
+                  (set-val! r dst acc))
+              (= op I-VSQRT)
+                (let [lb (.size (ty site (.element tt)))
+                      v (value r (.o0 i) 8)]
+                  (for k (range 0 (.count tt))
+                    (set-lane! out
+                               k
+                               lb
+                               (if (= lb 4)
+                                   (mem/f32->bits (cast f32
+                                                        (ir.sqrt (cast f64
+                                                                       (mem/bits->f32 (lane-at v
+                                                                                               k
+                                                                                               4))))))
+                                   (f64-bits (ir.sqrt (bits->f64 (lane-at v k 8)))))))
+                  (set-val! r dst out))
+              (= op I-GATHER)
+                (let [lb (.size (ty site (.element tt)))
+                      pointers (value r (.o0 i) 8)
+                      mask (value r (.o1 i) 8)
+                      pass (value r (.o2 i) 8)]
+                  (for k (range 0 (.count tt))
+                    (set-lane! out
+                               k
+                               lb
+                               (if (!= (lane-at mask k 1) 0)
+                                   (mem/mem-load (lane-at pointers k 8)
+                                                 lb
+                                                 false)
+                                   (lane-at pass k lb))))
+                  (set-val! r dst out))
+              :else (fail "unsupported line: " (.line i)))))
+    (when (not done) (fail "body did not ret" ""))
+    result))
+
+;; An operand's value; an undefined or zeroed aggregate is fresh zero bytes.
+(defn operand-value [(site (ref Site))
+                     (r (ref Run))
+                     (o Operand)
+                     (t i64)
+                     (scratch i64)] (-> i64)
+  (value r o 8))

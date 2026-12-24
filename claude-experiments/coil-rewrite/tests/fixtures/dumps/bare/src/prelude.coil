@@ -1,0 +1,9 @@
+(module bare.prelude)
+
+(defprimitive plus :iadd)
+
+(defn pick [(a i64) (b i64)] (-> i64)
+  b)
+
+(defn twice [(value Code)] (-> Code)
+  `(let [x ~value] (plus x x)))

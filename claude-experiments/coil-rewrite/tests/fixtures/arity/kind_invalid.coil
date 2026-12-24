@@ -1,0 +1,6 @@
+(module rewriteKindInvalid)
+
+(defstruct Box [T] [(value T)])
+
+(defn bad [(value (Box 4))] (-> i64)
+  0)

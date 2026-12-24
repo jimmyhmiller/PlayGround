@@ -1,0 +1,36 @@
+(module rewrite.tests.native_providers)
+(import "rewrite.native_providers" :as providers)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "rewrite.project_manifest" :as project)
+
+(deftest flag-tokens-own-their-bytes-and-retain-literal-quote-characters
+  (let [a (malloc-allocator)
+        (mut text) (StrBuf::new a)
+        (mut flags) (ArrayList::new [(slice u8)] a)]
+    (push-str! (mut text) " \t-lm\n-Lsome-path\r\n\"literal\" ")
+    (providers/append-tokens! a (mut flags) (str text))
+    (free! (mut text))
+    (assert-eq (slice flags) ["-lm" "-Lsome-path" "\"literal\""])
+    (for text flags (alloc/free [u8] a text))
+    (free! (mut flags))))
+
+(deftest shell-quoting-preserves-path-metacharacters-and-apostrophes
+  (let [a (malloc-allocator)
+        path
+          (match (temp/path "literal ' ; $provider")
+            (Ok [path] path)
+            (_ (do (assert false) "")))
+        (mut command) (StrBuf::new a)]
+    (push-str! (mut command) "printf safe > ")
+    (providers/shell-quote! (mut command) path)
+    (assert (providers/shell! a (str command)))
+    (match (fs/read-file a path)
+      (Ok [text] (assert-eq text "safe") (alloc/free [u8] a text))
+      (_ (assert false)))
+    (free! (mut command))
+    (temp/remove! path)
+    (temp/free path)))

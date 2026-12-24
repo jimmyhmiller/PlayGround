@@ -1,0 +1,461 @@
+(module rewrite.tests.sources)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as reader)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn add [(store (mut sources/Store)) (path (slice u8)) (src (slice u8))]
+  (-> u32)
+  (match (sources/add! (mut store)
+                       (malloc-allocator)
+                       path
+                       src
+                       (reader/default-reader-config))
+    (Ok [id] id)
+    (Err [_] (do (assert false) 0))))
+
+(defn position [(store sources/Store)
+                (file u32)
+                (offset i64)
+                (line u32)
+                (column u32)] (-> void)
+  (match (sources/location store file offset)
+    (None [] (assert false))
+    (Some [location]
+          (assert-eq (.line location) line)
+          (assert-eq (.column location) column))))
+
+(deftest source-ownership-and-site-stability
+  (let [(mut store) (sources/new (malloc-allocator))
+        (mut src) [(: 97 u8) (: 98 u8) (: 99 u8)]
+        (mut path) [(: 120 u8)]
+        first (add (mut store) path src)]
+    (set! (mut src) 0 (: 122 u8))
+    (set! (mut path) 0 (: 121 u8))
+    (for i (range 0 100) (add (mut store) "another.coil" "42"))
+    (let [file (get (.files store) (cast i64 first))]
+      (assert-eq (slice (.path file)) "x")
+      (assert-eq (slice (.bytes file)) "abc")
+      (match (.tree file)
+        (None [] (assert false))
+        (Some [tree]
+              (match (sources/node store (sources/Site :file first :node 1))
+                (None [] (assert false))
+                (Some [node]
+                      (assert-eq (syntax/text tree (slice (.bytes file)) node)
+                                 "abc"))))))
+    (match (sources/node store (sources/Site :file 100 :node 1))
+      (None [] (assert false))
+      (Some [node] (assert-eq (.tag node) 8)))
+    (match (sources/node store (sources/Site :file 101 :node 1))
+      (None [] (assert true))
+      (Some [_] (assert false)))
+    (sources/free-store! (mut store))
+    (assert-eq (len (.files store)) 0)))
+
+(deftest line-and-byte-column-locations
+  (let [(mut store) (sources/new (malloc-allocator))
+        file (add (mut store) "line.coil" "a\r\nβ\n\n")
+        empty (add (mut store) "empty.coil" "")]
+    (position store file 0 1 1)
+    (position store file 2 1 3)
+    (position store file 3 2 1)
+    (position store file 5 2 3)
+    (position store file 6 3 1)
+    (position store file 7 4 1)
+    (position store empty 0 1 1)
+    (for offset [-1 8]
+      (match (sources/location store file offset)
+        (None [] (assert true))
+        (Some [_] (assert false))))
+    (sources/free-store! (mut store))))
+
+(deftest failed-sources-stay-available-for-diagnostics
+  (let [(mut store) (sources/new (malloc-allocator))]
+    (match (sources/add! (mut store)
+                         (malloc-allocator)
+                         "broken.coil"
+                         "(\n]"
+                         (reader/default-reader-config))
+      (Ok [_] (assert false))
+      (Err [diag]
+           (assert-eq (.source diag) 0)
+           (assert-eq (.lo diag) 2)
+           (position store (cast u32 (.source diag)) (.lo diag) 2 1)
+           (let [file (get (.files store) 0)]
+             (assert-eq (slice (.path file)) "broken.coil")
+             (assert-eq (slice (.bytes file)) "(\n]"))))
+    (assert-eq (add (mut store) "valid.coil" "42") 1)
+    (match (sources/node store (sources/Site :file 0 :node 0))
+      (None [] (assert true))
+      (Some [_] (assert false)))
+    (sources/free-store! (mut store))))
+
+(deftest adopted-source-buffer-is-not-copied
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        bytes (sources/copy-bytes a "(42)")
+        address (.data bytes)]
+    (match (sources/adopt! (mut store)
+                           a
+                           "adopted.coil"
+                           bytes
+                           (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [id]
+          (let [file (get (.files store) (cast i64 id))]
+            (assert (= (.data (.bytes file)) address))
+            (assert-eq (slice (.bytes file)) "(42)"))))
+    (sources/free-store! (mut store))))
+
+(deftest binary-search-positions-match-linear-count
+  (let [a (malloc-allocator)
+        (mut store) (sources/new a)
+        (mut src) (sources/copy-bytes a "")]
+    (for i (range 0 2048)
+      (push! (mut src) (if (= (% i 17) 0) (: 10 u8) (: 97 u8))))
+    (match (sources/adopt! (mut store)
+                           a
+                           "positions.coil"
+                           src
+                           (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [file]
+          (let [(mut line) (: 1 u32)
+                (mut column) (: 1 u32)]
+            (for offset (range 0 2049)
+              (position store file offset line column)
+              (when (< offset 2048)
+                (if (= (% offset 17) 0)
+                    (do (set! line (+ line 1)) (set! column 1))
+                    (set! column (+ column 1))))))))
+    (sources/free-store! (mut store))))
+
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest shared-immutable-files-keep-all-buffers-with-either-close-order
+  (for mode [(: 0 i64) 1]
+    (let [a (malloc-allocator)
+          (mut first) (sources/new a)
+          (mut second) (sources/new a)
+          file (add (mut first) "shared.coil" "(answer 42)\n\"decoded\\ntext\"")
+          original (get (.files first) (cast i64 file))]
+      (assert-eq (p/cast u64 (.lease original)) 0)
+      (let [shared
+              (match (sources/share! (mut second) (mut first) file)
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            alias (get (.files second) (cast i64 shared))]
+        (assert-eq (.data (.path alias)) (.data (.path original)))
+        (assert-eq (.data (.bytes alias)) (.data (.bytes original)))
+        (assert-eq (.data (.lines alias)) (.data (.lines original)))
+        (match (.tree original)
+          (Some [left]
+                (match (.tree alias)
+                  (Some [right]
+                        (assert-eq (.data (.nodes left)) (.data (.nodes right)))
+                        (assert-eq (.data (.numbers left))
+                                   (.data (.numbers right)))
+                        (assert-eq (.data (.texts left)) (.data (.texts right)))
+                        (assert-eq (.data (.bytes left)) (.data (.bytes right))))
+                  (_ (assert false))))
+          (_ (assert false)))
+        (match (sources/share! (mut second) (mut first) file)
+          (Ok [id] (assert-eq id shared))
+          (_ (assert false)))
+        (assert-eq (len (.files second)) 1)
+        (assert-eq (.references (.lease alias)) (: 2 u64))
+        (if (= mode 0)
+            (do
+              (sources/free-store! (mut first))
+              (assert-eq (slice (.bytes (get (.files second) (cast i64 shared))))
+                         "(answer 42)\n\"decoded\\ntext\"")
+              (position second shared 12 2 1)
+              (sources/free-store! (mut second)))
+            (do
+              (sources/free-store! (mut second))
+              (assert-eq (slice (.bytes (get (.files first) (cast i64 file))))
+                         "(answer 42)\n\"decoded\\ntext\"")
+              (sources/free-store! (mut first))))))))
+
+(deftest sharing-chains-retain-one-file-and-deduplicate-each-store
+  (let [a (malloc-allocator)
+        (mut first) (sources/new a)
+        (mut second) (sources/new a)
+        (mut third) (sources/new a)
+        file (add (mut first) "chain.coil" "42")]
+    (match (sources/share! (mut first) (mut first) file)
+      (Ok [id] (assert-eq id file))
+      (_ (assert false)))
+    (assert-eq (p/cast u64 (.lease (get (.files first) (cast i64 file)))) 0)
+    (add (mut second) "other.coil" "0")
+    (let [middle
+            (match (sources/share! (mut second) (mut first) file)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          last
+            (match (sources/share! (mut third) (mut second) middle)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))
+          lease (.lease (get (.files third) (cast i64 last)))]
+      (assert-eq middle (: 1 u32))
+      (assert-eq (.references lease) (: 3 u64))
+      (sources/free-store! (mut second))
+      (assert-eq (.references lease) (: 2 u64))
+      (match (sources/share! (mut third) (mut first) file)
+        (Ok [id] (assert-eq id last))
+        (_ (assert false)))
+      (assert-eq (.references lease) (: 2 u64))
+      (sources/free-store! (mut first))
+      (assert-eq (.references lease) (: 1 u64))
+      (assert-eq (slice (.bytes (get (.files third) (cast i64 last)))) "42")
+      (sources/free-store! (mut third)))))
+
+(import "coil.alloc" :as alloc)
+
+(defstruct AuditAllocator
+  [(parent (dyn alloc/Allocator)) (live i64) (deny-lease bool)])
+
+(impl alloc/Allocator AuditAllocator
+  (allocate [(self (ptr AuditAllocator)) (request (ref alloc/AllocRequest))]
+    (-> (Option (ptr i8)))
+    (if (and (.deny-lease self)
+             (= (.type-id request) (alloc/type-id [sources/FileLease])))
+        (None [(ptr i8)])
+        (match (alloc/raw-alloc (.parent self) (load request))
+          (Some [p] (set! (.live self) (+ (.live self) 1)) (Some p))
+          (_ (None [(ptr i8)])))))
+  (resize [(self (ptr AuditAllocator))
+           (memory (ptr i8))
+           (old (ref alloc/AllocRequest))
+           (new (ref alloc/AllocRequest))] (-> bool)
+    (alloc/raw-resize (.parent self) memory (load old) (load new)))
+  (remap [(self (ptr AuditAllocator))
+          (memory (ptr i8))
+          (old (ref alloc/AllocRequest))
+          (new (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (alloc/raw-remap (.parent self) memory (load old) (load new)))
+  (deallocate [(self (ptr AuditAllocator))
+               (memory (ptr i8))
+               (request (ref alloc/AllocRequest))] (-> i64)
+    (set! (.live self) (- (.live self) 1))
+    (alloc/raw-free (.parent self) memory (load request))))
+
+(deftest shared-files-release-every-allocation-and-fail-without-publishing-aliases
+  (let [(mut audit)
+          (AuditAllocator
+            :parent (malloc-allocator)
+            :live 0
+            :deny-lease true)
+        a (p/make-dyn alloc/Allocator (p/cast (ptr AuditAllocator) (mut audit)))
+        (mut first) (sources/new a)
+        (mut second) (sources/new a)
+        (mut third) (sources/new a)
+        file
+          (match (sources/add! (mut first)
+                               a
+                               "audited"
+                               "42"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        initial (.live audit)]
+    (match (sources/share! (mut second) (mut first) file)
+      (Err [(sources/Allocation)] 0)
+      (_ (assert false)))
+    (assert-eq (.live audit) initial)
+    (assert-eq (len (.files second)) 0)
+    (assert-eq (p/cast u64 (.lease (get (.files first) (cast i64 file)))) 0)
+    (match (sources/share! (mut second) (mut first) 99)
+      (Err [(sources/Missing)] 0)
+      (_ (assert false)))
+    (set! (.deny-lease audit) false)
+    (match (sources/share! (mut second) (mut first) file)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [lease (.lease (get (.files first) (cast i64 file)))]
+      (set! (.references lease) (: 18446744073709551615 u64))
+      (match (sources/share! (mut third) (mut first) file)
+        (Err [(sources/Limit)] 0)
+        (_ (assert false)))
+      (assert-eq (len (.files third)) 0)
+      (set! (.references lease) 2))
+    (sources/free-store! (mut first))
+    (assert (> (.live audit) 0))
+    (sources/free-store! (mut second))
+    (sources/free-store! (mut third))
+    (assert-eq (.live audit) 0)))
+
+(deftest failed-source-buffers-can-be-shared-for-diagnostics
+  (let [a (malloc-allocator)
+        (mut first) (sources/new a)
+        (mut second) (sources/new a)
+        file
+          (match (sources/add! (mut first)
+                               a
+                               "broken.coil"
+                               "(\n"
+                               (reader/default-reader-config))
+            (Err [diag] (cast u32 (.source diag)))
+            (_ (do (assert false) 0)))
+        shared
+          (match (sources/share! (mut second) (mut first) file)
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (sources/free-store! (mut first))
+    (assert-eq (slice (.path (get (.files second) (cast i64 shared))))
+               "broken.coil")
+    (assert-eq (slice (.bytes (get (.files second) (cast i64 shared)))) "(\n")
+    (match (.tree (get (.files second) (cast i64 shared)))
+      (None [] 0)
+      (_ (assert false)))
+    (position second shared 2 2 1)
+    (sources/free-store! (mut second))))
+
+(import "rewrite.syntax_context" :as lexical)
+
+(deftest shared-generated-context-owns-module-bytes-and-releases-with-the-last-lease
+  (let [(mut audit)
+          (AuditAllocator
+            :parent (malloc-allocator)
+            :live 0
+            :deny-lease false)
+        a (p/make-dyn alloc/Allocator (p/cast (ptr AuditAllocator) (mut audit)))
+        (mut first) (sources/new a)
+        (mut second) (sources/new a)
+        file
+          (match (sources/add! (mut first)
+                               a
+                               "context"
+                               "x y"
+                               (reader/default-reader-config))
+            (Ok [id] id)
+            (_ (do (assert false) 0)))
+        (mut tree)
+          (match (.tree (get (.files first) (cast i64 file)))
+            (Some [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        (mut module) (sources/copy-bytes a "definition")]
+    (assert-eq (p/cast u64 (.context tree)) 0)
+    (assert (syntax/set-context! (mut tree) 1 7 (slice module) 1 1 false))
+    (assert (syntax/set-context! (mut tree) 2 8 (slice module) 2 0 false))
+    (free! (mut module))
+    (let [table (.context tree)]
+      (assert-eq (len (.entries (.modules table))) 2))
+    (set! (.tree (elem (mut (.files first)) (cast i64 file))) (Some tree))
+    (let [shared
+            (match (sources/share! (mut second) (mut first) file)
+              (Ok [id] id)
+              (_ (do (assert false) 0)))]
+      (sources/free-store! (mut first))
+      (let [retained
+              (match (.tree (get (.files second) (cast i64 shared)))
+                (Some [tree] tree)
+                (_ (do (assert false) (zeroed syntax/Tree))))]
+        (match (lexical/identity (.context retained) 1)
+          (Some [id]
+                (assert-eq (.scope id) (: 7 u64))
+                (assert-eq (.flags id) (: 1 u8))
+                (assert-eq (lexical/module-name (.context retained) id)
+                           "definition"))
+          (_ (assert false)))))
+    (sources/free-store! (mut second))
+    (assert-eq (.live audit) 0)))
+
+(deftest whole-store-snapshots-preserve-file-ids-and-release-buffers-in-either-order
+  (for close-source-first [false true]
+    (let [(mut first) (sources/new (malloc-allocator))
+          _first (add (mut first) "first.coil" "(one 1)")
+          _second (add (mut first) "second.coil" "(two 2)")
+          (mut second)
+            (match (sources/snapshot! (mut first))
+              (Ok [snapshot] snapshot)
+              (_ (assert false) (sources/new (malloc-allocator))))]
+      (assert-eq (len (.files second)) 2)
+      (for i (range 0 2)
+        (let [original (get (.files first) i)
+              shared (get (.files second) i)]
+          (assert-eq (.data (.bytes original)) (.data (.bytes shared)))
+          (assert-eq (.data (.path original)) (.data (.path shared)))
+          (assert-eq (.data (.lines original)) (.data (.lines shared)))
+          (assert-eq (.references (.lease shared)) (: 2 u64))))
+      (if close-source-first
+          (do
+            (sources/free-store! (mut first))
+            (assert-eq (slice (.bytes (get (.files second) 1))) "(two 2)")
+            (sources/free-store! (mut second)))
+          (do
+            (sources/free-store! (mut second))
+            (assert-eq (slice (.bytes (get (.files first) 1))) "(two 2)")
+            (sources/free-store! (mut first)))))))
+
+(deftest partial-snapshot-failure-releases-all-acquired-leases
+  (let [(mut audit)
+          (AuditAllocator
+            :parent (malloc-allocator)
+            :live 0
+            :deny-lease false)
+        a (p/make-dyn alloc/Allocator (p/cast (ptr AuditAllocator) (mut audit)))
+        (mut first) (sources/new a)
+        (mut other) (sources/new a)
+        _first (add (mut first) "first.coil" "(one 1)")
+        second (add (mut first) "second.coil" "(two 2)")]
+    (match (sources/share! (mut other) (mut first) second)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (let [lease (.lease (get (.files first) (cast i64 second)))]
+      (set! (.references lease) (: 18446744073709551615 u64))
+      (match (sources/snapshot! (mut first))
+        (Err [(sources/Limit)] 0)
+        (Ok [snapshot]
+            (let [(mut snapshot) snapshot] (sources/free-store! (mut snapshot)))
+            (assert false))
+        (_ (assert false)))
+      (assert-eq (.references (.lease (get (.files first) 0))) (: 1 u64))
+      (assert-eq (.references lease) (: 18446744073709551615 u64))
+      (set! (.references lease) 2))
+    (sources/free-store! (mut first))
+    (sources/free-store! (mut other))
+    (assert-eq (.live audit) 0)))
+
+(deftest raw-source-snapshots-keep-bytes-and-lines-without-inventing-syntax
+  (for close-source-first [false true]
+    (let [(mut audit)
+            (AuditAllocator
+              :parent (malloc-allocator)
+              :live 0
+              :deny-lease false)
+          a
+            (p/make-dyn alloc/Allocator
+                        (p/cast (ptr AuditAllocator) (mut audit)))
+          (mut first) (sources/new a)
+          raw
+            (match (sources/adopt-raw! (mut first)
+                                       "foreign.input"
+                                       (sources/copy-bytes a "[\nforeign"))
+              (Some [id] id)
+              (_ (assert false) (: 0 u32)))
+          (mut second)
+            (match (sources/snapshot! (mut first))
+              (Ok [store] store)
+              (_ (assert false) (sources/new a)))]
+      (assert-eq raw (: 0 u32))
+      (assert-eq (len (.files second)) 1)
+      (match (.tree (get (.files first) 0)) (None [] 0) (_ (assert false)))
+      (match (.tree (get (.files second) 0)) (None [] 0) (_ (assert false)))
+      (assert-eq (.data (.bytes (get (.files first) 0)))
+                 (.data (.bytes (get (.files second) 0))))
+      (position first raw 2 2 1)
+      (position second raw 2 2 1)
+      (if close-source-first
+          (do
+            (sources/free-store! (mut first))
+            (assert-eq (slice (.bytes (get (.files second) 0))) "[\nforeign")
+            (assert-eq (slice (.path (get (.files second) 0))) "foreign.input")
+            (sources/free-store! (mut second)))
+          (do
+            (sources/free-store! (mut second))
+            (assert-eq (slice (.bytes (get (.files first) 0))) "[\nforeign")
+            (sources/free-store! (mut first))))
+      (assert-eq (.live audit) 0))))

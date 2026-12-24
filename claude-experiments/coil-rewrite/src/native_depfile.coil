@@ -1,0 +1,59 @@
+(module rewrite.native_depfile)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [StrBuf concat])
+
+(defn free-paths! [(a (dyn Allocator)) (paths (mut (ArrayList (slice u8))))]
+  (-> void)
+  (for path (slice paths) (alloc/free [u8] a path))
+  (free! (mut paths)))
+
+; Clang emits one primary Make rule, optionally followed by -MP phony rules.
+; Decode only its prerequisites. Each returned path belongs to the caller.
+; Backslash-newline joins logical lines; other backslashes escape Make syntax.
+(defn prerequisites [(a (dyn Allocator)) (text (slice u8))]
+  (-> (Option (ArrayList (slice u8))))
+  (let [(mut paths) (ArrayList::new [(slice u8)] a)
+        (mut token) (StrBuf::new a)
+        (mut at) 0
+        (mut rule) false
+        (mut valid) true
+        (mut done) false]
+    (while (and (< at (len text)) (not done))
+      (let [byte (get text at)]
+        (set! at (+ at 1))
+        (cond (= byte 92)
+                (if (< at (len text))
+                    (let [next (get text at)]
+                      (cond (= next 10) (set! at (+ at 1))
+                            (and (= next 13)
+                                 (< (+ at 1) (len text))
+                                 (= (get text (+ at 1)) 10))
+                              (set! at (+ at 2))
+                            (or (= next 32)
+                                (= next 9)
+                                (= next 35)
+                                (= next 58)
+                                (= next 92))
+                              (do
+                                (when rule (push! (mut token) next))
+                                (set! at (+ at 1)))
+                            :else (when rule (push! (mut token) byte))))
+                    (set! valid false))
+              (and (not rule) (= byte 58)) (set! rule true)
+              (or (= byte 10) (= byte 13) (= byte 35)) (set! done true)
+              (and rule (or (= byte 32) (= byte 9)))
+                (when (> (len (str token)) 0)
+                  (match (concat a (str token) "")
+                    (Some [path] (push! (mut paths) path))
+                    (_ (set! valid false)))
+                  (clear! (mut (.bytes token))))
+              (and rule (= byte 36) (< at (len text)) (= (get text at) 36))
+                (do (push! (mut token) byte) (set! at (+ at 1)))
+              :else (when rule (push! (mut token) byte)))))
+    (when (> (len (str token)) 0)
+      (match (concat a (str token) "")
+        (Some [path] (push! (mut paths) path))
+        (_ (set! valid false))))
+    (free! (mut token))
+    (if (and valid rule) (Some paths) (do (free-paths! a (mut paths)) (None)))))

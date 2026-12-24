@@ -1,0 +1,10 @@
+(defstruct Buf [(const N i64)] [(n i64)])
+
+(defn cap [(const N i64)] [(b (Buf N))] (-> i64)
+  (+ N (.n b)))
+
+(defn flag [(const B bool)] [] (-> i64)
+  (if B 1 2))
+
+(defn main [] (-> i64)
+  (+ (cap (Buf [(const 5)] :n 1)) (flag [(const true)]) (flag [(const false)])))

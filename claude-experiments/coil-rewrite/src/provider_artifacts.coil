@@ -1,0 +1,589 @@
+(module rewrite.provider_artifacts)
+(import "rewrite.digest" :as hash)
+(import "rewrite.artifacts" :as artifacts)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.files" :as files)
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :use [StrBuf format! to-cstr from-cstr starts-with])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; A provider artifact: a reader provider compiled once into a native image,
+; published under the identity of everything that went into it, and loaded by
+; later compilations instead of compiling the provider. Its directory holds the
+; image and its metadata; the identity (the key, the directory's name) covers
+; the provider and entry, this compiler, the host, the target, the options and
+; every source the compilation read, by content digest -- never a timestamp.
+;
+; The image is an AOT metaprogram image (llvm_meta's): it reaches the host
+; through slots its `rewrite.meta.bind` entry fills. The metadata also records
+; what a loading compilation replays to reproduce the build's preparation
+; without compiling: the metaprogram calls it expanded, and the quote templates
+; the image names by ID.
+(extern mkdtemp :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern rmdir :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern rename :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(extern dlopen :cc (cc/C) [(ptr i8) i32] (-> (ptr i8)))
+
+(extern dlsym :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern dlerror :cc (cc/C) [] (-> (ptr i8)))
+
+(defstruct Input [(path (slice u8)) (digest (slice u8))])
+
+(defstruct Dependency [(owner u32) (name (slice u8))])
+
+(defstruct Template
+  [(file u32) (node u32) (display (slice u8)) (module (slice u8))])
+
+(defstruct Metadata
+  [(provider (slice u8))
+   (entry (slice u8))
+   (sdk (slice u8))
+   (host (slice u8))
+   (target (slice u8))
+   (options (slice u8))
+   (key (slice u8))
+   (image (slice u8))
+   (inputs (ArrayList Input))
+   (dependencies (ArrayList Dependency))
+   (templates (ArrayList Template))])
+
+(defn metadata [(a (dyn Allocator))] (-> Metadata)
+  (Metadata
+    :provider ""
+    :entry ""
+    :sdk ""
+    :host ""
+    :target ""
+    :options ""
+    :key ""
+    :image ""
+    :inputs (ArrayList::new [Input] a)
+    :dependencies (ArrayList::new [Dependency] a)
+    :templates (ArrayList::new [Template] a)))
+
+(defn image-name [] (-> (slice u8))
+  (if (artifacts/linux-host? (alloc/malloc-allocator)) "image.so" "image.dylib"))
+
+(defn host [] (-> (slice u8))
+  (if (artifacts/linux-host? (alloc/malloc-allocator))
+      "native-linux"
+      "native-darwin"))
+
+(defn join [(a (dyn Allocator)) (parts (slice (slice u8)))] (-> (slice u8))
+  (let [(mut text) (StrBuf::new a)]
+    (for part parts (push-str! (mut text) part))
+    (str text)))
+
+(defn exists? [(a (dyn Allocator)) (path (slice u8))] (-> bool)
+  (= (access (to-cstr a path) 0) 0))
+
+; ---- digests -------------------------------------------------------------------
+(defn bytes-digest [(a (dyn Allocator)) (bytes (slice u8))] (-> (slice u8))
+  (let [(mut state) (zeroed hash/Sha256)]
+    (hash/sha256-init! (p/cast (ptr hash/Sha256) (mut state)))
+    (hash/sha256-update! (p/cast (ptr hash/Sha256) (mut state)) bytes)
+    (hash/sha256-hex a (p/cast (ptr hash/Sha256) (mut state)))))
+
+(defn file-digest [(a (dyn Allocator)) (path (slice u8))]
+  (-> (Result (slice u8) (slice u8)))
+  (match (files/read-owned a path)
+    (Err [_] (Err (join a ["cannot open artifact dependency: " path])))
+    (Ok [bytes]
+        (let [(mut bytes) bytes
+              digest (bytes-digest a (slice bytes))]
+          (free! (mut bytes))
+          (Ok digest)))))
+
+;; Length-prefixed fields: concatenation alone allows ambiguous tuples.
+(defn field! [(state (ptr hash/Sha256)) (bytes (slice u8))] (-> void)
+  (let [(mut length) (zeroed (array u8 8))
+        n (cast u64 (len bytes))]
+    (for i (range 0 8)
+      (store! (p/index length i)
+              (cast u8 (p/iand (>> n (cast u64 (* i 8))) (: 255 u64)))))
+    (hash/sha256-update! state (slice::new [u8] (p/cast (ptr u8) length) 8))
+    (hash/sha256-update! state bytes)))
+
+(defn sorted-inputs [(a (dyn Allocator)) (inputs (ArrayList Input))]
+  (-> (ArrayList Input))
+  (let [(mut sorted) (ArrayList::new [Input] a)]
+    (for item inputs
+      (let [(mut at) (len sorted)]
+        (push! (mut sorted) item)
+        (loop (when (= at 0) (break))
+          (let [prior (get sorted (- at 1))]
+            (when (not (less? (.path item) (.path prior))) (break))
+            (set! (mut sorted) at prior)
+            (set! at (- at 1))))
+        (set! (mut sorted) at item)))
+    sorted))
+
+(defn less? [(x (slice u8)) (y (slice u8))] (-> bool)
+  (block :less
+    (for i (range 0 (if (< (len x) (len y)) (len x) (len y)))
+      (when (!= (get x i) (get y i)) (break :less (< (get x i) (get y i)))))
+    (< (len x) (len y))))
+
+(defn key [(a (dyn Allocator)) (m Metadata)] (-> (slice u8))
+  (let [(mut state) (zeroed hash/Sha256)
+        at (p/cast (ptr hash/Sha256) (mut state))
+        (mut sorted) (sorted-inputs a (.inputs m))]
+    (hash/sha256-init! at)
+    (field! at "coil-rewrite-provider-artifact-v1")
+    (field! at (.provider m))
+    (field! at (.entry m))
+    (field! at (.sdk m))
+    (field! at (.host m))
+    (field! at (.target m))
+    (field! at (.options m))
+    (for item sorted (field! at (.path item)) (field! at (.digest item)))
+    (free! (mut sorted))
+    (hash/sha256-hex a at)))
+
+(defn validate-inputs [(a (dyn Allocator)) (inputs (ArrayList Input))]
+  (-> (Result bool (slice u8)))
+  (block :validate
+    (for item inputs
+      (match (file-digest a (.path item))
+        (Err [message] (break :validate (Err message)))
+        (Ok [actual]
+            (when (!= actual (.digest item))
+              (break
+                :validate
+                  (Err (join a
+                             ["stale provider artifact; changed dependency: "
+                              (.path item)])))))))
+    (Ok true)))
+
+; ---- the compiler's identity -----------------------------------------------------
+; An artifact is current only for the compiler that built it, named by the
+; content hash its linker recorded in its own image: Mach-O's LC_UUID, ELF's
+; GNU build-id, read from memory.
+(defn hex [(a (dyn Allocator)) (bytes (ptr u8)) (n i64)] (-> (slice u8))
+  (let [digits "0123456789abcdef"
+        (mut text) (StrBuf::new a)]
+    (for i (range 0 n)
+      (let [byte (cast i64 (load (p/index bytes i)))]
+        (push! (mut text) (get digits (p/ishr byte 4)))
+        (push! (mut text) (get digits (p/iand byte 15)))))
+    (str text)))
+
+(defn read-u32 [(at (ptr u8))] (-> i64)
+  (cast i64 (load (p/cast (ptr u32) at))))
+
+(defn read-u64 [(at (ptr u8))] (-> i64)
+  (p/cast i64 (load (p/cast (ptr u64) at))))
+
+(defn macho-uuid [(a (dyn Allocator)) (header (ptr u8))] (-> (slice u8))
+  (if (or (= (p/cast u64 header) 0) (!= (read-u32 header) 4277009103))
+      ""
+      (let [count (read-u32 (p/index header 16))
+            (mut at) 32
+            (mut found) ""]
+        (for _ (range 0 count)
+          (let [command (p/index header at)]
+            (when (and (= (read-u32 command) 27) (= (len found) 0))
+              (set! found (hex a (p/index command 8) 16)))
+            (set! at (+ at (read-u32 (p/index command 4))))))
+        found)))
+
+(defn elf-build-id [(a (dyn Allocator)) (phdr u64) (phnum u64)] (-> (slice u8))
+  (let [headers (p/cast (ptr u8) phdr)
+        n (cast i64 phnum)
+        (mut bias) 0
+        (mut found) ""]
+    (when (!= phdr 0)
+      (for i (range 0 n)
+        (let [h (p/index headers (* i 56))]
+          (when (= (read-u32 h) 6)
+            (set! bias (- (p/cast i64 phdr) (read-u64 (p/index h 16)))))))
+      (for i (range 0 n)
+        (let [h (p/index headers (* i 56))]
+          (when (and (= (read-u32 h) 4) (= (len found) 0))
+            (let [start (+ bias (read-u64 (p/index h 16)))
+                  end (+ start (read-u64 (p/index h 40)))
+                  (mut at) start]
+              (loop (when (> (+ at 12) end) (break))
+                (let [note (p/cast (ptr u8) at)
+                      namesz (read-u32 note)
+                      descsz (read-u32 (p/index note 4))
+                      kind (read-u32 (p/index note 8))
+                      name-at (+ at 12)
+                      desc-at (+ name-at (p/iand (+ namesz 3) -4))]
+                  (when (and (= kind 3)
+                             (= namesz 4)
+                             (= (read-u32 (p/cast (ptr u8) name-at)) 5590599))
+                    (set! found (hex a (p/cast (ptr u8) desc-at) descsz))
+                    (break))
+                  (set! at (+ desc-at (p/iand (+ descsz 3) -4))))))))))
+    found))
+
+;; hygiene: each branch declares the same names; strip the quote context so the
+;; module resolves the selected declarations by their plain names.
+(defn image-build-id-abi [] (-> Code)
+  (os/os-pick `(do
+                 (extern ~(p/syntax->datum `getauxval)
+                         :cc
+                         (cc/C)
+                         [u64]
+                         (-> u64))
+                 (defn ~(p/syntax->datum `image-build-id) [(a (dyn Allocator))]
+                   (-> (slice u8))
+                   (elf-build-id a (getauxval (: 3 u64)) (getauxval (: 5 u64)))))
+              `(do
+                 (extern ~(p/syntax->datum `_dyld_get_image_header)
+                         :cc
+                         (cc/C)
+                         [u32]
+                         (-> (ptr u8)))
+                 (defn ~(p/syntax->datum `image-build-id) [(a (dyn Allocator))]
+                   (-> (slice u8))
+                   (macho-uuid a (_dyld_get_image_header (: 0 u32)))))
+              `(defn ~(p/syntax->datum `image-build-id) [(a (dyn Allocator))]
+                 (-> (slice u8))
+                 "")))
+
+(meta (image-build-id-abi))
+
+(defn sdk [(a (dyn Allocator))] (-> (Result (slice u8) (slice u8)))
+  (let [linked (image-build-id a)]
+    (if (> (len linked) 0)
+        (Ok (join a ["build-id:" linked]))
+        (Err "this compiler's image records no build identity, so no provider artifact can name it"))))
+
+; ---- metadata ----------------------------------------------------------------------
+; Text: a schema line, then one `NAME HEX...` line per field and list item, every
+; value its bytes in hexadecimal so no value can break the framing.
+(const SCHEMA "coil-rewrite-provider-metadata-v1")
+
+(defn put! [(out (mut StrBuf)) (name (slice u8)) (values (slice (slice u8)))]
+  (-> void)
+  (push-str! (mut out) name)
+  (for value values
+    (push-str! (mut out) " ")
+    (let [digits "0123456789abcdef"]
+      (if (= (len value) 0)
+          (push-str! (mut out) "-")
+          (for byte value
+            (push! (mut out) (get digits (cast i64 (>> byte (: 4 u8)))))
+            (push! (mut out) (get digits (cast i64 (p/iand byte (: 15 u8)))))))))
+  (push-str! (mut out) "\n"))
+
+(defn number [(a (dyn Allocator)) (value u64)] (-> (slice u8))
+  (let [(mut text) (StrBuf::new a)] (format! (mut text) "{}" value) (str text)))
+
+(defn encode [(a (dyn Allocator)) (m Metadata)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) SCHEMA)
+    (push-str! (mut out) "\n")
+    (put! (mut out) "provider" [(.provider m)])
+    (put! (mut out) "entry" [(.entry m)])
+    (put! (mut out) "sdk" [(.sdk m)])
+    (put! (mut out) "host" [(.host m)])
+    (put! (mut out) "target" [(.target m)])
+    (put! (mut out) "options" [(.options m)])
+    (put! (mut out) "key" [(.key m)])
+    (put! (mut out) "image" [(.image m)])
+    (for item (.inputs m)
+      (put! (mut out) "input" [(.path item) (.digest item)]))
+    (for item (.dependencies m)
+      (put! (mut out)
+            "dependency"
+            [(number a (cast u64 (.owner item))) (.name item)]))
+    (for item (.templates m)
+      (put! (mut out)
+            "template"
+            [(number a (cast u64 (.file item)))
+             (number a (cast u64 (.node item)))
+             (.display item)
+             (.module item)]))
+    (str out)))
+
+(defn nibble [(byte u8)] (-> i64)
+  (cond (and (>= byte 48) (<= byte 57)) (cast i64 (- byte 48))
+        (and (>= byte 97) (<= byte 102)) (cast i64 (+ (- byte 97) 10))
+        :else -1))
+
+(defn unhex [(a (dyn Allocator)) (text (slice u8))] (-> (Option (slice u8)))
+  (block :decode
+    (when (= text "-") (break :decode (Some "")))
+    (when (!= (p/urem (cast u64 (len text)) (: 2 u64)) 0)
+      (break :decode (None)))
+    (let [(mut out) (StrBuf::new a)]
+      (for i (range 0 (/ (len text) 2))
+        (let [high (nibble (get text (* i 2)))
+              low (nibble (get text (+ (* i 2) 1)))]
+          (when (or (< high 0) (< low 0)) (break :decode (None)))
+          (push! (mut out) (cast u8 (+ (* high 16) low)))))
+      (Some (str out)))))
+
+(defn parse-number [(text (slice u8))] (-> (Option u64))
+  (block :parse
+    (when (= (len text) 0) (break :parse (None)))
+    (let [(mut value) (: 0 u64)]
+      (for byte text
+        (when (or (< byte 48) (> byte 57)) (break :parse (None)))
+        (set! value (+ (* value 10) (cast u64 (- byte 48)))))
+      (Some value))))
+
+(defn decode [(a (dyn Allocator)) (bytes (slice u8))]
+  (-> (Result Metadata (slice u8)))
+  (block
+    :decode
+      (let [(mut m) (metadata a)
+            (mut start) 0
+            (mut first) true
+            bad "malformed provider artifact metadata"]
+        (for end (range 0 (+ (len bytes) 1))
+          (when (or (= end (len bytes)) (= (get bytes end) 10))
+            (let [line (subslice bytes start end)
+                  (mut fields) (ArrayList::new [(slice u8)] a)
+                  (mut at) 0]
+              (set! start (+ end 1))
+              (cond first
+                      (do
+                        (when (!= line SCHEMA) (break :decode (Err bad)))
+                        (set! first false))
+                    (= (len line) 0) 0
+                    :else
+                      (do
+                        (for i (range 0 (+ (len line) 1))
+                          (when (or (= i (len line)) (= (get line i) 32))
+                            (push! (mut fields) (subslice line at i))
+                            (set! at (+ i 1))))
+                        (let [name (get fields 0)
+                              (mut values) (ArrayList::new [(slice u8)] a)]
+                          (for i (range 1 (len fields))
+                            (match (unhex a (get fields i))
+                              (Some [value] (push! (mut values) value))
+                              (_ (break :decode (Err bad)))))
+                          (cond (and (= (len values) 1) (= name "provider"))
+                                  (set! (.provider m) (get values 0))
+                                (and (= (len values) 1) (= name "entry"))
+                                  (set! (.entry m) (get values 0))
+                                (and (= (len values) 1) (= name "sdk"))
+                                  (set! (.sdk m) (get values 0))
+                                (and (= (len values) 1) (= name "host"))
+                                  (set! (.host m) (get values 0))
+                                (and (= (len values) 1) (= name "target"))
+                                  (set! (.target m) (get values 0))
+                                (and (= (len values) 1) (= name "options"))
+                                  (set! (.options m) (get values 0))
+                                (and (= (len values) 1) (= name "key"))
+                                  (set! (.key m) (get values 0))
+                                (and (= (len values) 1) (= name "image"))
+                                  (set! (.image m) (get values 0))
+                                (and (= (len values) 2) (= name "input"))
+                                  (push! (mut (.inputs m))
+                                         (Input
+                                           :path (get values 0)
+                                           :digest (get values 1)))
+                                (and (= (len values) 2) (= name "dependency"))
+                                  (match (parse-number (get values 0))
+                                    (Some [owner]
+                                          (push! (mut (.dependencies m))
+                                                 (Dependency
+                                                   :owner (cast u32 owner)
+                                                   :name (get values 1))))
+                                    (_ (break :decode (Err bad))))
+                                (and (= (len values) 4) (= name "template"))
+                                  (match (parse-number (get values 0))
+                                    (Some [file]
+                                          (match (parse-number (get values 1))
+                                            (Some [node]
+                                                  (push! (mut (.templates m))
+                                                         (Template
+                                                           :file (cast u32 file)
+                                                           :node (cast u32 node)
+                                                           :display
+                                                             (get values 2)
+                                                           :module
+                                                             (get values 3))))
+                                            (_ (break :decode (Err bad)))))
+                                    (_ (break :decode (Err bad))))
+                                :else (break :decode (Err bad)))))))))
+        (when first (break :decode (Err bad)))
+        (Ok m))))
+
+(defn read-metadata [(a (dyn Allocator)) (directory (slice u8))]
+  (-> (Result Metadata (slice u8)))
+  (let [path (join a [directory "/metadata"])]
+    (match (files/read-owned a path)
+      (Err [_] (Err (join a ["cannot open provider metadata: " path])))
+      (Ok [bytes] (decode a (slice bytes))))))
+
+; ---- publication -------------------------------------------------------------------
+;; A cache hit is a complete, validated artifact, never the existence of a
+;; directory alone; a damaged one is refused, not overwritten.
+(defn reuse [(a (dyn Allocator)) (directory (slice u8)) (expected Metadata)]
+  (-> (Result (slice u8) (slice u8)))
+  (block
+    :reuse
+      (let [m
+              (match (read-metadata a directory)
+                (Ok [m] m)
+                (Err [message] (break :reuse (Err message))))]
+        (when (or (!= (.key m) (.key expected)) (!= (.key m) (key a m)))
+          (break :reuse (Err "existing provider artifact identity mismatch")))
+        (match (validate-inputs a (.inputs m))
+          (Err [message] (break :reuse (Err message)))
+          (_ 0))
+        (match (file-digest a (join a [directory "/" (image-name)]))
+          (Ok [digest]
+              (when (!= digest (.image m))
+                (break
+                  :reuse
+                    (Err "existing provider artifact native image digest mismatch"))))
+          (Err [message] (break :reuse (Err message))))
+        (Ok directory))))
+
+(defn destination [(a (dyn Allocator)) (root (slice u8)) (m Metadata)]
+  (-> (slice u8))
+  (join a [root "/" (.key m)]))
+
+(defn remove-staging! [(a (dyn Allocator)) (directory (slice u8))] (-> void)
+  (for name ["unit.o" (image-name) "metadata"]
+    (unlink (to-cstr a (join a [directory "/" name]))))
+  (rmdir (to-cstr a directory)))
+
+;; Publish OBJECT, the provider's image object, with M (its image digest still
+;; unset) under ROOT, an existing directory: stage beside the destination,
+;; link the image, write the metadata, and publish the pair with one rename.
+(defn publish! [(a (dyn Allocator))
+                (root (slice u8))
+                (m (mut Metadata))
+                (object (ptr i8))] (-> (Result (slice u8) (slice u8)))
+  (block
+    :publish
+      (let [final (destination a root (load m))
+            template (to-cstr a (join a [root "/." (.key m) ".XXXXXX"]))]
+        (when (= (p/cast u64 (mkdtemp template)) 0)
+          (break
+            :publish
+              (Err "cannot create provider staging directory; output root must exist")))
+        (let [staging (from-cstr template)
+              object-path (join a [staging "/unit.o"])
+              image-path (join a [staging "/" (image-name)])
+              linux (artifacts/linux-host? a)
+              result
+                (block :stage
+                  (match (fs/write-file a object-path (target/bytes object))
+                    (Err [_]
+                         (break
+                           :stage
+                             (Err [(slice u8) (slice u8)]
+                                  "provider object emission failed")))
+                    (_ 0))
+                  (let [(mut args) (ArrayList::new [(slice u8)] a)]
+                    (push! (mut args) (if linux "-shared" "-dynamiclib"))
+                    (push! (mut args) object-path)
+                    (push! (mut args) "-o")
+                    (push! (mut args) image-path)
+                    (when (not linux)
+                      (push! (mut args) "-Wl,-undefined,dynamic_lookup"))
+                    (match (artifacts/tool! a
+                                            "cc"
+                                            (slice args)
+                                            (artifacts/ordinary-shape artifacts/SHARED))
+                      (Err [_]
+                           (break
+                             :stage
+                               (Err [(slice u8) (slice u8)]
+                                    "provider native linking failed")))
+                      (_ 0)))
+                  (unlink (to-cstr a object-path))
+                  (set! (.image m)
+                        (match (file-digest a image-path)
+                          (Ok [digest] digest)
+                          (Err [message] (break :stage (Err message)))))
+                  (match (validate-inputs a (.inputs m))
+                    (Err [message] (break :stage (Err message)))
+                    (_ 0))
+                  (match (fs/write-file a
+                                        (join a [staging "/metadata"])
+                                        (encode a (load m)))
+                    (Err [_]
+                         (break
+                           :stage
+                             (Err [(slice u8) (slice u8)]
+                                  "cannot write provider metadata")))
+                    (_ 0))
+                  (if (= (rename (to-cstr a staging) (to-cstr a final)) 0)
+                      (Ok [(slice u8) (slice u8)] final)
+                      (if (exists? a final)
+                          (reuse a final (load m))
+                          (Err "cannot publish provider artifact into the selected root"))))]
+          (when (exists? a staging) (remove-staging! a staging))
+          result))))
+
+; ---- loading -----------------------------------------------------------------------
+(defstruct Loaded
+  [(metadata Metadata) (handle (ptr i8)) (bind (ptr i8)) (entry (ptr i8))])
+
+;; Open DIRECTORY's artifact for a compilation of OPTIONS: refused when it is
+;; stale (another compiler, host, target or configuration; a changed source)
+;; or damaged.
+(defn open [(a (dyn Allocator))
+            (directory (slice u8))
+            (target-triple (slice u8))
+            (options (slice u8))]
+  (-> (Result Loaded (slice u8)))
+  (block
+    :open
+      (let [m
+              (match (read-metadata a directory)
+                (Ok [m] m)
+                (Err [message] (break :open (Err message))))
+            identity
+              (match (sdk a)
+                (Ok [id] id)
+                (Err [message] (break :open (Err message))))
+            image (join a [directory "/" (image-name)])]
+        (when (not (and (= (.sdk m) identity)
+                        (= (.host m) (host))
+                        (= (.target m) target-triple)
+                        (= (.options m) options)))
+          (break
+            :open
+              (Err "stale provider artifact: compiler SDK, target or configuration differs; rebuild the provider")))
+        (when (!= (.key m) (key a m))
+          (break
+            :open (Err "provider artifact identity does not match its metadata")))
+        (match (validate-inputs a (.inputs m))
+          (Err [message] (break :open (Err message)))
+          (_ 0))
+        (match (file-digest a image)
+          (Ok [digest]
+              (when (!= digest (.image m))
+                (break
+                  :open (Err "provider artifact native image digest mismatch"))))
+          (Err [message] (break :open (Err message))))
+        (let [handle (dlopen (to-cstr a image) 2)]
+          (when (= (p/cast u64 handle) 0)
+            (break
+              :open
+                (Err (join a
+                           ["cannot load provider artifact image: "
+                            (from-cstr (dlerror))]))))
+          (let [bind (dlsym handle c"rewrite.meta.bind")
+                entry (dlsym handle c"rewrite.macro")]
+            (when (or (= (p/cast u64 bind) 0) (= (p/cast u64 entry) 0))
+              (break :open (Err "provider artifact entry symbol missing")))
+            (Ok (Loaded
+                  :metadata m
+                  :handle handle
+                  :bind bind
+                  :entry entry)))))))

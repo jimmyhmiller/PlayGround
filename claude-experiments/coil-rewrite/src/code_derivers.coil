@@ -1,0 +1,79 @@
+(module rewrite.code_derivers)
+(import "rewrite.code" :as code)
+(import "rewrite.code_fields" :as fields)
+(import "rewrite.code_type_syntax" :as syntax)
+(import "rewrite.derive_registration" :as registry)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.loader" :as loader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.code_program" :as program)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Borrowed only for native execution; the engine owns the generation's table.
+(defstruct View
+  [(entries (ptr (HashMap u32 registry/Entry)))
+   (index (ptr declarations/Index))])
+
+(defn error! [(context (ref code/Context)) (error registry/Error)]
+  (-> code/Error)
+  (match error
+    (registry/Invalid [_ message]
+                      (match (code/message! (.alc (.regions context)) message)
+                        (Some [owned] (code/Reported owned))
+                        (_ (code/Capacity))))))
+
+(defn query! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (view (ptr View))
+              (trait (ptr i8))
+              (target (ptr i8))
+              (caller u32)] (-> (Result (ptr i8) code/Error))
+  (try
+    (when (or (= (p/cast u64 source) 0) (= (p/cast u64 view) 0))
+      (break :try (Err (code/MissingEnvironment))))
+    (when (not (code/symbol? (try! (code/tag context trait))))
+      (break :try (Err (code/Expected (try! (code/origin-of context trait))))))
+    (let [trait-owner
+            (try! (fields/resolve-head-mask! context source trait caller 64))
+          head (try! (fields/head! (mut context) target))
+          target-owner (try! (fields/resolve-head! context source head caller))
+          env
+            (resolver/Environment
+              :bindings
+                (match (.table source)
+                  (Some [table] table)
+                  (_ (break :try (Err (code/MissingEnvironment)))))
+              :graph (.graph source)
+              :store (.store source)
+              :symbols (.symbols source)
+              :index (load (.index view)))
+          site (get (load (.entries view)) trait-owner)]
+      (match site
+        (Some [entry]
+              (match (registry/select (load (.entries view))
+                                      env
+                                      trait-owner
+                                      target-owner
+                                      (code/symbol? (try! (code/tag context
+                                                                    target)))
+                                      (.site entry))
+                (Ok [owner]
+                    (syntax/named! (mut context)
+                                   (load source)
+                                   (load (.index view))
+                                   owner))
+                (Err [error] (Err (error! context error)))))
+        (_ (let [(mut text) (StrBuf::new (.alc (.regions context)))]
+             (push-str! (mut text)
+                        "derive: no deriver is registered for trait '")
+             (program/qualified! (mut text) (load source) trait-owner)
+             (push-str! (mut text)
+                        "' — declare one with (defderive …), and check that the module declaring it is imported here")
+             (let [message (code/message! (.alc (.regions context)) (str text))]
+               (free! (mut text))
+               (match message
+                 (Some [message] (Err (code/Reported message)))
+                 (_ (Err (code/Capacity)))))))))))

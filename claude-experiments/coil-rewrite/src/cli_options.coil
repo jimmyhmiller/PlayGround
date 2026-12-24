@@ -1,0 +1,621 @@
+(module rewrite.cli_options)
+
+; Shared pre-dispatch options and explicit/environment unit registry.
+; Original c228dd539b4d semantics with command-owned state.
+(import "rewrite.project_manifest" :as project :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use * :exclude [parse-int])
+(import "coil.reader" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.io" :use *)
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "rewrite.trace" :as trace)
+(import "coil.scratch" :as scratch)
+(import "rewrite.prebuilt_units" :use [PrebuiltUnit UnitSource])
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern setenv :cc (cc/C) [(ptr i8) (ptr i8) i32] (-> i32))
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+
+(extern dlopen :cc (cc/C) [(ptr i8) i32] (-> (ptr i8)))
+
+(extern unsetenv :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern dlerror :cc (cc/C) [] (-> (ptr i8)))
+
+(defstruct Options
+  [(backend i64)
+   (reader-artifact (slice u8))
+   (units (ptr (ArrayList PrebuiltUnit)))])
+
+(defn me-host-linux? [] (-> bool)
+  (= (access c"/proc/self/maps" 0) 0))
+
+(defn me-dylib-ext [] (-> (slice u8))
+  (if (me-host-linux?) ".so" ".dylib"))
+
+(defn hexd [(d i64)] (-> i64)
+  (if (< d 10) (primitive/iadd d 48) (primitive/iadd d 87)))
+
+(defn dump-dec-mag [(w (ptr Writer)) (n i64)] (-> i64)
+  (if (< n 10)
+      (wb w (primitive/iadd n 48))
+      (do
+        (dump-dec-mag w (primitive/udiv n 10))
+        (wb w (primitive/iadd (primitive/urem n 10) 48)))))
+
+(defn dump-dec [(w (ptr Writer)) (n i64)] (-> i64)
+  (if (< n 0)
+      (do (wb w 45) (dump-dec-mag w (primitive/isub 0 n)))
+      (dump-dec-mag w n)))
+
+(defn dump-span-field [(w (ptr Writer)) (v i64)] (-> i64)
+  (if (< v 0) (wb w 68) (dump-dec w v)))
+
+(defn dump-span [(w (ptr Writer)) (source i64) (lo i64) (hi i64) (ctxt i64)]
+  (-> i64)
+  (wb w 64)
+  (dump-span-field w source)
+  (wb w 58)
+  (dump-span-field w lo)
+  (wb w 58)
+  (dump-span-field w hi)
+  (wb w 58)
+  (dump-span-field w ctxt))
+
+(defn hex2 [(w (ptr Writer)) (b i64)] (-> i64)
+  (wb w (hexd (primitive/iand (primitive/ishr b 4) 15)))
+  (wb w (hexd (primitive/iand b 15))))
+
+(defn esc-write [(w (ptr Writer)) (s (slice u8))] (-> i64)
+  (let [(mut i) 0
+        n (len s)]
+    (loop (if (>= (load i) n)
+              (break)
+              (do
+                (let [b (primitive/cast i64 (get s (load i)))]
+                  (cond (= b 92) (ps w "\\\\")
+                        (= b 34) (ps w "\\\"")
+                        (= b 10) (ps w "\\n")
+                        (= b 9) (ps w "\\t")
+                        (= b 13) (ps w "\\r")
+                        (and (>= b 32)
+                             (<= b 126))
+                          (wb w b)
+                        :else (do (ps w "\\x") (hex2 w b))))
+                (set! i (primitive/iadd (load i) 1))))))
+  0)
+
+(defn dump-error [(w (ptr Writer)) (d (ptr Diag))] (-> i64)
+  (ps w "(error")
+  (dump-span w
+             (.source d)
+             (.lo d)
+             (.hi d)
+             (.ctxt d))
+  (ps w " \"")
+  (esc-write w (.msg d))
+  (ps w "\")"))
+
+(defn declared-module [(forms (ptr (ArrayList Sexp)))] (-> (Option (slice u8)))
+  (let [(mut result) (None [(slice u8)])]
+    (for [i 0 (len (load forms))]
+      (match (.kind (elem forms i))
+        (KList [items]
+               (when (> (len (load items)) 0)
+                 (match (.kind (elem items 0))
+                   (KSym [head]
+                         (when (= head "module")
+                           (when (> (len (load items)) 1)
+                             (match (.kind (elem items 1))
+                               (KSym [name] (set! result (Some name)))
+                               (_ 0)))
+                           (break)))
+                   (_ 0))))
+        (_ 0)))
+    result))
+
+(defn unit-backend-name [(backend i64)] (-> (slice u8))
+  (cond (= backend 1) "llvm"
+        (= backend 2) "arm64"
+        (= backend 5) "x64"
+        (= backend 4) "wasm"
+        :else "unknown"))
+
+(defn argv-backend [(argc i32) (argv (ptr (ptr i8))) (default-backend i64)]
+  (-> i64)
+  (let [(mut backend) default-backend
+        (mut i) 2]
+    (loop (if (>= (load i) (primitive/cast i64 argc)) (break) 0)
+      (let [arg (from-cstr (load (index argv (load i))))]
+        (when (= arg "--") (break))
+        (when (and (= arg "--backend")
+                   (< (+ (load i) 1) (primitive/cast i64 argc)))
+          (let [bn (from-cstr (load (index argv (+ (load i) 1))))]
+            (set! backend
+                  (cond (= bn "arm64") 2
+                        (= bn "wasm") 4
+                        (or (= bn "x64") (= bn "x86_64")) 5
+                        :else 1)))
+          0)
+        (set! i (+ (load i) 1))))
+    (load backend)))
+
+(defn unit-recorded-backend [(a (dyn Allocator)) (dir (slice u8))]
+  (-> (slice u8))
+  (let [lines
+          (split a
+                 (read-file a (to-cstr a (path-join a dir "unit.key")))
+                 "\n")
+        (mut found) ""]
+    (for [i 0 (len (load lines))]
+      (let [line (get (load lines) i)]
+        (when (and (> (len line) 8) (= (subslice line 0 8) "backend "))
+          (set! found (subslice line 8 (len line)))
+          0))
+      0)
+    (load found)))
+
+(defn flag-takes-value? [(arg (slice u8))] (-> bool)
+  (cond (= arg "-o") true
+        (= arg "--profile") true
+        (= arg "--link-flag") true
+        (= arg "--runtime-link-flag") true
+        (= arg "--dep-package") true
+        (= arg "--dep-name") true
+        (= arg "--dep-requires") true
+        (= arg "--dep-link") true
+        (= arg "--dep-native-pkg") true
+        (= arg "--dep-native-command") true
+        (= arg "--target") true
+        (= arg "--use") true
+        (= arg "--reader-artifact") true
+        (= arg "--unit") true
+        (= arg "--emit-header") true
+        (= arg "--backend") true
+        (= arg "--test-roots-file") true
+        (= arg "--run-in") true
+        (= arg "--trace-macro") true
+        (= arg "--macro-expansion-limit") true
+        false))
+
+(defn argv-option-count [(argc i32) (argv (ptr (ptr i8)))] (-> i32)
+  (let [(mut i) 2]
+    (loop (if (>= (load i) (primitive/cast i64 argc)) (break) 0)
+      (let [arg (from-cstr (load (index argv (load i))))]
+        (when (= arg "--") (break))
+        (set! i (+ (load i) (if (flag-takes-value? arg) 2 1)))))
+    (primitive/cast i32
+                    (if (> (load i) (primitive/cast i64 argc))
+                        (primitive/cast i64 argc)
+                        (load i)))))
+
+(defn argv-has-flag? [(argc i32) (argv (ptr (ptr i8))) (want (slice u8))]
+  (-> bool)
+  (let [option-count (argv-option-count argc argv)
+        (mut i) 2
+        (mut found) false]
+    (loop (if (or (load found) (>= (load i) (primitive/cast i64 option-count)))
+              (break)
+              (do
+                (when (= (from-cstr (load (index argv (load i))))
+                         want)
+                  (set! found true)
+                  0)
+                (set! i (primitive/iadd (load i) 1)))))
+    (load found)))
+
+; Last value before the public argv separator, matching shared CLI scans.
+(defn argv-option-value [(argc i32) (argv (ptr (ptr i8))) (want (slice u8))]
+  (-> (slice u8))
+  (let [count (cast i64 (argv-option-count argc argv))
+        (mut i) 2
+        (mut value) ""]
+    (while (< (+ i 1) count)
+      (when (= (from-cstr (load (index argv i))) want)
+        (set! value (from-cstr (load (index argv (+ i 1))))))
+      (set! i (+ i 1)))
+    value))
+
+(defn require-option-values! [(argc i32) (argv (ptr (ptr i8)))] (-> void)
+  (let [(mut i) 1]
+    (loop (when (>= i (primitive/cast i64 argc)) (break))
+      (let [arg (from-cstr (load (index argv i)))]
+        (when (= arg "--") (break))
+        (when (and (flag-takes-value? arg)
+                   (>= (+ i 1) (primitive/cast i64 argc)))
+          (ps (stderr) "error: option '")
+          (ps (stderr) arg)
+          (ps (stderr) "' requires a value\n")
+          (exit 2))
+        (set! i (+ i 1))))))
+
+(defn check-profile-flag! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))]
+  (-> i64)
+  (when (and (argv-has-flag? argc argv "--profile")
+             (and (= (primitive/cast i64 (getenv c"COIL_NAMESPACE_ROOTS"))
+                     0)
+                  (= (len (read-file a c"Coil.toml")) 0)))
+    (ps (stderr)
+        "error: --profile selects a [profile.NAME] from Coil.toml, and there is no Coil.toml here\n")
+    (exit 2)
+    0)
+  0)
+
+(defn apply-macro-debug-flags! [(a (dyn Allocator))
+                                (argc i32)
+                                (argv (ptr (ptr i8)))] (-> i64)
+  (let [option-count (argv-option-count argc argv)
+        (mut i) 2]
+    (loop (if (>= (load i) (primitive/cast i64 option-count))
+              (break)
+              (let [arg (from-cstr (load (index argv (load i))))]
+                (cond (= arg "--trace-macros")
+                        (do
+                          (setenv c"COIL_TRACE_MACROS" c"*" 1)
+                          (set! i (primitive/iadd (load i) 1))
+                          0)
+                      (or (= arg "--trace-macro")
+                          (= arg "--macro-expansion-limit"))
+                        (if (>= (primitive/iadd (load i) 1)
+                                (primitive/cast i64 option-count))
+                            (let [w (stderr)]
+                              (ps w "error: ")
+                              (ps w arg)
+                              (ps w " requires a value\n")
+                              (exit 1)
+                              0)
+                            (let [value
+                                    (from-cstr (load (index argv
+                                                            (primitive/iadd (load i)
+                                                                            1))))]
+                              (if (= arg "--trace-macro")
+                                  (setenv c"COIL_TRACE_MACROS"
+                                          (to-cstr a value)
+                                          1)
+                                  (match (parse-int value)
+                                    (Some [n]
+                                          (if (> n 0)
+                                              (setenv c"COIL_MACRO_EXPANSION_LIMIT"
+                                                      (to-cstr a value)
+                                                      1)
+                                              (let [w (stderr)]
+                                                (ps w
+                                                    "error: --macro-expansion-limit requires a positive integer\n")
+                                                (exit 1)
+                                                0)))
+                                    (None []
+                                          (let [w (stderr)]
+                                            (ps w
+                                                "error: --macro-expansion-limit requires a positive integer\n")
+                                            (exit 1)
+                                            0))))
+                              (set! i (primitive/iadd (load i) 2))
+                              0))
+                      :else (do (set! i (primitive/iadd (load i) 1)) 0))))))
+  0)
+
+; Register a `--test-roots-file <path>` from argv, for the subcommands that compile in
+; this process. `check` is the one that needs it: a project check loads every selected
+; test file as an extra root of ONE program (load-test-roots!)
+
+(defn apply-reader-artifact-flag! [(a (dyn Allocator))
+                                   (argc i32)
+                                   (argv (ptr (ptr i8)))
+                                   (options (mut Options))] (-> i64)
+  (let [(mut i) 2]
+    (loop (if (>= (load i) (primitive/cast i64 argc)) (break) 0)
+      (let [arg (from-cstr (load (index argv (load i))))]
+        (when (= arg "--") (break))
+        (when (= arg "--reader-artifact")
+          (when (or (>= (+ (load i) 1) (primitive/cast i64 argc))
+                    (> (len (.reader-artifact options)) 0))
+            (ps (stderr)
+                "error: --reader-artifact expects exactly one artifact directory\n")
+            (exit 1))
+          (set! (.reader-artifact options)
+                (sconcat a
+                         (from-cstr (load (index argv (+ (load i) 1))))
+                         ""))
+          0)
+        (set! i (+ (load i) (if (flag-takes-value? arg) 2 1))))))
+  0)
+
+(defn unit-backend-compatible? [(a (dyn Allocator))
+                                (dir (slice u8))
+                                (strict bool)
+                                (backend i64)] (-> bool)
+  (let [want (unit-backend-name backend)
+        have (unit-recorded-backend a dir)]
+    (cond (!= (access (to-cstr a (path-join a dir "unit.key")) 0)
+              (: 0 i32))
+            true
+          (= have want) true
+          (not strict) false
+          :else
+            (let [w (stderr)]
+              (ps w "error: --unit ")
+              (ps w dir)
+              (if (= (len have) 0)
+                  (ps w
+                      ": the unit does not record the backend that built it (an older coil wrote it)\n")
+                  (do
+                    (ps w ": built with the ")
+                    (ps w have)
+                    (ps w " backend, but this build uses ")
+                    (ps w want)
+                    (wb w 10)
+                    0))
+              (ps w
+                  "  a unit's object follows its backend's calling convention, so it only links into a build by that backend\n")
+              (ps w "  rebuild it: coil build-unit ENTRY.coil -o ")
+              (ps w dir)
+              (ps w " --backend ")
+              (ps w want)
+              (wb w 10)
+              (exit 1)
+              false))))
+
+(defn register-unit-files! [(a (dyn Allocator))
+                            (dir (slice u8))
+                            (units (mut (ArrayList PrebuiltUnit)))
+                            (strict bool)
+                            (backend i64)] (-> i64)
+  (let [iface-path (path-join a dir "interface.coil")
+        obj (path-join a dir "unit.o")
+        dylib (path-join a dir (sconcat a "unit" (me-dylib-ext)))]
+    (if (or (!= (access (to-cstr a iface-path) 0) (: 0 i32))
+            (!= (access (to-cstr a obj) 0) (: 0 i32)))
+        (if strict
+            (do
+              (ps (stderr) "error: --unit ")
+              (ps (stderr) dir)
+              (ps (stderr)
+                  ": not a prebuilt unit (expected interface.coil and unit.o, as `coil build-unit` writes)\n")
+              (exit 1)
+              1)
+            0)  ; a manifest-cached unit that is not there yet: fall back to source
+        (let [text (read-src-rc a (to-cstr a iface-path) 1)]
+          (match (read-all a text 0)
+            (Err [d]
+                 (let [(mut dp) d]
+                   (ps (stderr) "error: --unit ")
+                   (ps (stderr) dir)
+                   (ps (stderr) ": interface.coil does not read:\n")
+                   (dump-error (stderr) (mut dp))
+                   (exit 1)
+                   1))
+            (Ok [forms]
+                (match (declared-module forms)
+                  (None []
+                        (do
+                          (ps (stderr) "error: --unit ")
+                          (ps (stderr) dir)
+                          (ps (stderr) ": interface.coil declares no module\n")
+                          (exit 1)
+                          1))
+                  (Some [ns]
+                        (do
+                          ; RTLD_NOW | RTLD_GLOBAL: the symbols must be visible to
+                          ; every image loaded after, including a metaprogram dylib
+                          ; linked with undefined references to them.
+                          (when (= (access (to-cstr a dylib) 0)
+                                   (: 0 i32))
+                            (when (= (primitive/cast i64
+                                                     (dlopen (to-cstr a dylib)
+                                                             (if (me-host-linux?)
+                                                                 258
+                                                                 10)))
+                                     0)
+                              (ps (stderr) "error: --unit ")
+                              (ps (stderr) dir)
+                              (ps (stderr) ": could not load ")
+                              (ps (stderr) dylib)
+                              (ps (stderr) " into the compiler\n")
+                              ; The undefined symbol the loader tripped over is
+                              ; ONLY in dlerror(); without it this reads as "the
+                              ; file is bad" when the real fault is the host not
+                              ; exporting what the unit left undefined.
+                              (let [why (dlerror)]
+                                (unless (= (primitive/cast i64 why)
+                                           0)
+                                  (ps (stderr) "  ")
+                                  (ps (stderr) (from-cstr why))
+                                  (wb (stderr) 10)
+                                  0))
+                              (exit 1))
+                            0)
+                          (push! (mut units)
+                                 (PrebuiltUnit :module
+                                               ns
+                                               :dir
+                                               dir
+                                               :object
+                                               obj
+                                               :dylib
+                                               dylib
+                                               ; An explicit `--unit` links unconditionally; a
+                                               ; unit made available (COIL_UNITS, the shipped
+                                               ; coil.jit) links only when its module is imported.
+                                               :used
+                                               strict
+                                               :pending
+                                               false
+                                               :backend
+                                               backend
+                                               :source
+                                               (UnitSource
+                                                 :text text
+                                                 :incdir dir
+                                                 :disp
+                                                   (sconcat3 a "<unit:" ns ">"))))
+                          1)))))))))
+
+; ---- the shipped coil.jit units ---------------------------------------------
+; The toolchain provides one coil.jit unit PER BACKEND beside its library,
+; `<prefix>/lib/coil/units/<backend>/coil.compiler.jit_api`, each emitted by its
+; own backend. `dev.py install` warms the default backend's unit; any other is
+; built the first time a program built by that backend imports coil.jit, and is
+; linked from then on. Only in an installed layout -- in a checkout the compiler
+; sources are what is being edited, and a stale unit must never shadow them
+; (unit-fresh-for? re-hashes every recorded source, so an edited installed
+; source makes the unit stale too)
+
+(defn register-unit-dir! [(a (dyn Allocator))
+                          (dir (slice u8))
+                          (units (mut (ArrayList PrebuiltUnit)))
+                          (strict bool)
+                          (backend i64)] (-> i64)
+  (if (unit-backend-compatible? a dir strict backend)
+      (register-unit-files! a dir (mut units) strict backend)
+      0))
+
+(defn apply-unit-flags! [(a (dyn Allocator))
+                         (argc i32)
+                         (argv (ptr (ptr i8)))
+                         (backend i64)] (-> (ptr (ArrayList PrebuiltUnit)))
+  (let [units
+          (box! a (ArrayList PrebuiltUnit) (ArrayList::new [PrebuiltUnit] a))
+        env (getenv c"COIL_UNITS")]
+    (unless (= (primitive/cast i64 env) 0)
+      (let [dirs (split a (from-cstr env) ":")]
+        (for [i 0 (len (load dirs))]
+          (let [dir (get (load dirs) i)]
+            (when (> (len dir) 0)
+              (register-unit-dir! a dir units false backend)
+              0)))))
+    (let [(mut i) 2]
+      (loop (when (>= i (primitive/cast i64 argc)) (break))
+        (let [arg (from-cstr (load (index argv i)))]
+          (when (= arg "--") (break))
+          (when (= arg "--unit")
+            (when (>= (+ i 1) (primitive/cast i64 argc))
+              (ps (stderr)
+                  "error: --unit expects a directory written by `coil build-unit`\n")
+              (exit 1))
+            (register-unit-dir! a
+                                (from-cstr (load (index argv (+ i 1))))
+                                units
+                                true
+                                backend)
+            0)
+          (set! i (+ i 1)))))
+    units))
+
+(defn prepare! [(a (dyn Allocator)) (argc i32) (argv (ptr (ptr i8)))]
+  (-> Options)
+  (let [(mut options)
+          (Options
+            :backend (argv-backend argc argv 1)
+            :reader-artifact ""
+            :units (primitive/cast (ptr (ArrayList PrebuiltUnit)) 0))]
+    (reset-inherited-test-project-env! a)
+    (check-profile-flag! a argc argv)
+    (apply-macro-debug-flags! a argc argv)
+    (apply-reader-artifact-flag! a argc argv (mut options))
+    (set! (.units options) (apply-unit-flags! a argc argv (.backend options)))
+    options))
+
+(defn read-file-opt [(a (dyn Allocator)) (path (ptr i8))]
+  (-> (Option (slice u8)))
+  (match (fs/read-file a (from-cstr path)) (Ok [bytes] (Some bytes)) (_ (None))))
+
+(defn read-src-rc [(a (dyn Allocator)) (path (ptr i8)) (rc i64)] (-> (slice u8))
+  (if (dir? path)
+      (let [w (stderr)]
+        (ps w "error: '")
+        (ps w (from-cstr path))
+        (ps w "' is a directory, not a source file")
+        (wb w 10)
+        (ps w
+            "note: `coil run`, `build` and `check` take a directory only when it holds a Coil.toml")
+        (wb w 10)
+        (exit (primitive/cast i32 rc))
+        "")
+      (match (read-file-opt a path)
+        (Some [s] s)
+        (None []
+              (let [w (stderr)]
+                (ps w "error: no such file: '")
+                (ps w (from-cstr path))
+                (ps w "'")
+                (wb w 10)
+                (exit (primitive/cast i32 rc))
+                "")))))
+
+(defn shipped-unit-isolated-vars [] (-> (slice u8))
+  "COIL_NAMESPACE_ROOTS COIL_NAMESPACE_EXCLUDES COIL_READERS COIL_MODULE_MAP COIL_MANIFEST_PROVIDERS COIL_MANIFEST_PATH COIL_PACKAGE_NAME COIL_UNITS COIL_WORKSPACE_PACKAGES COIL_STDLIB COIL_STDLIB_PROFILE COIL_PRELUDE COIL_CORE_PROVIDERS")
+
+(defn reset-inherited-test-project-env! [(a (dyn Allocator))] (-> i64)
+  (let [marker (getenv c"COIL_TEST_CHILD")]
+    (if (= (primitive/cast i64 marker) 0)
+        0
+        (let [names (split a (shipped-unit-isolated-vars) " ")
+              envp (os/spawn-envp)
+              (mut deps) (ArrayList::new [(slice u8)] a)
+              (mut kept) (ArrayList::new [(ptr i8)] a)
+              (mut i) 0]
+          ; Collect names before mutating libc's environment. Some libcs move
+          ; their environment pointer array when unsetenv removes an entry.
+          (unless (= (primitive/cast i64 envp) 0)
+            (loop (let [entryp (load (index envp (load i)))]
+                    (if (= (primitive/cast i64 entryp) 0)
+                        (break)
+                        (let [entry (from-cstr entryp)]
+                          (match (find entry "=")
+                            (None [] 0)
+                            (Some [end]
+                                  (let [name (subslice entry 0 end)]
+                                    (let [(mut project?)
+                                            (or (= name "COIL_TEST_CHILD")
+                                                (starts-with name "COIL_DEP_"))]
+                                      (when (starts-with name "COIL_DEP_")
+                                        (push! (mut deps) (sconcat a name ""))
+                                        0)
+                                      (for [j 0 (len (load names))]
+                                        (when (= name (get (load names) j))
+                                          (set! project? true)
+                                          0)
+                                        0)
+                                      (unless (load project?)
+                                        (push! (mut kept) (to-cstr a entry))
+                                        0)))))
+                          (set! i (+ (load i) 1))))))
+            0)
+          (push! (mut kept) (primitive/cast (ptr i8) 0))
+          (os/publish-envp! (.data (load kept)))
+          (unsetenv c"COIL_TEST_CHILD")
+          (for [j 0 (len (load names))]
+            (unsetenv (to-cstr a (get (load names) j)))
+            0)
+          (for [j 0 (len (load deps))]
+            (unsetenv (to-cstr a (get (load deps) j)))
+            0)
+          0))))
+
+; Run `coil build-unit ENTRY -o OUT --backend B -O3 --quiet` as a child, from
+; OUT's parent directory (which holds no manifest)
+
+(defn enable-timings! [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut i) 2]
+    (loop (when (>= i (primitive/cast i64 argc)) (break))
+      (let [arg (from-cstr (load (index argv i)))]
+        (when (= arg "--") (break))
+        (when (= arg "--timings") (trace/timings-enable!) (break))
+        (set! i (+ i 1)))))
+  0)
+
+(defn prepare-command! [(a (dyn Allocator))
+                        (argc i32)
+                        (argv (ptr (ptr i8)))
+                        (arena (ptr scratch/ScratchArena))] (-> Options)
+  (require-option-values! argc argv)
+  (enable-timings! argc argv)
+  (let [span (trace/span-begin "driver.manifest" arena)] (trace/span-end span))
+  (prepare! a argc argv))

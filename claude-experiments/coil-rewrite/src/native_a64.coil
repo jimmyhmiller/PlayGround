@@ -1,0 +1,679 @@
+(module rewrite.native_a64)
+(import "rewrite.native_bytes" :as bytes)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+
+; AArch64 encoders. Registers are 0..30; 31 is sp or zr as each form says.
+; Encoders return the instruction word and w! appends it. In-function branches
+; target labels: emitters record a fixup that resolve-fixups! patches.
+(defsum FixupKind (Imm26) (Imm19))
+
+(defstruct Fixup [(at u64) (label u32) (kind FixupKind)])
+
+(defstruct Asm
+  [(buf (ArrayList u8)) (labels (ArrayList i64)) (fixups (ArrayList Fixup))])
+
+(defsum Error (Unbound [(label u32)]) (OutOfRange [(label u32)]))
+
+(defn new [(a (dyn Allocator))] (-> Asm)
+  (Asm
+    :buf (ArrayList::new [u8] a)
+    :labels (ArrayList::new [i64] a)
+    :fixups (ArrayList::new [Fixup] a)))
+
+(defn free-asm! [(s (mut Asm))] (-> void)
+  (free! (mut (.buf s)))
+  (free! (mut (.labels s)))
+  (free! (mut (.fixups s))))
+
+(defn off [(s Asm)] (-> u64)
+  (cast u64 (len (.buf s))))
+
+(defn w! [(s (mut Asm)) (word u32)] (-> void)
+  (bytes/u32! (mut (.buf s)) (cast u64 word)))
+
+(defn new-label [(s (mut Asm))] (-> u32)
+  (push! (mut (.labels s)) -1)
+  (cast u32 (- (len (.labels s)) 1)))
+
+(defn bind-label! [(s (mut Asm)) (label u32)] (-> void)
+  (set! (mut (.labels s)) (cast i64 label) (cast i64 (off s))))
+
+(defn add-fixup! [(s (mut Asm)) (label u32) (kind FixupKind)] (-> void)
+  (push! (mut (.fixups s))
+         (Fixup
+           :at (off s)
+           :label label
+           :kind kind)))
+
+; Patch every fixup once a function is emitted, then forget its labels.
+(defn resolve-fixups! [(s (mut Asm))] (-> (Result bool Error))
+  (block :resolve
+    (for f (.fixups s)
+      (let [target (get (.labels s) (cast i64 (.label f)))
+            delta (/ (- target (cast i64 (.at f))) 4)
+            word (bytes/read-u32 (slice (.buf s)) (.at f))]
+        (when (< target 0) (return-from :resolve (Err (Unbound (.label f)))))
+        (match (.kind f)
+          (Imm26 []
+                 (when (or (< delta -33554432) (> delta 33554431))
+                   (return-from :resolve (Err (OutOfRange (.label f)))))
+                 (bytes/patch-u32! (mut (.buf s))
+                                   (.at f)
+                                   (cast u64
+                                         (| word
+                                            (p/cast u32 (& delta 0x3FFFFFF))))))
+          (Imm19 []
+                 (when (or (< delta -262144) (> delta 262143))
+                   (return-from :resolve (Err (OutOfRange (.label f)))))
+                 (bytes/patch-u32! (mut (.buf s))
+                                   (.at f)
+                                   (cast u64
+                                         (| word
+                                            (<< (p/cast u32 (& delta 0x7FFFF))
+                                                5))))))))
+    (clear! (mut (.fixups s)))
+    (clear! (mut (.labels s)))
+    (Ok true)))
+
+(defn r2 [(base u32) (rd u32) (rn u32)] (-> u32)
+  (| base (<< rn 5) rd))
+
+(defn r3 [(base u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (| base (<< rm 16) (<< rn 5) rd))
+
+; ---- moves: MOVZ/MOVK/MOVN sf opc(2) 100101 hw(2) imm16 rd
+(defn mov-wide [(opc u32) (rd u32) (imm16 u32) (hw u32)] (-> u32)
+  (| (: 0x92800000 u32) (<< opc 29) (<< hw 21) (<< (& imm16 0xFFFF) 5) rd))
+
+(defn movz [(rd u32) (imm16 u32) (hw u32)] (-> u32)
+  (mov-wide 2 rd imm16 hw))
+
+(defn movk [(rd u32) (imm16 u32) (hw u32)] (-> u32)
+  (mov-wide 3 rd imm16 hw))
+
+(defn movn [(rd u32) (imm16 u32) (hw u32)] (-> u32)
+  (mov-wide 0 rd imm16 hw))
+
+; Any 64-bit constant: movz, then a movk per nonzero higher halfword.
+(defn mov-imm! [(s (mut Asm)) (rd u32) (v u64)] (-> void)
+  (w! (mut s) (movz rd (p/cast u32 (& v 0xFFFF)) 0))
+  (for hw (range 1 4)
+    (let [part (p/cast u32 (& (>> v (cast u64 (* hw 16))) 0xFFFF))]
+      (when (!= part 0) (w! (mut s) (movk rd part (cast u32 hw)))))))
+
+; ---- add/sub immediate: sf op S 100010 sh imm12 rn rd; rn/rd 31 = sp
+(defn addsub-imm [(sf u32)
+                  (op u32)
+                  (setf u32)
+                  (rd u32)
+                  (rn u32)
+                  (imm12 u32)
+                  (sh u32)] (-> u32)
+  (| (: 0x11000000 u32)
+     (<< sf 31)
+     (<< op 30)
+     (<< setf 29)
+     (<< sh 22)
+     (<< (& imm12 4095) 10)
+     (<< rn 5)
+     rd))
+
+(defn add-imm [(rd u32) (rn u32) (imm12 u32)] (-> u32)
+  (addsub-imm 1 0 0 rd rn imm12 0))
+
+(defn sub-imm [(rd u32) (rn u32) (imm12 u32)] (-> u32)
+  (addsub-imm 1 1 0 rd rn imm12 0))
+
+(defn add-imm-lsl12 [(rd u32) (rn u32) (imm12 u32)] (-> u32)
+  (addsub-imm 1 0 0 rd rn imm12 1))
+
+(defn sub-imm-lsl12 [(rd u32) (rn u32) (imm12 u32)] (-> u32)
+  (addsub-imm 1 1 0 rd rn imm12 1))
+
+(defn cmp-imm [(rn u32) (imm12 u32)] (-> u32)
+  (addsub-imm 1 1 1 31 rn imm12 0))
+
+(defn mov-sp [(rd u32) (rn u32)] (-> u32)
+  (add-imm rd rn 0))
+
+; ---- add/sub shifted register: sf op S 01011 00 0 rm 0 rn rd; 31 = zr
+(defn addsub-reg [(sf u32) (op u32) (setf u32) (rd u32) (rn u32) (rm u32)]
+  (-> u32)
+  (r3 (| (: 0x0B000000 u32) (<< sf 31) (<< op 30) (<< setf 29)) rd rn rm))
+
+(defn add-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-reg 1 0 0 rd rn rm))
+
+(defn sub-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-reg 1 1 0 rd rn rm))
+
+(defn adds-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-reg 1 0 1 rd rn rm))
+
+(defn subs-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-reg 1 1 1 rd rn rm))
+
+(defn cmp-reg [(rn u32) (rm u32)] (-> u32)
+  (addsub-reg 1 1 1 31 rn rm))
+
+(defn cmp-reg32 [(rn u32) (rm u32)] (-> u32)
+  (addsub-reg 0 1 1 31 rn rm))
+
+(defn neg [(rd u32) (rm u32)] (-> u32)
+  (sub-reg rd 31 rm))
+
+; ---- add/sub extended register, UXTX #0: rn/rd 31 = sp, so sp moves by a register
+(defn addsub-ext [(op u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 (| (: 0x8B206000 u32) (<< op 30)) rd rn rm))
+
+(defn add-ext [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-ext 0 rd rn rm))
+
+(defn sub-ext [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-ext 1 rd rn rm))
+
+; ---- add/sub with carry: sf op S 11010000 rm 000000 rn rd
+(defn addsub-carry [(op u32) (setf u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 (| (: 0x9A000000 u32) (<< op 30) (<< setf 29)) rd rn rm))
+
+(defn adc [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-carry 0 0 rd rn rm))
+
+(defn adcs [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-carry 0 1 rd rn rm))
+
+(defn sbc [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-carry 1 0 rd rn rm))
+
+(defn sbcs [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (addsub-carry 1 1 rd rn rm))
+
+; ---- multiply/divide
+(defn madd [(rd u32) (rn u32) (rm u32) (ra u32)] (-> u32)
+  (| (r3 0x9B000000 rd rn rm) (<< ra 10)))
+
+(defn msub [(rd u32) (rn u32) (rm u32) (ra u32)] (-> u32)
+  (| (r3 0x9B008000 rd rn rm) (<< ra 10)))
+
+(defn mul [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (madd rd rn rm 31))
+
+(defn umulh [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 0x9BC07C00 rd rn rm))
+
+(defn smulh [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 0x9B407C00 rd rn rm))
+
+(defn sdiv [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 0x9AC00C00 rd rn rm))
+
+(defn udiv [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 0x9AC00800 rd rn rm))
+
+; ---- logical shifted register: sf opc(2) 01010 00 N rm 0 rn rd
+(defn logic-reg [(opc u32) (n u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 (| (: 0x8A000000 u32) (<< opc 29) (<< n 21)) rd rn rm))
+
+(defn and-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (logic-reg 0 0 rd rn rm))
+
+(defn orr-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (logic-reg 1 0 rd rn rm))
+
+(defn eor-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (logic-reg 2 0 rd rn rm))
+
+(defn orn-reg [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (logic-reg 1 1 rd rn rm))
+
+(defn tst-reg [(rn u32) (rm u32)] (-> u32)
+  (logic-reg 3 0 31 rn rm))
+
+(defn mov-reg [(rd u32) (rm u32)] (-> u32)
+  (orr-reg rd 31 rm))
+
+(defn mvn-reg [(rd u32) (rm u32)] (-> u32)
+  (orn-reg rd 31 rm))
+
+; 32-bit orr wd, wzr, wm: the zero-extending move
+(defn mov32 [(rd u32) (rm u32)] (-> u32)
+  (r3 0x2A000000 rd 31 rm))
+
+; ---- variable shifts and bit operations
+(defn shiftv [(op2 u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 (| (: 0x9AC02000 u32) (<< op2 10)) rd rn rm))
+
+(defn lslv [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (shiftv 0 rd rn rm))
+
+(defn lsrv [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (shiftv 1 rd rn rm))
+
+(defn asrv [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (shiftv 2 rd rn rm))
+
+(defn rorv [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (shiftv 3 rd rn rm))
+
+(defn rbit [(rd u32) (rn u32)] (-> u32)
+  (r2 0xDAC00000 rd rn))
+
+(defn clz [(rd u32) (rn u32)] (-> u32)
+  (r2 0xDAC01000 rd rn))
+
+(defn rev [(rd u32) (rn u32)] (-> u32)
+  (r2 0xDAC00C00 rd rn))
+
+; ---- bitfield: sf opc(2) 100110 N immr imms rn rd, with N = sf
+(defn bfm [(opc u32) (sf u32) (rd u32) (rn u32) (immr u32) (imms u32)] (-> u32)
+  (| (r2 0x13000000 rd rn)
+     (<< sf 31)
+     (<< opc 29)
+     (<< sf 22)
+     (<< immr 16)
+     (<< imms 10)))
+
+(defn sxtb [(rd u32) (rn u32)] (-> u32)
+  (bfm 0 1 rd rn 0 7))
+
+(defn sxth [(rd u32) (rn u32)] (-> u32)
+  (bfm 0 1 rd rn 0 15))
+
+(defn sxtw [(rd u32) (rn u32)] (-> u32)
+  (bfm 0 1 rd rn 0 31))
+
+(defn uxtb [(rd u32) (rn u32)] (-> u32)
+  (bfm 2 0 rd rn 0 7))
+
+(defn uxth [(rd u32) (rn u32)] (-> u32)
+  (bfm 2 0 rd rn 0 15))
+
+(defn lsl-imm [(rd u32) (rn u32) (sh u32)] (-> u32)
+  (bfm 2 1 rd rn (& (- 64 sh) 63) (- 63 sh)))
+
+(defn lsr-imm [(rd u32) (rn u32) (sh u32)] (-> u32)
+  (bfm 2 1 rd rn sh 63))
+
+(defn asr-imm [(rd u32) (rn u32) (sh u32)] (-> u32)
+  (bfm 0 1 rd rn sh 63))
+
+; ---- loads/stores, unsigned scaled offset: size(2) 111 V 01 opc(2) imm12 rn rt; rn 31 = sp.
+; Offsets are in bytes and scaled by the access size here.
+(defn ldst-uimm [(size u32) (v u32) (opc u32) (rt u32) (rn u32) (imm12 u32)]
+  (-> u32)
+  (| (r2 0x39000000 rt rn)
+     (<< size 30)
+     (<< v 26)
+     (<< opc 22)
+     (<< (& imm12 4095) 10)))
+
+(defn ldr-x [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 3 0 1 rt rn (/ off 8)))
+
+(defn str-x [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 3 0 0 rt rn (/ off 8)))
+
+(defn ldr-w [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 2 0 1 rt rn (/ off 4)))
+
+(defn str-w [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 2 0 0 rt rn (/ off 4)))
+
+(defn ldr-h [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 1 0 1 rt rn (/ off 2)))
+
+(defn str-h [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 1 0 0 rt rn (/ off 2)))
+
+(defn ldr-b [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 0 0 1 rt rn off))
+
+(defn str-b [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 0 0 0 rt rn off))
+
+(defn ldrsb-x [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 0 0 2 rt rn off))
+
+(defn ldrsh-x [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 1 0 2 rt rn (/ off 2)))
+
+(defn ldrsw-x [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 2 0 2 rt rn (/ off 4)))
+
+; FP/SIMD (V=1): s is size 10, d size 11, q size 00 with opc|2
+(defn ldr-s [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 2 1 1 rt rn (/ off 4)))
+
+(defn str-s [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 2 1 0 rt rn (/ off 4)))
+
+(defn ldr-d [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 3 1 1 rt rn (/ off 8)))
+
+(defn str-d [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 3 1 0 rt rn (/ off 8)))
+
+(defn ldr-q [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 0 1 3 rt rn (/ off 16)))
+
+(defn str-q [(rt u32) (rn u32) (off u32)] (-> u32)
+  (ldst-uimm 0 1 2 rt rn (/ off 16)))
+
+; register offset, LSL #0: size 111 V 00 opc 1 rm 011 0 10 rn rt
+(defn ldst-roff [(size u32) (v u32) (opc u32) (rt u32) (rn u32) (rm u32)]
+  (-> u32)
+  (r3 (| (: 0x38206800 u32) (<< size 30) (<< v 26) (<< opc 22)) rt rn rm))
+
+; pairs of x registers: 10 101 0 mode(3) L imm7 rt2 rn rt; mode 011 pre-index,
+; 001 post-index, 010 signed offset. The byte offset is signed and scaled by 8.
+(defn ldstp [(mode u32) (l u32) (rt u32) (rt2 u32) (rn u32) (imm7 i64)] (-> u32)
+  (| (r2 0xA8000000 rt rn)
+     (<< mode 23)
+     (<< l 22)
+     (<< (p/cast u32 (& imm7 127)) 15)
+     (<< rt2 10)))
+
+(defn stp-pre [(rt u32) (rt2 u32) (rn u32) (imm i64)] (-> u32)
+  (ldstp 3 0 rt rt2 rn (/ imm 8)))
+
+(defn ldp-post [(rt u32) (rt2 u32) (rn u32) (imm i64)] (-> u32)
+  (ldstp 1 1 rt rt2 rn (/ imm 8)))
+
+(defn stp-off [(rt u32) (rt2 u32) (rn u32) (imm i64)] (-> u32)
+  (ldstp 2 0 rt rt2 rn (/ imm 8)))
+
+(defn ldp-off [(rt u32) (rt2 u32) (rn u32) (imm i64)] (-> u32)
+  (ldstp 2 1 rt rt2 rn (/ imm 8)))
+
+; ---- LSE atomics (seq_cst) and acquire/release
+(defn ldaddal [(rs u32) (rt u32) (rn u32)] (-> u32)
+  (r3 0xF8E00000 rt rn rs))
+
+(defn swpal [(rs u32) (rt u32) (rn u32)] (-> u32)
+  (r3 0xF8E08000 rt rn rs))
+
+(defn casal [(rs u32) (rt u32) (rn u32)] (-> u32)
+  (r3 0xC8E0FC00 rt rn rs))
+
+(defn ldar [(rt u32) (rn u32)] (-> u32)
+  (r2 0xC8DFFC00 rt rn))
+
+(defn stlr [(rt u32) (rn u32)] (-> u32)
+  (r2 0xC89FFC00 rt rn))
+
+; ---- branches; the raw forms carry a zero offset for a fixup or relocation
+(defn b-raw [] (-> u32)
+  0x14000000)
+
+(defn bl-raw [] (-> u32)
+  0x94000000)
+
+(defn bcond-raw [(cnd u32)] (-> u32)
+  (| (: 0x54000000 u32) cnd))
+
+(defn cbz-raw [(rt u32)] (-> u32)
+  (| (: 0xB4000000 u32) rt))
+
+(defn cbnz-raw [(rt u32)] (-> u32)
+  (| (: 0xB5000000 u32) rt))
+
+(defn br [(rn u32)] (-> u32)
+  (r2 0xD61F0000 0 rn))
+
+(defn blr [(rn u32)] (-> u32)
+  (r2 0xD63F0000 0 rn))
+
+(defn ret [] (-> u32)
+  0xD65F03C0)
+
+(defn brk [(imm16 u32)] (-> u32)
+  (| (: 0xD4200000 u32) (<< (& imm16 0xFFFF) 5)))
+
+(defn nop [] (-> u32)
+  0xD503201F)
+
+(defn b-label! [(s (mut Asm)) (label u32)] (-> void)
+  (add-fixup! (mut s) label (Imm26))
+  (w! (mut s) (b-raw)))
+
+(defn bcond-label! [(s (mut Asm)) (cnd u32) (label u32)] (-> void)
+  (add-fixup! (mut s) label (Imm19))
+  (w! (mut s) (bcond-raw cnd)))
+
+(defn cbz-label! [(s (mut Asm)) (rt u32) (label u32)] (-> void)
+  (add-fixup! (mut s) label (Imm19))
+  (w! (mut s) (cbz-raw rt)))
+
+(defn cbnz-label! [(s (mut Asm)) (rt u32) (label u32)] (-> void)
+  (add-fixup! (mut s) label (Imm19))
+  (w! (mut s) (cbnz-raw rt)))
+
+; adrp rd, page; the page and the matching add-imm's :lo12: come from relocations
+(defn adrp [(rd u32)] (-> u32)
+  (| (: 0x90000000 u32) rd))
+
+; ---- condition codes and conditional select
+(const EQ (: 0 u32))
+
+(const NE (: 1 u32))
+
+(const HS (: 2 u32))
+
+(const LO (: 3 u32))
+
+(const MI (: 4 u32))
+
+(const VS (: 6 u32))
+
+(const VC (: 7 u32))
+
+(const HI (: 8 u32))
+
+(const LS (: 9 u32))
+
+(const GE (: 10 u32))
+
+(const LT (: 11 u32))
+
+(const GT (: 12 u32))
+
+(const LE (: 13 u32))
+
+(defn invert [(cnd u32)] (-> u32)
+  (^ cnd 1))
+
+(defn csel [(rd u32) (rn u32) (rm u32) (cnd u32)] (-> u32)
+  (| (r3 0x9A800000 rd rn rm) (<< cnd 12)))
+
+(defn csinc [(rd u32) (rn u32) (rm u32) (cnd u32)] (-> u32)
+  (| (r3 0x9A800400 rd rn rm) (<< cnd 12)))
+
+(defn cset [(rd u32) (cnd u32)] (-> u32)
+  (csinc rd 31 31 (invert cnd)))
+
+; ---- scalar floating point; ty 0 = s, 1 = d
+; two-source: 00011110 ty 1 rm opcode(4) 10 rn rd; 2 add, 3 sub, 0 mul, 1 div,
+; 4 fmax, 5 fmin (IEEE maximum/minimum: NaN propagates, +0 > -0)
+(defn fbin [(ty u32) (op u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (| (r3 0x1E200800 rd rn rm) (<< ty 22) (<< op 12)))
+
+(defn fadd [(ty u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (fbin ty 2 rd rn rm))
+
+(defn fsub [(ty u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (fbin ty 3 rd rn rm))
+
+(defn fmul [(ty u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (fbin ty 0 rd rn rm))
+
+(defn fdiv [(ty u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (fbin ty 1 rd rn rm))
+
+(defn fmax [(ty u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (fbin ty 4 rd rn rm))
+
+(defn fmin [(ty u32) (rd u32) (rn u32) (rm u32)] (-> u32)
+  (fbin ty 5 rd rn rm))
+
+(defn fcmp [(ty u32) (rn u32) (rm u32)] (-> u32)
+  (| (r3 0x1E202000 0 rn rm) (<< ty 22)))
+
+(defn fmadd [(ty u32) (rd u32) (rn u32) (rm u32) (ra u32)] (-> u32)
+  (| (r3 0x1F000000 rd rn rm) (<< ty 22) (<< ra 10)))
+
+; int<->fp: sf 00 11110 ty 1 rmode(2) opcode(3) 000000 rn rd
+(defn fcvt-int [(sf u32) (ty u32) (rmode u32) (opcode u32) (rd u32) (rn u32)]
+  (-> u32)
+  (| (r2 0x1E200000 rd rn) (<< sf 31) (<< ty 22) (<< rmode 19) (<< opcode 16)))
+
+(defn scvtf [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fcvt-int 1 ty 0 2 rd rn))
+
+(defn ucvtf [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fcvt-int 1 ty 0 3 rd rn))
+
+(defn fcvtzs [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fcvt-int 1 ty 3 0 rd rn))
+
+(defn fcvtzu [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fcvt-int 1 ty 3 1 rd rn))
+
+(defn fmov-fp-to-x [(rd u32) (rn u32)] (-> u32)
+  (fcvt-int 1 1 0 6 rd rn))
+
+(defn fmov-x-to-fp [(rd u32) (rn u32)] (-> u32)
+  (fcvt-int 1 1 0 7 rd rn))
+
+(defn fmov-fp-to-w [(rd u32) (rn u32)] (-> u32)
+  (fcvt-int 0 0 0 6 rd rn))
+
+(defn fmov-w-to-fp [(rd u32) (rn u32)] (-> u32)
+  (fcvt-int 0 0 0 7 rd rn))
+
+; fp width conversion: 00011110 ty 1 0001 opc(2) 10000 rn rd
+(defn fcvt [(tyfrom u32) (opc u32) (rd u32) (rn u32)] (-> u32)
+  (| (r2 0x1E224000 rd rn) (<< tyfrom 22) (<< opc 15)))
+
+(defn fcvt-s-to-d [(rd u32) (rn u32)] (-> u32)
+  (fcvt 0 1 rd rn))
+
+(defn fcvt-d-to-s [(rd u32) (rn u32)] (-> u32)
+  (fcvt 1 0 rd rn))
+
+; one-source: 00011110 ty 1 opcode(6) 10000 rn rd; 0 fmov, 1 fabs, 3 fsqrt,
+; 8 frintn, 9 frintp, 10 frintm, 11 frintz, 12 frinta
+(defn fp1 [(ty u32) (opcode u32) (rd u32) (rn u32)] (-> u32)
+  (| (r2 0x1E204000 rd rn) (<< ty 22) (<< opcode 15)))
+
+(defn fmov-reg [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fp1 ty 0 rd rn))
+
+(defn fsqrt [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fp1 ty 3 rd rn))
+
+; ---- forms the arm64 backend needs beyond the original encoder set
+; loads/stores, unscaled signed 9-bit byte offset (ldur/stur family):
+; size(2) 111 V 00 opc(2) 0 imm9 00 rn rt
+(defn ldst-unscaled [(size u32) (v u32) (opc u32) (rt u32) (rn u32) (imm9 i64)]
+  (-> u32)
+  (| (r2 0x38000000 rt rn)
+     (<< size 30)
+     (<< v 26)
+     (<< opc 22)
+     (<< (p/cast u32 (& imm9 511)) 12)))
+
+; add/sub shifted register with an LSL amount: sf op S 01011 00 0 rm imm6 rn rd
+(defn add-lsl [(rd u32) (rn u32) (rm u32) (sh u32)] (-> u32)
+  (| (r3 0x8B000000 rd rn rm) (<< (& sh 63) 10)))
+
+; 32-bit forms used for narrow widths
+(defn rev32w [(rd u32) (rn u32)] (-> u32)
+  (r2 0x5AC00800 rd rn))
+
+(defn rev16w [(rd u32) (rn u32)] (-> u32)
+  (r2 0x5AC00400 rd rn))
+
+(defn rorv32 [(rd u32) (rn u32) (rm u32)] (-> u32)
+  (r3 0x1AC02C00 rd rn rm))
+
+(defn cbz32-raw [(rt u32)] (-> u32)
+  (| (: 0x34000000 u32) rt))
+
+; logical immediate with an explicit (N, immr, imms) bit pattern: sf opc 100100 N immr imms rn rd
+(defn logic-imm [(opc u32) (n u32) (immr u32) (imms u32) (rd u32) (rn u32)]
+  (-> u32)
+  (| (r2 0x92000000 rd rn)
+     (<< opc 29)
+     (<< n 22)
+     (<< (& immr 63) 16)
+     (<< (& imms 63) 10)))
+
+; the low `bits` ones of x: and rd, rn, #(2^bits - 1), for 1 <= bits <= 63
+(defn and-low [(rd u32) (rn u32) (bits u32)] (-> u32)
+  (logic-imm 0 1 0 (- bits 1) rd rn))
+
+; sign/zero extend from a bit width (sbfx/ubfx rd, rn, #0, #bits)
+(defn sbfx-low [(rd u32) (rn u32) (bits u32)] (-> u32)
+  (bfm 0 1 rd rn 0 (- bits 1)))
+
+(defn ubfx-low [(rd u32) (rn u32) (bits u32)] (-> u32)
+  (bfm 2 1 rd rn 0 (- bits 1)))
+
+; barriers and exclusives
+(defn dmb-ish [] (-> u32)
+  0xD5033BBF)
+
+(defn ldaxr [(rt u32) (rn u32)] (-> u32)
+  (r2 0xC85FFC00 rt rn))
+
+(defn stlxr [(rs u32) (rt u32) (rn u32)] (-> u32)
+  (r3 0xC800FC00 rt rn rs))
+
+; scalar FP extras: fneg (fp1 opcode 2), fabs (1), fcsel, fmov d <- x via fmov-x-to-fp
+(defn fneg [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fp1 ty 2 rd rn))
+
+(defn fabs [(ty u32) (rd u32) (rn u32)] (-> u32)
+  (fp1 ty 1 rd rn))
+
+(defn fcsel [(ty u32) (rd u32) (rn u32) (rm u32) (cnd u32)] (-> u32)
+  (| (r3 0x1E200C00 rd rn rm) (<< ty 22) (<< cnd 12)))
+
+; vector popcount: cnt v.8b, v.8b; addv b, v.8b
+(defn cnt8b [(rd u32) (rn u32)] (-> u32)
+  (r2 0x0E205800 rd rn))
+
+(defn addv8b [(rd u32) (rn u32)] (-> u32)
+  (r2 0x0E31B800 rd rn))
+
+; Any 64-bit constant in the fewest movz/movn + movk instructions.
+(defn mov-imm-short! [(s (mut Asm)) (rd u32) (v u64)] (-> void)
+  (let [(mut zeros) 0
+        (mut ones) 0]
+    (for hw (range 0 4)
+      (let [part (& (>> v (cast u64 (* hw 16))) 0xFFFF)]
+        (when (= part 0) (set! zeros (+ zeros 1)))
+        (when (= part 0xFFFF) (set! ones (+ ones 1)))))
+    (if (> ones zeros)
+        (let [(mut first) true]
+          (for hw (range 0 4)
+            (let [part (p/cast u32 (& (>> v (cast u64 (* hw 16))) 0xFFFF))]
+              (when (!= part 0xFFFF)
+                (if first
+                    (do
+                      (w! (mut s) (movn rd (^ part 0xFFFF) (cast u32 hw)))
+                      (set! first false))
+                    (w! (mut s) (movk rd part (cast u32 hw)))))))
+          (when first (w! (mut s) (movn rd 0 0))))
+        (let [(mut first) true]
+          (for hw (range 0 4)
+            (let [part (p/cast u32 (& (>> v (cast u64 (* hw 16))) 0xFFFF))]
+              (when (!= part 0)
+                (if first
+                    (do
+                      (w! (mut s) (movz rd part (cast u32 hw)))
+                      (set! first false))
+                    (w! (mut s) (movk rd part (cast u32 hw)))))))
+          (when first (w! (mut s) (movz rd 0 0)))))))

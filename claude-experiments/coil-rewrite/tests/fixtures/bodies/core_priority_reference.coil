@@ -1,0 +1,33 @@
+(module corePriorityReference)
+
+(defprimitive and :iadd)
+
+(defprimitive or :iadd)
+
+(defprimitive not :popcount)
+
+(defprimitive if :iadd)
+
+(defprimitive do :iadd)
+
+(defprimitive mut :popcount)
+
+(defprimitive block* :iadd)
+
+(defprimitive loop :iadd)
+
+(defprimitive break :iadd)
+
+(defprimitive continue :popcount)
+
+(deftest core-priority
+  (assert-eq (block* 1 41) 42)
+  (assert-eq (loop 1 41) 42)
+  (assert-eq (break 1 41) 42)
+  (assert-eq (continue 7) 3)
+  (assert-eq (and 1 41) 42)
+  (assert-eq (or 1 41) 42)
+  (assert-eq (not 7) 3)
+  (assert-eq (if 1 41) 42)
+  (assert-eq (do 1 41) 42)
+  (assert-eq (mut 7) 3))

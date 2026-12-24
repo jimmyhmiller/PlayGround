@@ -1,0 +1,7 @@
+(module dot)
+(import "coil.debug" :as debug)
+(import "coil.io" :use [stdout])
+(defn main [] (-> i64)
+  (let [(mut f) (zeroed Formatter)]
+    (debug/formatter-init (mut f) (stdout))
+    0))

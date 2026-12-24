@@ -1,0 +1,463 @@
+(module rewrite.parameter_kinds)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.type_reader" :as reader)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.types" :as types)
+(import "rewrite.names" :as names)
+(import "rewrite.modules" :as modules)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.imports" :as s)
+(import "rewrite.syntax" :as syntax)
+(import "coil.alloc" :use [Allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try])
+
+; A zero value denotes a type parameter; a positive value is its value type's
+; canonical ID. An empty TYPE-PACK descriptor marks a type-pack binder.
+; Keys are (declaration ID, position), matching PARAMETER identity.
+; Bounds stay in retained source and are not asserted by this kind table.
+(defstruct Table [(entries (HashMap u64 u32)) (keyword u32)])
+
+(defsum BuildError
+  (Source [(diag r/Diag)])
+  (Resolution [(owner u32) (site u32) (error resolver/Error)])
+  (Storage [(error types/Error)]))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table :entries (HashMap::new-scalar [u64 u32] a) :keyword 0))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.entries table))))
+
+; Only exactly (const NAME TYPE) is a value binder, as in the original parser.
+; Other list binders start with their type parameter's name and trait bounds.
+(defn value-site [(tree syntax/Tree) (src (slice u8)) (entry u32)] (-> u32)
+  (let [node (s/at tree entry)
+        first (if (= (.tag node) 5) (.first node) 0)
+        second (s/next tree first)
+        third (s/next tree second)]
+    (if (and (!= first 0)
+             (!= second 0)
+             (!= third 0)
+             (= (s/next tree third) 0)
+             (syntax/symbol? (s/at tree first))
+             (= (s/symbol-name tree src first) "const"))
+        third
+        0)))
+
+; Reused by signature/body readers. Canonical scope IDs are independent of
+; interner storage; reset the caller's scope and bind every generic name first.
+(defn bind-scope! [(model (mut types/Table))
+                   (variables (mut scopes/Scope))
+                   (tree syntax/Tree)
+                   (src (slice u8))
+                   (file u32)
+                   (owner u32)
+                   (vector u32)]
+  (-> (Result bool BuildError))
+  (try
+    (scopes/reset! (mut variables))
+    (set! (.source variables) (Some (scopes/Source :tree tree :bytes src)))
+    (let [(mut entry) (if (= vector 0) 0 (.first (s/at tree vector)))
+          (mut position) (: 0 u32)]
+      (loop (when (= entry 0) (break))
+        (let [value (value-site tree src entry)
+              first
+                (if (= (.tag (s/at tree entry)) 5)
+                    (.first (s/at tree entry))
+                    entry)
+              name (if (= value 0) first (s/next tree first))]
+          (when (or (= name 0) (not (syntax/symbol? (s/at tree name))))
+            (break
+              :try
+                (Err (Source (s/diagnostic tree
+                                           file
+                                           entry
+                                           "generic parameter must name a symbol")))))
+          (let [type
+                  (match (types/intern! (mut model)
+                                        k/PARAMETER
+                                        (declarations/key owner position)
+                                        [])
+                    (Ok [type] type)
+                    (Err [error] (break :try (Err (Storage error)))))]
+            (when (not (scopes/bind! (mut variables) tree src name 0 type 0))
+              (break
+                :try
+                  (Err (Source (s/diagnostic tree
+                                             file
+                                             entry
+                                             "generic scope storage exceeds 32-bit limit")))))))
+        (set! position (+ position 1))
+        (set! entry (s/next tree entry))))
+    (Ok true)))
+
+(defn pack-binder? [(tree syntax/Tree) (src (slice u8)) (entry u32)] (-> bool)
+  (let [head
+          (if (= (.tag (s/at tree entry)) 5) (.first (s/at tree entry)) entry)
+        name (s/symbol-name tree src head)]
+    (and (>= (len name) 3)
+         (= (subslice name (- (len name) 3) (len name)) "..."))))
+
+; Collect all direct function/struct/sum parameter scopes once per session.
+; symbols is the owning interner, not the borrowed snapshot in env. Refresh that
+; snapshot after parsing, since interning can move its storage.
+(defn build! [(model (mut types/Table))
+              (symbols (mut names/Names))
+              (env resolver/Environment)
+              (word-bits u32)] (-> (Result Table BuildError))
+  (let [a (.alc (.nodes model))
+        (mut table) (new a)
+        (mut variables) (scopes/new a)
+        (mut failure) (None [BuildError])
+        core (modules/lookup (.graph env) (names/find symbols "coil.core"))
+        keyword
+          (if (= core 0)
+              0
+              (declarations/lookup (.index env)
+                                   core
+                                   (names/find symbols "Keyword")))]
+    (when (!= keyword 0)
+      (match (types/intern! (mut model) k/NOMINAL (cast u64 keyword) [])
+        (Ok [id] (set! (.keyword table) id))
+        (Err [error] (set! failure (Some (Storage error))))))
+    (for owner (range 1 (len (.declarations (.index env))))
+      (when (match failure (Some [_] true) (None [] false)) (break))
+      (let [decl (get (.declarations (.index env)) owner)]
+        (when (or (= (.kind decl) 1)
+                  (= (.kind decl) 4)
+                  (= (.kind decl) 5)
+                  (= (.kind decl) 16)
+                  (= (.kind decl) 6)
+                  (= (.kind decl) 15)
+                  (= (.kind decl) 17)
+                  (= (.kind decl) 20))
+          (let [file (get (.files (.store env)) (cast i64 (.file decl)))]
+            (match (.tree file)
+              (None []
+                    (set! failure
+                          (Some (Source (r/mk-diag-src (cast i64 (.file decl))
+                                                       0
+                                                       0
+                                                       "generic parameter source is unavailable")))))
+              (Some [tree]
+                    (match (headers/scoped (.store env)
+                                           tree
+                                           (slice (.bytes file))
+                                           (.index env)
+                                           (cast u32 owner))
+                      (Err [diag] (set! failure (Some (Source diag))))
+                      (Ok [header]
+                          (let [binder-file
+                                  (match (headers/binder-file (.index env)
+                                                              (cast u32 owner))
+                                    (Some [file] file)
+                                    (_ (set! failure
+                                             (Some (Source (s/diagnostic tree
+                                                                         (.file decl)
+                                                                         (.node decl)
+                                                                         "generic binder owner is unavailable"))))
+                                       (break)))
+                                binder-source
+                                  (get (.files (.store env))
+                                       (cast i64 binder-file))
+                                tree
+                                  (match (.tree binder-source)
+                                    (Some [tree] tree)
+                                    (_ (set! failure
+                                             (Some (Source (r/mk-diag-src (cast i64
+                                                                                binder-file)
+                                                                          0
+                                                                          0
+                                                                          "generic binder source is unavailable"))))
+                                       (break)))
+                                src (slice (.bytes binder-source))
+                                first-entry
+                                  (if (= (.parameters header) 0)
+                                      0
+                                      (.first (s/at tree (.parameters header))))
+                                (mut entry) first-entry
+                                (mut position) (: 0 u32)]
+                            (match (bind-scope! (mut model)
+                                                (mut variables)
+                                                tree
+                                                src
+                                                binder-file
+                                                (cast u32 owner)
+                                                (.parameters header))
+                              (Err [error] (set! failure (Some error)))
+                              (Ok [_] 0))
+                            (set! entry first-entry)
+                            (set! position 0)
+                            (loop (when (or (= entry 0)
+                                            (match failure
+                                              (Some [_] true)
+                                              (None [] false)))
+                                    (break))
+                              (let [site (value-site tree src entry)
+                                    (mut expected) (: 0 u32)]
+                                (when (!= site 0)
+                                  (let [ctx
+                                          (reader/Context
+                                            :module (.module decl)
+                                            :file binder-file
+                                            :word-bits word-bits
+                                            :variables variables)]
+                                    (match (reader/parse! (mut model)
+                                                          (mut symbols)
+                                                          tree
+                                                          src
+                                                          ctx
+                                                          site)
+                                      (Err [diag]
+                                           (set! failure (Some (Source diag))))
+                                      (Ok [written]
+                                          (let [(mut current) env]
+                                            (set! (.symbols current) symbols)
+                                            (match (resolver/resolve-names! (mut model)
+                                                                            current
+                                                                            written)
+                                              (Err [error]
+                                                   (set! failure
+                                                         (Some (Resolution (cast u32
+                                                                                 owner)
+                                                                           site
+                                                                           error))))
+                                              (Ok [type] (set! expected type))))))))
+                                (when (= site 0)
+                                  (when (pack-binder? tree src entry)
+                                    (match (types/intern! (mut model)
+                                                          k/TYPE-PACK
+                                                          0
+                                                          [])
+                                      (Ok [id] (set! expected id))
+                                      (Err [error]
+                                           (set! failure (Some (Storage error)))))))
+                                (set! (mut (.entries table))
+                                      (declarations/key (cast u32 owner)
+                                                        position)
+                                      expected))
+                              (set! position (+ position 1))
+                              (set! entry (s/next tree entry))))))))))))
+    (scopes/free-scope! (mut variables))
+    (match failure
+      (Some [error] (free-table! (mut table)) (Err error))
+      (None [] (Ok table)))))
+
+(defn pack-layout [(table Table) (model types/Table) (owner u32)]
+  (-> (Option u64))
+  (let [(mut position) (: 0 u32)
+        (mut pack) (: -1 i64)]
+    (loop (match (get (.entries table) (declarations/key owner position))
+            (None [] (break))
+            (Some [expected]
+                  (when (and (< pack 0)
+                             (!= expected 0)
+                             (< (cast i64 expected) (len (.nodes model)))
+                             (= (.kind (get (.nodes model) (cast i64 expected)))
+                                k/TYPE-PACK))
+                    (set! pack (cast i64 position)))))
+      (set! position (+ position 1)))
+    (if (< pack 0)
+        (None)
+        (Some (declarations/key (cast u32 pack)
+                                (- (- position (cast u32 pack)) 1))))))
+
+(defsum Error
+  (InvalidArgument [(id u32)])
+  (MissingParameter [(owner u32) (position u32)])
+  (InvalidValueType [(owner u32) (position u32) (type u32)])
+  (Mismatch [(owner u32) (position u32) (expected u32) (argument u32)])
+  (OutOfRange [(owner u32) (position u32) (expected u32) (argument u32)]))
+
+(defn integer-fits? [(bits u64) (signed bool) (value i64)] (-> bool)
+  (if (or (= bits 0) (> bits 65535))
+      false
+      (if signed
+          (if (>= bits 64)
+              true
+              (let [half (p/ishl (: 1 i64) (cast i64 (- bits 1)))]
+                (and (>= value (- 0 half)) (< value half))))
+          (and (>= value 0)
+               (or (>= bits 64)
+                   (< (cast u64 value) (p/ishl (: 1 u64) bits)))))))
+
+; This checks one positional kind obligation, not bounds, arity or type legality.
+; false is pending evaluation/scope information. A constant reference is never
+; assumed to have the required value or range merely because binding succeeded.
+(defn check [(table Table)
+             (model types/Table)
+             (owner u32)
+             (position u32)
+             (argument u32)]
+  (-> (Result bool Error))
+  (if (or (= argument 0) (>= (cast i64 argument) (len (.nodes model))))
+      (Err (InvalidArgument argument))
+      (match (get (.entries table) (declarations/key owner position))
+        (None [] (Err (MissingParameter owner position)))
+        (Some [expected]
+              (if (>= (cast i64 expected) (len (.nodes model)))
+                  (Err (InvalidValueType owner position expected))
+                  (let [arg (get (.nodes model) (cast i64 argument))
+                        kind (.kind arg)
+                        target (get (.nodes model) (cast i64 expected))
+                        target-kind (.kind target)
+                        constant
+                          (and (>= kind k/INTEGER-CONSTANT)
+                               (<= kind k/UNRESOLVED-CONSTANT))]
+                    (cond (or (= kind k/INFERENCE-SCOPE)
+                              (= target-kind k/INFERENCE-SCOPE)
+                              (= kind k/INFERENCE)
+                              (= target-kind k/INFERENCE))
+                            (Ok false)
+                          (= target-kind k/TYPE-PACK)
+                            (if (or (= kind k/PACK) (= kind k/PARAMETER))
+                                (Ok false)
+                                (if (!= kind k/TYPE-PACK)
+                                    (Err (Mismatch owner
+                                                   position
+                                                   expected
+                                                   argument))
+                                    (let [(mut ready) true
+                                          (mut bad) false]
+                                      (for id (types/arguments model argument)
+                                        (let [item
+                                                (get (.nodes model)
+                                                     (cast i64 id))
+                                              tag (.kind item)]
+                                          (when (or (= tag k/TYPE-PACK)
+                                                    (and (>= tag
+                                                             k/INTEGER-CONSTANT)
+                                                         (<= tag
+                                                             k/UNRESOLVED-CONSTANT)))
+                                            (set! bad true))
+                                          (when (or (= tag k/INFERENCE-SCOPE)
+                                                    (= tag k/INFERENCE)
+                                                    (= tag k/PACK)
+                                                    (= tag k/UNRESOLVED-TYPE))
+                                            (set! ready false))
+                                          (when (= tag k/PARAMETER)
+                                            (match (get (.entries table)
+                                                        (.identity item))
+                                              (Some [actual]
+                                                    (when (!= actual 0)
+                                                      (set! bad true)))
+                                              (_ (set! ready false))))))
+                                      (if bad
+                                          (Err (Mismatch owner
+                                                         position
+                                                         expected
+                                                         argument))
+                                          (Ok ready)))))
+                          (and (!= expected 0)
+                               (or (= target-kind k/PARAMETER)
+                                   (= target-kind k/UNRESOLVED-TYPE)))
+                            (Ok false)
+                          (and (!= expected 0)
+                               (not (or (= target-kind k/SIGNED)
+                                        (= target-kind k/UNSIGNED)
+                                        (= target-kind k/BOOL)
+                                        (and (!= (.keyword table) 0)
+                                             (= expected (.keyword table))))))
+                            (Err (InvalidValueType owner position expected))
+                          (or (= kind k/PACK)
+                              (= kind k/PARAMETER-APPLICATION)
+                              (= kind k/UNRESOLVED-TYPE)
+                              (= kind k/UNRESOLVED-APPLICATION))
+                            (Ok false)
+                          (= kind k/PARAMETER)
+                            (match (get (.entries table) (.identity arg))
+                              ; A hidden position (a bare bound's implementation-chosen
+                              ; argument) is always a type parameter.
+                              (None []
+                                    (Ok (and (= expected 0)
+                                             (>= (cast u32 (.identity arg))
+                                                 (: 65536 u32)))))
+                              (Some [actual]
+                                    (if (= expected actual)
+                                        (Ok true)
+                                        (Err (Mismatch owner
+                                                       position
+                                                       expected
+                                                       argument)))))
+                          (= expected 0)
+                            (if (or constant (= kind k/TYPE-PACK))
+                                (Err (Mismatch owner position expected argument))
+                                (Ok true))
+                          (not constant)
+                            (Err (Mismatch owner position expected argument))
+                          (or (= kind k/CONSTANT-REFERENCE)
+                              (= kind k/UNRESOLVED-CONSTANT))
+                            (Ok false)
+                          :else
+                            (cond (or (= target-kind k/SIGNED)
+                                      (= target-kind k/UNSIGNED))
+                                    (if (!= kind k/INTEGER-CONSTANT)
+                                        (Err (Mismatch owner
+                                                       position
+                                                       expected
+                                                       argument))
+                                        (if (integer-fits? (.identity target)
+                                                           (= target-kind
+                                                              k/SIGNED)
+                                                           (p/cast i64
+                                                                   (.identity arg)))
+                                            (Ok true)
+                                            (Err (OutOfRange owner
+                                                             position
+                                                             expected
+                                                             argument))))
+                                  (= target-kind k/BOOL)
+                                    (if (= kind k/BOOLEAN-CONSTANT)
+                                        (Ok true)
+                                        (Err (Mismatch owner
+                                                       position
+                                                       expected
+                                                       argument)))
+                                  (and (!= (.keyword table) 0)
+                                       (= expected (.keyword table)))
+                                    (if (= kind k/KEYWORD-CONSTANT)
+                                        (Ok true)
+                                        (Err (Mismatch owner
+                                                       position
+                                                       expected
+                                                       argument)))
+                                  :else
+                                    (Err (InvalidValueType owner
+                                                           position
+                                                           expected))))))))))
+
+; Arity must be checked separately. A pack defers the entire positional pairing
+; until expansion, so later arguments are never matched against wrong positions.
+(defn check-application [(table Table) (model types/Table) (application u32)]
+  (-> (Result bool Error))
+  (if (or (= application 0) (>= (cast i64 application) (len (.nodes model))))
+      (Err (InvalidArgument application))
+      (let [node (get (.nodes model) (cast i64 application))
+            (mut packed) false
+            (mut complete) true
+            (mut failure) (None [Error])]
+        (for arg (types/arguments model application)
+          (when (= (.kind (get (.nodes model) (cast i64 arg))) k/PACK)
+            (set! packed true)))
+        (if (or (!= (.kind node) k/APPLICATION) (> (.identity node) 4294967295))
+            (Err (InvalidArgument application))
+            (if packed
+                (Ok false)
+                (do
+                  (for i (range 0 (cast i64 (.count node)))
+                    (match (check table
+                                  model
+                                  (cast u32 (.identity node))
+                                  (cast u32 i)
+                                  (get (types/arguments model application) i))
+                      (Err [error] (set! failure (Some error)) (break))
+                      (Ok [ready] (when (not ready) (set! complete false)))))
+                  (match failure
+                    (Some [error] (Err error))
+                    (None [] (Ok complete)))))))))

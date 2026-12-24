@@ -1,0 +1,43 @@
+(defstruct P [(a i64) (b i64)])
+
+(defn psum [(p P) (y i64)] (-> i64)
+  (+ (.a p) (.b p) y))
+
+(defn move-by [(x i64) (dx i64) (scale i64)] (-> i64)
+  (+ x (* dx scale)))
+
+(defn gen [T] [(a T) (b i64)] (-> i64)
+  b)
+
+(defn bump [(c (mut i64)) (n i64)] (-> i64)
+  (set! c (+ c n))
+  0)
+
+(defn speed [(k Keyword)] (-> i64)
+  3)
+
+(defn main [] (-> i64)
+  (let [(mut c) 0
+        (mut d) 1
+        p (P :a 1 :b 2)]
+    (println "{} {} {}"
+             (move-by
+               :scale 3
+               :x 1
+               :dx 2)
+             (move-by
+               :x 1
+               :dx 2
+               :scale 3)
+             (move-by
+               :scale (do (set! c (+ c 1)) c)
+               :x (do (set! c (* c 10)) c)
+               :dx 1))
+    (bump :c (mut d) :n 5)
+    (println "{} {} {} {} {}"
+             d
+             (psum :y 1 :p p)
+             (gen :b 2 :a 5)
+             (gen :b 2 :a (: 1 u8))
+             (speed :slow))
+    0))

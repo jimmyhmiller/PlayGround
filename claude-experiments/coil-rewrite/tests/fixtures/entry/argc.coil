@@ -1,0 +1,6 @@
+(defprimitive cast :cast)
+
+(defprimitive add :iadd)
+
+(defn main [(argc u64)] (-> u32)
+  (add (cast u32 argc) 39))

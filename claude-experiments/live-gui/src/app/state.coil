@@ -1,0 +1,65 @@
+(module gui.app.state)
+(import "coil.primitive" :as primitive)
+(import "gui.api" :use [AppMemory])
+(import "gui.math" :use [V2])
+(import "gui.memory" :use [Arena arena-in-place])
+(import "gui.app.font" :use [Font])
+(import "gui.app.text" :use [Text])
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :use [ArrayList])
+
+; Everything the app keeps from frame to frame. It is in storage this module
+; owns (`the-app-state`), not cast out of the memory blocks: the app is live,
+; and an edit that changes AppState, or a type it holds, builds what this
+; holds again as the type is now. It cannot do that for a struct read out of
+; a block of bytes through a pointer cast.
+
+;;; What the mouse is doing to the widgets: the widget under it (`hot`) and
+;;; the one it holds (`active`); ids are the callers'. 0 is none.
+(defstruct UiMemory
+  [(hot i64)
+   (active i64)
+   (drag-start V2)  ; where the mouse was when `active` was pressed
+   (drag-value f32)])  ; a dragged value's value then
+
+;;; Which tasks the list shows.
+(defsum Filter (All) (Open) (Finished))
+
+;;; One task on the list.
+(defstruct Todo [(title Text) (done bool :default false)])
+
+(defstruct AppState
+  [(initialized bool)
+   (arena (ptr Arena))  ; the transient block: the font, and each frame's scratch
+   (font Font)
+   (ui UiMemory)
+   (ui-scale i64)  ; screen pixels per UI pixel, this frame
+   (clicks i64)
+   (by-ten bool :default false)  ; the button counts by ten
+   (level f32 :default 0.25)  ; the slider, 0 to 1
+   (todos (ArrayList Todo))  ; on the heap
+   (tasks-made i64 :default 0)  ; numbers the next task's title
+   (filter Filter :default (All))])
+
+(defn the-app-state [] (-> (ptr AppState))
+  (primitive/alloc-static AppState))
+
+;;; The app's state, set up on the first frame. It is built with AppState's
+;;; constructor, so a field's `:default` is its first value whether the field
+;;; came with the build or was added by an edit to a running app.
+(defn app-state [(memory (ptr AppMemory))] (-> (ptr AppState))
+  (let [state (the-app-state)]
+    (if (.initialized state)
+        0
+        (do
+          (set! state
+                (AppState
+                  :initialized true
+                  :arena (arena-in-place (.transient memory) (.transient-size memory))
+                  :font (primitive/zeroed Font)
+                  :ui (primitive/zeroed UiMemory)
+                  :ui-scale 1
+                  :clicks 0
+                  :todos (ArrayList::new [Todo] (alloc/malloc-allocator))))
+          0))
+    state))

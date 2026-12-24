@@ -1,0 +1,259 @@
+(module rewrite.tests.syntax)
+(import "rewrite.syntax" :as syntax)
+(import "coil.reader" :as reader)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.alloc"
+        :use
+        [malloc-allocator arena-new arena-view arena-release!])
+
+(defn check-tree [(src (slice u8)) (expected i64)] (-> void)
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)]
+    (match (reader/tokenize-with a src (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [tokens]
+          (match (syntax/from-tokens a (len src) (load tokens))
+            (Err [_] (assert false))
+            (Ok [tree]
+                (match (syntax/read-source a
+                                           a
+                                           src
+                                           (reader/default-reader-config))
+                  (Err [_] (assert false))
+                  (Ok [streamed]
+                      (assert-eq (len (.nodes streamed)) (len (.nodes tree)))
+                      (for i (range 0 (len (.nodes tree)))
+                        (let [x (get (.nodes tree) i)
+                              y (get (.nodes streamed) i)]
+                          (assert-eq (.lo x) (.lo y))
+                          (assert-eq (.hi x) (.hi y))
+                          (assert-eq (.first x) (.first y))
+                          (assert-eq (.next x) (.next y))
+                          (assert-eq (.tag x) (.tag y))))))
+                (assert-eq (len (.nodes tree)) expected)
+                (for n (.nodes tree)
+                  (assert (<= (.lo n) (.hi n)))
+                  (assert (<= (cast i64 (.hi n)) (len src)))
+                  (assert (< (cast i64 (.first n)) expected))
+                  (assert (< (cast i64 (.next n)) expected)))))))
+    (arena-release! ar)))
+
+(deftest structural-reader
+  (assert-eq (sizeof syntax/Node) 20)
+  (check-tree "" 1)
+  (check-tree "; comment\n() []" 3)
+  (check-tree "(a [b c] d) e" 8)
+  (check-tree "'`~@x" 8)
+  (check-tree "#(a [b]) #'x" 8)
+  (check-tree "(\"hi\\n\" c\"ok\" #\\space :key 0xff -12 1.5)" 9))
+
+(deftest malformed-structure
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)]
+    (for src [")" "(]" "(" "'" "(')"]
+      (match (reader/tokenize-with a src (reader/default-reader-config))
+        (Err [_] (assert false))
+        (Ok [tokens]
+            (match (syntax/from-tokens a (len src) (load tokens))
+              (Ok [_] (assert false))
+              (Err [_] (assert true))))))
+    (arena-release! ar)))
+
+; Every short arrangement of openers, closers, prefixes and atoms must have the
+; same acceptance as the production reader. This checks prefix/frame interactions
+; rather than merely counting nodes on a few examples.
+(deftest structural-differential
+  (for code (range 0 7776)
+    (let [ar (arena-new 65536)
+          a (arena-view ar)
+          (mut src) (zeroed (array u8 5))
+          alphabet "()[]'x"
+          (mut digits) code]
+      (for i (range 0 5)
+        (set! (mut src) i (get alphabet (% digits 6)))
+        (set! digits (/ digits 6)))
+      (let [reference-ok
+              (match (reader/read-all a src 0)
+                (Ok [_] true)
+                (Err [_] false))
+            candidate-ok
+              (match (syntax/read-source a a src (reader/default-reader-config))
+                (Ok [_] true)
+                (Err [_] false))]
+        (assert-eq candidate-ok reference-ok)
+        (when (not reference-ok)
+          (match (reader/read-all a src 0)
+            (Ok [_] (assert false))
+            (Err [expected]
+                 (match (syntax/read-source a
+                                            a
+                                            src
+                                            (reader/default-reader-config))
+                   (Ok [_] (assert false))
+                   (Err [got]
+                        (assert-eq (.lo got) (.lo expected))
+                        (assert-eq (.hi got) (.hi expected))
+                        (assert-eq (.msg got) (.msg expected))))))))
+      (arena-release! ar))))
+
+(deftest sibling-links-and-prefix-spans
+  (let [ar (arena-new 65536)
+        a (arena-view ar)]
+    (match (reader/tokenize-with a "'(a b) c" (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [tokens]
+          (match (syntax/from-tokens a 8 (load tokens))
+            (Err [_] (assert false))
+            (Ok [tree]
+                (let [nodes (.nodes tree)]
+                  (assert-eq (.first (get nodes 0)) 1)
+                  (assert-eq (.first (get nodes 1)) 2)
+                  (assert-eq (.next (get nodes 2)) 3)
+                  (assert-eq (.next (get nodes 1)) 6)
+                  (assert-eq (.hi (get nodes 1)) 6)
+                  (assert-eq (.first (get nodes 3)) 4)
+                  (assert-eq (.next (get nodes 4)) 5)
+                  (assert-eq (.next (get nodes 5)) 0))))))
+    (arena-release! ar)))
+
+(deftest deep-input-without-reader-recursion
+  (let [ar (arena-new 16777216)
+        a (arena-view ar)
+        (mut src) (ArrayList::new [u8] a)]
+    (for i (range 0 10000) (push! (mut src) (: 40 u8)))
+    (push! (mut src) (: 120 u8))
+    (for i (range 0 10000) (push! (mut src) (: 41 u8)))
+    (match (reader/tokenize-with a (slice src) (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [tokens]
+          (match (syntax/from-tokens a (len src) (load tokens))
+            (Err [_] (assert false))
+            (Ok [tree]
+                (assert-eq (len (.nodes tree)) 10002)
+                (assert-eq (.hi (get (.nodes tree) 1)) 20001)))))
+    (arena-release! ar)))
+
+(deftest lexical-error-precedes-structural-error
+  (let [ar (arena-new 1048576)
+        a (arena-view ar)]
+    (for src [") \"unterminated" "(] \"bad\\q\"" "' ] \\unknown"]
+      (match (reader/read-all a src 0)
+        (Ok [_] (assert false))
+        (Err [expected]
+             (match (syntax/read-source a a src (reader/default-reader-config))
+               (Ok [_] (assert false))
+               (Err [got]
+                    (assert-eq (.lo got) (.lo expected))
+                    (assert-eq (.hi got) (.hi expected))
+                    (assert-eq (.msg got) (.msg expected)))))))
+    (arena-release! ar)))
+
+(deftest literal-scratch-is-bounded-across-file
+  (let [a (malloc-allocator)
+        (mut scratch) (zeroed ScratchArena)
+        scratch-state (ScratchArena::init (mut scratch) a)
+        (mut src) (ArrayList::new [u8] a)]
+    (for i (range 0 10000)
+      (for b "\"x\" " (push! (mut src) b)))
+    (match (syntax/read-source a
+                               (allocator scratch-state)
+                               (slice src)
+                               (reader/default-reader-config))
+      (Err [_] (assert false))
+      (Ok [tree]
+          (assert-eq (len (.nodes tree)) 10001)
+          (let [(mut owned) tree] (syntax/free-tree! (mut owned)))))
+    ; One small scratch segment, independent of the number of literals.
+    (assert (< (total scratch-state) 8192))
+    (free! (mut src))
+    (close! scratch-state)))
+
+(deftest retained-expression-comparison-preserves-literal-and-lexical-identity
+  (let [a (malloc-allocator)
+        source "(call [1 :key \"a\"]) following"
+        formatted " ; moved\n(call [0x1 :key \"a\"]) different"
+        (mut left)
+          (match (syntax/read-source a a source (reader/default-reader-config))
+            (Ok [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        (mut right)
+          (match (syntax/read-source a
+                                     a
+                                     formatted
+                                     (reader/default-reader-config))
+            (Ok [tree] tree)
+            (_ (do (assert false) (zeroed syntax/Tree))))
+        root (.first (get (.nodes left) 0))
+        other (.first (get (.nodes right) 0))
+        symbol (.first (get (.nodes left) (cast i64 root)))
+        other-symbol (.first (get (.nodes right) (cast i64 other)))]
+    (assert (syntax/same-form? left source root right formatted other a))
+    (assert (not (syntax/same-form? left source 0 right formatted other a)))
+    (for changed ["(call [2 :key \"a\"])"
+                  "(call [1 :other \"a\"])"
+                  "(call [1 :key \"b\"])"
+                  "(call (1 :key \"a\"))"
+                  "(call [1.0 :key \"a\"])"
+                  "(other [1 :key \"a\"])"]
+      (let [(mut different)
+              (match (syntax/read-source a
+                                         a
+                                         changed
+                                         (reader/default-reader-config))
+                (Ok [tree] tree)
+                (_ (do (assert false) (zeroed syntax/Tree))))]
+        (assert (not (syntax/same-form? left
+                                        source
+                                        root
+                                        different
+                                        changed
+                                        (.first (get (.nodes different) 0))
+                                        a)))
+        (syntax/free-tree! (mut different))))
+    (assert (syntax/set-context! (mut left) symbol 17 "definition" 1 2 false))
+    (assert (not (syntax/same-form? left source root right formatted other a)))
+    (assert (syntax/set-context! (mut right)
+                                 other-symbol
+                                 17
+                                 "definition"
+                                 1
+                                 2
+                                 false))
+    (assert (syntax/same-form? left source root right formatted other a))
+    (for which [0 1 2 3]
+      (assert (syntax/set-context! (mut right)
+                                   other-symbol
+                                   (if (= which 0) (: 18 u64) 17)
+                                   (if (= which 1) "other" "definition")
+                                   (if (= which 2) (: 2 u8) 1)
+                                   (if (= which 3) (: 3 u8) 2)
+                                   false))
+      (assert (not (syntax/same-form? left source root right formatted other a))))
+    (assert (syntax/set-context! (mut left) symbol 0 "definition" 1 2 false))
+    (assert (syntax/set-context! (mut right)
+                                 other-symbol
+                                 0
+                                 "definition"
+                                 1
+                                 2
+                                 true))
+    (assert (not (syntax/same-form? left source root right formatted other a)))
+    (syntax/free-tree! (mut left))
+    (syntax/free-tree! (mut right))))
+
+(defn check-character [(text (slice u8)) (expected i64)] (-> void)
+  (match (syntax/character text)
+    (Some [value] (assert-eq value expected))
+    (_ (assert false))))
+
+(deftest canonical-characters-decode-without-changing-quoted-symbols
+  (check-character "#\\~" 126)
+  (check-character "#\\)" 41)
+  (check-character "#\\λ" 955)
+  (check-character "#\\space" 32)
+  (check-character "#\\u1F642" 128578)
+  (check-character "#\\nul" 0)
+  (check-character "#\\unknown" -1)
+  (check-character "#\\uD800" -1)
+  (match (syntax/character "ordinary") (None [] 0) (_ (assert false))))

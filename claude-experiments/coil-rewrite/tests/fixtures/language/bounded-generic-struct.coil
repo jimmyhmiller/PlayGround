@@ -1,0 +1,7 @@
+(defstruct Holder [(T Eq)] [(first T) (second T)])
+
+(defn same [(T Eq)] [(h (Holder T))] (-> bool)
+  (= (.first h) (.second h)))
+
+(defn main [] (-> i64)
+  (if (same (Holder :first 3 :second 3)) 1 0))

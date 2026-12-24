@@ -1,0 +1,594 @@
+;; The compiler-SDK program model, asked by a checker: a wrong answer fails the build.
+(module corpus.comptime)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc :use [malloc-allocator arena-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.var" :use [Var var-static])
+(import "coil.meta" :as meta :use [user-forms])
+(import "coil.debug-allocator" :as dbg)
+(import "coil.layout" :as layout)
+(import "coil.cc" :as cc)
+
+;; ---------------------------------------------------------------------------
+;; Self-checking
+
+(def failures (var-static i64 0))
+
+(defn check [(what (slice u8)) (ok bool)] (-> void)
+  (unless ok
+    (set failures (+ (get failures) 1))
+    (println "FAILED: {}" what)))
+
+(defn check-eq [(what (slice u8)) (got i64) (want i64)] (-> void)
+  (unless (= got want)
+    (set failures (+ (get failures) 1))
+    (println "FAILED: {}: got {}, want {}" what got want)))
+
+(defsum Reading (Yes [(v i64) (w i32)]) (No) (Frac [(f f64)]))
+
+(defn mk-yes [] (-> Reading)
+  (Yes (sizeof i64) 7))
+
+(defstruct Point3 [(x i64) (y i64) (z i64)])
+
+(derive Debug Point3)
+
+(defsum Token
+  (Number [(value i64)])
+  (Word [(text (slice u8))])
+  (Range [(lo i64) (hi i64)])
+  (End))
+
+;; build time (a wrong answer fails the build, so the corpus fails)
+
+(defn leaf [(x i64)] (-> i64)
+  (+ x 1))
+
+(defalias aliased leaf)
+
+(const BASE 4)
+
+(const DERIVED (+ BASE 1))
+
+(defn middle [(x i64)] (-> i64)
+  (+ (aliased x) DERIVED))
+
+;; `top`'s macro expands to a call of an ordinary function, which no transform
+;; rewrites (coil.safety turns `+` into checked arithmetic), so its expansion is
+;; found under every lane.
+(defn add-pair [(a i64) (b i64)] (-> i64)
+  (+ a b))
+
+(defn pair-code [(x Code)] (-> Code)
+  `(add-pair ~x ~x))
+
+(defn top [(x i64)] (-> i64)
+  (pair-code (middle x)))
+
+(defn ping [(x i64)] (-> i64)
+  (if (= x 0) 0 (pong (- x 1))))
+
+(defn pong [(x i64)] (-> i64)
+  (if (= x 0) 0 (ping (- x 1))))
+
+(defn names-contain? [(names Code) (name Code)] (-> bool)
+  (let [(mut found) false]
+    (for item names (when (= item name) (set! found true)))
+    found))
+
+(defn expect-edge [(ok bool) (what (slice u8))] (-> i64)
+  (unless ok (primitive/error what))
+  0)
+
+;; The first list node under F whose head is the symbol HEAD and whose argument
+;; ARG (when not `_`) is a list headed by that symbol, or `()`.
+(defn find-call [(f Code) (head Code) (arg Code)] (-> Code)
+  (block :found
+    (when (and (primitive/code-list? f)
+               (> (len f) 1)
+               (= (get f 0) head)
+               (or (= arg `_)
+                   (and (primitive/code-list? (get f 1))
+                        (> (len (get f 1)) 0)
+                        (= (get (get f 1) 0) arg))))
+      (break :found f))
+    (for child f
+      (let [found (find-call child head arg)]
+        (when (> (len found) 0) (break :found found))))
+    `()))
+
+(defn find-in [(modules Code) (head Code) (arg Code)] (-> Code)
+  (block :found
+    (for form (user-forms modules)
+      (let [found (find-call form head arg)]
+        (when (> (len found) 0) (break :found found))))
+    (primitive/error "find-in: no such call in the program")))
+
+(defn resolves-to? [(r primitive/Resolution) (q Code)] (-> bool)
+  (match r (primitive/ResolvesTo [name] (= name q)) (_ false)))
+
+(defn verify-answers [(modules Code)] (-> i64)
+  (let [aliased-call (find-in modules `aliased `_)
+        x (get aliased-call 1)
+        middle-call (find-in modules `middle `_)
+        expanded (find-in modules `add-pair `middle)
+        construction (find-in modules `Yes `sizeof)]
+    (expect-edge (resolves-to? (primitive/resolve-at aliased-call `leaf)
+                               `corpus.comptime.leaf)
+                 "resolve-at: a module's function is not ResolvesTo")
+    (expect-edge (match (primitive/resolve-at x `x)
+                   (primitive/ResolvesLocal [] true)
+                   (_ false))
+                 "resolve-at: a parameter is not ResolvesLocal")
+    (expect-edge (match (primitive/resolve-at x `no-such-name)
+                   (primitive/ResolvesNothing [] true)
+                   (_ false))
+                 "resolve-at: an unbound name is not ResolvesNothing")
+    (expect-edge (match (primitive/resolve-at `fresh `leaf)
+                   (primitive/ResolutionUnknown [] true)
+                   (_ false))
+                 "resolve-at: a node the compiler did not resolve is not ResolutionUnknown")
+    (expect-edge (match (primitive/code-alias-of aliased-call)
+                   (primitive/ThroughAlias [q] (= q `corpus.comptime.aliased))
+                   (_ false))
+                 "code-alias-of: a call through a defalias is not ThroughAlias")
+    (expect-edge (match (primitive/code-alias-of middle-call)
+                   (primitive/NoAlias [] true)
+                   (_ false))
+                 "code-alias-of: a direct call is not NoAlias")
+    (expect-edge (match (primitive/code-alias-of `fresh)
+                   (primitive/AliasUnknown [] true)
+                   (_ false))
+                 "code-alias-of: a node the compiler did not resolve is not AliasUnknown")
+    (expect-edge (match (primitive/code-macro-of middle-call)
+                   (primitive/Handwritten [] true)
+                   (_ false))
+                 "code-macro-of: a macro's argument is not Handwritten")
+    (expect-edge (match (primitive/code-macro-of expanded)
+                   (primitive/ExpandedBy [m] (= m `corpus.comptime.pair-code))
+                   (_ false))
+                 "code-macro-of: an expansion is not ExpandedBy its macro")
+    (expect-edge (match (primitive/code-decl middle-call)
+                   (primitive/Declared [module kind name signature]
+                                       (and (= module `corpus.comptime)
+                                            (and (match kind
+                                                   (primitive/FunctionDecl []
+                                                                           true)
+                                                   (_ false))
+                                                 (and (= name
+                                                         `corpus.comptime.middle)
+                                                      (= (get signature 1) `i64)))))
+                   (_ false))
+                 "code-decl: a call is not Declared as the function it calls")
+    (expect-edge (match (primitive/code-decl construction)
+                   (primitive/Declared [module kind name _]
+                                       (and (match kind
+                                              (primitive/VariantDecl [] true)
+                                              (_ false))
+                                            (= name `corpus.comptime.Yes)))
+                   (_ false))
+                 "code-decl: a construction is not Declared as its variant")
+    (expect-edge (match (primitive/code-decl `fresh-name-nobody-defines)
+                   (primitive/DeclUnresolved [] true)
+                   (_ false))
+                 "code-decl: a name nothing declares is not DeclUnresolved")
+    (expect-edge (match (primitive/type-of middle-call)
+                   (primitive/TypeIs [t] (= t `i64))
+                   (_ false))
+                 "type-of: a call is not TypeIs its function's result")
+    (expect-edge (match (primitive/type-of `fresh)
+                   (primitive/TypeUnknown [] true)
+                   (_ false))
+                 "type-of: a node nothing checked is not TypeUnknown"))
+  (expect-edge (match (primitive/code-type-shape `corpus.comptime.Point3)
+                 (primitive/StructShape [] true)
+                 (_ false))
+               "code-type-shape: a struct is not StructShape")
+  (expect-edge (match (primitive/code-type-shape `corpus.comptime.Token)
+                 (primitive/SumShape [] true)
+                 (_ false))
+               "code-type-shape: a sum is not SumShape")
+  (expect-edge (match (primitive/code-type-shape `corpus.comptime.no-such-type)
+                 (primitive/UnknownShape [] true)
+                 (_ false))
+               "code-type-shape: a name no type has is not UnknownShape")
+  (expect-edge (match (primitive/code-type-ref `Option)
+                 (primitive/NamesType [n]
+                                      (= (primitive/code-str n "")
+                                         "coil.core.Option"))
+                 (_ false))
+               "code-type-ref: `Option` written here does not name coil.core.Option")
+  (expect-edge (match (primitive/code-type-ref `i64)
+                 (primitive/NamesNoType [] true)
+                 (_ false))
+               "code-type-ref: a built-in type names a declared type")
+  (expect-edge (match (primitive/code-variant-ref `Yes)
+                 (primitive/NamesVariant [n]
+                                         (= (primitive/code-str n "")
+                                            "corpus.comptime.Yes"))
+                 (_ false))
+               "code-variant-ref: `Yes` written here does not name corpus.comptime.Yes")
+  (expect-edge (match (primitive/code-variant-ref `fresh-name-nobody-defines)
+                 (primitive/NamesNoVariant [] true)
+                 (_ false))
+               "code-variant-ref: a name no variant has names one")
+  (expect-edge (match (primitive/code-type-traits `corpus.comptime.Point3)
+                 (primitive/TraitsAre [names]
+                                      (names-contain? names `coil.fmt.Debug))
+                 (primitive/TraitsUnknown [] false))
+               "code-type-traits: a derived trait is missing")
+  (expect-edge (match (meta/definition-kind `corpus.comptime.leaf)
+                 (primitive/KindIs [k]
+                                   (match k
+                                     (primitive/Function [] true)
+                                     (_ false)))
+                 (_ false))
+               "definition-kind: a function is not KindIs Function")
+  (expect-edge (match (meta/definition-kind `corpus.comptime.BASE)
+                 (primitive/KindIs [k]
+                                   (match k (primitive/Const [] true) (_ false)))
+                 (_ false))
+               "definition-kind: a constant is not KindIs Const")
+  (expect-edge (match (meta/definition-kind `corpus.comptime.no-such-definition)
+                 (primitive/KindNotInProgram [] true)
+                 (_ false))
+               "definition-kind: an unknown name is not KindNotInProgram")
+  (expect-edge (names-contain? (meta/answered (meta/definitions `corpus.comptime))
+                               `corpus.comptime.leaf)
+               "module-definitions: a module's function is missing")
+  (expect-edge (match (meta/definitions `corpus.no-such-module)
+                 (primitive/NotInProgram [] true)
+                 (_ false))
+               "module-definitions: an unknown module is not NotInProgram")
+  (expect-edge (match (meta/definition-source `corpus.comptime.no-such-definition)
+                 (primitive/NotInProgram [] true)
+                 (_ false))
+               "definition-source: an unknown name is not NotInProgram")
+  0)
+
+(defn verify-program [(modules Code)] (-> Code)
+  (verify-answers modules)
+  (expect-edge (names-contain? (meta/answered (meta/dependencies `corpus.comptime.middle))
+                               `corpus.comptime.leaf)
+               "dependencies: missing a direct call edge")
+  (expect-edge (names-contain? (meta/answered (meta/dependencies `corpus.comptime.middle))
+                               `corpus.comptime.aliased)
+               "dependencies: missing alias provenance")
+  (expect-edge (names-contain? (meta/answered (meta/dependencies `corpus.comptime.middle))
+                               `corpus.comptime.DERIVED)
+               "dependencies: missing a folded constant")
+  (expect-edge (names-contain? (meta/answered (meta/dependencies `corpus.comptime.top))
+                               `corpus.comptime.pair-code)
+               "dependencies: missing macro provenance")
+  (expect-edge (names-contain? (meta/answered (meta/dependent-closure `corpus.comptime.leaf))
+                               `corpus.comptime.top)
+               "dependencies: missing a transitive dependent")
+  (expect-edge (not (names-contain? (meta/answered (meta/dependents `corpus.comptime.leaf))
+                                    `corpus.comptime.top))
+               "dependencies: a direct query included a transitive dependent")
+  (let [cycle (meta/answered (meta/dependent-closure `corpus.comptime.ping))]
+    (expect-edge (names-contain? cycle `corpus.comptime.pong)
+                 "dependencies: missing a cycle edge")
+    (expect-edge (not (names-contain? cycle `corpus.comptime.ping))
+                 "dependencies: a closure included its root"))
+  (expect-edge (match (meta/dependencies `corpus.comptime.no-such-definition)
+                 (primitive/NotInProgram [] true)
+                 (_ false))
+               "dependencies: an unknown name is not NotInProgram")
+  (expect-edge (> (len (user-forms modules)) 100)
+               "user-forms: the program's own forms are missing")
+  `0)
+
+(checker verify-program)
+
+(defn section-checker [] (-> void)
+  (println "checker: top {} cycle {}" (top 1) (ping 5))
+  (check-eq "checked program runs" (top 1) 14)
+  (check-eq "mutual recursion" (ping 5) 0))
+
+;; ---------------------------------------------------------------------------
+(defn main [] (-> i64)
+  (section-checker)
+  (match (mk-yes) (Yes [v w] 0) (_ 1))
+  (get failures))
+
+(defn filler0 [] (-> i64)
+  0)
+
+(defn filler1 [] (-> i64)
+  1)
+
+(defn filler2 [] (-> i64)
+  2)
+
+(defn filler3 [] (-> i64)
+  3)
+
+(defn filler4 [] (-> i64)
+  4)
+
+(defn filler5 [] (-> i64)
+  5)
+
+(defn filler6 [] (-> i64)
+  6)
+
+(defn filler7 [] (-> i64)
+  7)
+
+(defn filler8 [] (-> i64)
+  8)
+
+(defn filler9 [] (-> i64)
+  9)
+
+(defn filler10 [] (-> i64)
+  10)
+
+(defn filler11 [] (-> i64)
+  11)
+
+(defn filler12 [] (-> i64)
+  12)
+
+(defn filler13 [] (-> i64)
+  13)
+
+(defn filler14 [] (-> i64)
+  14)
+
+(defn filler15 [] (-> i64)
+  15)
+
+(defn filler16 [] (-> i64)
+  16)
+
+(defn filler17 [] (-> i64)
+  17)
+
+(defn filler18 [] (-> i64)
+  18)
+
+(defn filler19 [] (-> i64)
+  19)
+
+(defn filler20 [] (-> i64)
+  20)
+
+(defn filler21 [] (-> i64)
+  21)
+
+(defn filler22 [] (-> i64)
+  22)
+
+(defn filler23 [] (-> i64)
+  23)
+
+(defn filler24 [] (-> i64)
+  24)
+
+(defn filler25 [] (-> i64)
+  25)
+
+(defn filler26 [] (-> i64)
+  26)
+
+(defn filler27 [] (-> i64)
+  27)
+
+(defn filler28 [] (-> i64)
+  28)
+
+(defn filler29 [] (-> i64)
+  29)
+
+(defn filler30 [] (-> i64)
+  30)
+
+(defn filler31 [] (-> i64)
+  31)
+
+(defn filler32 [] (-> i64)
+  32)
+
+(defn filler33 [] (-> i64)
+  33)
+
+(defn filler34 [] (-> i64)
+  34)
+
+(defn filler35 [] (-> i64)
+  35)
+
+(defn filler36 [] (-> i64)
+  36)
+
+(defn filler37 [] (-> i64)
+  37)
+
+(defn filler38 [] (-> i64)
+  38)
+
+(defn filler39 [] (-> i64)
+  39)
+
+(defn filler40 [] (-> i64)
+  40)
+
+(defn filler41 [] (-> i64)
+  41)
+
+(defn filler42 [] (-> i64)
+  42)
+
+(defn filler43 [] (-> i64)
+  43)
+
+(defn filler44 [] (-> i64)
+  44)
+
+(defn filler45 [] (-> i64)
+  45)
+
+(defn filler46 [] (-> i64)
+  46)
+
+(defn filler47 [] (-> i64)
+  47)
+
+(defn filler48 [] (-> i64)
+  48)
+
+(defn filler49 [] (-> i64)
+  49)
+
+(defn filler50 [] (-> i64)
+  50)
+
+(defn filler51 [] (-> i64)
+  51)
+
+(defn filler52 [] (-> i64)
+  52)
+
+(defn filler53 [] (-> i64)
+  53)
+
+(defn filler54 [] (-> i64)
+  54)
+
+(defn filler55 [] (-> i64)
+  55)
+
+(defn filler56 [] (-> i64)
+  56)
+
+(defn filler57 [] (-> i64)
+  57)
+
+(defn filler58 [] (-> i64)
+  58)
+
+(defn filler59 [] (-> i64)
+  59)
+
+(defn filler60 [] (-> i64)
+  60)
+
+(defn filler61 [] (-> i64)
+  61)
+
+(defn filler62 [] (-> i64)
+  62)
+
+(defn filler63 [] (-> i64)
+  63)
+
+(defn filler64 [] (-> i64)
+  64)
+
+(defn filler65 [] (-> i64)
+  65)
+
+(defn filler66 [] (-> i64)
+  66)
+
+(defn filler67 [] (-> i64)
+  67)
+
+(defn filler68 [] (-> i64)
+  68)
+
+(defn filler69 [] (-> i64)
+  69)
+
+(defn filler70 [] (-> i64)
+  70)
+
+(defn filler71 [] (-> i64)
+  71)
+
+(defn filler72 [] (-> i64)
+  72)
+
+(defn filler73 [] (-> i64)
+  73)
+
+(defn filler74 [] (-> i64)
+  74)
+
+(defn filler75 [] (-> i64)
+  75)
+
+(defn filler76 [] (-> i64)
+  76)
+
+(defn filler77 [] (-> i64)
+  77)
+
+(defn filler78 [] (-> i64)
+  78)
+
+(defn filler79 [] (-> i64)
+  79)
+
+(defn filler80 [] (-> i64)
+  80)
+
+(defn filler81 [] (-> i64)
+  81)
+
+(defn filler82 [] (-> i64)
+  82)
+
+(defn filler83 [] (-> i64)
+  83)
+
+(defn filler84 [] (-> i64)
+  84)
+
+(defn filler85 [] (-> i64)
+  85)
+
+(defn filler86 [] (-> i64)
+  86)
+
+(defn filler87 [] (-> i64)
+  87)
+
+(defn filler88 [] (-> i64)
+  88)
+
+(defn filler89 [] (-> i64)
+  89)
+
+(defn filler90 [] (-> i64)
+  90)
+
+(defn filler91 [] (-> i64)
+  91)
+
+(defn filler92 [] (-> i64)
+  92)
+
+(defn filler93 [] (-> i64)
+  93)
+
+(defn filler94 [] (-> i64)
+  94)
+
+(defn filler95 [] (-> i64)
+  95)
+
+(defn filler96 [] (-> i64)
+  96)
+
+(defn filler97 [] (-> i64)
+  97)
+
+(defn filler98 [] (-> i64)
+  98)
+
+(defn filler99 [] (-> i64)
+  99)

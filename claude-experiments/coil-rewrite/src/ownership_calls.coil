@@ -1,0 +1,244 @@
+(module rewrite.ownership_calls)
+(import "rewrite.ownership_types" :as own)
+(import "rewrite.phases" :as phases)
+(import "coil.primitive" :as p)
+(import "rewrite.trait_context" :as traits)
+(import "rewrite.implementations" :as impl)
+(import "rewrite.specializations" :as instances)
+(import "rewrite.nominal_fields" :as fields)
+(import "rewrite.parameter_kinds" :as kinds)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.types" :as types)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.type_kinds" :as k)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.try" :use [try try!])
+
+; Semantic destructor closure, independent of native layout and phase selection.
+; Zero instance denotes structural glue. Discovery follows only cleanup roots,
+; not every type visited while determining copyability (e.g. ManuallyDrop).
+(defstruct Entry [(instance u32) (ordinal u32)])
+
+(defstruct Dependency [(caller u32) (callee u32)])
+
+(defstruct Table
+  [(entries (HashMap u32 Entry))
+   (types (ArrayList u32))
+   (cursor i64)
+   (dependencies (ArrayList Dependency))
+   (uses (HashMap u64 u32))])
+
+(defsum Error
+  (Limit)
+  (Type [(root u32)])
+  (Signature [(root u32)])
+  (Match [(error infer/Error)])
+  (Request [(error instances/Error)])
+  (Fields [(error fields/Error)]))
+
+(defn new [(a (dyn Allocator))] (-> Table)
+  (Table
+    :entries (HashMap::new-scalar [u32 Entry] a)
+    :types (ArrayList::new [u32] a)
+    :cursor 0
+    :dependencies (ArrayList::new [Dependency] a)
+    :uses (HashMap::new-scalar [u64 u32] a)))
+
+(defn free-table! [(table (mut Table))] (-> void)
+  (free! (mut (.entries table)))
+  (free! (mut (.types table)))
+  (free! (mut (.dependencies table)))
+  (free! (mut (.uses table))))
+
+(defn add! [(table (mut Table)) (properties own/Table) (root u32)]
+  (-> (Result bool Error))
+  (try
+    (let [facts
+            (match (get (.known properties) root)
+              (Some [facts] facts)
+              (_ (break :try (Err (Type root)))))]
+      (when (and (.drop facts) (not (contains? (.entries table) root)))
+        (set! (mut (.entries table))
+              root
+              (Entry :instance 0 :ordinal (cast u32 (len (.types table)))))
+        (push! (mut (.types table)) root)))
+    (Ok true)))
+
+(defn depend! [(table (mut Table))
+               (properties own/Table)
+               (caller u32)
+               (child u32)] (-> (Result bool Error))
+  (try
+    (try! (add! (mut table) properties child))
+    (match (get (.entries table) child)
+      (Some [entry]
+            (push! (mut (.dependencies table))
+                   (Dependency :caller caller :callee (.ordinal entry))))
+      (_ 0))
+    (Ok true)))
+
+(defn use! [(table (mut Table)) (caller u32) (root u32) (site u32)]
+  (-> (Result bool Error))
+  (match (get (.entries table) root)
+    (Some [entry]
+          (let [key (declarations/key caller (.ordinal entry))]
+            (when (not (contains? (.uses table) key))
+              (set! (mut (.uses table)) key site))
+            (Ok true)))
+    (_ (Err (Type root)))))
+
+; Function discovery must be closed before choosing this offset. Synthetic type
+; vertices propagate causes from real function instances and are never seeds.
+(defn link! [(table Table) (graph (mut phases/Graph)) (offset u32)]
+  (-> (Result bool Error))
+  (try
+    (when (> (+ (cast u64 offset) (cast u64 (len (.types table)))) 4294967295)
+      (break :try (Err (Limit))))
+    (for root (.types table)
+      (let [entry
+              (match (get (.entries table) root)
+                (Some [entry] entry)
+                (_ (break :try (Err (Type root)))))]
+        (when (>= (.instance entry) offset) (break :try (Err (Limit))))
+        (when (and (!= (.instance entry) 0)
+                   (not (phases/link! (mut graph)
+                                      (+ offset (.ordinal entry))
+                                      (.instance entry)
+                                      0)))
+          (break :try (Err (Limit))))))
+    (for edge (.dependencies table)
+      (when (not (phases/link! (mut graph)
+                               (+ offset (.caller edge))
+                               (+ offset (.callee edge))
+                               0))
+        (break :try (Err (Limit)))))
+    (for key (.uses table)
+      (let [caller (cast u32 (p/udiv key 4294967296))
+            ordinal (cast u32 key)
+            site
+              (match (get (.uses table) key) (Some [site] site) (_ (: 0 u32)))]
+        (when (or (>= caller offset)
+                  (not (phases/link! (mut graph) caller (+ offset ordinal) site)))
+          (break :try (Err (Limit))))))
+    (Ok true)))
+
+(defn resolve! [(registry (mut instances/Table))
+                (model (mut types/Table))
+                (sigs signatures/Table)
+                (parameters kinds/Table)
+                (env resolver/Environment)
+                (metadata traits/Context)
+                (root u32)
+                (implementation u32)] (-> (Result u32 Error))
+  (try
+    (when (= implementation 0) (break :try (Ok 0)))
+    (let [definition
+            (get (.definitions (.impls metadata)) (cast i64 implementation))
+          method
+            (match (get (.implementors (.contracts metadata))
+                        (declarations/key (.owner definition)
+                                          (names/find (.symbols env) "drop")))
+              (Some [method] method)
+              (_ (break :try (Err (Signature root)))))
+          (mut arguments)
+            (match (impl/match! model definition root)
+              (Ok [(impl/Candidate [arguments _])] arguments)
+              (Err [error] (break :try (Err (Match error))))
+              (_ (break :try (Err (Type root)))))
+          requested
+            (instances/request! (mut registry)
+                                (mut model)
+                                sigs
+                                parameters
+                                env
+                                method
+                                (slice arguments))]
+      (free! (mut arguments))
+      (let [id
+              (match requested
+                (Ok [(instances/Ready [id])] id)
+                (Err [error] (break :try (Err (Request error))))
+                (_ (break :try (Err (Type root)))))
+            sig
+              (match (get (.functions (.signatures registry)) id)
+                (Some [sig] sig)
+                (_ (break :try (Err (Signature root)))))]
+        (when (or (!= (.count sig) 1)
+                  (= (.result sig) 0)
+                  (!= (.kind (get (.nodes model) (cast i64 (.result sig))))
+                      k/VOID))
+          (break :try (Err (Signature root))))
+        (let [type
+                (.type (get (.parameters (.signatures registry))
+                            (cast i64 (.start sig))))
+              parameter (get (.nodes model) (cast i64 type))]
+          (when (or (!= (.kind parameter) k/MUTABLE-REFERENCE)
+                    (!= (.count parameter) 1)
+                    (!= (get (types/arguments model type) 0) root))
+            (break :try (Err (Signature root)))))
+        (Ok id)))))
+
+(defn require! [(table (mut Table))
+                (properties own/Table)
+                (registry (mut instances/Table))
+                (model (mut types/Table))
+                (sigs signatures/Table)
+                (parameters kinds/Table)
+                (env resolver/Environment)
+                (metadata traits/Context)
+                (source fields/Table)
+                (bound (mut fields/Instances))
+                (root u32)] (-> (Result bool Error))
+  (try
+    (try! (add! (mut table) properties root))
+    (loop (when (>= (.cursor table) (len (.types table))) (break))
+      (let [type (get (.types table) (.cursor table))
+            node (get (.nodes model) (cast i64 type))
+            ordinal
+              (match (get (.entries table) type)
+                (Some [entry] (.ordinal entry))
+                (_ (break :try (Err (Type type)))))
+            facts
+              (match (get (.known properties) type)
+                (Some [facts] facts)
+                (_ (break :try (Err (Type type)))))
+            id
+              (try! (resolve! (mut registry)
+                              (mut model)
+                              sigs
+                              parameters
+                              env
+                              metadata
+                              type
+                              (.implementation facts)))]
+        (cond (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+                (match (fields/bind! (mut bound)
+                                     source
+                                     (mut model)
+                                     parameters
+                                     type)
+                  (Err [error] (break :try (Err (Fields error))))
+                  (Ok [(fields/Pending)] (break :try (Err (Type type))))
+                  (Ok [(fields/Ready [span])]
+                      (for child (fields/bound-types bound span)
+                        (try! (depend! (mut table) properties ordinal child)))))
+              (= (.kind node) k/ARRAY)
+                (let [args (types/arguments model type)]
+                  (when (!= (.identity (get (.nodes model)
+                                            (cast i64 (get args 1))))
+                            0)
+                    (try! (depend! (mut table) properties ordinal (get args 0))))))
+        (let [old
+                (match (get (.entries table) type)
+                  (Some [entry] entry)
+                  (_ (zeroed Entry)))]
+          (set! (mut (.entries table))
+                type
+                (Entry :instance id :ordinal (.ordinal old))))
+        (set! (.cursor table) (+ (.cursor table) 1))))
+    (Ok true)))

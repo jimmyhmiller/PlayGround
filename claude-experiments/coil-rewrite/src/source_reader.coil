@@ -1,0 +1,49 @@
+(module rewrite.source_reader)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.reader" :as r)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+; The command owns a reader service through loading, checking and emission.
+; Sessions and their snapshots only borrow it. A reader consumes the supplied
+; bytes on every outcome and returns an already owned source in the given store.
+(defstruct Report [(state (ptr u8)) (write (fnptr (cc/C) [(ptr u8)] void))])
+
+; Import sites are leased into the destination store, but are lexical metadata,
+; never source forms or declarations in the consumer program.
+(defstruct Context
+  [(name (slice u8)) (imports (slice sources/Site)) (bundled bool)])
+
+(defstruct Product [(file u32) (generated bool) (hygiene (slice Context))])
+
+(defsum Error (Diagnostic [(diag r/Diag)]) (Reader [(report Report)]))
+
+(defstruct Service
+  [(state (ptr u8))
+   (read (fnptr (cc/C)
+                [(ptr u8)
+                 (ptr sources/Store)
+                 (slice u8)
+                 (slice u8)
+                 (ref (ArrayList u8))
+                 bool]
+                (Result Product Error)))])
+
+(defn read-owned! [(service (ptr Service))
+                   (store (mut sources/Store))
+                   (canonical (slice u8))
+                   (display (slice u8))
+                   (bytes (ArrayList u8))
+                   (entry bool)]
+  (-> (Result Product Error))
+  (p/call-ptr (.read service)
+              (.state service)
+              (p/cast (ptr sources/Store) (mut store))
+              canonical
+              display
+              bytes
+              entry))
+
+(defn report! [(report Report)] (-> void)
+  (p/call-ptr (.write report) (.state report)))

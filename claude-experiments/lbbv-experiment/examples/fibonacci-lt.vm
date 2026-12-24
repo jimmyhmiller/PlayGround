@@ -1,0 +1,23 @@
+# Block 0. Supply a guarded fixnum argument to fib.
+is-fix 0 6 1
+
+# Blocks 1 and 2. Call fib, then return the result.
+call 0 1 3 2
+return 1
+
+# Block 3. The same base-case condition as the Ruby benchmark.
+less-literal 0 2 4 6
+
+# Block 4. fib(n - 1).
+literal 1 4294967295
+add 2 0 1
+call 2 3 3 5
+
+# Block 5. fib(n - 2).
+add 2 2 1
+call 2 4 3 7
+
+# Blocks 6 and 7. Base and recursive returns.
+return 0
+add 0 3 4
+return 0

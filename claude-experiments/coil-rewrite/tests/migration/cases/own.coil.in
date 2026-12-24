@@ -1,0 +1,10 @@
+(module extra.own)
+(import "coil.hashmap" :use [hm-len hm-for HashMap])
+
+(defn len [(x i64)] (-> i64) x)
+
+(defn for-entries [(x i64)] (-> i64) x)
+
+(defn f [(m (HashMap i64 i64))] (-> i64)
+  (hm-for [k v m] (println "{}" k))
+  (+ (len 1) (hm-len m)))

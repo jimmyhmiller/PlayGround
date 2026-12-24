@@ -1,0 +1,49 @@
+(module rewrite.tests.code_storage_bench)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.tests.code_storage_allocator" :as fixture)
+(import "rewrite.sources" :as sources)
+(import "coil.alloc" :as alloc)
+(import "coil.primitive" :as p)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i32)
+  (let [mode
+          (if (> argc 1)
+              (cast u32 (- (cast i64 (load (load (p/index argv 1)))) 48))
+              (: 1 u32))
+        a (alloc/malloc-allocator)
+        (mut placed) (fixture/new a 8192 mode)
+        allocator
+          (p/make-dyn alloc/Allocator
+                      (p/cast (ptr fixture/Allocator) (mut placed)))
+        (mut pool) (storage/new allocator)
+        n (* 8192 128)
+        (mut checksum) (: 0 u64)]
+    (for i (range 0 n)
+      (match (storage/append! (mut pool)
+                              (storage/record (None [sources/Site])
+                                              8
+                                              0
+                                              (cast u64 i)))
+        (Some [_] 0)
+        (_ (assert false))))
+    (for _ (range 0 4)
+      (for j (range 0 n)
+        (let [i (% (* j 65537) n)
+              block (fixture/slot mode (/ i 128) 8192)
+              handle
+                (p/cast (ptr i8)
+                        (p/index (data (.memory placed))
+                                 (+ (* block 128) (% i 128))))]
+          (match (storage/lookup pool handle)
+            (Some [node]
+                  (assert-eq (.payload node) (cast u64 i))
+                  (set! checksum (+ checksum (.payload node))))
+            (_ (assert false))))))
+    (println "checksum={} block-bytes={} pool-bytes={} block-cap={}"
+             checksum
+             (sizeof storage/Block)
+             (sizeof storage/Pool)
+             (.cap (.blocks pool)))
+    (storage/close! (mut pool))
+    (fixture/close! (mut placed))
+    0))

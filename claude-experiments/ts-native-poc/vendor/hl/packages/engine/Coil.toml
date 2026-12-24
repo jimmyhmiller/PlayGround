@@ -1,0 +1,8 @@
+# The incremental engine .rules and .pipeline programs run on: what each answer read, the cache on disk, strategies, contexts (hl.engine).
+[package]
+name = "hl-engine"
+source-roots = ["src"]
+
+[dependencies]
+hl-core = { path = "../core" }
+hl-facts = { path = "../facts" }

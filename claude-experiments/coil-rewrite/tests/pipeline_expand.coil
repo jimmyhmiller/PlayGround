@@ -1,0 +1,85 @@
+(module rewrite.tests.pipeline_expand)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "rewrite.loader" :as loader)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.code" :as code)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.reporting" :as cli)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defn accepts [(text (slice u8))] (-> bool)
+  (let [a (malloc-allocator)
+        (mut source) (from-source text)
+        (mut machine) (zeroed target/Machine)
+        _open
+          (match (target/open-native! (mut machine) a 0)
+            (Ok [_] true)
+            (_ (assert false) false))
+        result
+          (match (expand/session! (mut source) machine 1000)
+            (Err [error]
+                 (cli/expansion-error source error)
+                 (expand/free-error! a error)
+                 false)
+            (Ok [_]
+                (match (compiler/object! (mut source) 0 machine)
+                  (Ok [buffer] (target/LLVMDisposeMemoryBuffer buffer) true)
+                  (Err [error]
+                       (cli/compile-error source error)
+                       (compiler/free-error! a error)
+                       false))))]
+    (target/close! (mut machine))
+    (loader/free-session! (mut source))
+    result))
+
+(deftest identity-passes-run-at-both-syntax-boundaries
+  (assert (accepts "(module coil.phase) (defsum Phase (BeforeExpand) (AfterExpand))
+    (module app) (import \"coil.phase\" :as phase)
+    (defn* identity [(program Code)] (-> Code) program)
+    (transform identity :phase (phase/BeforeExpand))
+    (transform identity :phase (phase/AfterExpand))
+    (defn* main [] (-> i64) 42)")))
+
+(deftest retained-pass-functions-survive-removal-from-the-working-program
+  (assert (accepts "(module coil.phase) (defsum Phase (BeforeExpand) (AfterExpand))
+    (module app) (import \"coil.phase\" :as phase)
+    (defprimitive strip :syntax->datum)
+    (defn* replace [(program Code)] (-> Code)
+      `(do (app (defn* ~(strip 'main) [] (-> i64) 42))))
+    (defn* identity [(program Code)] (-> Code) program)
+    (transform replace :phase (phase/BeforeExpand))
+    (transform identity :phase (phase/AfterExpand))")))
+
+(deftest failed-callback-retains-its-own-source-after-the-working-program-closes
+  (let [a (malloc-allocator)
+        (mut source)
+          (from-source "(module coil.phase) (defsum Phase (BeforeExpand) (AfterExpand))
+      (module app) (import \"coil.phase\" :as phase)
+      (defprimitive strip :syntax->datum) (defprimitive fail :error)
+      (defn* replace [(program Code)] (-> Code) `(do (app (defn* ~(strip 'main) [] (-> i64) 42))))
+      (defn* stop [(program Code)] (-> Code) (fail \"pass stopped\"))
+      (transform replace :phase (phase/BeforeExpand))
+      (transform stop :phase (phase/AfterExpand))")
+        (mut machine) (zeroed target/Machine)]
+    (match (target/open-native! (mut machine) a 0)
+      (Ok [_] 0)
+      (_ (assert false)))
+    (match (expand/session! (mut source) machine 1000)
+      (Ok [_] (loader/free-session! (mut source)) (assert false))
+      (Err [error]
+           (loader/free-session! (mut source))
+           (match error
+             (expand/InSession [snapshot error]
+                               (match (load error)
+                                 (expand/Invocation [_ (engine/Fault [fault])]
+                                                    (match (.cause fault)
+                                                      (code/Reported [message]
+                                                                     (assert-eq (.text message)
+                                                                                "pass stopped"))
+                                                      (_ (assert false))))
+                                 (_ (assert false))))
+             (_ (assert false)))
+           (expand/free-error! a error)))
+    (target/close! (mut machine))))

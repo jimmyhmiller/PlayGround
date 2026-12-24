@@ -1,0 +1,308 @@
+; src/compiler/formatter/cst.coil — Concrete Syntax Tree for the Coil formatter.
+;
+; A byte-level recursive reader that, unlike the compiler's reader, preserves the
+; things a formatter must never lose: comments (as first-class nodes, so they keep
+; their position in a form), blank lines (an nl-before count on every node), and
+; the verbatim text of every atom/string (we never reformat a number or string's
+; insides). Delimiters (), [] are kept distinct. Prefix reader macros ' ` ~ ~@ are
+; nodes that wrap their target so they print glued to it.
+(module rewrite.formatter_cst)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc :use *)
+(import "coil.slice" :use *)
+(import "coil.reader" :as rd)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+
+; ---- node model ------------------------------------------------------------
+; NAtom    — any verbatim token: int, float, symbol, keyword, "string", c"cstr".
+; NList    — open is the delimiter byte: 40 '(' or 91 '['. items are children in
+;            source order (comments interleaved).
+; NComment — a "; ..." line, verbatim (trailing spaces trimmed, no newline).
+; NPrefix  — a reader-macro glyph glued to the form it wraps.
+(defsum NodeKind
+  (NAtom [(raw (slice u8))])
+  (NList [(open i64) (items (ptr (ArrayList (ptr Node))))])
+  (NComment [(raw (slice u8))])
+  (NPrefix [(op (slice u8)) (inner (ptr Node))]))
+
+; nl-before: count of newlines between the previous token and this node's start.
+;   0   => same line as the previous node
+;   1   => next line
+;   >=2 => blank line(s) before it (we later preserve exactly one)
+(defstruct Node [(kind NodeKind) (nl-before i64)])
+
+(defn box-node [(a (dyn Allocator)) (k NodeKind) (nl i64)] (-> (ptr Node))
+  (let [p (box! a Node (primitive/zeroed Node))]
+    (set! (.kind p) k)
+    (set! (.nl-before p) nl)
+    p))
+
+; ---- reader cursor ---------------------------------------------------------
+(defstruct Rdr [(src (slice u8)) (pos i64) (a (dyn Allocator))])
+
+(defn r-end? [(r (ptr Rdr))] (-> bool)
+  (>= (.pos r) (len (.src r))))
+
+(defn r-peek [(r (ptr Rdr))] (-> i64)
+  (if (r-end? r)
+      -1
+      (primitive/cast i64
+                      (get (.src r) (.pos r)))))
+
+(defn r-peek2 [(r (ptr Rdr))] (-> i64)
+  (let [p (primitive/iadd (.pos r) 1)]
+    (if (>= p (len (.src r)))
+        -1
+        (primitive/cast i64 (get (.src r) p)))))
+
+(defn r-adv [(r (ptr Rdr))] (-> i64)
+  (set! (.pos r) (primitive/iadd (.pos r) 1))
+  0)
+
+; ---- character classes -----------------------------------------------------
+(defn is-ws [(c i64)] (-> bool)
+  (or (= c 32)
+      (or (= c 9)
+          (or (= c 10)
+              (or (= c 13)
+                  (or (= c 11)
+                      (= c 12)))))))
+
+; INVARIANT: this set and `is-ws` above MUST agree with coil.reader's `tokenize`
+; ( `(` `)` `[` `]` `;` `"` `'` backtick `~`, and ws 32/9/10/13/11/12 ). They are
+; separate on purpose — a CST captures atoms VERBATIM and never decodes, so it has
+; no escape table and cannot reuse `read-string-body` — but if the two ever disagree
+; on where a token ENDS, `coil fmt` and `coil lint --fix` will rewrite source into
+; something the compiler reads differently. Change one, change the other.
+;
+; (Only escape VALIDATION differs, harmlessly: the reader rejects `"\q"`, this scanner
+; passes it through untouched. Both end the literal at the same byte, which is all
+; that affects output.)
+;
+; a byte that ends an atom run: whitespace, any delimiter, comment, string, or a
+; reader-macro glyph, or EOF.
+(defn is-atom-delim [(c i64)] (-> bool)
+  (if (or (= c -1) (is-ws c))
+      true
+      (or (= c 40)
+          (or (= c 41)
+              (or (= c 91)
+                  (or (= c 93)
+                      (or (= c 59)
+                          (or (= c 34)
+                              (or (= c 39)
+                                  (or (= c 96)
+                                      (= c 126)))))))))))
+
+; ---- whitespace ------------------------------------------------------------
+; skip spaces/tabs/newlines (NOT comments — those are nodes); return newline count.
+(defn skip-ws [(r (ptr Rdr))] (-> i64)
+  (let [(mut nl) 0]
+    (loop (let [c (r-peek r)]
+            (if (is-ws c)
+                (do
+                  (when (= c 10)
+                    (store! nl (primitive/iadd (load nl) 1)))
+                  (r-adv r))
+                (break))))
+    (load nl)))
+
+; trim trailing spaces/tabs off a slice (used for comment text)
+(defn trim-trailing [(s (slice u8))] (-> (slice u8))
+  (let [(mut n) (len s)]
+    (loop (if (<= (load n) 0)
+              (break)
+              (let [c (primitive/cast i64 (get s (primitive/isub (load n) 1)))]
+                (if (or (= c 32)
+                        (= c 9))
+                    (set! n (primitive/isub (load n) 1))
+                    (break)))))
+    (subslice s 0 (load n))))
+
+; ---- token readers ---------------------------------------------------------
+; a "; ..." comment, verbatim to end of line (newline not consumed).
+(defn read-comment [(r (ptr Rdr))] (-> (slice u8))
+  (let [start (.pos r)]
+    (loop (let [c (r-peek r)]
+            (if (or (= c -1) (= c 10))
+                (break)
+                (r-adv r))))
+    (trim-trailing (subslice (.src r) start (.pos r)))))
+
+; a "..."/c"..." string literal, verbatim INCLUDING the quotes (and any leading c).
+(defn read-string [(r (ptr Rdr)) (start i64)] (-> (slice u8))
+  (r-adv r)  ; consume opening quote
+  (loop (let [c (r-peek r)]
+          (if (= c -1)
+              (break)
+              (do
+                (r-adv r)
+                (if (= c 92)  ; backslash: skip escaped char
+                    (when (!= (r-peek r) -1) (r-adv r))
+                    (when (= c 34) (break)))))))  ; closing quote
+  (subslice (.src r) start (.pos r)))
+
+; a run of non-delimiter bytes; folds the c"..." case (a lone `c` before a quote).
+(defn read-atom [(r (ptr Rdr))] (-> (slice u8))
+  (let [start (.pos r)]
+    (loop (if (is-atom-delim (r-peek r)) (break) (r-adv r)))
+    (let [end (.pos r)]
+      (if (and (= (primitive/isub end start) 1)
+               (and (= (primitive/cast i64 (get (.src r) start))
+                       99)
+                    (= (r-peek r) 34)))
+          (read-string r start)  ; c"..." — extend over the string
+          (subslice (.src r) start end)))))
+
+; A legacy `\c` or canonical `#\c` character literal, captured verbatim, with
+; the reader's own extent (`char-literal-end`): a multi-byte character is one
+; token, never a literal and a stray atom the formatter could pull apart.
+(defn read-char-lit [(r (ptr Rdr))] (-> (slice u8))
+  (let [start (.pos r)
+        backslash (if (= (r-peek r) 35) (primitive/iadd start 1) start)
+        end (rd/char-literal-end (.src r) backslash)]
+    (set! (.pos r) end)
+    (subslice (.src r) start (.pos r))))
+
+; ---- node reader -----------------------------------------------------------
+; Read one node. Returns a null (ptr Node) at EOF or when the next byte is a close
+; delimiter (the caller consumes the close). nl-before is stamped from the run of
+; whitespace skipped just before the node.
+(defn read-node [(r (ptr Rdr))] (-> (ptr Node))
+  (let [nl (skip-ws r)
+        c (r-peek r)
+        a (.a r)]
+    (cond (= c -1) (primitive/cast (ptr Node) 0)
+          (or (= c 41) (= c 93)) (primitive/cast (ptr Node) 0)
+          ; close delim
+          (= c 59) (box-node a (NComment (read-comment r)) nl)
+          (or (= c 40) (= c 91)) (box-node a (read-list r c) nl)
+          ; `#(` is one reader form: preserve the `#` as a prefix glued to the
+          ; following list. Treating it as an atom lets line breaking insert
+          ; whitespace and silently changes a vector literal into two forms.
+          (or (= c 39)
+              (or (= c 96)
+                  (or (= c 126)
+                      (and (= c 35)
+                           (= (r-peek2 r) 40)))))
+            (box-node a (read-prefix r c) nl)
+          (= c 34) (box-node a (NAtom (read-string r (load (field r pos)))) nl)
+          (and (= c 35)
+               (= (r-peek2 r) 92))
+            (box-node a (NAtom (read-char-lit r)) nl)
+          (= c 92) (box-node a (NAtom (read-char-lit r)) nl)
+          :else (box-node a (NAtom (read-atom r)) nl))))
+
+(defn read-prefix [(r (ptr Rdr)) (c i64)] (-> NodeKind)
+  (let [a (.a r)]
+    (r-adv r)
+    (let [op
+            (cond (= c 39) "'"
+                  (= c 96) "`"
+                  (= c 35) "#"
+                  (and (= c 126)
+                       (= (r-peek r) 64))
+                    (do (r-adv r) "~@")
+                  :else "~")
+          inner (read-node r)]
+      (NPrefix op
+               (if (= (primitive/cast i64 inner) 0)
+                   (box-node a (NAtom "") 0)  ; dangling prefix (best-effort)
+                   inner)))))
+
+(defn read-list [(r (ptr Rdr)) (open i64)] (-> NodeKind)
+  (let [a (.a r)
+        close (if (= open 40) 41 93)
+        (mut items) (ArrayList::new [(ptr Node)] a)]
+    (r-adv r)  ; consume open
+    (loop (let [child (read-node r)]
+            (if (!= (primitive/cast i64 child) 0)
+                (push! (mut items) child)
+                (let [c (r-peek r)]
+                  (if (= c close)
+                      (do (r-adv r) (break))
+                      (if (= c -1)
+                          (break)  ; unterminated — tolerate
+                          (do (r-adv r) (break))))))))  ; mismatched — tolerate
+    (NList open
+           (box! a (ArrayList (ptr Node)) (load items)))))
+
+; ---- entry point -----------------------------------------------------------
+; Parse the whole source into a top-level list of nodes (forms + comments), in
+; order, each carrying nl-before.
+(defn read-doc [(a (dyn Allocator)) (src (slice u8))]
+  (-> (ptr (ArrayList (ptr Node))))
+  (let [r (primitive/alloc-stack Rdr)
+        (mut forms) (ArrayList::new [(ptr Node)] a)]
+    (set! (.src r) src)
+    (set! (.pos r) 0)
+    (set! (.a r) a)
+    (loop (let [f (read-node r)]
+            (if (!= (primitive/cast i64 f) 0)
+                (push! (mut forms) f)
+                (if (= (r-peek r) -1)
+                    (break)
+                    (r-adv r)))))  ; skip stray close delim
+    (box! a (ArrayList (ptr Node)) (load forms))))
+
+; ---- accessors -------------------------------------------------------------
+(defn node-kind [(n (ptr Node))] (-> NodeKind)
+  (.kind n))
+
+(defn node-nl [(n (ptr Node))] (-> i64)
+  (.nl-before n))
+
+(defn node-atom? [(n (ptr Node))] (-> bool)
+  (match (node-kind n)
+    (NAtom [_] true)
+    (NList [_ _] false)
+    (NComment [_] false)
+    (NPrefix [_ _] false)))
+
+(defn node-list? [(n (ptr Node))] (-> bool)
+  (match (node-kind n)
+    (NList [_ _] true)
+    (NAtom [_] false)
+    (NComment [_] false)
+    (NPrefix [_ _] false)))
+
+(defn node-comment? [(n (ptr Node))] (-> bool)
+  (match (node-kind n)
+    (NComment [_] true)
+    (NAtom [_] false)
+    (NList [_ _] false)
+    (NPrefix [_ _] false)))
+
+(defn node-raw [(n (ptr Node))] (-> (slice u8))
+  (match (node-kind n)
+    (NAtom [s] s)
+    (NComment [s] s)
+    (NList [_ _] "")
+    (NPrefix [_ _] "")))
+
+(defn node-items [(n (ptr Node))] (-> (ptr (ArrayList (ptr Node))))
+  (match (node-kind n)
+    (NList [_ items] items)
+    (NAtom [_] (primitive/cast (ptr (ArrayList (ptr Node))) 0))
+    (NComment [_] (primitive/cast (ptr (ArrayList (ptr Node))) 0))
+    (NPrefix [_ _] (primitive/cast (ptr (ArrayList (ptr Node))) 0))))
+
+(defn node-open [(n (ptr Node))] (-> i64)
+  (match (node-kind n)
+    (NList [o _] o)
+    (NAtom [_] 40)
+    (NComment [_] 40)
+    (NPrefix [_ _] 40)))
+
+(defn node-count [(n (ptr Node))] (-> i64)
+  (when (node-list? n) (len (load (node-items n)))))
+
+(defn node-nth [(n (ptr Node)) (i i64)] (-> (ptr Node))
+  (get (load (node-items n)) i))
+
+; head symbol of a list: raw text of item 0 if it is an atom, else "".
+(defn head-sym [(n (ptr Node))] (-> (slice u8))
+  (if (<= (node-count n) 0)
+      ""
+      (let [h (node-nth n 0)] (if (node-atom? h) (node-raw h) ""))))

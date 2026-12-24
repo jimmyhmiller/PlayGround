@@ -1,0 +1,71 @@
+(module rewrite.retained_build)
+(import "rewrite.code_session" :as state)
+(import "rewrite.code" :as code)
+(import "rewrite.loader" :as loader)
+(import "rewrite.macro_expand" :as expand)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.llvm_jit" :as jit)
+(import "rewrite.llvm_target" :as target)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator])
+
+; A published image owns its JIT. Failure disposes the unpublished image and
+; retains candidate Code as rejected state. Code state commits only after the
+; native entry resolves, including ORC's deferred materialization failures.
+(defstruct Image [(native jit/Session) (entry u64)])
+
+(defsum Error
+  (State [(error code/Error)])
+  (Expand [(error expand/Error)])
+  (Compile [(error compiler/Error)])
+  (Native [(error target/Error)]))
+
+(defn free-error! [(a (dyn Allocator)) (error Error)] (-> void)
+  (match error
+    (Expand [error] (expand/free-error! a error))
+    (Compile [error] (compiler/free-error! a error))
+    (Native [error] (target/free-error! a error))
+    (_ 0)))
+
+(defn publish! [(retained (mut state/State))
+                (source (mut loader/Session))
+                (file u32)
+                (machine target/Machine)
+                (limit u32)] (-> (Result Image Error))
+  (block :publish
+    (match (state/begin! (mut retained))
+      (Err [error] (break :publish (Err (State error))))
+      (_ 0))
+    (let [a (.alc (.files (.store source)))
+          (mut native) (zeroed jit/Session)
+          (mut entry) (: 0 u64)
+          (mut failure) (None [Error])]
+      (when (match failure (None [] true) (_ false))
+        (match (expand/session-retained! (mut source)
+                                         machine
+                                         limit
+                                         (p/cast (ptr state/State)
+                                                 (mut retained)))
+          (Err [error] (set! failure (Some (Expand error))))
+          (_ 0)))
+      (when (match failure (None [] true) (_ false))
+        (match (jit/open-native! (mut native) a (.level machine))
+          (Err [error] (set! failure (Some (Native error))))
+          (_ 0)))
+      (when (match failure (None [] true) (_ false))
+        (match (compiler/jit! (mut source) file machine native)
+          (Err [error] (set! failure (Some (Compile error))))
+          (_ 0)))
+      (when (match failure (None [] true) (_ false))
+        (match (jit/lookup! native a c"main")
+          (Err [error] (set! failure (Some (Native error))))
+          (Ok [address] (set! entry address))))
+      (match failure
+        (Some [error]
+              (match (jit/close! (mut native) a)
+                (Err [closing] (target/free-error! a closing))
+                (_ 0))
+              (state/abort! (mut retained))
+              (Err error))
+        (_ (state/commit! (mut retained))
+           (Ok (Image :native native :entry entry)))))))

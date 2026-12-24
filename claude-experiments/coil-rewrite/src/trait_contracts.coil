@@ -1,0 +1,335 @@
+(module rewrite.trait_contracts)
+(import "rewrite.implementations" :as implementations)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.type_inference" :as infer)
+(import "rewrite.type_resolver" :as resolver)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.names" :as names)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as r)
+
+(defsum Error
+  (Build [(error signatures/Error)])
+  (Storage [(error types/Error)])
+  (MissingMethod [(name u32)])
+  (MissingSignature [(method u32)])
+  (Signature [(method u32)])
+  (Inference [(error infer/Error)]))
+
+(defn signature-error [(sigs signatures/Table) (method u32)] (-> Error)
+  (match (get (.pending sigs) method)
+    (Some [error] (Build error))
+    (_ (MissingSignature method))))
+
+; Built once per signature generation. Owner/member chains retain source order;
+; private method lookup retains the first source definition, as before.
+(defstruct Member [(method u32) (next u32)])
+
+(defstruct Members
+  [(entries (ArrayList Member))
+   (heads (HashMap u32 u32))
+   (implementors (HashMap u64 u32))])
+
+(defn index-members [(env resolver/Environment)] (-> Members)
+  (let [a (.alc (.declarations (.index env)))
+        (mut index)
+          (Members
+            :entries (ArrayList::new [Member] a)
+            :heads (HashMap::new-scalar [u32 u32] a)
+            :implementors (HashMap::new-scalar [u64 u32] a))
+        (mut id) (- (len (.declarations (.index env))) 1)]
+    (push! (mut (.entries index)) (zeroed Member))
+    (loop (when (= id 0) (break))
+      (let [decl (get (.declarations (.index env)) id)]
+        (when (or (= (.kind decl) 15) (= (.kind decl) 17))
+          (match (get (.members (.index env)) (cast u32 id))
+            (Some [key]
+                  (let [owner (cast u32 (p/udiv key 4294967296))
+                        next
+                          (match (get (.heads index) owner)
+                            (Some [id] id)
+                            (_ (: 0 u32)))
+                        position (cast u32 (len (.entries index)))]
+                    (push! (mut (.entries index))
+                           (Member :method (cast u32 id) :next next))
+                    (set! (mut (.heads index)) owner position)
+                    (when (= (.kind decl) 17)
+                      (set! (mut (.implementors index))
+                            (declarations/key owner (.name decl))
+                            (cast u32 id)))))
+            (_ 0))))
+      (set! id (- id 1)))
+    index))
+
+(defn free-members! [(index (mut Members))] (-> void)
+  (free! (mut (.entries index)))
+  (free! (mut (.heads index)))
+  (free! (mut (.implementors index))))
+
+; Normalize method-local binders into the trait/impl owner's namespace. Self is
+; replaced by the impl target; associated trait parameters remain inferable.
+(defn normalized! [(model (mut types/Table))
+                   (sigs signatures/Table)
+                   (sig signatures/Signature)
+                   (method u32)
+                   (owner u32)
+                   (arity u32)
+                   (self u32)]
+  (-> (Result (ArrayList u32) types/Error))
+  (let [a (.alc (.nodes model))
+        (mut roots) (ArrayList::new [u32] a)
+        (mut replacements) (HashMap::new-scalar [u32 u32] a)
+        (mut failure) (None [types/Error])
+        (mut output) (Ok [(ArrayList u32) types/Error] (ArrayList::new [u32] a))]
+    (for i (range 0 (cast i64 (.count sig)))
+      (push! (mut roots)
+             (.type (get (.parameters sigs) (+ (cast i64 (.start sig)) i)))))
+    (push! (mut roots) (.result sig))
+    (for i (range 0 (cast i64 arity))
+      (let [from
+              (match (types/intern! (mut model)
+                                    k/PARAMETER
+                                    (declarations/key method (cast u32 i))
+                                    [])
+                (Ok [id] id)
+                (Err [error] (set! failure (Some error)) (break)))
+            to
+              (if (and (= i 0) (!= self 0))
+                  self
+                  (match (types/intern! (mut model)
+                                        k/PARAMETER
+                                        (declarations/key owner (cast u32 i))
+                                        [])
+                    (Ok [id] id)
+                    (Err [error] (set! failure (Some error)) (break))))]
+        (set! (mut replacements) from to)))
+    (set! output
+          (match failure
+            (Some [error] (Err error))
+            (_ (types/substitute-many! (mut model) (slice roots) replacements))))
+    (free! (mut roots))
+    (free! (mut replacements))
+    output))
+
+(defn aggregate? [(model types/Table) (index declarations/Index) (id u32)]
+  (-> bool)
+  (let [node (get (.nodes model) (cast i64 id))]
+    (or (= (.kind node) k/ARRAY)
+        (and (or (= (.kind node) k/NOMINAL) (= (.kind node) k/APPLICATION))
+             (< (.identity node) (cast u64 (len (.declarations index))))
+             (let [kind
+                     (.kind (get (.declarations index)
+                                 (cast i64 (.identity node))))]
+               (or (= kind 4) (= kind 5)))))))
+
+; Signature shape only: bounds, annotations, overlap and target legality remain
+; separate obligations. Returned arguments are [Self, associated types...]; zero
+; associated slots are still undetermined. The caller owns this array.
+(defn check-indexed! [(members Members)
+                      (model (mut types/Table))
+                      (env resolver/Environment)
+                      (sigs signatures/Table)
+                      (definition implementations/Definition)]
+  (-> (Result (ArrayList u32) Error))
+  (block :check
+    (when (= (.trait definition) 0)
+      (break :check (Ok (ArrayList::new [u32] (.alc (.nodes model))))))
+    (let [a (.alc (.nodes model))
+          trait
+            (get (.declarations (.index env)) (cast i64 (.trait definition)))
+          file (get (.files (.store env)) (cast i64 (.file trait)))
+          header
+            (match (.tree file)
+              (Some [tree]
+                    (match (headers/read tree (slice (.bytes file)) trait)
+                      (Ok [header] header)
+                      (Err [diag]
+                           (break :check (Err (Build (signatures/Source diag)))))))
+              (_ (break
+                   :check
+                     (Err (Build (signatures/Source (r/mk-diag-src (cast i64
+                                                                         (.file trait))
+                                                                   0
+                                                                   0
+                                                                   "trait source is unavailable")))))))
+          (mut solver) (infer/new a (.trait definition))
+          (mut failure) (None [Error])
+          (mut arguments) (ArrayList::new [u32] a)
+          (mut at)
+            (match (get (.heads members) (.trait definition))
+              (Some [id] id)
+              (_ (: 0 u32)))]
+      (loop (when (= at 0) (break))
+        (let [entry (get (.entries members) (cast i64 at))
+              method (.method entry)
+              decl (get (.declarations (.index env)) (cast i64 method))
+              actual
+                (match (get (.implementors members)
+                            (declarations/key (.owner definition) (.name decl)))
+                  (Some [id] id)
+                  (_ (set! failure (Some (MissingMethod (.name decl)))) (break)))
+              want
+                (match (get (.functions sigs) method)
+                  (Some [sig] sig)
+                  (_ (set! failure (Some (signature-error sigs method)))
+                     (break)))
+              got
+                (match (get (.functions sigs) actual)
+                  (Some [sig] sig)
+                  (_ (set! failure (Some (signature-error sigs actual)))
+                     (break)))]
+          (set! at (.next entry))
+          (let [(mut expected)
+                  (match (normalized! (mut model)
+                                      sigs
+                                      want
+                                      method
+                                      (.trait definition)
+                                      (.arity header)
+                                      (.target definition))
+                    (Ok [values] values)
+                    (Err [error] (set! failure (Some (Storage error))) (break)))
+                (mut values)
+                  (match (normalized! (mut model)
+                                      sigs
+                                      got
+                                      actual
+                                      (.owner definition)
+                                      (.arity definition)
+                                      0)
+                    (Ok [values] values)
+                    (Err [error]
+                         (free! (mut expected))
+                         (set! failure (Some (Storage error)))
+                         (break)))]
+            (let [(mut pack) (None [u32])]
+              (for i (range 0 (cast i64 (.count want)))
+                (when (= (.kind (get (.nodes model) (cast i64 (get expected i))))
+                         k/PACK)
+                  (set! pack (Some (cast u32 i)))))
+              (when (and (match pack (None [] true) (_ false))
+                         (!= (.count want) (.count got)))
+                (set! failure (Some (Signature actual))))
+              (for i (range 0 (len values))
+                (let [index
+                        (match pack
+                          (None [] i)
+                          (Some [position]
+                                (let [width
+                                        (+ (- (cast i64 (.count got))
+                                              (cast i64 (.count want)))
+                                           1)]
+                                  (cond (< i (cast i64 position)) i
+                                        (>= i (+ (cast i64 position) width))
+                                          (+ (- i width) 1)
+                                        :else (: -1 i64)))))
+                      wanted
+                        (if (and (>= index 0) (< index (len expected)))
+                            (get expected index)
+                            (: 0 u32))
+                      value (get values i)
+                      node (get (.nodes model) (cast i64 value))]
+                  (when (and (< i (cast i64 (.count got)))
+                             (!= wanted 0)
+                             (= (.kind node) k/REFERENCE)
+                             (= (.count node) 1))
+                    (let [inner (get (types/arguments model value) 0)]
+                      (when (and (= wanted inner)
+                                 (or (aggregate? model (.index env) inner)
+                                     (and (= i 0)
+                                          (= wanted (.target definition))
+                                          (= (names/spelling (.symbols env)
+                                                             (.name decl))
+                                             "call"))))
+                        (set! (mut values) i inner))))))
+              (when (match failure (None [] true) (_ false))
+                (match pack
+                  (Some [_]
+                        (let [pattern
+                                (match (types/intern! (mut model)
+                                                      k/TYPE-PACK
+                                                      0
+                                                      (slice expected))
+                                  (Ok [id] id)
+                                  (Err [error]
+                                       (set! failure (Some (Storage error)))
+                                       (: 0 u32)))
+                              actual-type
+                                (match (types/intern! (mut model)
+                                                      k/TYPE-PACK
+                                                      0
+                                                      (slice values))
+                                  (Ok [id] id)
+                                  (Err [error]
+                                       (set! failure (Some (Storage error)))
+                                       (: 0 u32)))]
+                          (when (match failure (None [] true) (_ false))
+                            (match (infer/exact-expanded! (mut solver)
+                                                          (mut model)
+                                                          pattern
+                                                          actual-type)
+                              (Ok [same]
+                                  (when (not same)
+                                    (set! failure (Some (Signature actual)))))
+                              (Err [error]
+                                   (set! failure
+                                         (Some (match error
+                                                 (infer/Conflict [_ _ _]
+                                                                 (Signature actual))
+                                                 (_ (Inference error))))))))))
+                  (None []
+                        (for i (range 0 (len expected))
+                          (match (infer/exact-expanded! (mut solver)
+                                                        (mut model)
+                                                        (get expected i)
+                                                        (get values i))
+                            (Ok [same]
+                                (when (not same)
+                                  (set! failure (Some (Signature actual)))))
+                            (Err [error]
+                                 (set! failure
+                                       (Some (match error
+                                               (infer/Conflict [_ _ _]
+                                                               (Signature actual))
+                                               (_ (Inference error)))))))
+                          (when (match failure (Some [_] true) (_ false))
+                            (break)))))))
+            (free! (mut expected))
+            (free! (mut values))))
+        (when (match failure (Some [_] true) (_ false)) (break)))
+      (when (match failure (None [] true) (_ false))
+        (push! (mut arguments) (.target definition))
+        (for i (range 1 (cast i64 (.arity header)))
+          (let [parameter
+                  (match (types/intern! (mut model)
+                                        k/PARAMETER
+                                        (declarations/key (.trait definition)
+                                                          (cast u32 i))
+                                        [])
+                    (Ok [id] id)
+                    (Err [error] (set! failure (Some (Storage error))) (break)))]
+            (push! (mut arguments)
+                   (match (get (.bindings solver) parameter)
+                     (Some [id] id)
+                     (_ (: 0 u32)))))))
+      (infer/free-solver! (mut solver))
+      (match failure
+        (Some [error] (free! (mut arguments)) (Err error))
+        (_ (Ok arguments))))))
+
+; Standalone contract checks own a temporary index. Whole compilations pass the
+; shared index directly to check-indexed! and never rescan unrelated owners.
+(defn check! [(model (mut types/Table))
+              (env resolver/Environment)
+              (sigs signatures/Table)
+              (definition implementations/Definition)]
+  (-> (Result (ArrayList u32) Error))
+  (let [(mut members) (index-members env)
+        result (check-indexed! members (mut model) env sigs definition)]
+    (free-members! (mut members))
+    result))

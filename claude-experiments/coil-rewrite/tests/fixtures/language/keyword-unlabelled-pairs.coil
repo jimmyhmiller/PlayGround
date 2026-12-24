@@ -1,0 +1,5 @@
+(defn f [(a Keyword) (b Keyword)] (-> i64)
+  (if (= a b) 1 2))
+
+(defn main [] (-> i64)
+  (f :x :y))

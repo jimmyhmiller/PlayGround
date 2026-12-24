@@ -1,0 +1,75 @@
+(module rewrite.tests.toolchain_layout)
+(import "rewrite.toolchain_layout" :as layout)
+(import "rewrite.project_manifest" :as project)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.str" :use [to-cstr from-cstr])
+(import "coil.primitive" :as p)
+
+(extern getenv [(ptr i8)] (-> (ptr i8)))
+
+(extern setenv [(ptr i8) (ptr i8) i32] (-> i32))
+
+(extern unsetenv [(ptr i8)] (-> i32))
+
+(extern symlink [(ptr i8) (ptr i8)] (-> i32))
+
+(defn directory! [(path (slice u8))] (-> void)
+  (match (fs/create-dir (malloc-allocator) path 448)
+    (Ok [_] 0)
+    (_ (assert false))))
+
+(deftest command-lookup-scans-whole-path-entries-and-follows-symlinks
+  (let [a (malloc-allocator)
+        root
+          (match (temp/path "toolchain-lookup")
+            (Ok [root] root)
+            (_ (do (assert false) "")))
+        bin (project/path-join a root "bin")
+        command (project/path-join a bin "coil-command-lookup")
+        alias (project/path-join a root "alias")
+        old (getenv c"PATH")
+        present (!= (p/cast u64 old) 0)
+        saved (if present (project/sconcat a (from-cstr old) "") "")]
+    (directory! root)
+    (directory! bin)
+    (match (fs/write-file a command "") (Ok [_] 0) (_ (assert false)))
+    (assert-eq (symlink (to-cstr a command) (to-cstr a alias)) 0)
+    (let [expected (layout/resolve-command a command)
+          linked (layout/resolve-command a alias)]
+      (assert-eq expected linked)
+      (setenv c"PATH"
+              (to-cstr a
+                       (project/sconcat3 a
+                                         "/does-not-exist:"
+                                         bin
+                                         ":/also-missing"))
+              1)
+      (let [found (layout/resolve-command a "coil-command-lookup")]
+        (if present (setenv c"PATH" (to-cstr a saved) 1) (unsetenv c"PATH"))
+        (assert-eq found expected)))))
+
+(deftest installed-library-belongs-only-to-the-sibling-bin-command
+  (let [a (malloc-allocator)
+        root
+          (match (temp/path "toolchain-layout")
+            (Ok [root] root)
+            (_ (do (assert false) "")))
+        bin (project/path-join a root "bin")
+        lib (project/path-join a root "lib")
+        coil (project/path-join a lib "coil")
+        libs (project/path-join a coil "stdlib")
+        command (project/path-join a bin "coil")
+        loose (project/path-join a root "coil")]
+    (for path [root bin lib coil libs] (directory! path))
+    (match (layout/search a command bin)
+      (Some [found]
+            (assert-eq (.libs found) libs)
+            (assert-eq (.prelude found)
+                       (project/path-join a coil "prelude.coil")))
+      (_ (assert false)))
+    (match (layout/search a loose root) (None [] 0) (_ (assert false)))
+    (assert-eq (layout/dirname "/") "/")
+    (assert-eq (layout/dirname "/coil") "/")
+    (assert-eq (layout/dirname "coil") ".")))

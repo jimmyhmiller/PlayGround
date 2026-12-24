@@ -1,0 +1,9 @@
+(defsum Mode (Fixed [(kind Keyword) (n i64)]) (Auto))
+
+(defsum P (Pt [(x i64) (y i64)]))
+
+(defn main [] (-> i64)
+  (+ (match (Fixed :turbo 9)
+       (Fixed [kind n] (if (= kind :turbo) n 0))
+       (Auto [] 0))
+     (match (Pt :y 1 :x 2) (Pt [x y] (- x y)))))

@@ -1,0 +1,503 @@
+(module rewrite.pattern_matrix)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Typed domains enumerate sum/boolean constructors; literal domains are open.
+; Constructor keys are canonical variant/constant IDs, not source spellings.
+; Pattern zero is a wildcard. Other patterns are built after their children.
+(defstruct Domain [(first u32) (count u32) (closed bool) (deferred bool)])
+
+(defstruct Constructor
+  [(domain u32) (key u32) (start u32) (count u32) (next u32)])
+
+(defstruct Pattern [(constructor u32) (start u32) (count u32)])
+
+(defstruct Schema
+  [(domains (ArrayList Domain))
+   (constructors (ArrayList Constructor))
+   (types (ArrayList u32))
+   (patterns (ArrayList Pattern))
+   (fields (ArrayList u32))
+   (keys (HashMap u64 u32))])
+
+(defsum Error
+  (Invalid)
+  (Limit)
+  (NonExhaustive [(domain u32) (constructor u32)])
+  (Unreachable [(arm u32)]))
+
+(defn room? [(count i64) (extra i64)] (-> bool)
+  (and (>= extra 0) (<= count (- 4294967295 extra))))
+
+(defn new [(a (dyn Allocator))] (-> Schema)
+  (let [(mut s)
+          (Schema
+            :domains (ArrayList::new [Domain] a)
+            :constructors (ArrayList::new [Constructor] a)
+            :types (ArrayList::new [u32] a)
+            :patterns (ArrayList::new [Pattern] a)
+            :fields (ArrayList::new [u32] a)
+            :keys (HashMap::new-scalar [u64 u32] a))]
+    (push! (mut (.domains s)) (zeroed Domain))
+    (push! (mut (.constructors s)) (zeroed Constructor))
+    (push! (mut (.patterns s)) (zeroed Pattern))
+    s))
+
+(defn free-schema! [(s (mut Schema))] (-> void)
+  (free! (mut (.domains s)))
+  (free! (mut (.constructors s)))
+  (free! (mut (.types s)))
+  (free! (mut (.patterns s)))
+  (free! (mut (.fields s)))
+  (free! (mut (.keys s))))
+
+(defn domain! [(s (mut Schema)) (closed bool)] (-> (Result u32 Error))
+  (if (not (room? (len (.domains s)) 1))
+      (Err (Limit))
+      (let [id (cast u32 (len (.domains s)))]
+        (push! (mut (.domains s))
+               (Domain
+                 :first 0
+                 :count 0
+                 :closed closed
+                 :deferred false))
+        (Ok id))))
+
+; Syntax lowering does not know a sum's complete constructor set yet.
+; Its flat typed MATCH will prove coverage after scrutinee inference. Literal
+; domains must never defer: their absent fallback is a real coverage error.
+(defn deferred-domain! [(s (mut Schema))] (-> (Result u32 Error))
+  (try (let [id (try! (domain! (mut s) false))]
+         (set! (.deferred (elem (mut (.domains s)) (cast i64 id))) true)
+         (Ok id))))
+
+(defn constructor! [(s (mut Schema))
+                    (domain u32)
+                    (key u32)
+                    (fields (slice u32))] (-> (Result u32 Error))
+  (try
+    (when (or (= domain 0) (>= (cast i64 domain) (len (.domains s))))
+      (break :try (Err (Invalid))))
+    (for field fields
+      (when (or (= field 0) (>= (cast i64 field) (len (.domains s))))
+        (break :try (Err (Invalid)))))
+    (let [hash (p/ior (p/ishl (cast u64 domain) 32) (cast u64 key))]
+      (match (get (.keys s) hash)
+        (Some [id]
+              (let [old (get (.constructors s) (cast i64 id))]
+                (when (!= (cast i64 (.count old)) (len fields))
+                  (break :try (Err (Invalid))))
+                (for i (range 0 (len fields))
+                  (when (!= (get fields i)
+                            (get (.types s) (+ (cast i64 (.start old)) i)))
+                    (break :try (Err (Invalid)))))
+                (break :try (Ok id))))
+        (_ 0))
+      (when (or (not (room? (len (.constructors s)) 1))
+                (not (room? (len (.types s)) (len fields))))
+        (break :try (Err (Limit))))
+      (let [id (cast u32 (len (.constructors s)))
+            start (cast u32 (len (.types s)))
+            previous (.first (get (.domains s) (cast i64 domain)))]
+        (for field fields (push! (mut (.types s)) field))
+        (push! (mut (.constructors s))
+               (Constructor
+                 :domain domain
+                 :key key
+                 :start start
+                 :count (cast u32 (len fields))
+                 :next previous))
+        (set! (.first (elem (mut (.domains s)) (cast i64 domain))) id)
+        (set! (.count (elem (mut (.domains s)) (cast i64 domain)))
+              (+ (.count (get (.domains s) (cast i64 domain))) 1))
+        (set! (mut (.keys s)) hash id)
+        (Ok id)))))
+
+(defn pattern! [(s (mut Schema)) (constructor u32) (fields (slice u32))]
+  (-> (Result u32 Error))
+  (try
+    (when (or (= constructor 0)
+              (>= (cast i64 constructor) (len (.constructors s))))
+      (break :try (Err (Invalid))))
+    (let [shape (get (.constructors s) (cast i64 constructor))]
+      (when (!= (cast i64 (.count shape)) (len fields))
+        (break :try (Err (Invalid))))
+      (for i (range 0 (len fields))
+        (let [id (get fields i)]
+          (when (>= (cast i64 id) (len (.patterns s)))
+            (break :try (Err (Invalid))))
+          (when (!= id 0)
+            (let [child
+                    (get (.constructors s)
+                         (cast i64
+                               (.constructor (get (.patterns s) (cast i64 id)))))]
+              (when (!= (.domain child)
+                        (get (.types s) (+ (cast i64 (.start shape)) i)))
+                (break :try (Err (Invalid))))))))
+      (when (or (not (room? (len (.patterns s)) 1))
+                (not (room? (len (.fields s)) (len fields))))
+        (break :try (Err (Limit))))
+      (let [id (cast u32 (len (.patterns s)))
+            start (cast u32 (len (.fields s)))]
+        (for field fields (push! (mut (.fields s)) field))
+        (push! (mut (.patterns s))
+               (Pattern
+                 :constructor constructor
+                 :start start
+                 :count (cast u32 (len fields))))
+        (Ok id)))))
+
+; Paths name borrowed projections. A child is available only after its parent
+; constructor branch succeeds. Leaves name original arms, never copied bodies.
+(defstruct Path [(parent u32) (constructor u32) (field u32) (domain u32)])
+
+(defstruct Branch [(constructor u32) (node u32) (paths u32)])
+
+; kind 0: leaf (arm); kind 1: constructor switch (path, branches, default).
+(defstruct Decision
+  [(kind u32) (arm u32) (path u32) (start u32) (count u32) (fallback u32)])
+
+(defstruct Program
+  [(paths (ArrayList Path))
+   (nodes (ArrayList Decision))
+   (branches (ArrayList Branch))
+   (uses (ArrayList u32))
+   (deferred bool)])
+
+(defn free-program! [(out (mut Program))] (-> void)
+  (free! (mut (.paths out)))
+  (free! (mut (.nodes out)))
+  (free! (mut (.branches out)))
+  (free! (mut (.uses out))))
+
+(defstruct Row [(start u32) (arm u32)])
+
+(defstruct Frame
+  [(node u32)
+   (rows u32)
+   (count u32)
+   (columns u32)
+   (width u32)
+   (selected u32)
+   (progress u32)
+   (ready bool)
+   (row-mark u32)
+   (item-mark u32)
+   (column-mark u32)])
+
+(defn rewind! [T] [(items (mut (ArrayList T))) (count u32)] (-> void)
+  (loop (when (<= (len items) (cast i64 count)) (break)) (pop! (mut items))))
+
+(defn node! [(out (mut Program))] (-> (Result u32 Error))
+  (if (not (room? (len (.nodes out)) 1))
+      (Err (Limit))
+      (let [id (cast u32 (len (.nodes out)))]
+        (push! (mut (.nodes out)) (zeroed Decision))
+        (Ok id))))
+
+; Specialization scratch is a stack arena. Parent rows survive while a child is
+; visited; every child's copied matrix/columns are reclaimed before its sibling.
+(defn build! [(s Schema)
+              (domain u32)
+              (patterns (slice u32))
+              (out (mut Program))] (-> (Result bool Error))
+  (let [a (.alc (.nodes out))
+        (mut rows) (ArrayList::new [Row] a)
+        (mut items) (ArrayList::new [u32] a)
+        (mut columns) (ArrayList::new [u32] a)
+        (mut work) (ArrayList::new [Frame] a)
+        (mut seen) (HashMap::new-scalar [u32 bool] a)]
+    (let [answer
+            (try
+              (when (or (= domain 0)
+                        (>= (cast i64 domain) (len (.domains s)))
+                        (not (room? 0 (len patterns))))
+                (break :try (Err (Invalid))))
+              (push! (mut (.paths out))
+                     (Path
+                       :parent 0
+                       :constructor 0
+                       :field 0
+                       :domain domain))
+              (push! (mut columns) (: 1 u32))
+              (for i (range 0 (len patterns))
+                (let [id (get patterns i)]
+                  (when (or (>= (cast i64 id) (len (.patterns s)))
+                            (and (!= id 0)
+                                 (!= (.domain (get (.constructors s)
+                                                   (cast i64
+                                                         (.constructor (get (.patterns s)
+                                                                            (cast i64
+                                                                                  id))))))
+                                     domain)))
+                    (break :try (Err (Invalid))))
+                  (push! (mut rows)
+                         (Row :start (cast u32 (len items)) :arm (cast u32 i)))
+                  (push! (mut items) id)
+                  (push! (mut (.uses out)) (: 0 u32))))
+              (let [root (try! (node! (mut out)))]
+                (push! (mut work)
+                       (Frame
+                         :node root
+                         :rows 0
+                         :count (cast u32 (len patterns))
+                         :columns 0
+                         :width 1
+                         :selected 0
+                         :progress 0
+                         :ready false
+                         :row-mark 0
+                         :item-mark 0
+                         :column-mark 0)))
+              (loop (when (= (len work) 0) (break))
+                (let [position (- (len work) 1)
+                      frame (get work position)]
+                  (when (not (.ready frame))
+                    (when (= (.count frame) 0)
+                      (break :try (Err (NonExhaustive domain 0))))
+                    (let [row (get rows (cast i64 (.rows frame)))
+                          (mut selected) (.width frame)]
+                      (for i (range 0 (cast i64 (.width frame)))
+                        (when (!= (get items (+ (cast i64 (.start row)) i)) 0)
+                          (set! selected (cast u32 i))
+                          (break)))
+                      (if (= selected (.width frame))
+                          (do
+                            (set! (mut (.nodes out))
+                                  (cast i64 (.node frame))
+                                  (Decision
+                                    :kind 0
+                                    :arm (.arm row)
+                                    :path 0
+                                    :start 0
+                                    :count 0
+                                    :fallback 0))
+                            (set! (mut (.uses out))
+                                  (cast i64 (.arm row))
+                                  (+ (get (.uses out) (cast i64 (.arm row))) 1))
+                            (rewind! (mut rows) (.row-mark frame))
+                            (rewind! (mut items) (.item-mark frame))
+                            (rewind! (mut columns) (.column-mark frame))
+                            (pop! (mut work))
+                            (continue))
+                          (let [path
+                                  (get columns
+                                       (+ (cast i64 (.columns frame))
+                                          (cast i64 selected)))
+                                family
+                                  (.domain (get (.paths out) (cast i64 path)))
+                                shape (get (.domains s) (cast i64 family))
+                                start (len (.branches out))
+                                (mut fallback) (: 0 u32)]
+                            (when (.deferred shape) (set! (.deferred out) true))
+                            (clear! (mut seen))
+                            ; Named keys retain row order, including finite domains:
+                            ; emission visits arm macros in this order before execution.
+                            (for i (range 0 (cast i64 (.count frame)))
+                              (let [r (get rows (+ (cast i64 (.rows frame)) i))
+                                    id
+                                      (get items
+                                           (+ (cast i64 (.start r))
+                                              (cast i64 selected)))]
+                                (when (= id 0) (continue))
+                                (let [key
+                                        (.constructor (get (.patterns s)
+                                                           (cast i64 id)))]
+                                  (when (not (contains? seen key))
+                                    (when (not (room? (len (.branches out)) 1))
+                                      (break :try (Err (Limit))))
+                                    (set! (mut seen) key true)
+                                    (let [child (try! (node! (mut out)))]
+                                      (push! (mut (.branches out))
+                                             (Branch
+                                               :constructor key
+                                               :node child
+                                               :paths 0)))))))
+                            (if (.closed shape)
+                                (let [(mut key) (.first shape)]
+                                  (loop (when (= key 0) (break))
+                                    (when (not (contains? seen key))
+                                      (when (not (room? (len (.branches out)) 1))
+                                        (break :try (Err (Limit))))
+                                      (let [child (try! (node! (mut out)))]
+                                        (push! (mut (.branches out))
+                                               (Branch
+                                                 :constructor key
+                                                 :node child
+                                                 :paths 0))))
+                                    (set! key
+                                          (.next (get (.constructors s)
+                                                      (cast i64 key))))))
+                                (let [(mut wildcard) false]
+                                  (for i (range 0 (cast i64 (.count frame)))
+                                    (let [r
+                                            (get rows
+                                                 (+ (cast i64 (.rows frame)) i))]
+                                      (when (= (get items
+                                                    (+ (cast i64 (.start r))
+                                                       (cast i64 selected)))
+                                               0)
+                                        (set! wildcard true)
+                                        (break))))
+                                  (when (or wildcard (not (.deferred shape)))
+                                    (set! fallback (try! (node! (mut out)))))))
+                            (set! (mut (.nodes out))
+                                  (cast i64 (.node frame))
+                                  (Decision
+                                    :kind 1
+                                    :arm 0
+                                    :path path
+                                    :start (cast u32 start)
+                                    :count
+                                      (cast u32 (- (len (.branches out)) start))
+                                    :fallback fallback))
+                            (set! (.selected (elem (mut work) position))
+                                  selected)
+                            (set! (.ready (elem (mut work) position)) true)))))
+                  (let [current (get work position)
+                        decision (get (.nodes out) (cast i64 (.node current)))
+                        total
+                          (+ (.count decision)
+                             (if (= (.fallback decision) 0) (: 0 u32) (: 1 u32)))]
+                    (if (= (.progress current) total)
+                        (do
+                          (rewind! (mut rows) (.row-mark current))
+                          (rewind! (mut items) (.item-mark current))
+                          (rewind! (mut columns) (.column-mark current))
+                          (pop! (mut work)))
+                        (let [branch
+                                (if (< (.progress current) (.count decision))
+                                    (get (.branches out)
+                                         (+ (cast i64 (.start decision))
+                                            (cast i64 (.progress current))))
+                                    (Branch
+                                      :constructor 0
+                                      :node (.fallback decision)
+                                      :paths 0))
+                              key (.constructor branch)
+                              constructor (get (.constructors s) (cast i64 key))
+                              row-mark (len rows)
+                              item-mark (len items)
+                              column-mark (len columns)
+                              wide-width
+                                (+ (- (cast i64 (.width current)) 1)
+                                   (cast i64 (.count constructor)))
+                              _room
+                                (when (not (room? (len columns) wide-width))
+                                  (break :try (Err (Limit))))
+                              width (cast u32 wide-width)]
+                          (when (< (.progress current) (.count decision))
+                            (set! (.paths (elem (mut (.branches out))
+                                                (+ (cast i64 (.start decision))
+                                                   (cast i64
+                                                         (.progress current)))))
+                                  (if (= (.count constructor) 0)
+                                      (: 0 u32)
+                                      (cast u32 (len (.paths out))))))
+                          (for i (range 0 (cast i64 (.width current)))
+                            (if (= i (cast i64 (.selected current)))
+                                (for j (range 0 (cast i64 (.count constructor)))
+                                  (when (not (room? (len (.paths out)) 1))
+                                    (break :try (Err (Limit))))
+                                  (push! (mut columns)
+                                         (cast u32 (len (.paths out))))
+                                  (push! (mut (.paths out))
+                                         (Path
+                                           :parent (.path decision)
+                                           :constructor key
+                                           :field (cast u32 j)
+                                           :domain
+                                             (get (.types s)
+                                                  (+ (cast i64
+                                                           (.start constructor))
+                                                     j)))))
+                                (push! (mut columns)
+                                       (get columns
+                                            (+ (cast i64 (.columns current)) i)))))
+                          (for i (range 0 (cast i64 (.count current)))
+                            (let [row
+                                    (get rows (+ (cast i64 (.rows current)) i))
+                                  id
+                                    (get items
+                                         (+ (cast i64 (.start row))
+                                            (cast i64 (.selected current))))
+                                  pattern (get (.patterns s) (cast i64 id))]
+                              (when (and (!= id 0)
+                                         (!= (.constructor pattern) key))
+                                (continue))
+                              (when (or (not (room? (len rows) 1))
+                                        (not (room? (len items)
+                                                    (cast i64 width))))
+                                (break :try (Err (Limit))))
+                              (push! (mut rows)
+                                     (Row
+                                       :start (cast u32 (len items))
+                                       :arm (.arm row)))
+                              (for j (range 0 (cast i64 (.width current)))
+                                (if (= j (cast i64 (.selected current)))
+                                    (for k (range 0
+                                                  (cast i64
+                                                        (.count constructor)))
+                                      (push! (mut items)
+                                             (if (= id 0)
+                                                 (: 0 u32)
+                                                 (get (.fields s)
+                                                      (+ (cast i64
+                                                               (.start pattern))
+                                                         k)))))
+                                    (push! (mut items)
+                                           (get items
+                                                (+ (cast i64 (.start row)) j)))))))
+                          (when (= (len rows) row-mark)
+                            (break
+                              :try
+                                (Err (NonExhaustive (.domain (get (.paths out)
+                                                                  (cast i64
+                                                                        (.path decision))))
+                                                    key))))
+                          (set! (.progress (elem (mut work) position))
+                                (+ (.progress current) 1))
+                          (push! (mut work)
+                                 (Frame
+                                   :node (.node branch)
+                                   :rows (cast u32 row-mark)
+                                   :count (cast u32 (- (len rows) row-mark))
+                                   :columns (cast u32 column-mark)
+                                   :width width
+                                   :selected 0
+                                   :progress 0
+                                   :ready false
+                                   :row-mark (cast u32 row-mark)
+                                   :item-mark (cast u32 item-mark)
+                                   :column-mark (cast u32 column-mark))))))))
+              (for i (range 0 (len (.uses out)))
+                (when (= (get (.uses out) i) 0)
+                  (break :try (Err (Unreachable (cast u32 i))))))
+              (Ok true))]
+      (free! (mut rows))
+      (free! (mut items))
+      (free! (mut columns))
+      (free! (mut work))
+      (free! (mut seen))
+      answer)))
+
+; The schema must outlive its program: paths/branches borrow its domain and
+; constructor IDs. Every allocation made by compilation is owned or freed here.
+(defn compile! [(s Schema) (domain u32) (patterns (slice u32))]
+  (-> (Result Program Error))
+  (let [a (.alc (.domains s))
+        (mut out)
+          (Program
+            :paths (ArrayList::new [Path] a)
+            :nodes (ArrayList::new [Decision] a)
+            :branches (ArrayList::new [Branch] a)
+            :uses (ArrayList::new [u32] a)
+            :deferred false)]
+    (push! (mut (.paths out)) (zeroed Path))
+    (push! (mut (.nodes out)) (zeroed Decision))
+    (match (build! s domain patterns (mut out))
+      (Ok [_] (Ok out))
+      (Err [error] (free-program! (mut out)) (Err error)))))

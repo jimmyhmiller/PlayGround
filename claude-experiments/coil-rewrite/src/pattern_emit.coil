@@ -1,0 +1,357 @@
+(module rewrite.pattern_emit)
+(import "rewrite.pattern_matrix" :as matrix)
+(import "rewrite.pattern_syntax" :as syntax)
+(import "rewrite.code" :as code)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Vocabulary comes from the binding layer's scoped template, never the user's
+; imports: match, let*, if, do, block*, break, =, _, pattern-fail, pattern-default.
+(defstruct Layout
+  [(words (array (ptr i8) 10))
+   (paths (ArrayList (ptr i8)))
+   (scrutinee (ptr i8))
+   (shared (ptr i8))
+   (done (ptr i8))
+   (chosen (ptr i8))
+   (sharing bool)])
+
+(defn word [(layout (ref Layout)) (index i64)] (-> (ptr i8))
+  (get (.words layout) index))
+
+(defn free-layout! [(layout (mut Layout))] (-> void)
+  (free! (mut (.paths layout))))
+
+(defn list! [(context (mut code/Context))
+             (prototype (ptr i8))
+             (items (slice (ptr i8)))
+             (vector bool)]
+  (-> (Result (ptr i8) syntax/Error))
+  (match (code/list! (mut context) prototype items vector)
+    (Ok [node] (Ok node))
+    (Err [error] (Err (syntax/Code error)))))
+
+(defn fresh! [(context (mut code/Context)) (text (slice u8))]
+  (-> (Result (ptr i8) syntax/Error))
+  (match (code/fresh-identifier! (mut context) text)
+    (Ok [node] (Ok node))
+    (Err [error] (Err (syntax/Code error)))))
+
+(defn label! [(context (mut code/Context))] (-> (Result (ptr i8) syntax/Error))
+  (try (let [prototype (try! (fresh! (mut context) "pattern-exit"))
+             label
+               (match (code/atom! (mut context) prototype 10 "pattern-exit")
+                 (Ok [node] node)
+                 (Err [error] (break :try (Err (syntax/Code error)))))]
+         (Ok (code/inherit! (mut context) prototype label)))))
+
+(defn prepare! [(context (mut code/Context))
+                (program matrix/Program)
+                (vocabulary (ptr i8))
+                (a (dyn Allocator))]
+  (-> (Result Layout syntax/Error))
+  (let [(mut layout)
+          (Layout
+            :words (zeroed (array (ptr i8) 10))
+            :paths (ArrayList::new [(ptr i8)] a)
+            :scrutinee (p/cast (ptr i8) 0)
+            :shared (p/cast (ptr i8) 0)
+            :done (p/cast (ptr i8) 0)
+            :chosen (p/cast (ptr i8) 0)
+            :sharing false)]
+    (let [answer
+            (try
+              (when (!= (try! (syntax/count! (mut context) vocabulary)) 10)
+                (break
+                  :try
+                    (Err (syntax/Invalid vocabulary
+                                         "match vocabulary requires ten scoped symbols"))))
+              (for i (range 0 10)
+                (let [value (try! (syntax/at! (mut context) vocabulary i))]
+                  (when (not (code/symbol? (try! (syntax/tag! context value))))
+                    (break
+                      :try
+                        (Err (syntax/Invalid value
+                                             "match vocabulary requires scoped symbols"))))
+                  (set! (mut (.words layout)) i value)))
+              (set! (.scrutinee layout)
+                    (try! (fresh! (mut context) "scrutinee")))
+              (for i (range 0 (len (.paths program)))
+                (push! (mut (.paths layout))
+                       (cond (= i 0) (p/cast (ptr i8) 0)
+                             (= i 1) (.scrutinee layout)
+                             :else (try! (fresh! (mut context) "payload")))))
+              (for uses (.uses program)
+                (when (> uses 1) (set! (.sharing layout) true) (break)))
+              (when (.sharing layout)
+                (set! (.shared layout) (try! (label! (mut context))))
+                (set! (.done layout) (try! (label! (mut context))))
+                (set! (.chosen layout) (try! (fresh! (mut context) "arm"))))
+              (Ok [bool syntax/Error] true))]
+      (match answer
+        (Ok [_] (Ok layout))
+        (Err [error] (free-layout! (mut layout)) (Err error))))))
+
+; Source bodies must already have their borrowed binders established by the
+; binding planner. Unique bodies are inserted at their one leaf; shared bodies
+; appear only in the dispatcher. This layer never traverses/expands a body.
+(defn leaf! [(context (mut code/Context))
+             (layout (ref Layout))
+             (program matrix/Program)
+             (node matrix/Decision)
+             (bodies (slice (ptr i8)))
+             (prototype (ptr i8))]
+  (-> (Result (ptr i8) syntax/Error))
+  (try (let [arm (.arm node)]
+         (when (>= (cast i64 arm) (len bodies))
+           (break
+             :try
+               (Err (syntax/Invalid prototype "match arm body is unavailable"))))
+         (if (= (get (.uses program) (cast i64 arm)) 1)
+             (Ok (get bodies (cast i64 arm)))
+             (let [number
+                     (match (code/number! (mut context)
+                                          prototype
+                                          (cast i64 arm)
+                                          false)
+                       (Ok [number] number)
+                       (Err [error] (break :try (Err (syntax/Code error)))))]
+               (list! (mut context)
+                      prototype
+                      [(word layout 5) (.shared layout) number]
+                      false))))))
+
+(defn decision! [(context (mut code/Context))
+                 (input syntax/Input)
+                 (program matrix/Program)
+                 (layout (ref Layout))
+                 (node matrix/Decision)
+                 (codes (ArrayList (ptr i8)))
+                 (prototype (ptr i8))]
+  (-> (Result (ptr i8) syntax/Error))
+  (let [a (.alc codes)
+        (mut form) (ArrayList::new [(ptr i8)] a)
+        (mut parameters) (ArrayList::new [(ptr i8)] a)]
+    (let [answer
+            (try (let [value (get (.paths layout) (cast i64 (.path node)))
+                       domain
+                         (.domain (get (.paths program) (cast i64 (.path node))))
+                       variant (= (get (.modes input) (cast i64 domain)) 1)]
+                   (if variant
+                       (do
+                         (push! (mut form) (word layout 0))
+                         (push! (mut form) value)
+                         (for i (range 0 (cast i64 (.count node)))
+                           (let [branch
+                                   (get (.branches program)
+                                        (+ (cast i64 (.start node)) i))
+                                 constructor
+                                   (get (.constructors (.schema input))
+                                        (cast i64 (.constructor branch)))
+                                 key
+                                   (.value (get (.atoms input)
+                                                (cast i64 (.key constructor))))]
+                             (clear! (mut parameters))
+                             (for j (range 0 (cast i64 (.count constructor)))
+                               (push! (mut parameters)
+                                      (get (.paths layout)
+                                           (+ (cast i64 (.paths branch)) j))))
+                             (let [bindings
+                                     (try! (list! (mut context)
+                                                  prototype
+                                                  (slice parameters)
+                                                  true))
+                                   arm
+                                     (try! (list! (mut context)
+                                                  prototype
+                                                  [key
+                                                   bindings
+                                                   (get codes
+                                                        (cast i64
+                                                              (.node branch)))]
+                                                  false))]
+                               (push! (mut form) arm))))
+                         (when (!= (.fallback node) 0)
+                           (let [default
+                                   (try! (list! (mut context)
+                                                prototype
+                                                [(word layout 9)
+                                                 (get codes
+                                                      (cast i64
+                                                            (.fallback node)))]
+                                                false))]
+                             (push! (mut form)
+                                    (try! (list! (mut context)
+                                                 prototype
+                                                 [(word layout 7) default]
+                                                 false)))))
+                         (list! (mut context) prototype (slice form) false))
+                       (let [n (cast i64 (.count node))
+                             (mut body)
+                               (if (!= (.fallback node) 0)
+                                   (get codes (cast i64 (.fallback node)))
+                                   (get codes
+                                        (cast i64
+                                              (.node (get (.branches program)
+                                                          (+ (cast i64
+                                                                   (.start node))
+                                                             (- n 1)))))))
+                             count (if (= (.fallback node) 0) (- n 1) n)]
+                         (for j (range 0 count)
+                           (let [i (- (- count 1) j)
+                                 branch
+                                   (get (.branches program)
+                                        (+ (cast i64 (.start node)) i))
+                                 constructor
+                                   (get (.constructors (.schema input))
+                                        (cast i64 (.constructor branch)))
+                                 key
+                                   (.value (get (.atoms input)
+                                                (cast i64 (.key constructor))))
+                                 condition
+                                   (try! (list! (mut context)
+                                                prototype
+                                                [(word layout 6) value key]
+                                                false))]
+                             (set! body
+                                   (try! (list! (mut context)
+                                                prototype
+                                                [(word layout 2)
+                                                 condition
+                                                 (get codes
+                                                      (cast i64 (.node branch)))
+                                                 body]
+                                                false)))))
+                         (Ok body)))))]
+      (free! (mut form))
+      (free! (mut parameters))
+      answer)))
+
+(defstruct Frame [(node u32) (progress u32)])
+
+(defn tree! [(context (mut code/Context))
+             (input syntax/Input)
+             (program matrix/Program)
+             (layout (ref Layout))
+             (bodies (slice (ptr i8)))
+             (prototype (ptr i8))] (-> (Result (ptr i8) syntax/Error))
+  (let [a (.alc (.paths layout))
+        (mut work) (ArrayList::new [Frame] a)
+        (mut codes) (ArrayList::new [(ptr i8)] a)]
+    (let [answer
+            (try
+              (for _ (.nodes program) (push! (mut codes) (p/cast (ptr i8) 0)))
+              (push! (mut work) (Frame :node 1 :progress 0))
+              (loop (when (= (len work) 0) (break :try (Ok (get codes 1))))
+                (let [position (- (len work) 1)
+                      frame (get work position)
+                      node (get (.nodes program) (cast i64 (.node frame)))
+                      count
+                        (if (= (.kind node) 0)
+                            (: 0 u32)
+                            (+ (.count node)
+                               (if (= (.fallback node) 0) (: 0 u32) (: 1 u32))))]
+                  (if (< (.progress frame) count)
+                      (let [child
+                              (if (< (.progress frame) (.count node))
+                                  (.node (get (.branches program)
+                                              (+ (cast i64 (.start node))
+                                                 (cast i64 (.progress frame)))))
+                                  (.fallback node))]
+                        (set! (.progress (elem (mut work) position))
+                              (+ (.progress frame) 1))
+                        (push! (mut work) (Frame :node child :progress 0)))
+                      (let [value
+                              (try! (if (= (.kind node) 0)
+                                        (leaf! (mut context)
+                                               layout
+                                               program
+                                               node
+                                               bodies
+                                               prototype)
+                                        (decision! (mut context)
+                                                   input
+                                                   program
+                                                   layout
+                                                   node
+                                                   codes
+                                                   prototype)))]
+                        (set! (mut codes) (cast i64 (.node frame)) value)
+                        (pop! (mut work)))))))]
+      (free! (mut work))
+      (free! (mut codes))
+      answer)))
+
+(defn emit! [(context (mut code/Context))
+             (input syntax/Input)
+             (program matrix/Program)
+             (layout (ref Layout))
+             (bodies (slice (ptr i8)))
+             (scrutinee (ptr i8))
+             (prototype (ptr i8))] (-> (Result (ptr i8) syntax/Error))
+  (try
+    (when (!= (len bodies) (len (.uses program)))
+      (break
+        :try
+          (Err (syntax/Invalid prototype
+                               "match body count disagrees with its decision matrix"))))
+    (let [tree
+            (try! (tree! (mut context) input program layout bodies prototype))
+          (mut result) tree]
+      (when (.sharing layout)
+        (let [(mut dispatch) (p/cast (ptr i8) 0)]
+          (for j (range 0 (len (.uses program)))
+            (let [i (- (- (len (.uses program)) 1) j)]
+              (when (<= (get (.uses program) i) 1) (continue))
+              (if (= (p/cast u64 dispatch) 0)
+                  (set! dispatch (get bodies i))
+                  (let [number
+                          (match (code/number! (mut context) prototype i false)
+                            (Ok [number] number)
+                            (Err [error] (break :try (Err (syntax/Code error)))))
+                        condition
+                          (try! (list! (mut context)
+                                       prototype
+                                       [(word layout 6) (.chosen layout) number]
+                                       false))]
+                    (set! dispatch
+                          (try! (list! (mut context)
+                                       prototype
+                                       [(word layout 2)
+                                        condition
+                                        (get bodies i)
+                                        dispatch]
+                                       false)))))))
+          (let [finish
+                  (try! (list! (mut context)
+                               prototype
+                               [(word layout 5) (.done layout) tree]
+                               false))
+                choose
+                  (try! (list! (mut context)
+                               prototype
+                               [(word layout 4) (.shared layout) finish]
+                               false))
+                bindings
+                  (try! (list! (mut context)
+                               prototype
+                               [(.chosen layout) choose]
+                               true))
+                body
+                  (try! (list! (mut context)
+                               prototype
+                               [(word layout 1) bindings dispatch]
+                               false))]
+            (set! result
+                  (try! (list! (mut context)
+                               prototype
+                               [(word layout 4) (.done layout) body]
+                               false))))))
+      (let [binding
+              (try! (list! (mut context)
+                           prototype
+                           [(.scrutinee layout) scrutinee]
+                           true))]
+        (list! (mut context) prototype [(word layout 1) binding result] false)))))

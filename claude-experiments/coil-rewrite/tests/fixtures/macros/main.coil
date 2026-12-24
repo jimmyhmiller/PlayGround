@@ -1,0 +1,8 @@
+(module macroapp)
+(import "macrodefs" :as d :use [inc])
+
+(defn shadow [(body Code)] (-> Code)
+  `(let [x 7] ~body))
+
+(defn main [] (-> i64)
+  (let [x 41] (d/inc (shadow x))))

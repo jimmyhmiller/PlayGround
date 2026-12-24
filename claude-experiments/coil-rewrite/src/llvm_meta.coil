@@ -1,0 +1,1471 @@
+(module rewrite.llvm_meta)
+(import "rewrite.llvm_types" :as llvm)
+(import "rewrite.bodies" :as ir)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.code_ops" :as ops)
+(import "rewrite.code_results" :as results)
+(import "rewrite.code_program_ops" :as program)
+(import "rewrite.declarations" :as declarations)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+
+(extern LLVMSetAlignment :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMGetNamedGlobal :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAddGlobal :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNamedFunction :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAddFunction :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGlobalGetValueType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetReturnType :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetTypeKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMConstInt :cc (cc/C) [(ptr i8) u64 i32] (-> (ptr i8)))
+
+(extern LLVMBuildLoad2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildGEP2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildICmp
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGetInsertBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMAppendBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMPositionBuilderAtEnd :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMBuildRetVoid :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildRet :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetUndef :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildCondBr
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildCall2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildPtrToInt
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildIntToPtr
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildExtractValue
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildIntCast2
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) i32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildFPExt
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildBitCast
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBuildInsertValue
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) u32 (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMGetInitializer :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsGlobalConstant :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern LLVMGetLinkage :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetAlignment :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetFunctionCallConv :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMCountBasicBlocks :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetAttributeCountAtIndex :cc (cc/C) [(ptr i8) u32] (-> u32))
+
+(defn query-type [(context (ptr i8))] (-> (ptr i8))
+  (let [integer (llvm/LLVMIntTypeInContext context 64)
+        small (llvm/LLVMIntTypeInContext context 32)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        parameters [pointer small pointer integer integer small small]]
+    (llvm/LLVMFunctionType integer (data (: parameters (slice (ptr i8)))) 7 0)))
+
+(defn query! [(context (ptr i8)) (module (ptr i8))] (-> (ptr i8))
+  (let [existing (LLVMGetNamedFunction module c"rewrite.meta.query")]
+    (if (!= (p/cast u64 existing) 0)
+        existing
+        (LLVMAddFunction module c"rewrite.meta.query" (query-type context)))))
+
+; failed, then the auxiliary words; code_runtime's Invocation begins with them.
+(defn header-type [(context (ptr i8))] (-> (ptr i8))
+  (let [word (llvm/LLVMIntTypeInContext context 64)
+        fields [word word word word word]]
+    (llvm/LLVMStructTypeInContext context
+                                  (data (: fields (slice (ptr i8))))
+                                  5
+                                  0)))
+
+(defn state! [(context (ptr i8)) (module (ptr i8))] (-> (ptr i8))
+  (let [existing (LLVMGetNamedGlobal module c"rewrite.meta.state")]
+    (if (!= (p/cast u64 existing) 0)
+        existing
+        (LLVMAddGlobal module (header-type context) c"rewrite.meta.state"))))
+
+; Runtime symbols are reserved and must retain the precise effectful ABI.
+(defn prepare! [(context (ptr i8)) (module (ptr i8))] (-> bool)
+  (block :check
+    (when (or (!= (p/cast u64
+                          (LLVMGetNamedFunction module c"rewrite.meta.state"))
+                  0)
+              (!= (p/cast u64 (LLVMGetNamedGlobal module c"rewrite.meta.query"))
+                  0))
+      (break :check false))
+    (let [state (LLVMGetNamedGlobal module c"rewrite.meta.state")
+          query (LLVMGetNamedFunction module c"rewrite.meta.query")]
+      (when (and (!= (p/cast u64 state) 0)
+                 (or (!= (LLVMGlobalGetValueType state) (header-type context))
+                     (!= (p/cast u64 (LLVMGetInitializer state)) 0)
+                     (!= (LLVMIsGlobalConstant state) 0)
+                     (!= (LLVMGetLinkage state) 0)
+                     (!= (LLVMGetAlignment state) 0)))
+        (break :check false))
+      (when (!= (p/cast u64 query) 0)
+        (when (or (!= (LLVMGlobalGetValueType query) (query-type context))
+                  (!= (LLVMGetFunctionCallConv query) 0)
+                  (!= (LLVMCountBasicBlocks query) 0)
+                  (!= (LLVMGetLinkage query) 0)
+                  (!= (LLVMGetAttributeCountAtIndex query 4294967295) 0))
+          (break :check false))
+        (for i (range 0 8)
+          (when (!= (LLVMGetAttributeCountAtIndex query (cast u32 i)) 0)
+            (break :check false)))))
+    (state! context module)
+    (query! context module)
+    true))
+
+;; An AOT image (a provider artifact's) is a shared library loaded after it is
+;; built: its host symbols are slots its `rewrite.meta.bind` entry fills, the
+;; invocation state and each callback, read where the JIT binds the symbol.
+(extern LLVMSetLinkage :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMSetInitializer :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMGetParam :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(defn aot? [(module (ptr i8))] (-> bool)
+  (!= (p/cast u64 (LLVMGetNamedGlobal module c"rewrite.meta.aot")) 0))
+
+(defn mark-aot! [(context (ptr i8)) (module (ptr i8))] (-> void)
+  (when (not (aot? module))
+    (let [marker
+            (LLVMAddGlobal module
+                           (llvm/LLVMIntTypeInContext context 8)
+                           c"rewrite.meta.aot")]
+      (LLVMSetInitializer marker
+                          (LLVMConstInt (llvm/LLVMIntTypeInContext context 8)
+                                        0
+                                        0))
+      (LLVMSetLinkage marker 8))))
+
+;; The slot named NAME (a C string) holding a pointer, internal to the image.
+(defn slot! [(context (ptr i8)) (module (ptr i8)) (name (ptr i8))] (-> (ptr i8))
+  (let [existing (LLVMGetNamedGlobal module name)]
+    (if (!= (p/cast u64 existing) 0)
+        existing
+        (let [pointer (llvm/LLVMPointerTypeInContext context 0)
+              global (LLVMAddGlobal module pointer name)]
+          (LLVMSetInitializer global (LLVMConstNull pointer))
+          (LLVMSetLinkage global 8)
+          global))))
+
+(defn state-value! [(context (ptr i8)) (module (ptr i8)) (builder (ptr i8))]
+  (-> (ptr i8))
+  (if (aot? module)
+      (LLVMBuildLoad2 builder
+                      (llvm/LLVMPointerTypeInContext context 0)
+                      (slot! context module c"rewrite.meta.slot.state")
+                      c"meta.state")
+      (state! context module)))
+
+(defn call! [(context (ptr i8))
+             (module (ptr i8))
+             (builder (ptr i8))
+             (op u32)
+             (node (ptr i8))
+             (argument (ptr i8))
+             (upper (ptr i8))
+             (site u32)
+             (owner u32)] (-> (ptr i8))
+  (let [small (llvm/LLVMIntTypeInContext context 32)
+        query
+          (if (aot? module)
+              (LLVMBuildLoad2 builder
+                              (llvm/LLVMPointerTypeInContext context 0)
+                              (slot! context module c"rewrite.meta.slot.query")
+                              c"meta.query")
+              (query! context module))
+        args
+          [(state-value! context module builder)
+           (LLVMConstInt small (cast u64 op) 0)
+           node
+           argument
+           upper
+           (LLVMConstInt small (cast u64 site) 0)
+           (LLVMConstInt small (cast u64 owner) 0)]]
+    (LLVMBuildCall2 builder
+                    (query-type context)
+                    query
+                    (data (: args (slice (ptr i8))))
+                    7
+                    c"meta.value")))
+
+(defn word! [(context (ptr i8))
+             (module (ptr i8))
+             (builder (ptr i8))
+             (index u64)] (-> (ptr i8))
+  (let [small (llvm/LLVMIntTypeInContext context 32)
+        indices [(LLVMConstInt small 0 0) (LLVMConstInt small index 0)]]
+    (LLVMBuildLoad2 builder
+                    (llvm/LLVMIntTypeInContext context 64)
+                    (LLVMBuildGEP2 builder
+                                   (header-type context)
+                                   (state-value! context module builder)
+                                   (data (: indices (slice (ptr i8))))
+                                   2
+                                   c"")
+                    c"meta.word")))
+
+; One shared error return block per function. No native work-frame growth.
+(extern LLVMLookupIntrinsicID :cc (cc/C) [(ptr i8) usize] (-> u32))
+
+(extern LLVMGetIntrinsicDeclaration
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr (ptr i8)) u64]
+        (-> (ptr i8)))
+
+(defn guard! [(context (ptr i8))
+              (module (ptr i8))
+              (builder (ptr i8))
+              (function (ptr i8))
+              (error (mut (ptr i8)))] (-> void)
+  (when (= (p/cast u64 (load error)) 0)
+    (let [here (LLVMGetInsertBlock builder)
+          result (LLVMGetReturnType (LLVMGlobalGetValueType function))]
+      (set! (mut error)
+            (LLVMAppendBasicBlockInContext context function c"meta.error"))
+      (LLVMPositionBuilderAtEnd builder (load error))
+      ; Keep the shared failure boundary through CFG simplification. The
+      ; intrinsic emits no machine instructions and preserves the zero result.
+      (let [boundary
+              (LLVMGetIntrinsicDeclaration module
+                                           (LLVMLookupIntrinsicID c"llvm.sideeffect"
+                                                                  15)
+                                           (p/cast (ptr (ptr i8)) 0)
+                                           0)]
+        (LLVMBuildCall2 builder
+                        (LLVMGlobalGetValueType boundary)
+                        boundary
+                        (p/cast (ptr (ptr i8)) 0)
+                        0
+                        c""))
+      (if (= (LLVMGetTypeKind result) 0)
+          (LLVMBuildRetVoid builder)
+          (LLVMBuildRet builder
+                        (if (or (= (LLVMGetTypeKind result) 15)
+                                (>= (LLVMGetTypeKind result) 19))
+                            (LLVMGetUndef result)
+                            (LLVMConstNull result))))
+      (LLVMPositionBuilderAtEnd builder here)))
+  (let [failed (word! context module builder 0)
+        condition
+          (LLVMBuildICmp builder
+                         33
+                         failed
+                         (LLVMConstInt (llvm/LLVMIntTypeInContext context 64)
+                                       0
+                                       0)
+                         c"meta.failed")
+        next (LLVMAppendBasicBlockInContext context function c"meta.ok")]
+    (LLVMBuildCondBr builder condition (load error) next)
+    (LLVMPositionBuilderAtEnd builder next)))
+
+(extern LLVMTypeOf :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMBuildSelect
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+; Keep a wide integer from wrapping into a valid reflection index. Values
+; outside the transport range use a negative index, rejected by every query.
+(defn index-word! [(builder (ptr i8))
+                   (integer (ptr i8))
+                   (value (ptr i8))
+                   (kind u32)
+                   (bits u64)] (-> (ptr i8))
+  (let [signed (if (= kind k/SIGNED) (: 1 i32) 0)
+        word (LLVMBuildIntCast2 builder value integer signed c"")]
+    (if (> bits 64)
+        (let [back
+                (LLVMBuildIntCast2 builder word (LLVMTypeOf value) signed c"")
+              same (LLVMBuildICmp builder 32 value back c"")]
+          (LLVMBuildSelect builder
+                           same
+                           word
+                           (LLVMConstInt integer 18446744073709551615 0)
+                           c""))
+        word)))
+
+(defn valid? [(state (ref llvm/Lowerer)) (body ir/Body) (node ir/Node)]
+  (-> bool)
+  (let [model (load (.model state))
+        op (.payload node)
+        class (ops/result op)
+        result (.kind (get (.nodes model) (cast i64 (.type node))))]
+    (and (!= class ops/UNKNOWN)
+         (or (ops/names? op) (= (.count node) (ops/arity op)))
+         (if (= class ops/NO-RETURN)
+             (= result k/NEVER)
+             (if (= class results/TAGGED)
+                 (and (results/schema? model (.nominals state) (.type node))
+                      (or (not (program/member? op))
+                          (results/program-schema? model
+                                                   (.nominals state)
+                                                   (.type node))))
+                 (if (= class 0)
+                     (= result k/BOOL)
+                     (if (= class 1)
+                         (and (= result k/SIGNED)
+                              (= (.identity (get (.nodes model)
+                                                 (cast i64 (.type node))))
+                                 64))
+                         (if (= class 2)
+                             (= result k/CODE)
+                             (if (= class 4)
+                                 (= result k/CODE-BUILDER)
+                                 (ir/text-type? model (.type node) false)))))))
+         (let [(mut valid) true]
+           (for i (range 0 (cast i64 (.count node)))
+             (let [type
+                     (.type (get (.nodes body)
+                                 (cast i64
+                                       (get (.operands body)
+                                            (+ (cast i64 (.start node)) i)))))
+                   shape (get (.nodes model) (cast i64 type))]
+               (when (not (or (= (.kind shape) k/NEVER)
+                              (let [kind
+                                      (ops/argument (.payload node)
+                                                    (cast u32 i))]
+                                (if (= kind ops/TEXT)
+                                    (ir/text-type? model type false)
+                                    (if (= kind ops/INTEGER)
+                                        (and (ir/integer-kind? (.kind shape))
+                                             (or (!= (.payload node) 79)
+                                                 (<= (.identity shape) 64)))
+                                        (if (= kind ops/DECIMAL)
+                                            (or (= (.kind shape) k/CODE)
+                                                (and (ir/integer-kind? (.kind shape))
+                                                     (<= (.identity shape) 64)))
+                                            (if (= kind ops/PART)
+                                                (or (= (.kind shape) k/CODE)
+                                                    (ir/text-type? model
+                                                                   type
+                                                                   false)
+                                                    (ir/integer-kind? (.kind shape)))
+                                                (if (= kind ops/NAME)
+                                                    (or (= (.kind shape) k/CODE)
+                                                        (ir/text-type? model
+                                                                       type
+                                                                       false))
+                                                    (and (= (.kind shape) kind)
+                                                         (or (!= kind k/SIGNED)
+                                                             (= (.identity shape)
+                                                                64)))))))))))
+                 (set! valid false))))
+           valid))))
+
+(defn quote-valid? [(model types/Table) (node ir/Node)] (-> bool)
+  (let [shape (get (.nodes model) (cast i64 (.type node)))]
+    (and (= (.count node) 0)
+         (= (.kind shape) k/CODE)
+         (= (.identity shape) 0)
+         (= (len (types/arguments model (.type node))) 0))))
+
+(defn unquote-valid? [(model types/Table) (node ir/Node)] (-> bool)
+  (let [(mut result) node]
+    (set! (.count result) 0)
+    (and (= (.count node) 1) (= (.payload node) 0) (quote-valid? model result))))
+
+(defn quasi-valid? [(model types/Table) (body ir/Body) (node ir/Node)] (-> bool)
+  (let [kind (.kind node)
+        shape (get (.nodes model) (cast i64 (.type node)))
+        (mut result) node]
+    (set! (.count result) 0)
+    (cond (= kind ir/QUASI-SCOPE)
+            (and (= (.count node) 0)
+                 (= (.payload node) 0)
+                 (= (.kind shape) k/SIGNED)
+                 (= (.identity shape) 64))
+          (= kind ir/QUASI-LITERAL)
+            (and (= (.count node) 1)
+                 (quote-valid? model result)
+                 (let [local
+                         (get (.nodes body)
+                              (cast i64
+                                    (get (.operands body)
+                                         (cast i64 (.start node)))))]
+                   (and (= (.kind local) ir/LOCAL)
+                        (!= (.payload local) 0)
+                        (< (cast i64 (.payload local)) (len (.nodes body)))
+                        (= (.kind (get (.nodes body)
+                                       (cast i64 (.payload local))))
+                           ir/QUASI-SCOPE))))
+          (= kind ir/QUASI-CONTAINER)
+            (and (<= (.payload node) 1)
+                 (quote-valid? model result)
+                 (let [(mut valid) true]
+                   (for i (range 0 (cast i64 (.count node)))
+                     (let [child
+                             (get (.nodes body)
+                                  (cast i64
+                                        (get (.operands body)
+                                             (+ (cast i64 (.start node)) i))))
+                           shape (get (.nodes model) (cast i64 (.type child)))]
+                       (when (not (or (= (.kind shape) k/CODE)
+                                      (= (.kind shape) k/NEVER)))
+                         (set! valid false))))
+                   valid))
+          (= kind ir/QUASI-SPLICE) (unquote-valid? model node)
+          :else
+            (and (= kind ir/QUASI-TOP-SPLICE)
+                 (= (.count node) 1)
+                 (= (.payload node) 0)
+                 (quote-valid? model result)))))
+
+(defn scope-value! [(state (ref llvm/Lowerer))
+                    (module (ptr i8))
+                    (builder (ptr i8))
+                    (body ir/Body)
+                    (node ir/Node)] (-> (ptr i8))
+  (let [context (.context state)
+        zero (LLVMConstInt (llvm/LLVMIntTypeInContext context 64) 0 0)]
+    (call! context
+           module
+           builder
+           ops/QQ-SCOPE
+           (LLVMConstNull (llvm/LLVMPointerTypeInContext context 0))
+           zero
+           zero
+           (.site node)
+           (.owner body))))
+
+(defn scoped-value! [(state (ref llvm/Lowerer))
+                     (module (ptr i8))
+                     (builder (ptr i8))
+                     (body ir/Body)
+                     (node ir/Node)
+                     (values (ArrayList (ptr i8)))] (-> (ptr i8))
+  (let [context (.context state)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        result
+          (call! context
+                 module
+                 builder
+                 ops/QQ-LITERAL
+                 (LLVMConstNull pointer)
+                 (LLVMConstInt (llvm/LLVMIntTypeInContext context 64)
+                               (cast u64 (.payload node))
+                               0)
+                 (get values
+                      (cast i64 (get (.operands body) (cast i64 (.start node)))))
+                 (.site node)
+                 (.owner body))]
+    (LLVMBuildIntToPtr builder result pointer c"")))
+
+(defn quasi-kind? [(kind u32)] (-> bool)
+  (and (>= kind ir/QUASI-SCOPE) (<= kind ir/QUASI-TOP-SPLICE)))
+
+(defn unquote-value! [(state (ref llvm/Lowerer))
+                      (module (ptr i8))
+                      (builder (ptr i8))
+                      (body ir/Body)
+                      (node ir/Node)
+                      (values (ArrayList (ptr i8)))] (-> (ptr i8))
+  (let [model (load (.model state))
+        context (.context state)
+        integer (llvm/LLVMIntTypeInContext context 64)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        child (get (.operands body) (cast i64 (.start node)))
+        value (get values (cast i64 child))
+        type (.type (get (.nodes body) (cast i64 child)))
+        shape (get (.nodes model) (cast i64 type))
+        kind (.kind shape)
+        op
+          (cond (and (= (.kind node) ir/QUASI-SPLICE)
+                     (not (or (= kind k/CODE) (= kind k/CODE-BUILDER))))
+                  ops/QQ-SPLICE-FAIL
+                (or (= kind k/CODE) (= kind k/CODE-BUILDER)) ops/UNQUOTE-CODE
+                (or (= kind k/SIGNED) (= kind k/UNSIGNED)) ops/UNQUOTE-INT
+                (= kind k/BOOL) ops/UNQUOTE-BOOL
+                (= kind k/FLOAT) ops/UNQUOTE-FLOAT
+                (ir/text-type? model type false) ops/UNQUOTE-TEXT
+                :else ops/UNQUOTE-FAIL)
+        bits
+          (cond (or (= op ops/UNQUOTE-INT) (= op ops/UNQUOTE-BOOL))
+                  (LLVMBuildIntCast2 builder
+                                     value
+                                     integer
+                                     (if (= kind k/SIGNED) 1 0)
+                                     c"")
+                (= op ops/UNQUOTE-FLOAT)
+                  (LLVMBuildBitCast builder
+                                    (if (= (.identity shape) 32)
+                                        (LLVMBuildFPExt builder
+                                                        value
+                                                        (llvm/LLVMDoubleTypeInContext context)
+                                                        c"")
+                                        value)
+                                    integer
+                                    c"")
+                (= op ops/UNQUOTE-TEXT)
+                  (LLVMBuildPtrToInt builder
+                                     (LLVMBuildExtractValue builder value 0 c"")
+                                     integer
+                                     c"")
+                :else (LLVMConstInt integer 0 0))
+        result
+          (call! context
+                 module
+                 builder
+                 op
+                 (if (= op ops/UNQUOTE-CODE) value (LLVMConstNull pointer))
+                 bits
+                 (if (= op ops/UNQUOTE-TEXT)
+                     (LLVMBuildExtractValue builder value 1 c"")
+                     (LLVMConstInt integer 0 0))
+                 (.site node)
+                 (.owner body))]
+    (LLVMBuildIntToPtr builder result pointer c"")))
+
+(defn quote-value! [(state (ref llvm/Lowerer))
+                    (module (ptr i8))
+                    (builder (ptr i8))
+                    (body ir/Body)
+                    (node ir/Node)] (-> (ptr i8))
+  (let [context (.context state)
+        integer (llvm/LLVMIntTypeInContext context 64)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        value
+          (call! context
+                 module
+                 builder
+                 ops/QUOTE
+                 (LLVMConstNull pointer)
+                 (LLVMConstInt integer (cast u64 (.payload node)) 0)
+                 (LLVMConstInt integer 0 0)
+                 (.site node)
+                 (.owner body))]
+    (LLVMBuildIntToPtr builder value pointer c"")))
+
+; Sum results reuse a fixed slot in the function entry block, including when
+; the primitive executes inside a loop.
+(defn answer-slot! [(context (ptr i8)) (builder (ptr i8)) (type (ptr i8))]
+  (-> (ptr i8))
+  (let [temporary (LLVMCreateBuilderInContext context)
+        entry
+          (LLVMGetEntryBasicBlock (LLVMGetBasicBlockParent (LLVMGetInsertBlock builder)))
+        first (LLVMGetFirstInstruction entry)]
+    (if (= (p/cast u64 first) 0)
+        (LLVMPositionBuilderAtEnd temporary entry)
+        (LLVMPositionBuilderBefore temporary first))
+    (let [slot (LLVMBuildAlloca temporary type c"meta.answer")]
+      (LLVMDisposeBuilder temporary)
+      slot)))
+
+; A program query's answer: the tag, then the shared payload shape's fields
+; from the answer words, Code as pointers and enum fields as their tags.
+(defn program-answer! [(state (ref llvm/Lowerer))
+                       (module (ptr i8))
+                       (builder (ptr i8))
+                       (answer u32)
+                       (type (ptr i8))
+                       (tag (ptr i8))] (-> (ptr i8))
+  (let [model (load (.model state))
+        context (.context state)]
+    (match (results/shape model (.nominals state) answer)
+      (Ok [(Some [shape])]
+          (let [slot (answer-slot! context builder type)
+                small (llvm/LLVMIntTypeInContext context 32)
+                zero (LLVMConstInt small 0 0)
+                pointer (llvm/LLVMPointerTypeInContext context 0)
+                offsets [zero (LLVMConstInt small 1 0)]
+                physical
+                  (match (get (.variant-types state)
+                              (declarations/key answer (.variant shape)))
+                    (Some [t] t)
+                    (_ (p/cast (ptr i8) 0)))]
+            (LLVMSetAlignment (LLVMBuildStore builder
+                                              (LLVMBuildInsertValue builder
+                                                                    (LLVMGetUndef type)
+                                                                    tag
+                                                                    0
+                                                                    c"")
+                                              slot)
+                              1)
+            (let [payload
+                    (LLVMBuildGEP2 builder
+                                   type
+                                   slot
+                                   (data (: offsets (slice (ptr i8))))
+                                   2
+                                   c"")]
+              (for i (range 0 (cast i64 (.count shape)))
+                (let [word (word! context module builder (cast u64 (+ i 1)))
+                      enum
+                        (!= (p/iand (.enums shape)
+                                    (p/ishl (: 1 u32) (cast u32 i)))
+                            0)
+                      value
+                        (if enum
+                            (let [field
+                                    (get (.cache state)
+                                         (cast i64
+                                               (results/field-type model
+                                                                   (.nominals state)
+                                                                   answer
+                                                                   (.variant shape)
+                                                                   (cast u32 i))))]
+                              (LLVMBuildInsertValue builder
+                                                    (LLVMGetUndef field)
+                                                    (LLVMBuildIntCast2 builder
+                                                                       word
+                                                                       small
+                                                                       0
+                                                                       c"")
+                                                    0
+                                                    c""))
+                            (LLVMBuildIntToPtr builder word pointer c""))
+                      at [zero (LLVMConstInt small (cast u64 i) 0)]]
+                  (LLVMSetAlignment (LLVMBuildStore builder
+                                                    value
+                                                    (LLVMBuildGEP2 builder
+                                                                   physical
+                                                                   payload
+                                                                   (data (: at
+                                                                            (slice (ptr i8))))
+                                                                   2
+                                                                   c""))
+                                    1))))
+            (let [result (LLVMBuildLoad2 builder type slot c"")]
+              (LLVMSetAlignment result 1)
+              result)))
+      (_ (LLVMBuildInsertValue builder (LLVMGetUndef type) tag 0 c"")))))
+
+(defn ordinary-value! [(state (ref llvm/Lowerer))
+                       (module (ptr i8))
+                       (builder (ptr i8))
+                       (body ir/Body)
+                       (node ir/Node)
+                       (values (ArrayList (ptr i8)))] (-> (ptr i8))
+  (let [model (load (.model state))
+        context (.context state)
+        integer (llvm/LLVMIntTypeInContext context 64)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        naming
+          (or (ops/diagnostic? (.payload node))
+              (= (.payload node) 28)
+              (= (.payload node) 9)
+              (= (.payload node) 59)
+              (= (.payload node) 66)
+              (= (.payload node) 67)
+              (= (.payload node) program/SUGGEST-EDITS))
+        position
+          (if (or (= (.payload node) 28)
+                  (= (.payload node) 9)
+                  (= (.payload node) 59)
+                  (= (.payload node) 66))
+              0
+              1)
+        name-id
+          (if naming
+              (get (.operands body) (+ (cast i64 (.start node)) position))
+              0)
+        name-value
+          (if naming (get values (cast i64 name-id)) (LLVMConstNull pointer))
+        name-code
+          (and naming
+               (= (.kind (get (.nodes model)
+                              (cast i64
+                                    (.type (get (.nodes body)
+                                                (cast i64 name-id))))))
+                  k/CODE))
+        ; `int->str` of an integer passes it in the argument word.
+        word-input
+          (or (= (.payload node) 72)
+              (= (.payload node) 79)
+              (and (= (.payload node) ops/INT->STR)
+                   (!= (.kind (get (.nodes model)
+                                   (cast i64
+                                         (.type (get (.nodes body)
+                                                     (cast i64
+                                                           (get (.operands body)
+                                                                (cast i64
+                                                                      (.start node)))))))))
+                       k/CODE)))
+        ; `suggest`'s replacement is its fourth word: it travels first
+        _replacement
+          (if (ops/third-operand? (.payload node))
+              (do
+                (call! context
+                       module
+                       builder
+                       ops/SUGGEST-REPLACEMENT
+                       (get values
+                            (cast i64
+                                  (get (.operands body)
+                                       (+ (cast i64 (.start node)) 2))))
+                       (LLVMConstInt integer 0 0)
+                       (LLVMConstInt integer 0 0)
+                       (.site node)
+                       (.owner body))
+                0)
+              0)
+        _message
+          (if (and (= (.payload node) program/SUGGEST-EDITS) (not name-code))
+              (do
+                (call! context
+                       module
+                       builder
+                       ops/SUGGEST-MESSAGE
+                       (LLVMConstNull pointer)
+                       (LLVMBuildPtrToInt builder
+                                          (LLVMBuildExtractValue builder
+                                                                 name-value
+                                                                 0
+                                                                 c"")
+                                          integer
+                                          c"")
+                       (LLVMBuildExtractValue builder name-value 1 c"")
+                       (.site node)
+                       (.owner body))
+                0)
+              0)
+        value
+          (call! context
+                 module
+                 builder
+                 (.payload node)
+                 (if (= (.payload node) 59)
+                     (get values
+                          (cast i64
+                                (get (.operands body)
+                                     (+ (cast i64 (.start node)) 1))))
+                     (if (or word-input
+                             (= (.count node) 0)
+                             (= (.payload node) 28)
+                             (= (.payload node) 9)
+                             (= (.payload node) 66))
+                         (LLVMConstNull pointer)
+                         (get values
+                              (cast i64
+                                    (get (.operands body)
+                                         (cast i64 (.start node)))))))
+                 (if word-input
+                     (let [id (get (.operands body) (cast i64 (.start node)))
+                           shape
+                             (get (.nodes model)
+                                  (cast i64
+                                        (.type (get (.nodes body) (cast i64 id)))))]
+                       (LLVMBuildIntCast2 builder
+                                          (get values (cast i64 id))
+                                          integer
+                                          (if (= (.kind shape) k/SIGNED) 1 0)
+                                          c""))
+                     (if naming
+                         (LLVMBuildPtrToInt builder
+                                            (if name-code
+                                                name-value
+                                                (LLVMBuildExtractValue builder
+                                                                       name-value
+                                                                       0
+                                                                       c""))
+                                            integer
+                                            c"")
+                         (if (>= (.count node) 2)
+                             (let [second
+                                     (get values
+                                          (cast i64
+                                                (get (.operands body)
+                                                     (+ (cast i64 (.start node))
+                                                        1))))]
+                               (if (= (ops/argument (.payload node) 1)
+                                      ops/INTEGER)
+                                   (let [id
+                                           (get (.operands body)
+                                                (+ (cast i64 (.start node)) 1))
+                                         shape
+                                           (get (.nodes model)
+                                                (cast i64
+                                                      (.type (get (.nodes body)
+                                                                  (cast i64 id)))))]
+                                     (index-word! builder
+                                                  integer
+                                                  second
+                                                  (.kind shape)
+                                                  (.identity shape)))
+                                   (if (!= (ops/argument (.payload node) 1)
+                                           k/SIGNED)
+                                       (LLVMBuildPtrToInt builder
+                                                          second
+                                                          integer
+                                                          c"")
+                                       second)))
+                             (LLVMConstInt integer 0 0))))
+                 (if (= (ops/result (.payload node)) results/TAGGED)
+                     (LLVMConstInt integer (cast u64 (.type node)) 0)
+                     (if naming
+                         (if name-code
+                             (LLVMConstInt integer 18446744073709551615 0)
+                             (LLVMBuildExtractValue builder name-value 1 c""))
+                         (if (= (.count node) 3)
+                             (let [id
+                                     (get (.operands body)
+                                          (+ (cast i64 (.start node)) 2))
+                                   value (get values (cast i64 id))
+                                   shape
+                                     (get (.nodes model)
+                                          (cast i64
+                                                (.type (get (.nodes body)
+                                                            (cast i64 id)))))]
+                               (if (= (ops/argument (.payload node) 2)
+                                      ops/INTEGER)
+                                   (index-word! builder
+                                                integer
+                                                value
+                                                (.kind shape)
+                                                (.identity shape))
+                                   value))
+                             (LLVMConstInt integer 0 0))))
+                 (.site node)
+                 (.owner body))
+        class (ops/result (.payload node))]
+    (cond (= class ops/NO-RETURN) (p/cast (ptr i8) 0)
+          (= class results/TAGGED)
+            (let [type (get (.cache state) (cast i64 (.type node)))
+                  tag
+                    (LLVMBuildIntCast2 builder
+                                       value
+                                       (llvm/LLVMIntTypeInContext context 32)
+                                       0
+                                       c"")]
+              (if (program/member? (.payload node))
+                  (program-answer! state module builder (.type node) type tag)
+                  (if (and (results/code-answer? (.payload node))
+                           (results/code-payload? model
+                                                  (.nominals state)
+                                                  (.type node)))
+                      (let [slot (answer-slot! context builder type)
+                            small (llvm/LLVMIntTypeInContext context 32)
+                            zero (LLVMConstInt small 0 0)
+                            offsets [zero (LLVMConstInt small 1 0)]]
+                        (LLVMSetAlignment (LLVMBuildStore builder
+                                                          (LLVMBuildInsertValue builder
+                                                                                (LLVMGetUndef type)
+                                                                                tag
+                                                                                0
+                                                                                c"")
+                                                          slot)
+                                          1)
+                        (LLVMSetAlignment (LLVMBuildStore builder
+                                                          (LLVMBuildIntToPtr builder
+                                                                             (word! context
+                                                                                    module
+                                                                                    builder
+                                                                                    1)
+                                                                             pointer
+                                                                             c"")
+                                                          (LLVMBuildGEP2 builder
+                                                                         type
+                                                                         slot
+                                                                         (data (: offsets
+                                                                                  (slice (ptr i8))))
+                                                                         2
+                                                                         c""))
+                                          1)
+                        (let [answer (LLVMBuildLoad2 builder type slot c"")]
+                          (LLVMSetAlignment answer 1)
+                          answer))
+                      (LLVMBuildInsertValue builder
+                                            (LLVMGetUndef type)
+                                            tag
+                                            0
+                                            c""))))
+          (= class 0)
+            (LLVMBuildICmp builder 33 value (LLVMConstInt integer 0 0) c"")
+          (= class 1) value
+          (or (= class 2) (= class 4))
+            (LLVMBuildIntToPtr builder value pointer c"")
+          :else
+            (let [base
+                    (LLVMBuildInsertValue builder
+                                          (LLVMGetUndef (get (.cache state)
+                                                             (cast i64
+                                                                   (.type node))))
+                                          (LLVMBuildIntToPtr builder
+                                                             value
+                                                             pointer
+                                                             c"")
+                                          0
+                                          c"")]
+              (LLVMBuildInsertValue builder
+                                    base
+                                    (word! context module builder 1)
+                                    1
+                                    c"")))))
+
+(import "coil.alloc" :use [Allocator])
+
+(extern LLVMGetFirstFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextFunction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetFirstInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextInstruction :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetInstructionParent :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetInstructionOpcode :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetNumSuccessors :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetSuccessor :cc (cc/C) [(ptr i8) u32] (-> (ptr i8)))
+
+(extern LLVMGetTailCallKind :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMSetTailCallKind :cc (cc/C) [(ptr i8) u32] (-> void))
+
+(extern LLVMGetEnumAttributeKindForName :cc (cc/C) [(ptr i8) usize] (-> u32))
+
+(extern LLVMCountParams :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMGetNumArgOperands :cc (cc/C) [(ptr i8)] (-> u32))
+
+(extern LLVMRemoveEnumAttributeAtIndex :cc (cc/C) [(ptr i8) u32 u32] (-> void))
+
+(extern LLVMRemoveCallSiteEnumAttribute :cc (cc/C) [(ptr i8) u32 u32] (-> void))
+
+(extern LLVMInsertBasicBlockInContext
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8)]
+        (-> (ptr i8)))
+
+(extern LLVMBasicBlockAsValue :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMReplaceAllUsesWith :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMInstructionRemoveFromParent :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMInsertIntoBuilder :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMGetValueName2 :cc (cc/C) [(ptr i8) (ptr usize)] (-> (ptr i8)))
+
+(extern LLVMSetValueName2 :cc (cc/C) [(ptr i8) (ptr i8) usize] (-> void))
+
+(extern LLVMInstructionGetDebugLoc :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetCurrentDebugLocation2 :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMCreateBuilderInContext :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMDisposeBuilder :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern LLVMBuildBr :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMConstNull :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+; Added status reads and error returns invalidate purity, noreturn, and return
+; value facts. Keep ABI attributes (extensions, calling convention, etc.).
+(defn relax! [(value (ptr i8)) (call bool)] (-> void)
+  (for name ["returned" "initializes"]
+    (let [kind
+            (LLVMGetEnumAttributeKindForName (p/cast (ptr i8) (data name))
+                                             (cast usize (len name)))
+          count (if call (LLVMGetNumArgOperands value) (LLVMCountParams value))]
+      (when (!= kind 0)
+        (for i (range 1 (+ (cast i64 count) 1))
+          (if call
+              (LLVMRemoveCallSiteEnumAttribute value (cast u32 i) kind)
+              (LLVMRemoveEnumAttributeAtIndex value (cast u32 i) kind))))))
+  (for name ["noreturn"
+             "memory"
+             "readnone"
+             "readonly"
+             "writeonly"
+             "argmemonly"
+             "inaccessiblememonly"
+             "inaccessiblemem_or_argmemonly"]
+    (let [kind
+            (LLVMGetEnumAttributeKindForName (p/cast (ptr i8) (data name))
+                                             (cast usize (len name)))]
+      (when (!= kind 0)
+        (if call
+            (LLVMRemoveCallSiteEnumAttribute value 4294967295 kind)
+            (LLVMRemoveEnumAttributeAtIndex value 4294967295 kind)))))
+  (for name ["noundef"
+             "nonnull"
+             "dereferenceable"
+             "dereferenceable_or_null"
+             "align"
+             "noalias"
+             "range"
+             "nofpclass"]
+    (let [kind
+            (LLVMGetEnumAttributeKindForName (p/cast (ptr i8) (data name))
+                                             (cast usize (len name)))]
+      (when (!= kind 0)
+        (if call
+            (LLVMRemoveCallSiteEnumAttribute value 0 kind)
+            (LLVMRemoveEnumAttributeAtIndex value 0 kind))))))
+
+(extern LLVMGetFirstUse :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetNextUse :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetUser :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsABlockAddress :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMIsATerminatorInst :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMSetSuccessor :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> void))
+
+(extern LLVMBlockAddress :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+; PHI block operands describe outgoing edges of the original suffix. Redirect
+; branch targets and computed block addresses only, never PHI predecessors.
+(defn redirect! [(function (ptr i8))
+                 (block (ptr i8))
+                 (prefix (ptr i8))
+                 (a (dyn Allocator))] (-> void)
+  (let [(mut users) (ArrayList::new [(ptr i8)] a)
+        (mut use) (LLVMGetFirstUse (LLVMBasicBlockAsValue block))]
+    (loop (when (= (p/cast u64 use) 0) (break))
+      (let [user (LLVMGetUser use)
+            (mut seen) false]
+        (for prior users (when (= prior user) (set! seen true)))
+        (when (not seen) (push! (mut users) user)))
+      (set! use (LLVMGetNextUse use)))
+    (for user users
+      (if (!= (p/cast u64 (LLVMIsABlockAddress user)) 0)
+          (LLVMReplaceAllUsesWith user (LLVMBlockAddress function prefix))
+          (when (!= (p/cast u64 (LLVMIsATerminatorInst user)) 0)
+            (for i (range 0 (cast i64 (LLVMGetNumSuccessors user)))
+              (when (= (LLVMGetSuccessor user (cast u32 i)) block)
+                (LLVMSetSuccessor user (cast u32 i) prefix))))))
+    (free! (mut users))))
+
+; Split BEFORE the remaining suffix, moving the prefix and its PHIs intact.
+; Incoming edges follow the prefix; outgoing edges stay in the original block,
+; so successor PHIs retain their predecessor identities, including self loops.
+(defn prefix-guard! [(context (ptr i8))
+                     (module (ptr i8))
+                     (builder (ptr i8))
+                     (function (ptr i8))
+                     (block (ptr i8))
+                     (stop (ptr i8))
+                     (error (mut (ptr i8)))
+                     (name (mut (ArrayList u8)))
+                     (a (dyn Allocator))] (-> void)
+  (let [prefix (LLVMInsertBasicBlockInContext context block c"meta.prefix")
+        (mut instruction) (LLVMGetFirstInstruction block)]
+    (redirect! function block prefix a)
+    (LLVMPositionBuilderAtEnd builder prefix)
+    (loop (when (= (p/cast u64 instruction) (p/cast u64 stop)) (break))
+      (let [next (LLVMGetNextInstruction instruction)
+            (mut size) (: 0 usize)
+            spelling (LLVMGetValueName2 instruction (mut size))
+            debug (LLVMInstructionGetDebugLoc instruction)]
+        (clear! (mut name))
+        (extend! (mut name) (p/cast (ptr u8) spelling) (cast i64 size))
+        (LLVMInstructionRemoveFromParent instruction)
+        (LLVMSetCurrentDebugLocation2 builder debug)
+        (LLVMInsertIntoBuilder builder instruction)
+        (when (!= size 0)
+          (LLVMSetValueName2 instruction (p/cast (ptr i8) (.data name)) size))
+        (set! instruction next)))
+    (LLVMSetCurrentDebugLocation2 builder (p/cast (ptr i8) 0))
+    (guard! context module builder function (mut error))
+    (LLVMBuildBr builder block)))
+
+; Instrument parsed instructions, not template text. Snapshot call sites before
+; changing CFG. Invoke/callbr destinations are guarded first, before later call
+; splits can move their instructions. Musttail forwards the same status directly.
+(defn instrument! [(context (ptr i8)) (module (ptr i8)) (a (dyn Allocator))]
+  (-> void)
+  (let [(mut function) (LLVMGetFirstFunction module)]
+    (loop (when (= (p/cast u64 function) 0) (break))
+      (let [next-function (LLVMGetNextFunction function)
+            (mut calls) (ArrayList::new [(ptr i8)] a)
+            (mut targets) (ArrayList::new [(ptr i8)] a)
+            (mut block) (LLVMGetFirstBasicBlock function)]
+        (loop (when (= (p/cast u64 block) 0) (break))
+          (let [(mut instruction) (LLVMGetFirstInstruction block)]
+            (loop (when (= (p/cast u64 instruction) 0) (break))
+              (let [op (LLVMGetInstructionOpcode instruction)]
+                (when (or (= op 45) (= op 5) (= op 67))
+                  (relax! instruction true)
+                  (if (= op 45)
+                      (push! (mut calls) instruction)
+                      (for i (range 0
+                                    (if (= op 5)
+                                        1
+                                        (cast i64
+                                              (LLVMGetNumSuccessors instruction))))
+                        (let [target (LLVMGetSuccessor instruction (cast u32 i))
+                              (mut seen) false]
+                          (for prior targets
+                            (when (= prior target) (set! seen true)))
+                          (when (not seen) (push! (mut targets) target)))))))
+              (set! instruction (LLVMGetNextInstruction instruction))))
+          (set! block (LLVMGetNextBasicBlock block)))
+        (when (!= (p/cast u64 (LLVMGetFirstBasicBlock function)) 0)
+          (relax! function false)
+          (let [builder (LLVMCreateBuilderInContext context)
+                (mut error) (p/cast (ptr i8) 0)
+                (mut name) (ArrayList::new [u8] a)]
+            (let [entry (LLVMGetFirstBasicBlock function)]
+              (prefix-guard! context
+                             module
+                             builder
+                             function
+                             entry
+                             (LLVMGetFirstInstruction entry)
+                             (mut error)
+                             (mut name)
+                             a))
+            (for target targets
+              (let [(mut stop) (LLVMGetFirstInstruction target)]
+                (loop (when (or (= (p/cast u64 stop) 0)
+                                (!= (LLVMGetInstructionOpcode stop) 44))
+                        (break))
+                  (set! stop (LLVMGetNextInstruction stop)))
+                (prefix-guard! context
+                               module
+                               builder
+                               function
+                               target
+                               stop
+                               (mut error)
+                               (mut name)
+                               a)))
+            (for call calls
+              (when (!= (LLVMGetTailCallKind call) 2)
+                (when (= (LLVMGetTailCallKind call) 1)
+                  (LLVMSetTailCallKind call 0))
+                (prefix-guard! context
+                               module
+                               builder
+                               function
+                               (LLVMGetInstructionParent call)
+                               (LLVMGetNextInstruction call)
+                               (mut error)
+                               (mut name)
+                               a)))
+            (free! (mut name))
+            (LLVMDisposeBuilder builder)))
+        (free! (mut calls))
+        (free! (mut targets))
+        (set! function next-function)))))
+
+(extern LLVMBuildAlloca :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern LLVMArrayType2 :cc (cc/C) [(ptr i8) u64] (-> (ptr i8)))
+
+(extern LLVMGetBasicBlockParent :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMGetEntryBasicBlock :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern LLVMPositionBuilderBefore :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern LLVMBuildStore :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> (ptr i8)))
+
+; Constant-size transport arrays live in the entry block, so repeated calls in
+; native loops reuse stack space instead of accumulating dynamic allocas.
+(defn name-value! [(state (ref llvm/Lowerer))
+                   (module (ptr i8))
+                   (builder (ptr i8))
+                   (body ir/Body)
+                   (node ir/Node)
+                   (values (ArrayList (ptr i8)))] (-> (ptr i8))
+  (let [context (.context state)
+        model (load (.model state))
+        integer (llvm/LLVMIntTypeInContext context 64)
+        pointer (llvm/LLVMPointerTypeInContext context 0)
+        count (cast i64 (.count node))
+        buffer
+          (if (= count 0)
+              (LLVMConstNull pointer)
+              (let [temporary (LLVMCreateBuilderInContext context)
+                    entry
+                      (LLVMGetEntryBasicBlock (LLVMGetBasicBlockParent (LLVMGetInsertBlock builder)))
+                    first (LLVMGetFirstInstruction entry)]
+                (if (= (p/cast u64 first) 0)
+                    (LLVMPositionBuilderAtEnd temporary entry)
+                    (LLVMPositionBuilderBefore temporary first))
+                (let [buffer
+                        (LLVMBuildAlloca temporary
+                                         (LLVMArrayType2 integer
+                                                         (cast u64 (* count 3)))
+                                         c"name.parts")]
+                  (LLVMDisposeBuilder temporary)
+                  buffer)))]
+    (for i (range 0 count)
+      (let [id (get (.operands body) (+ (cast i64 (.start node)) i))
+            value (get values (cast i64 id))
+            type (.type (get (.nodes body) (cast i64 id)))
+            kind (.kind (get (.nodes model) (cast i64 type)))
+            text (ir/text-type? model type false)
+            fields
+              [(if text
+                   (LLVMBuildPtrToInt builder
+                                      (LLVMBuildExtractValue builder
+                                                             value
+                                                             0
+                                                             c"")
+                                      integer
+                                      c"")
+                   (if (= kind k/CODE)
+                       (LLVMBuildPtrToInt builder value integer c"")
+                       (LLVMBuildIntCast2 builder
+                                          value
+                                          integer
+                                          (if (= kind k/SIGNED) 1 0)
+                                          c"")))
+               (if text
+                   (LLVMBuildExtractValue builder value 1 c"")
+                   (LLVMConstInt integer 0 0))
+               (LLVMConstInt integer (if text 2 (if (= kind k/CODE) 0 1)) 0)]]
+        (for j (range 0 3)
+          (let [index [(LLVMConstInt integer (cast u64 (+ (* i 3) j)) 0)]]
+            (LLVMBuildStore builder
+                            (get fields j)
+                            (LLVMBuildGEP2 builder
+                                           integer
+                                           buffer
+                                           (p/cast (ptr (ptr i8)) index)
+                                           1
+                                           c""))))))
+    (let [result
+            (call! context
+                   module
+                   builder
+                   (.payload node)
+                   buffer
+                   (LLVMConstInt integer (cast u64 count) 0)
+                   (LLVMConstInt integer 0 0)
+                   (.site node)
+                   (.owner body))]
+      (if (= (.payload node) 12)
+          (LLVMBuildIntToPtr builder result pointer c"")
+          (let [base
+                  (LLVMBuildInsertValue builder
+                                        (LLVMGetUndef (get (.cache state)
+                                                           (cast i64
+                                                                 (.type node))))
+                                        (LLVMBuildIntToPtr builder
+                                                           result
+                                                           pointer
+                                                           c"")
+                                        0
+                                        c"")]
+            (LLVMBuildInsertValue builder
+                                  base
+                                  (word! context module builder 1)
+                                  1
+                                  c""))))))
+
+(defn value! [(state (ref llvm/Lowerer))
+              (module (ptr i8))
+              (builder (ptr i8))
+              (body ir/Body)
+              (node ir/Node)
+              (values (ArrayList (ptr i8)))] (-> (ptr i8))
+  (if (ops/names? (.payload node))
+      (name-value! state module builder body node values)
+      (ordinary-value! state module builder body node values)))
+
+(extern LLVMSetInstructionCallConv :cc (cc/C) [(ptr i8) u32] (-> void))
+
+;; `rewrite.meta.install`: the host's entry into an image whose closure reads
+;; coil.meta-runtime's callback cells. It stores the compiler's allocator
+;; callbacks (code_runtime binds the `rewrite.meta.*` symbols) into each cell
+;; the image holds, as the original's mp-init installs them.
+;; A cell's accessor and the callback stored where it points, or for a FLAG
+;; cell (a bool) true.
+(defstruct Cell [(accessor (ptr i8)) (callback (ptr i8)) (flag bool)])
+
+(defn install! [(context (ptr i8)) (module (ptr i8)) (cells (slice Cell))]
+  (-> bool)
+  (block :install
+    (when (!= (p/cast u64 (LLVMGetNamedFunction module c"rewrite.meta.install"))
+              0)
+      (break :install false))
+    (let [pointer (llvm/LLVMPointerTypeInContext context 0)
+          integer (llvm/LLVMIntTypeInContext context 64)
+          empty [pointer]
+          type
+            (llvm/LLVMFunctionType integer
+                                   (data (: empty (slice (ptr i8))))
+                                   0
+                                   0)
+          wrapper (LLVMAddFunction module c"rewrite.meta.install" type)
+          block (LLVMAppendBasicBlockInContext context wrapper c"entry")
+          builder (LLVMCreateBuilderInContext context)]
+      (LLVMPositionBuilderAtEnd builder block)
+      (for cell cells
+        (let [call
+                (LLVMBuildCall2 builder
+                                (LLVMGlobalGetValueType (.accessor cell))
+                                (.accessor cell)
+                                (p/cast (ptr (ptr i8)) 0)
+                                0
+                                c"")]
+          (LLVMSetInstructionCallConv call
+                                      (LLVMGetFunctionCallConv (.accessor cell)))
+          (LLVMBuildStore builder
+                          (cond (.flag cell)
+                                  (LLVMConstInt (llvm/LLVMIntTypeInContext context
+                                                                           8)
+                                                1
+                                                0)
+                                ; an AOT image's callback is its slot's value
+                                (aot? module)
+                                  (LLVMBuildLoad2 builder
+                                                  (llvm/LLVMPointerTypeInContext context
+                                                                                 0)
+                                                  (.callback cell)
+                                                  c"")
+                                :else (.callback cell))
+                          call)))
+      (LLVMBuildRet builder (LLVMConstInt integer 0 0))
+      (LLVMDisposeBuilder builder)
+      true)))
+
+;; A declared host callback; the JIT resolves it to the bound absolute symbol.
+;; An AOT image's is the slot its bind entry fills.
+(defn callback! [(context (ptr i8)) (module (ptr i8)) (name (ptr i8))]
+  (-> (ptr i8))
+  (if (aot? module)
+      (slot! context module name)
+      (let [existing (LLVMGetNamedFunction module name)
+            empty [(llvm/LLVMPointerTypeInContext context 0)]]
+        (if (!= (p/cast u64 existing) 0)
+            existing
+            (LLVMAddFunction module
+                             name
+                             (llvm/LLVMFunctionType (llvm/LLVMIntTypeInContext context
+                                                                               64)
+                                                    (data (: empty
+                                                             (slice (ptr i8))))
+                                                    0
+                                                    0))))))
+
+;; An AOT image's host binding: `rewrite.meta.bind(state, query, SLOTS...)`
+;; fills the state and query slots and each callback slot SLOTS names, in
+;; order, then runs `rewrite.meta.install` when the image has one.
+(defn bind! [(a (dyn Allocator))
+             (context (ptr i8))
+             (module (ptr i8))
+             (slots (slice (ptr i8)))] (-> bool)
+  (block :bind
+    (when (!= (p/cast u64 (LLVMGetNamedFunction module c"rewrite.meta.bind")) 0)
+      (break :bind false))
+    (let [pointer (llvm/LLVMPointerTypeInContext context 0)
+          (mut parameters) (ArrayList::new [(ptr i8)] a)
+          (mut targets) (ArrayList::new [(ptr i8)] a)]
+      (push! (mut targets) (slot! context module c"rewrite.meta.slot.state"))
+      (push! (mut targets) (slot! context module c"rewrite.meta.slot.query"))
+      (for name slots (push! (mut targets) (slot! context module name)))
+      (for _ targets (push! (mut parameters) pointer))
+      (let [type
+              (llvm/LLVMFunctionType (llvm/LLVMVoidTypeInContext context)
+                                     (.data parameters)
+                                     (cast u32 (len parameters))
+                                     0)
+            function (LLVMAddFunction module c"rewrite.meta.bind" type)
+            block (LLVMAppendBasicBlockInContext context function c"entry")
+            builder (LLVMCreateBuilderInContext context)
+            install (LLVMGetNamedFunction module c"rewrite.meta.install")]
+        (LLVMPositionBuilderAtEnd builder block)
+        (for i (range 0 (len targets))
+          (LLVMBuildStore builder
+                          (LLVMGetParam function (cast u32 i))
+                          (get targets i)))
+        (when (!= (p/cast u64 install) 0)
+          (LLVMBuildCall2 builder
+                          (LLVMGlobalGetValueType install)
+                          install
+                          (p/cast (ptr (ptr i8)) 0)
+                          0
+                          c""))
+        (LLVMBuildRetVoid builder)
+        (LLVMDisposeBuilder builder)
+        (free! (mut parameters))
+        (free! (mut targets))
+        true))))

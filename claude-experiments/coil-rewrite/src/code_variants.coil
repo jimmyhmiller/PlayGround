@@ -1,0 +1,155 @@
+(module rewrite.code_variants)
+(import "rewrite.code" :as code)
+(import "rewrite.code_fields" :as fields)
+(import "rewrite.code_field_types" :as types)
+(import "rewrite.code_field_syntax" :as syntax-types)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.loader" :as loader)
+(import "rewrite.sources" :as sources)
+(import "rewrite.nominal_headers" :as headers)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.modules" :as modules)
+(import "coil.str" :use [StrBuf format!])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Walk the retained declaration in source order. There is no per-query array
+; or separate reflection cache, and payload types need not be laid out yet.
+(defn query! [(context (mut code/Context))
+              (source (ptr loader/Session))
+              (node (ptr i8))
+              (view (ptr types/View))
+              (caller u32)
+              (op u32)
+              (ordinal i64)
+              (field-index i64)] (-> (Result u64 code/Error))
+  (try (let [owner (try! (fields/resolve! (mut context) source node caller))
+             decl (get (.declarations (.index source)) (cast i64 owner))
+             _sum
+               (when (!= (.kind decl) 5)
+                 (break
+                   :try
+                     (Err (code/Expected (try! (code/origin-of context node))))))
+             file (get (.files (.store source)) (cast i64 (.file decl)))
+             tree
+               (match (.tree file)
+                 (Some [tree] tree)
+                 (_ (break :try (Err (code/MissingSource)))))
+             header
+               (match (headers/read tree (slice (.bytes file)) decl)
+                 (Ok [header] header)
+                 (_ (break
+                      :try
+                        (Err (code/Expected (try! (code/origin-of context node)))))))
+             (mut entry) (.body header)
+             (mut count) (: 0 u32)
+             (mut selected) (: 0 u32)]
+         (loop (when (= entry 0) (break))
+           (let [variant (get (.nodes tree) (cast i64 entry))
+                 first (.first variant)]
+             (when (or (!= (.tag variant) 5)
+                       (= first 0)
+                       (not (syntax/symbol? (get (.nodes tree) (cast i64 first)))))
+               (break
+                 :try (Err (code/Expected (try! (code/origin-of context node))))))
+             (when (= (cast i64 count) ordinal) (set! selected entry))
+             (set! count (+ count 1))
+             (set! entry (.next variant))))
+         (when (= op 19) (break :try (Ok (cast u64 count))))
+         (when (or (< ordinal 0) (>= (cast u64 ordinal) (cast u64 count)))
+           (break :try (Err (code/ReflectionIndex ordinal count))))
+         (let [variant (get (.nodes tree) (cast i64 selected))
+               name (get (.nodes tree) (cast i64 (.first variant)))
+               vector (.next name)]
+           (if (or (= op 20) (= op 49))
+               (let [raw (syntax/text tree (slice (.bytes file)) name)
+                     (mut qualified) (StrBuf::new (.alc (.regions context)))
+                     _name
+                       (when (= op 49)
+                         (format! (mut qualified)
+                                  "{}.{}"
+                                  (modules/definition-name (.graph source)
+                                                           (.symbols source)
+                                                           (.store source)
+                                                           (.module decl)
+                                                           (.file decl))
+                                  raw))
+                     text (if (= op 49) (str qualified) raw)
+                     result
+                       (match (storage/atom! (mut (.generated context))
+                                             (None [sources/Site])
+                                             (p/ior (: 1 u32) storage/LEXICAL)
+                                             text)
+                         (Some [value] (Ok (p/cast u64 value)))
+                         (_ (Err (code/Capacity))))]
+                 (free! (mut qualified))
+                 result)
+               (let [(mut total) (: 0 u64)
+                     (mut field) (: 0 u32)
+                     (mut selected-field) (: 0 u32)]
+                 (when (!= vector 0)
+                   (let [payload (get (.nodes tree) (cast i64 vector))]
+                     (when (or (!= (.tag payload) 6) (!= (.next payload) 0))
+                       (break
+                         :try
+                           (Err (code/Expected (try! (code/origin-of context
+                                                                     node))))))
+                     (set! field (.first payload))))
+                 (loop (when (= field 0) (break))
+                   (when (= (cast i64 total) field-index)
+                     (set! selected-field field))
+                   (set! total (+ total 1))
+                   (set! field (.next (get (.nodes tree) (cast i64 field)))))
+                 (when (= op 48)
+                   (let [request
+                           (fields/Request
+                             :variant (cast u32 ordinal)
+                             :owner owner
+                             :file (.file decl)
+                             :first
+                               (if (= vector 0)
+                                   0
+                                   (.first (get (.nodes tree) (cast i64 vector))))
+                             :count (cast u32 total)
+                             :start 4294967295)]
+                     (break
+                       :try
+                         (Ok (p/cast u64
+                                     (try! (syntax-types/query! (mut context)
+                                                                source
+                                                                view
+                                                                request
+                                                                node
+                                                                field-index
+                                                                false)))))))
+                 (when (= op 47)
+                   (when (or (< field-index 0)
+                             (>= (cast u64 field-index) total))
+                     (break
+                       :try
+                         (Err (code/ReflectionIndex field-index
+                                                    (cast u32 total)))))
+                   (let [entry (get (.nodes tree) (cast i64 selected-field))
+                         first (.first entry)]
+                     (when (or (!= (.tag entry) 5)
+                               (= first 0)
+                               (not (syntax/symbol? (get (.nodes tree)
+                                                         (cast i64 first)))))
+                       (break
+                         :try
+                           (Err (code/Expected (try! (code/origin-of context
+                                                                     node))))))
+                     (let [text
+                             (syntax/text tree
+                                          (slice (.bytes file))
+                                          (get (.nodes tree) (cast i64 first)))]
+                       (break
+                         :try
+                           (match (storage/atom! (mut (.generated context))
+                                                 (None [sources/Site])
+                                                 (p/ior (: 1 u32)
+                                                        storage/LEXICAL)
+                                                 text)
+                             (Some [value] (Ok (p/cast u64 value)))
+                             (_ (Err (code/Capacity))))))))
+                 (Ok total)))))))

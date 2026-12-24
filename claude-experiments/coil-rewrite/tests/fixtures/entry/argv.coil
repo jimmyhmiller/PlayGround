@@ -1,0 +1,10 @@
+(defprimitive fetch :load)
+
+(defprimitive same :icmp-eq)
+
+(defprimitive less :icmp-lt)
+
+(extern strlen [(ptr i8)] (-> usize))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (and (same argc 3) (less 0 (strlen (fetch argv)))) 42 2))

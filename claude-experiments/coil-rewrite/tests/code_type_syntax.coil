@@ -1,0 +1,98 @@
+(module rewrite.tests.code_type_syntax)
+(import "rewrite.code_type_syntax" :as writer)
+(import "rewrite.code_field_types" :as reflection)
+(import "rewrite.code_syntax" :as syntax)
+(import "rewrite.code" :as code)
+(import "rewrite.code_copy" :as copy)
+(import "rewrite.types" :as types)
+(import "rewrite.type_kinds" :as k)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.sources" :as sources)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.loader" :as loader)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+
+(deftest type-code-walker-preserves-reference-forms-and-is-stack-safe-with-shared-heads
+  (let [a (malloc-allocator)
+        (mut source) (from-source "")
+        (mut model) (types/new a)
+        (mut context)
+          (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+        (mut variables) (scopes/new a)
+        (mut replacements) (HashMap::new-scalar [u64 (ptr i8)] a)
+        (mut view) (zeroed reflection/View)
+        base
+          (match (types/intern! (mut model) k/SIGNED 64 [])
+            (Ok [id] id)
+            (_ (do (assert false) 0)))]
+    (set! (.model view) (p/cast (ptr types/Table) (mut model)))
+    (set! (.index view) (p/cast (ptr declarations/Index) (mut (.index source))))
+    (for kind [k/REFERENCE k/MUTABLE-REFERENCE]
+      (let [type
+              (match (types/intern! (mut model) kind 0 [base])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))
+            node
+              (match (writer/write! (mut context)
+                                    source
+                                    view
+                                    variables
+                                    replacements
+                                    type)
+                (Ok [node] node)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))]
+        (match (syntax/document! (mut context) node a 100 false)
+          (Ok [document]
+              (let [(mut owned) document]
+                (assert-eq (slice (.source owned))
+                           (if (= kind k/REFERENCE) "(ref i64)" "(mut i64)"))
+                (syntax/free-document! (mut owned))))
+          (_ (assert false)))))
+    (let [(mut current) base]
+      (for i (range 0 20000)
+        (set! current
+              (match (types/intern! (mut model) k/POINTER 0 [current])
+                (Ok [id] id)
+                (_ (do (assert false) 0)))))
+      (let [(mut node)
+              (match (writer/write! (mut context)
+                                    source
+                                    view
+                                    variables
+                                    replacements
+                                    current)
+                (Ok [node] node)
+                (_ (do (assert false) (p/cast (ptr i8) 0))))
+            head
+              (match (code/nth! (mut context) node 0)
+                (Ok [head] head)
+                (_ (do (assert false) node)))]
+        (assert-eq (len (.identities context)) 0)
+        (let [identity (code/effective-identity context head)]
+          (assert (not (.datum identity))))
+        (let [copied
+                (match (copy/copy! (mut context) head)
+                  (Ok [node] node)
+                  (_ (do (assert false) head)))
+              identity (code/effective-identity context copied)]
+          (assert (not (.datum identity))))
+        (types/free-table! (mut model))
+        (for i (range 0 20000)
+          (match (code/nth! (mut context) node 0)
+            (Ok [same] (assert-eq same head))
+            (_ (assert false)))
+          (set! node
+                (match (code/nth! (mut context) node 1)
+                  (Ok [child] child)
+                  (_ (do (assert false) node)))))
+        (match (code/text context node)
+          (Ok [text] (assert-eq text "i64"))
+          (_ (assert false)))))
+    (free! (mut replacements))
+    (scopes/free-scope! (mut variables))
+    (code/close! (mut context))
+    (loader/free-session! (mut source))))

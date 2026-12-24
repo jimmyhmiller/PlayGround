@@ -1,0 +1,1251 @@
+(module rewrite.code)
+(import "rewrite.syntax_context" :as lexical)
+(import "rewrite.code_storage" :as storage)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.sources" :as sources)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.primitive" :as p)
+(import "coil.reader" :as reader)
+(import "coil.try" :use [try try!])
+
+; Code handles are opaque: borrowed reader nodes or owned generated nodes.
+; Admission makes no source copies. The Store and its admitted immutable buffers
+; must outlive this context; generated nodes and payloads live until closure.
+(defstruct Region [(base u64) (end u64) (file u32)])
+
+(defstruct Span [(start u32) (count u32)])
+
+(defstruct QuoteTemplate
+  [(root (ptr i8)) (module (ptr u8)) (scalar (ptr i8)) (length u32) (next u32)])
+
+(defn template-module [(entry QuoteTemplate)] (-> (slice u8))
+  (slice::new [u8] (.module entry) (cast i64 (.length entry))))
+
+(const AUTHORED lexical/AUTHORED)
+
+(const FRESH lexical/FRESH)
+
+(const DATUM lexical/DATUM)
+
+(const DERIVED lexical/DERIVED)
+
+(const STRIPPED lexical/STRIPPED)
+
+; Compact module length leaves room for provenance without growing this record.
+(defstruct Identity
+  [(scope u64)
+   (module (ptr u8))
+   (length u32)
+   (origin u8)
+   (flags u8)
+   (datum bool)])
+
+(defn definition-module [(identity Identity)] (-> (slice u8))
+  (slice::new [u8] (.module identity) (cast i64 (.length identity))))
+
+(defn identity-record [(scope u64) (module (slice u8)) (origin u8)]
+  (-> Identity)
+  (Identity
+    :scope scope
+    :module (data module)
+    :length (cast u32 (len module))
+    :origin origin
+    :flags 0
+    :datum false))
+
+(defstruct Context
+  [(store (ptr sources/Store))
+   (regions (ArrayList Region))
+   (origins (HashMap u64 (Option sources/Site)))
+   (indices (HashMap u64 Span))
+   (children (ArrayList u32))
+   (generated storage/Pool)
+   (identities (HashMap u64 Identity))
+   (introduction u64)
+   (opaque (ArrayList (ptr i8)))
+   (wrappers (HashMap u64 (ptr i8)))
+   (quotes (ArrayList QuoteTemplate))
+   (quote-index (HashMap u64 u32))
+   ; The module whose forms a macro is expanding, or 0: where Code a macro
+   ; built, with no source of its own, is being written.
+   (expansion u32)
+   ; Expansion provenance (code_provenance): each node a macro's expansion
+   ; synthesized, with that macro's qualified name as a symbol; and each
+   ; expansion's result, with the list of the macros that produced it there.
+   (expansions (HashMap u64 (ptr i8)))
+   (calls (HashMap u64 (ptr i8)))])
+
+; Report text is shared only by the invocation and snapshots of its fault.
+; Serialized compiler operations need no atomic counters. The allocator must
+; outlive outstanding diagnostics, just as it outlives source-file leases.
+(defstruct Message
+  [(references u64) (allocator (dyn Allocator)) (text (slice u8))])
+
+(defn message! [(a (dyn Allocator)) (text (slice u8))]
+  (-> (Option (ptr Message)))
+  (block
+    :message
+      (let [bytes
+              (match (alloc/alloc [u8] a (len text))
+                (Some [bytes] bytes)
+                (_ (break :message (None))))
+            record
+              (match (alloc/create [Message] a)
+                (Some [record] record)
+                (_ (do (alloc/free [u8] a bytes) (break :message (None)))))]
+        (for i (range 0 (len text))
+          (store! (p/index (data bytes) i) (get text i)))
+        (store! record
+                (Message
+                  :references 1
+                  :allocator a
+                  :text bytes))
+        (Some record))))
+
+(defsum Error
+  (NoCallSite)
+  (Reported [(message (ptr Message))])
+  (SessionRequired)
+  (SessionCondition)
+  (Answer [(type u32) (arm u32)])
+  (Read [(diagnostic reader/Diag)])
+  (MissingEnvironment)
+  (ReflectionIndexWide)
+  (ReflectionIndex [(at i64) (count u32)])
+  (ReflectionName)
+  (Cyclic [(origin (Option sources/Site))])
+  (InvalidBuilder)
+  (InvalidOperation)
+  (InvalidScope [(scope u64)])
+  (Splice)
+  (SpliceContext)
+  (Unquote)
+  (QuoteIndex [(at i64) (count u32)])
+  (Closed)
+  (MissingSource)
+  (InvalidHandle)
+  (Capacity)
+  (Expected [(site (Option sources/Site))])
+  (Index [(site (Option sources/Site)) (at i64) (count u32)])
+  ; A reflected type symbol that names no struct or sum where it was written:
+  ; its interned spelling and the module it was resolved in.
+  (Unscoped [(site (Option sources/Site)) (name u32) (module u32)])
+  (Slice [(site (Option sources/Site)) (lo i64) (hi i64) (count u32)]))
+
+(defn retain-error! [(error Error)] (-> bool)
+  (match error
+    (Reported [message]
+              (if (= (.references message) 18446744073709551615)
+                  false
+                  (do
+                    (set! (.references message) (+ (.references message) 1))
+                    true)))
+    (_ true)))
+
+(defn free-error! [(error Error)] (-> void)
+  (match error
+    (Reported [message]
+              (assert (> (.references message) 0))
+              (set! (.references message) (- (.references message) 1))
+              (when (= (.references message) 0)
+                (let [a (.allocator message)
+                      text (.text message)]
+                  (alloc/free [u8] a text)
+                  (alloc/destroy [Message] a message))))
+    (_ 0)))
+
+(defn new [(store (ptr sources/Store)) (a (dyn Allocator))] (-> Context)
+  (Context
+    :store store
+    :regions (ArrayList::new [Region] a)
+    :origins (HashMap::new-scalar [u64 (Option sources/Site)] a)
+    :indices (HashMap::new-scalar [u64 Span] a)
+    :children (ArrayList::new [u32] a)
+    :generated (storage/new a)
+    :identities (HashMap::new-scalar [u64 Identity] a)
+    :introduction 0
+    :opaque (ArrayList::new [(ptr i8)] a)
+    :wrappers (HashMap::new-scalar [u64 (ptr i8)] a)
+    :quotes (ArrayList::new [QuoteTemplate] a)
+    :quote-index (HashMap::new-scalar [u64 u32] a)
+    :expansion 0
+    :expansions (HashMap::new-scalar [u64 (ptr i8)] a)
+    :calls (HashMap::new-scalar [u64 (ptr i8)] a)))
+
+(defn close! [(context (mut Context))] (-> void)
+  (set! (.store context) (p/cast (ptr sources/Store) 0))
+  (free! (mut (.opaque context)))
+  (free! (mut (.wrappers context)))
+  (free! (mut (.quotes context)))
+  (free! (mut (.quote-index context)))
+  (free! (mut (.expansions context)))
+  (free! (mut (.calls context)))
+  (free! (mut (.identities context)))
+  (storage/close! (mut (.generated context)))
+  (free! (mut (.origins context)))
+  (free! (mut (.regions context)))
+  (free! (mut (.indices context)))
+  (free! (mut (.children context))))
+
+(defn tree [(context (ref Context)) (file u32)] (-> syntax/Tree)
+  (match (.tree (get (.files (.store context)) (cast i64 file)))
+    (Some [tree] tree)
+    (_ (do (assert false) (zeroed syntax/Tree)))))
+
+(defn pointer [(context (ref Context)) (site sources/Site)] (-> (ptr i8))
+  (p/cast (ptr i8)
+          (p/index (.data (.nodes (tree context (.file site))))
+                   (cast i64 (.node site)))))
+
+; Admission can import retained origin files. Roll back all published lookup
+; entries together on failure, so a retry cannot mistake partial admission for
+; a complete one. Additional shared files remain valid Store-owned leases.
+(defn admit! [(context (mut Context)) (file u32)] (-> (Result (ptr i8) Error))
+  (let [(mut pending) (ArrayList::new [Region] (.alc (.regions context)))
+        introduction (.introduction context)
+        result (admit-pending! (mut context) file (mut pending))]
+    (match result
+      (Err [_]
+           (set! (.introduction context) introduction)
+           (for added pending
+             (let [(mut address) (.base added)]
+               (while (< address (.end added))
+                 (remove! (mut (.origins context)) address)
+                 (set! address (+ address (cast u64 (sizeof syntax/Node))))))
+             (for i (range 0 (len (.regions context)))
+               (when (= (.base (get (.regions context) i)) (.base added))
+                 (for j (range i (- (len (.regions context)) 1))
+                   (set! (mut (.regions context))
+                         j
+                         (get (.regions context) (+ j 1))))
+                 (pop! (mut (.regions context)))
+                 (break)))))
+      (_ 0))
+    (free! (mut pending))
+    result))
+
+(defn admit-pending! [(context (mut Context))
+                      (file u32)
+                      (pending (mut (ArrayList Region)))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (when (>= (cast i64 file) (len (.files (.store context))))
+      (break :try (Err (MissingSource))))
+    (let [source (get (.files (.store context)) (cast i64 file))
+          tree
+            (match (.tree source)
+              (Some [tree] tree)
+              (_ (break :try (Err (MissingSource)))))
+          base (p/cast u64 (.data (.nodes tree)))
+          end
+            (+ base
+               (* (cast u64 (len (.nodes tree)))
+                  (cast u64 (sizeof syntax/Node))))]
+      (when (or (= base 0) (<= end base)) (break :try (Err (Capacity))))
+      (for region (.regions context)
+        (when (= (.base region) base)
+          (break :try (Ok (p/cast (ptr i8) (.data (.nodes tree)))))))
+      ; Imported generated trees reserve their lexical IDs before new quotes run.
+      (let [metadata (.context tree)]
+        (when (!= (p/cast u64 metadata) 0)
+          (for site (.identities metadata)
+            (match (get (.identities metadata) site)
+              (Some [id]
+                    (when (> (.scope id) (.introduction context))
+                      (set! (.introduction context) (.scope id))))
+              (_ 0)))))
+      (let [(mut at) (len (.regions context))]
+        (push! (mut (.regions context))
+               (Region
+                 :base base
+                 :end end
+                 :file file))
+        (loop (when (= at 0) (break))
+          (let [prior (get (.regions context) (- at 1))]
+            (when (< (.base prior) base) (break))
+            (set! (mut (.regions context)) at prior)
+            (set! at (- at 1))))
+        (set! (mut (.regions context))
+              at
+              (Region
+                :base base
+                :end end
+                :file file)))
+      (push! (mut pending)
+             (Region
+               :base base
+               :end end
+               :file file))
+      ; Import each retained source into this context's file namespace before
+      ; exposing its origin. Leases keep these buffers valid after either the
+      ; generating Session or the generated tree's owning Session closes.
+      (let [metadata (.context tree)]
+        (when (!= (p/cast u64 metadata) 0)
+          (for node (.origins metadata)
+            (let [saved
+                    (match (get (.origins metadata) node)
+                      (Some [saved] saved)
+                      (_ (None [sources/Site])))
+                  mapped
+                    (match saved
+                      (None [] (None [sources/Site]))
+                      (Some [site]
+                            (let [destination (.store context)
+                                  source (.origin-store metadata)
+                                  file
+                                    (match (sources/share! (mut destination)
+                                                           (mut source)
+                                                           (.file site))
+                                      (Ok [file] file)
+                                      (_ (break :try (Err (Capacity)))))
+                                  _admitted
+                                    (try! (admit-pending! (mut context)
+                                                          file
+                                                          (mut pending)))]
+                              (try! (origin-of (load context)
+                                               (pointer (load context)
+                                                        (sources/Site
+                                                          :file file
+                                                          :node (.node site))))))))]
+              (set! (mut (.origins context))
+                    (+ base (* (cast u64 node) (cast u64 (sizeof syntax/Node))))
+                    mapped)))))
+      (Ok (p/cast (ptr i8) (.data (.nodes tree)))))))
+
+; Validate membership/alignment before dereferencing an untrusted opaque handle.
+(defn source-site [(context (ref Context)) (code (ptr i8))]
+  (-> (Result sources/Site Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (let [address (p/cast u64 code)
+          (mut lo) 0
+          (mut hi) (len (.regions context))]
+      (loop (when (>= lo hi) (break))
+        (let [mid (+ lo (/ (- hi lo) 2))
+              region (get (.regions context) mid)]
+          (if (<= (.base region) address) (set! lo (+ mid 1)) (set! hi mid))))
+      (when (= lo 0) (break :try (Err (InvalidHandle))))
+      (let [region (get (.regions context) (- lo 1))
+            offset (- address (.base region))]
+        (when (or (>= address (.end region))
+                  (!= (p/urem offset (cast u64 (sizeof syntax/Node))) 0))
+          (break :try (Err (InvalidHandle))))
+        (Ok (sources/Site
+              :file (.file region)
+              :node (cast u32 (p/udiv offset (cast u64 (sizeof syntax/Node))))))))))
+
+(defn origin-of [(context (ref Context)) (handle (ptr i8))]
+  (-> (Result (Option sources/Site) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) handle)
+      (Some [node] (Ok (storage/node-origin node)))
+      (_ (let [site (try! (source-site context handle))]
+           (match (get (.origins context) (p/cast u64 handle))
+             (Some [origin] (Ok origin))
+             (_ (Ok (Some site)))))))))
+
+(defn resolve [(context (ref Context)) (handle (ptr i8))]
+  (-> (Result sources/Site Error))
+  (try (match (try! (origin-of context handle))
+         (Some [site] (Ok site))
+         (_ (Err (MissingSource))))))
+
+(defn list? [(tag u32)] (-> bool)
+  (or (= tag 0) (= tag 5) (= tag 6)))
+
+(defn tag [(context (ref Context)) (code (ptr i8))] (-> (Result u32 Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) code)
+      (Some [node] (Ok (storage/tag node)))
+      (_ (let [_ (try! (source-site context code))]
+           (Ok (.tag (p/cast (ptr syntax/Node) code))))))))
+
+; All children belong to the admitted immutable tree. One lazy index per visited
+; container gives O(1) count/nth without a box or map entry per returned Code.
+(defn index! [(context (mut Context)) (code (ptr i8))] (-> (Result Span Error))
+  (try (let [site (try! (source-site context code))
+             key (sources-key site)
+             code (p/cast (ptr syntax/Node) code)]
+         (when (not (list? (.tag code)))
+           (break :try (Err (Expected (Some site)))))
+         (match (get (.indices context) key)
+           (Some [span] (break :try (Ok span)))
+           (_ 0))
+         (let [tree (tree context (.file site))
+               start (len (.children context))
+               (mut child) (.first code)]
+           (loop (when (= child 0) (break))
+             (when (>= (len (.children context)) 4294967295)
+               (loop (when (<= (len (.children context)) start) (break))
+                 (pop! (mut (.children context))))
+               (break :try (Err (Capacity))))
+             (push! (mut (.children context)) child)
+             (set! child (.next (get (.nodes tree) (cast i64 child)))))
+           (let [span
+                   (Span
+                     :start (cast u32 start)
+                     :count (cast u32 (- (len (.children context)) start)))]
+             (set! (mut (.indices context)) key span)
+             (Ok span))))))
+
+(defn sources-key [(site sources/Site)] (-> u64)
+  (p/ior (p/ishl (cast u64 (.file site)) 32) (cast u64 (.node site))))
+
+(defn count! [(context (mut Context)) (code (ptr i8))] (-> (Result i64 Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) code)
+      (Some [node]
+            (if (list? (storage/tag node))
+                (Ok (cast i64 (storage/node-count node)))
+                (Err (Expected (storage/node-origin node)))))
+      (_ (let [span (try! (index! (mut context) code))]
+           (Ok (cast i64 (.count span))))))))
+
+(defn nth! [(context (mut Context)) (code (ptr i8)) (at i64)]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) code)
+      (Some [node]
+            (when (not (list? (storage/tag node)))
+              (break :try (Err (Expected (storage/node-origin node)))))
+            (when (or (< at 0) (>= at (cast i64 (storage/node-count node))))
+              (break
+                :try
+                  (Err (Index (storage/node-origin node)
+                              at
+                              (storage/node-count node)))))
+            (when (storage/source-view? node)
+              (break
+                :try
+                  (Ok (pointer context
+                               (sources/Site
+                                 :file (storage/source-file node)
+                                 :node
+                                   (get (.children context)
+                                        (+ (cast i64
+                                                 (storage/source-offset node))
+                                           at)))))))
+            (break
+              :try
+                (Ok (load (p/index (try! (flat-items! (mut context) node)) at)))))
+      (_ 0))
+    (let [site (try! (source-site context code))]
+      (let [node (p/cast (ptr syntax/Node) code)]
+        (when (not (list? (.tag node)))
+          (break :try (Err (Expected (Some site)))))
+        (when (= at 0)
+          (when (= (.first node) 0) (break :try (Err (Index (Some site) at 0))))
+          (break
+            :try
+              (Ok (pointer context
+                           (sources/Site :file (.file site) :node (.first node)))))))
+      (let [span (try! (index! (mut context) code))]
+        (when (or (< at 0) (>= at (cast i64 (.count span))))
+          (break :try (Err (Index (Some site) at (.count span)))))
+        (Ok (pointer context
+                     (sources/Site
+                       :file (.file site)
+                       :node
+                         (get (.children context)
+                              (+ (cast i64 (.start span)) at)))))))))
+
+(defn number [(context (ref Context)) (code (ptr i8)) (expected u32)]
+  (-> (Result i64 Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) code)
+      (Some [node]
+            (if (= (storage/tag node) expected)
+                (Ok (p/cast i64 (.payload node)))
+                (Err (Expected (storage/node-origin node)))))
+      (_ (let [site (try! (source-site context code))
+               node (p/cast (ptr syntax/Node) code)]
+           (if (= (.tag node) expected)
+               (Ok (syntax/number (tree context (.file site)) (load node)))
+               (Err (Expected (Some site)))))))))
+
+(defn integer [(context (ref Context)) (code (ptr i8))] (-> (Result i64 Error))
+  (number context code 8))
+
+(defn float-bits [(context (ref Context)) (code (ptr i8))]
+  (-> (Result i64 Error))
+  (number context code 9))
+
+(defn symbol? [(tag u32)] (-> bool)
+  (or (= tag 1) (and (>= tag 11) (<= tag 15))))
+
+(defn text-tag? [(tag u32)] (-> bool)
+  (or (symbol? tag) (= tag 10) (= tag 2) (= tag 3)))
+
+(defn text [(context (ref Context)) (code (ptr i8))]
+  (-> (Result (slice u8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) code)
+      (Some [node]
+            (if (text-tag? (storage/tag node))
+                (Ok (slice::new [u8]
+                                (p/cast (ptr u8) (.payload node))
+                                (cast i64 (storage/node-count node))))
+                (Err (Expected (storage/node-origin node)))))
+      (_ (let [site (try! (source-site context code))
+               node (p/cast (ptr syntax/Node) code)]
+           (when (not (text-tag? (.tag node)))
+             (break :try (Err (Expected (Some site)))))
+           (let [file (get (.files (.store context)) (cast i64 (.file site)))]
+             (Ok (syntax/text (tree context (.file site))
+                              (slice (.bytes file))
+                              (load node)))))))))
+
+(defstruct Pair [(left u32) (right u32)])
+
+(defn equality-tag [(tag u32)] (-> u32)
+  (if (= tag 0) 5 (if (and (>= tag 11) (<= tag 15)) 1 tag)))
+
+; Compare borrowed immutable trees iteratively. Retain only sibling continuations
+; at branching ancestors, never an index or a work item for every child.
+(defn equal-source? [(context (ref Context)) (left (ptr i8)) (right (ptr i8))]
+  (-> (Result bool Error))
+  (try (let [ls (try! (source-site context left))
+             rs (try! (source-site context right))
+             _same (when (= left right) (break :try (Ok true)))
+             lt (tree context (.file ls))
+             rt (tree context (.file rs))
+             lb
+               (slice (.bytes (get (.files (.store context))
+                                   (cast i64 (.file ls)))))
+             rb
+               (slice (.bytes (get (.files (.store context))
+                                   (cast i64 (.file rs)))))
+             (mut pending) (ArrayList::new [Pair] (.alc (.regions context)))
+             (mut l) (.node ls)
+             (mut r) (.node rs)
+             (mut siblings) false
+             answer
+               (block :compare
+                 (loop (let [ln (get (.nodes lt) (cast i64 l))
+                             rn (get (.nodes rt) (cast i64 r))
+                             tag (equality-tag (.tag ln))
+                             nl (if siblings (.next ln) 0)
+                             nr (if siblings (.next rn) 0)]
+                         (when (or (!= tag (equality-tag (.tag rn)))
+                                   (!= (= nl 0) (= nr 0)))
+                           (break :compare false))
+                         (cond (or (= tag 5) (= tag 6))
+                                 (do
+                                   (when (!= (= (.first ln) 0)
+                                             (= (.first rn) 0))
+                                     (break :compare false))
+                                   (when (!= (.first ln) 0)
+                                     (when (!= nl 0)
+                                       (push! (mut pending)
+                                              (Pair :left nl :right nr)))
+                                     (set! l (.first ln))
+                                     (set! r (.first rn))
+                                     (set! siblings true)
+                                     (continue)))
+                               (or (= tag 8) (= tag 9))
+                                 (when (!= (syntax/number lt ln)
+                                           (syntax/number rt rn))
+                                   (break :compare false))
+                               :else
+                                 (when (!= (syntax/text lt lb ln)
+                                           (syntax/text rt rb rn))
+                                   (break :compare false)))
+                         (if (!= nl 0)
+                             (do (set! l nl) (set! r nr))
+                             (if (= (len pending) 0)
+                                 (break :compare true)
+                                 (let [next (get pending (- (len pending) 1))]
+                                   (pop! (mut pending))
+                                   (set! l (.left next))
+                                   (set! r (.right next)))))
+                         (set! siblings true)))
+                 false)]
+         (free! (mut pending))
+         (Ok answer))))
+
+; Cursors follow reader links, source-index ranges, or stable handle arrays.
+; Traversal builds no new source indexes, including for mixed deep syntax.
+(defstruct Cursor [(data u64) (file u32) (remaining u32)])
+
+; Range cursors encode a shared child-index offset as 2*offset+1. Actual node
+; and handle-array addresses are aligned and even. This is cursor data only;
+; Code handles remain addresses. A u64 keeps all u32 offsets on 32-bit hosts.
+(defn cursor [(context (mut Context)) (handle (ptr i8))]
+  (-> (Result Cursor Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (match (storage/code-node (.generated context) handle)
+      (Some [node]
+            (when (not (list? (storage/tag node)))
+              (break :try (Err (Expected (storage/node-origin node)))))
+            (let [source (storage/source-view? node)
+                  n (storage/node-count node)]
+              (Ok (Cursor
+                    :data
+                      (if (= n 0)
+                          0
+                          (if source
+                              (+ (* (cast u64 (storage/source-offset node)) 2)
+                                 1)
+                              (p/cast u64
+                                      (try! (flat-items! (mut context) node)))))
+                    :file (if source (storage/source-file node) 0)
+                    :remaining n))))
+      (_ (let [site (try! (source-site context handle))
+               node (p/cast (ptr syntax/Node) handle)]
+           (when (not (list? (.tag node)))
+             (break :try (Err (Expected (Some site)))))
+           (Ok (Cursor
+                 :data
+                   (if (= (.first node) 0)
+                       0
+                       (p/cast u64
+                               (pointer context
+                                        (sources/Site
+                                          :file (.file site)
+                                          :node (.first node)))))
+                 :file (.file site)
+                 :remaining 0)))))))
+
+(defn next! [(context (ref Context)) (cursor (mut Cursor))]
+  (-> (Option (ptr i8)))
+  (if (= (.data cursor) 0)
+      (None [(ptr i8)])
+      (if (!= (.remaining cursor) 0)
+          (let [indexed (!= (p/iand (.data cursor) (: 1 u64)) 0)
+                handle
+                  (if indexed
+                      (pointer context
+                               (sources/Site
+                                 :file (.file cursor)
+                                 :node
+                                   (get (.children context)
+                                        (cast i64
+                                              (p/udiv (.data cursor) (: 2 u64))))))
+                      (load (p/cast (ptr (ptr i8)) (.data cursor))))]
+            (set! (.remaining cursor) (- (.remaining cursor) 1))
+            (set! (.data cursor)
+                  (if (= (.remaining cursor) 0)
+                      0
+                      (+ (.data cursor)
+                         (if indexed 2 (cast u64 (sizeof (ptr i8)))))))
+            (Some handle))
+          (let [handle (p/cast (ptr i8) (.data cursor))
+                next (.next (p/cast (ptr syntax/Node) handle))]
+            (set! (.data cursor)
+                  (if (= next 0)
+                      0
+                      (p/cast u64
+                              (pointer context
+                                       (sources/Site
+                                         :file (.file cursor)
+                                         :node next)))))
+            (Some handle)))))
+
+(defstruct Comparison [(left Cursor) (right Cursor)])
+
+(defn compare-generated! [(context (mut Context))
+                          (left (ptr i8))
+                          (right (ptr i8))
+                          (pending (mut (ArrayList Comparison)))]
+  (-> (Result bool Error))
+  (try (let [(mut left) left
+             (mut right) right]
+         (loop (when (!= left right)
+                 (if (and (match (storage/code-node (.generated context) left)
+                            (None [] true)
+                            (_ false))
+                          (match (storage/code-node (.generated context) right)
+                            (None [] true)
+                            (_ false)))
+                     (when (not (try! (equal-source? context left right)))
+                       (break :try (Ok false)))
+                     (let [lt (equality-tag (try! (tag context left)))
+                           rt (equality-tag (try! (tag context right)))]
+                       (when (!= lt rt) (break :try (Ok false)))
+                       (cond (or (= lt 5) (= lt 6))
+                               (let [(mut lc) (try! (cursor (mut context) left))
+                                     (mut rc)
+                                       (try! (cursor (mut context) right))
+                                     l (next! context (mut lc))
+                                     r (next! context (mut rc))]
+                                 (match l
+                                   (Some [l]
+                                         (match r
+                                           (Some [r]
+                                                 (when (or (!= (p/cast u64
+                                                                       (.data lc))
+                                                               0)
+                                                           (!= (p/cast u64
+                                                                       (.data rc))
+                                                               0))
+                                                   (push! (mut pending)
+                                                          (Comparison
+                                                            :left lc
+                                                            :right rc)))
+                                                 (set! left l)
+                                                 (set! right r)
+                                                 (continue))
+                                           (_ (break :try (Ok false)))))
+                                   (None []
+                                         (match r
+                                           (None [] 0)
+                                           (_ (break :try (Ok false)))))))
+                             (or (= lt 8) (= lt 9))
+                               (when (!= (try! (number context left lt))
+                                         (try! (number context right rt)))
+                                 (break :try (Ok false)))
+                             :else
+                               (when (!= (try! (text context left))
+                                         (try! (text context right)))
+                                 (break :try (Ok false)))))))
+           (when (= (len pending) 0) (break :try (Ok true)))
+           (let [frame (elem (mut pending) (- (len pending) 1))
+                 l (next! context (mut (.left frame)))
+                 r (next! context (mut (.right frame)))]
+             (match l (Some [l] (set! left l)) (_ (break :try (Ok false))))
+             (match r (Some [r] (set! right r)) (_ (break :try (Ok false))))
+             (when (and (= (p/cast u64 (.data (.left frame))) 0)
+                        (= (p/cast u64 (.data (.right frame))) 0))
+               (pop! (mut pending)))))
+         (Ok false))))
+
+(defn equal? [(context (mut Context)) (left (ptr i8)) (right (ptr i8))]
+  (-> (Result bool Error))
+  (if (and (match (storage/code-node (.generated context) left)
+             (None [] true)
+             (_ false))
+           (match (storage/code-node (.generated context) right)
+             (None [] true)
+             (_ false)))
+      (equal-source? context left right)
+      (try (let [_left (try! (origin-of context left))
+                 _right (try! (origin-of context right))
+                 (mut pending)
+                   (ArrayList::new [Comparison] (.alc (.regions context)))
+                 result
+                   (compare-generated! (mut context) left right (mut pending))]
+             (free! (mut pending))
+             result))))
+
+(defn publish! [(context (mut Context))
+                (origin (Option sources/Site))
+                (tag u32)
+                (payload u64)
+                (count u32)] (-> (Result (ptr i8) Error))
+  (match (storage/append! (mut (.generated context))
+                          (storage/record origin tag count payload))
+    (Some [p] (Ok p))
+    (_ (Err (Capacity)))))
+
+(defn number! [(context (mut Context))
+               (prototype (ptr i8))
+               (value i64)
+               (floating bool)] (-> (Result (ptr i8) Error))
+  (try (let [origin (try! (origin-of context prototype))]
+         (publish! (mut context) origin (if floating 9 8) (p/cast u64 value) 0))))
+
+(defn atom! [(context (mut Context))
+             (prototype (ptr i8))
+             (tag u32)
+             (value (slice u8))] (-> (Result (ptr i8) Error))
+  (try (let [origin (try! (origin-of context prototype))]
+         (when (not (or (= tag 1) (= tag 2) (= tag 3) (= tag 10)))
+           (break :try (Err (Expected origin))))
+         (when (> (len value) 4294967295) (break :try (Err (Capacity))))
+         (match (storage/atom! (mut (.generated context)) origin tag value)
+           (Some [p] (Ok p))
+           (_ (Err (Capacity)))))))
+
+(defn list-origin! [(context (mut Context))
+                    (origin (Option sources/Site))
+                    (items (slice (ptr i8)))
+                    (vector bool)]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (when (> (len items) 4294967295) (break :try (Err (Capacity))))
+    (for item items (try! (origin-of context item)))
+    (match (storage/list! (mut (.generated context))
+                          origin
+                          (if vector 6 5)
+                          items)
+      (Some [p] (Ok p))
+      (_ (Err (Capacity))))))
+
+(defn list! [(context (mut Context))
+             (prototype (ptr i8))
+             (items (slice (ptr i8)))
+             (vector bool)] (-> (Result (ptr i8) Error))
+  (try (list-origin! (mut context)
+                     (try! (origin-of context prototype))
+                     items
+                     vector)))
+
+; Macro rest arguments are one unlocated list; children retain their identities.
+(defn arguments! [(context (mut Context)) (items (slice (ptr i8)))]
+  (-> (Result (ptr i8) Error))
+  (list-origin! (mut context) (None [sources/Site]) items false))
+
+(defn builder! [(context (mut Context))] (-> (Result (ptr i8) Error))
+  (if (= (p/cast u64 (.store context)) 0)
+      (Err (Closed))
+      (match (storage/builder! (mut (.generated context)))
+        (Some [p] (Ok p))
+        (_ (Err (Capacity))))))
+
+(defn push! [(context (mut Context)) (handle (ptr i8)) (item (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (let [builder
+            (match (storage/builder-state (.generated context) handle)
+              (Some [p] p)
+              (_ (break :try (Err (InvalidBuilder)))))
+          _item (try! (origin-of context item))]
+      (if (storage/push! (mut (.generated context)) builder item)
+          (Ok handle)
+          (Err (Capacity))))))
+
+(defn freeze! [(context (mut Context)) (handle (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (let [builder
+            (match (storage/builder-state (.generated context) handle)
+              (Some [p] p)
+              (_ (break :try (Err (InvalidBuilder)))))]
+      (match (storage/freeze! (mut (.generated context)) builder)
+        (Some [p] (Ok p))
+        (_ (Err (Capacity)))))))
+
+(defn inherit! [(context (mut Context)) (prototype (ptr i8)) (result (ptr i8))]
+  (-> (ptr i8))
+  (when (!= prototype result)
+    ; A rebuilt node keeps the expansion provenance of the one it replaces.
+    (match (get (.expansions context) (p/cast u64 prototype))
+      (Some [name]
+            (when (not (contains? (.expansions context) (p/cast u64 result)))
+              (set! (mut (.expansions context)) (p/cast u64 result) name)))
+      (_ 0))
+    (match (get (.calls context) (p/cast u64 prototype))
+      (Some [chain]
+            (when (not (contains? (.calls context) (p/cast u64 result)))
+              (set! (mut (.calls context)) (p/cast u64 result) chain)))
+      (_ 0))
+    (match (metadata context prototype)
+      (Some [identity]
+            (set! (mut (.identities context)) (p/cast u64 result) identity))
+      (_ (match (source-site context prototype)
+           ; Copying source scope zero into a generated descriptor must not turn it
+           ; into constructed datum merely because the source had no sparse entry.
+           (Ok [_]
+               (set! (mut (.identities context))
+                     (p/cast u64 result)
+                     (identity-record 0 "" 0)))
+           (_ 0)))))
+  result)
+
+; Snapshot a fixed child window. Builder growth retains its old immutable prefix.
+; Origin and lexical metadata come from prototype; child file comes from items.
+(defn window! [(context (mut Context))
+               (prototype (ptr i8))
+               (items (ptr i8))
+               (lo i64)
+               (hi i64)
+               (vector bool)]
+  (-> (Result (ptr i8) Error))
+  (try (let [n (try! (count! (mut context) items))
+             origin (try! (origin-of context prototype))]
+         (when (or (< lo 0) (> lo hi) (> hi n))
+           (break :try (Err (Slice origin lo hi (cast u32 n)))))
+         (let [result
+                 (try! (match (storage/code-node (.generated context) items)
+                         (Some [node]
+                               (if (storage/source-view? node)
+                                   (publish! (mut context)
+                                             origin
+                                             (if vector
+                                                 storage/VECTOR-SOURCE-VIEW
+                                                 storage/SOURCE-VIEW)
+                                             (+ (.payload node) (cast u64 lo))
+                                             (cast u32 (- hi lo)))
+                                   (publish! (mut context)
+                                             origin
+                                             (if vector
+                                                 storage/VECTOR-ARRAY-VIEW
+                                                 storage/ARRAY-VIEW)
+                                             (+ (p/cast u64
+                                                        (try! (flat-items! (mut context)
+                                                                           node)))
+                                                (* (cast u64 lo)
+                                                   (cast u64 (sizeof (ptr i8)))))
+                                             (cast u32 (- hi lo)))))
+                         (_ (let [span (try! (index! (mut context) items))
+                                  site (try! (source-site context items))]
+                              (publish! (mut context)
+                                        origin
+                                        (if vector
+                                            storage/VECTOR-SOURCE-VIEW
+                                            storage/SOURCE-VIEW)
+                                        (storage/source-payload (.file site)
+                                                                (+ (.start span)
+                                                                   (cast u32 lo)))
+                                        (cast u32 (- hi lo)))))))]
+           (Ok (inherit! (mut context) prototype result))))))
+
+(defn slice! [(context (mut Context)) (parent (ptr i8)) (lo i64) (hi i64)]
+  (-> (Result (ptr i8) Error))
+  (window! (mut context) parent parent lo hi false))
+
+(defn list-like! [(context (mut Context)) (prototype (ptr i8)) (items (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try (let [shape (try! (tag context prototype))]
+         (when (not (list? shape))
+           (break :try (Err (Expected (try! (origin-of context prototype))))))
+         (let [n (try! (count! (mut context) items))]
+           (window! (mut context) prototype items 0 n (= shape 6))))))
+
+(defn rest! [(context (mut Context)) (parent (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try (let [n (try! (count! (mut context) parent))]
+         (slice! (mut context) parent (if (= n 0) 0 1) n))))
+
+; Retain immutable source buffers without cloning syntax or reparsing text.
+; Both stores' allocators must outlive the shared files. Their stores may close
+; independently; the context's store remains borrowed until context closure.
+(defn import-source! [(context (mut Context))
+                      (source (mut sources/Store))
+                      (file u32)] (-> (Result (ptr i8) Error))
+  (let [destination (.store context)]
+    (cond (= (p/cast u64 destination) 0) (Err (Closed))
+          (>= (cast i64 file) (len (.files source))) (Err (MissingSource))
+          (match (.tree (get (.files source) (cast i64 file)))
+            (None [] true)
+            (_ false))
+            (Err (MissingSource))
+          :else
+            (match (sources/share! (mut destination) (mut source) file)
+              (Ok [id] (admit! (mut context) id))
+              (Err [error]
+                   (match error
+                     (sources/Missing [] (Err (MissingSource)))
+                     (_ (Err (Capacity)))))))))
+
+; Context overrides and immutable frontend metadata share one read path.
+; Callers validate the handle before consulting metadata.
+(defn metadata [(context (ref Context)) (handle (ptr i8))]
+  (-> (Option Identity))
+  (match (get (.identities context) (p/cast u64 handle))
+    (Some [id] (Some id))
+    (_ (match (source-site context handle)
+         (Ok [site]
+             (let [table (.context (tree context (.file site)))]
+               (match (lexical/identity table (.node site))
+                 (Some [id]
+                       (let [(mut result)
+                               (identity-record (.scope id)
+                                                (lexical/module-name table id)
+                                                (.provenance id))]
+                         (set! (.flags result) (.flags id))
+                         (set! (.datum result) (.datum id))
+                         (Some result)))
+                 (_ (None)))))
+         (_ (match (storage/code-node (.generated context) handle)
+              (Some [node]
+                    (if (storage/lexical? node)
+                        (Some (identity-record 0 "" 0))
+                        (None)))
+              (_ (None))))))))
+
+; Source scope zero differs from the original runtime's negative datum scope.
+; A separate bit preserves all 64 positive scope bits and survives derivation.
+(defn effective-identity [(context (ref Context)) (handle (ptr i8))]
+  (-> Identity)
+  (match (metadata context handle)
+    (Some [id] id)
+    (_ (let [(mut id) (identity-record 0 "" 0)]
+         (match (source-site context handle)
+           (Ok [_] 0)
+           (_ (set! (.origin id) DATUM) (set! (.datum id) true)))
+         id))))
+
+(defn identity [(context (ref Context)) (handle (ptr i8))]
+  (-> (Result (Option Identity) Error))
+  (try (let [_ (try! (origin-of context handle))]
+         (Ok (metadata context handle)))))
+
+; Match the original identifier operations: spelling plus exact scope for bound
+; equality; free equality also follows a shared nonempty definition module.
+(defn identifier-equal? [(context (ref Context))
+                         (left (ptr i8))
+                         (right (ptr i8))
+                         (free bool)] (-> (Result bool Error))
+  (try
+    (for item [left right]
+      (when (not (symbol? (try! (tag context item))))
+        (break :try (Err (Expected (try! (origin-of context item)))))))
+    (let [x (effective-identity context left)
+          y (effective-identity context right)]
+      (Ok (and (= (try! (text context left)) (try! (text context right)))
+               (or (and (= (.scope x) (.scope y)) (= (.datum x) (.datum y)))
+                   (and free
+                        (> (len (definition-module x)) 0)
+                        (= (definition-module x) (definition-module y)))))))))
+
+(defn fresh-scope! [(context (mut Context))] (-> (Result u64 Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (when (= (.introduction context) (: 18446744073709551615 u64))
+      (break :try (Err (Capacity))))
+    (set! (.introduction context) (+ (.introduction context) 1))
+    (Ok (.introduction context))))
+
+; Strings arriving from native code are copied before they can escape the call.
+(defn fresh-identifier! [(context (mut Context)) (name (slice u8))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (> (len name) 4294967295) (break :try (Err (Capacity))))
+    (let [scope (try! (fresh-scope! (mut context)))
+          result
+            (match (storage/atom! (mut (.generated context))
+                                  (None [sources/Site])
+                                  1
+                                  name)
+              (Some [node] node)
+              (_ (break :try (Err (Capacity)))))]
+      (set! (mut (.identities context))
+            (p/cast u64 result)
+            (identity-record scope "" FRESH))
+      (Ok result))))
+
+;; `gensym`: a fresh identifier spelled `$g` and its own scope number, with
+;; fresh-identifier's module-neutral identity.
+(defn gensym! [(context (mut Context))] (-> (Result (ptr i8) Error))
+  (try (let [scope (try! (fresh-scope! (mut context)))
+             (mut spelling) (zeroed (array u8 24))
+             (mut digits) (zeroed (array u8 20))
+             (mut count) 0
+             (mut rest) scope]
+         (loop (store! (p/index digits count)
+                       (cast u8 (+ (p/urem rest (: 10 u64)) 48)))
+           (set! count (+ count 1))
+           (set! rest (p/udiv rest (: 10 u64)))
+           (when (= rest 0) (break)))
+         (store! (p/index spelling 0) (: 36 u8))
+         (store! (p/index spelling 1) (: 103 u8))
+         (for i (range 0 count)
+           (store! (p/index spelling (+ i 2))
+                   (load (p/index digits (- count (+ i 1))))))
+         (let [name (slice::new [u8] (p/cast (ptr u8) spelling) (+ count 2))
+               result
+                 (match (storage/atom! (mut (.generated context))
+                                       (None [sources/Site])
+                                       1
+                                       name)
+                   (Some [node] node)
+                   (_ (break :try (Err (Capacity)))))]
+           (set! (mut (.identities context))
+                 (p/cast u64 result)
+                 (identity-record scope "" FRESH))
+           (Ok result)))))
+
+(defn datum-to-syntax! [(context (mut Context))
+                        (prototype (ptr i8))
+                        (name (slice u8))] (-> (Result (ptr i8) Error))
+  (try (let [result (try! (atom! (mut context) prototype 1 name))
+             previous (effective-identity context prototype)
+             (mut derived) previous]
+         (set! (.origin derived)
+               (if (= (.origin previous) FRESH) FRESH DERIVED))
+         (set! (mut (.identities context)) (p/cast u64 result) derived)
+         (Ok result))))
+
+(defn syntax-to-datum! [(context (mut Context)) (identifier (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (not (symbol? (try! (tag context identifier))))
+      (break :try (Err (Expected (try! (origin-of context identifier))))))
+    (let [name (try! (text context identifier))
+          result
+            (try! (publish! (mut context)
+                            (try! (origin-of context identifier))
+                            1
+                            (p/cast u64 (data name))
+                            (cast u32 (len name))))]
+      (set! (mut (.identities context))
+            (p/cast u64 result)
+            (let [(mut metadata) (effective-identity context identifier)]
+              (set! (.scope metadata) 0)
+              (set! (.module metadata) (data ""))
+              (set! (.length metadata) 0)
+              (set! (.datum metadata) false)
+              (set! (.origin metadata) STRIPPED)
+              metadata))
+      (Ok result))))
+
+(defn identifier-name [(context (ref Context)) (value (ptr i8))]
+  (-> (Result (slice u8) Error))
+  (try (let [kind (try! (tag context value))]
+         (when (not (or (symbol? kind) (= kind 2)))
+           (break :try (Err (Expected (try! (origin-of context value))))))
+         (text context value))))
+
+; Clone only the outer descriptor. Generated descriptors retain their exact
+; aliasing behavior, including live done-builders; reader containers are immutable.
+(defn copy-outer! [(context (mut Context)) (handle (ptr i8))]
+  (-> (Result (ptr i8) Error))
+  (try (let [kind (try! (tag context handle))
+             origin (try! (origin-of context handle))]
+         (match (storage/code-node (.generated context) handle)
+           (Some [node]
+                 (break
+                   :try
+                     (match (storage/append! (mut (.generated context))
+                                             (load node))
+                       (Some [copy] (Ok copy))
+                       (_ (Err (Capacity))))))
+           (_ 0))
+         (cond (list? kind) (list-like! (mut context) handle handle)
+               (or (= kind 8) (= kind 9))
+                 (publish! (mut context)
+                           origin
+                           kind
+                           (p/cast u64 (try! (number context handle kind)))
+                           0)
+               (text-tag? kind)
+                 (let [name (try! (text context handle))]
+                   (publish! (mut context)
+                             origin
+                             (if (symbol? kind) 1 kind)
+                             (p/cast u64 (data name))
+                             (cast u32 (len name))))
+               :else (Err (Expected origin))))))
+
+; Keys are internal cache keys, never Code handles. Valid reader/generated nodes
+; are aligned to at least four bytes, leaving two bits for these distinct roles.
+; role 1 marks a scalar quote literal; role 2 records quasiquote transport.
+(defn marked! [(context (mut Context)) (handle (ptr i8)) (transport bool)]
+  (-> (Result (ptr i8) Error))
+  (try (let [_ (try! (origin-of context handle))
+             previous (effective-identity context handle)
+             key (p/ior (p/cast u64 handle) (if transport (: 2 u64) 1))]
+         (when (if transport
+                   (or (= (.origin previous) AUTHORED)
+                       (!= (p/iand (.flags previous) (: 1 u8)) 0))
+                   (= (.origin previous) AUTHORED))
+           (break :try (Ok handle)))
+         (match (get (.wrappers context) key)
+           (Some [copy] (break :try (Ok copy)))
+           (_ 0))
+         (let [copy (try! (copy-outer! (mut context) handle))
+               (mut metadata) previous]
+           (if transport
+               (set! (.flags metadata) (p/ior (.flags metadata) (: 1 u8)))
+               (set! (.origin metadata) AUTHORED))
+           (set! (mut (.identities context)) (p/cast u64 copy) metadata)
+           (set! (mut (.wrappers context)) key copy)
+           (Ok copy)))))
+
+; Joined parts are immutable. Only the requested join receives a flat cache;
+; unforced descendants are traversed directly, so shared tails stay linear.
+(defstruct JoinFrame [(parts (ptr (ptr i8))) (next u32) (count u32)])
+
+(defn flatten-parts! [(context (mut Context))
+                      (parts (ptr (ptr i8)))
+                      (count u32)
+                      (total u32)]
+  (-> (Result (ptr (ptr i8)) Error))
+  (try (let [output
+               (match (storage/array! (mut (.generated context)) total)
+                 (Some [items] items)
+                 (_ (break :try (Err (Capacity)))))
+             (mut work) (ArrayList::new [JoinFrame] (.alc (.regions context)))
+             (mut at) (: 0 u32)
+             result
+               (try
+                 (push! (mut work)
+                        (JoinFrame
+                          :parts parts
+                          :next 0
+                          :count count))
+                 (loop (when (= (len work) 0) (break))
+                   (let [position (- (len work) 1)
+                         frame (get work position)]
+                     (when (= (.next frame) (.count frame))
+                       (pop! (mut work))
+                       (continue))
+                     (set! (.next (elem (mut work) position))
+                           (+ (.next frame) 1))
+                     (let [part
+                             (load (p/index (.parts frame)
+                                            (cast i64 (.next frame))))]
+                       (match (storage/code-node (.generated context) part)
+                         (Some [node]
+                               (when (= (storage/kind node) storage/JOINED)
+                                 (let [join
+                                         (p/cast (ptr storage/Join)
+                                                 (.payload node))]
+                                   (when (= (p/cast u64 (.flat join)) 0)
+                                     (push! (mut work)
+                                            (JoinFrame
+                                              :parts (.parts join)
+                                              :next 0
+                                              :count (.count join)))
+                                     (continue)))))
+                         (_ 0))
+                       (let [(mut input) (try! (cursor (mut context) part))]
+                         (loop (match (next! context (mut input))
+                                 (None [] (break))
+                                 (Some [item]
+                                       (when (>= at total)
+                                         (break :try (Err (InvalidHandle))))
+                                       (store! (p/index output (cast i64 at))
+                                               (try! (marked! (mut context)
+                                                              item
+                                                              true)))
+                                       (set! at (+ at 1)))))))))
+                 (if (= at total) (Ok output) (Err (InvalidHandle))))]
+         (free! (mut work))
+         result)))
+
+(defn flat-items! [(context (mut Context)) (node (ptr storage/Node))]
+  (-> (Result (ptr (ptr i8)) Error))
+  (if (!= (storage/kind node) storage/JOINED)
+      (Ok (storage/node-items node))
+      (try (let [join (p/cast (ptr storage/Join) (.payload node))]
+             (when (= (p/cast u64 (.flat join)) 0)
+               (set! (.flat join)
+                     (try! (flatten-parts! (mut context)
+                                           (.parts join)
+                                           (.count join)
+                                           (.total join)))))
+             (Ok (.flat join))))))
+
+; Checked indices, never exposed addresses. Storage grows only when requested;
+; entries borrow nodes for the lifetime of this expansion context.
+(defn opaque! [(context (mut Context)) (node (ptr i8))] (-> (Result i64 Error))
+  (try
+    (try! (tag context node))
+    (when (>= (len (.opaque context)) 1048576) (break :try (Err (Capacity))))
+    (push! (mut (.opaque context)) node)
+    (Ok (len (.opaque context)))))
+
+(defn from-opaque [(context (ref Context)) (handle i64)]
+  (-> (Result (ptr i8) Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (Closed))))
+    (when (or (<= handle 0) (> handle (len (.opaque context))))
+      (break :try (Err (InvalidHandle))))
+    (let [node (get (.opaque context) (- handle 1))]
+      (try! (tag context node))
+      (Ok node))))

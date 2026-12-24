@@ -1,0 +1,235 @@
+(module rewrite.tests.macro_prepare)
+(import "rewrite.macro_prepare" :as prepare)
+(import "rewrite.macro_engine" :as engine)
+(import "rewrite.compiler" :as compiler)
+(import "rewrite.signatures" :as signatures)
+(import "rewrite.types" :as types)
+(import "rewrite.loader" :as loader)
+(import "rewrite.declarations" :as declarations)
+(import "rewrite.names" :as names)
+(import "rewrite.code" :as code)
+(import "rewrite.code_runtime" :as runtime)
+(import "rewrite.code_syntax" :as material)
+(import "rewrite.sources" :as sources)
+(import "rewrite.syntax" :as syntax)
+(import "rewrite.local_scopes" :as scopes)
+(import "rewrite.llvm_target" :as target)
+(import "rewrite.tests.type_fixtures" :use [from-source])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [StrBuf])
+(import "coil.primitive" :as p)
+
+(deftest body-projections-reuse-parameter-ranges-and-retain-source-sites
+  (for text ["(defn f [(x i64) (y Code)] (-> Code) y)"
+             "(defn f [T] [(x T) (y Code)] (-> Code) y)"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source text)
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (compiler/environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut prepared) (prepare/new source sigs a)
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut variables) (scopes/new a)
+          (mut spelling) (StrBuf::new a)
+          (mut copies) (ArrayList::new [material/Written] a)
+          owner
+            (declarations/lookup (.index source)
+                                 0
+                                 (names/find (.symbols source) "f"))
+          before (len (.parameters sigs))
+          original
+            (match (get (.functions sigs) owner)
+              (Some [sig] sig)
+              (_ (do (assert false) (zeroed signatures/Signature))))]
+      (match (code/admit! (mut context) 0) (Ok [_] 0) (_ (assert false)))
+      (match (target/open-native! (mut machine) a 2)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut staged)
+              (engine/new-index (p/cast (ptr loader/Session) (mut source))
+                                (.index prepared)
+                                (p/cast (ptr types/Table) (mut model))
+                                (.signatures prepared)
+                                machine
+                                (p/cast (ptr runtime/Invocation)
+                                        (mut invocation))
+                                a)]
+        (for _ (range 0 50)
+          (let [sig
+                  (match (get (.functions (.signatures prepared)) owner)
+                    (Some [sig] sig)
+                    (_ (do (assert false) original)))
+                decl (get (.declarations (.index prepared)) (cast i64 owner))
+                site (sources/Site :file (.file decl) :node (.body sig))]
+            (match (prepare/project! (mut prepared)
+                                     (mut staged)
+                                     (mut context)
+                                     owner
+                                     site
+                                     (code/pointer context site)
+                                     (mut copies)
+                                     (mut variables)
+                                     (mut spelling))
+              (Ok [_] 0)
+              (_ (assert false))))
+          (let [sig
+                  (match (get (.functions (.signatures prepared)) owner)
+                    (Some [sig] sig)
+                    (_ (do (assert false) original)))
+                decl (get (.declarations (.index prepared)) (cast i64 owner))
+                file (get (.files (.store source)) (cast i64 (.file decl)))]
+            (assert-eq (len (.parameters (.signatures prepared))) before)
+            (assert-eq (.start sig) (.start original))
+            (assert-eq (.count sig) (.count original))
+            (for i (range 0 (cast i64 (.count sig)))
+              (let [parameter
+                      (get (.parameters (.signatures prepared))
+                           (+ (cast i64 (.start sig)) i))]
+                (match (.tree file)
+                  (Some [tree]
+                        (assert (< (cast i64 (.site parameter))
+                                   (len (.nodes tree)))))
+                  (_ (assert false)))))))
+        (match (engine/close! (mut staged)) (Ok [_] 0) (_ (assert false))))
+      (prepare/close! (mut prepared))
+      (runtime/close! (mut invocation))
+      (code/close! (mut context))
+      (scopes/free-scope! (mut variables))
+      (free! (mut spelling))
+      (free! (mut copies))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source))
+      (target/close! (mut machine)))))
+
+(import "rewrite.imports" :as s)
+(import "coil.reader" :as reader)
+
+(deftest rejected-header-projections-release-temporary-parameters-before-publication
+  (for replacement ["[(changed i64) (y i32)]" "[(changed i64) (y)]"]
+    (let [a (malloc-allocator)
+          (mut source) (from-source "(defn f [(x i64) (y Code)] (-> Code) y)")
+          (mut model) (types/new a)
+          (mut sigs)
+            (match (signatures/build! (mut model)
+                                      (mut (.symbols source))
+                                      (compiler/environment source)
+                                      64)
+              (Ok [table] table)
+              (_ (do (assert false) (signatures/new a))))
+          (mut prepared) (prepare/new source sigs a)
+          (mut context)
+            (code/new (p/cast (ptr sources/Store) (mut (.store source))) a)
+          (mut invocation)
+            (runtime/new (p/cast (ptr code/Context) (mut context)))
+          (mut machine) (zeroed target/Machine)
+          (mut variables) (scopes/new a)
+          (mut spelling) (StrBuf::new a)
+          (mut copies) (ArrayList::new [material/Written] a)
+          owner
+            (declarations/lookup (.index source)
+                                 0
+                                 (names/find (.symbols source) "f"))
+          original
+            (match (get (.functions sigs) owner)
+              (Some [sig] sig)
+              (_ (do (assert false) (zeroed signatures/Signature))))
+          count (len (.parameters sigs))
+          first (get (.parameters sigs) (cast i64 (.start original)))
+          input
+            (match (sources/add! (mut (.store source))
+                                 a
+                                 "replacement-parameters"
+                                 replacement
+                                 (reader/default-reader-config))
+              (Ok [file] file)
+              (_ (do (assert false) 0)))
+          root
+            (match (code/admit! (mut context) input)
+              (Ok [root] root)
+              (_ (do (assert false) (p/cast (ptr i8) 0))))
+          vector
+            (match (code/nth! (mut context) root 0)
+              (Ok [node] node)
+              (_ (do (assert false) root)))
+          decl (get (.declarations (.index prepared)) (cast i64 owner))
+          file (get (.files (.store source)) (cast i64 (.file decl)))
+          tree
+            (match (.tree file)
+              (Some [tree] tree)
+              (_ (do (assert false) (zeroed syntax/Tree))))
+          head (.first (s/at tree (.node decl)))
+          site
+            (sources/Site
+              :file (.file decl)
+              :node (s/next tree (s/next tree head)))]
+      (match (code/admit! (mut context) (.file decl))
+        (Ok [_] 0)
+        (_ (assert false)))
+      (match (target/open-native! (mut machine) a 2)
+        (Ok [_] 0)
+        (_ (assert false)))
+      (let [(mut staged)
+              (engine/new-index (p/cast (ptr loader/Session) (mut source))
+                                (.index prepared)
+                                (p/cast (ptr types/Table) (mut model))
+                                (.signatures prepared)
+                                machine
+                                (p/cast (ptr runtime/Invocation)
+                                        (mut invocation))
+                                a)]
+        (match (prepare/project! (mut prepared)
+                                 (mut staged)
+                                 (mut context)
+                                 owner
+                                 site
+                                 vector
+                                 (mut copies)
+                                 (mut variables)
+                                 (mut spelling))
+          (Err [error]
+               (if (= replacement "[(changed i64) (y i32)]")
+                   (match error
+                     (prepare/At [_ message]
+                                 (assert-eq message
+                                            "source preparation changed a function parameter"))
+                     (_ (assert false)))
+                   (match error
+                     (prepare/Build [(compiler/Signatures [(signatures/Source [diag])])]
+                                    (assert-eq (.msg diag) "param missing type"))
+                     (_ (assert false)))))
+          (_ (assert false)))
+        (assert-eq (len (.parameters (.signatures prepared))) count)
+        (let [current
+                (match (get (.functions (.signatures prepared)) owner)
+                  (Some [sig] sig)
+                  (_ (do (assert false) original)))
+              parameter
+                (get (.parameters (.signatures prepared))
+                     (cast i64 (.start current)))]
+          (assert-eq (.start current) (.start original))
+          (assert-eq (.count current) (.count original))
+          (assert-eq (.name parameter) (.name first))
+          (assert-eq (.type parameter) (.type first))
+          (assert-eq (.site parameter) (.site first)))
+        (match (engine/close! (mut staged)) (Ok [_] 0) (_ (assert false))))
+      (prepare/close! (mut prepared))
+      (runtime/close! (mut invocation))
+      (code/close! (mut context))
+      (scopes/free-scope! (mut variables))
+      (free! (mut spelling))
+      (free! (mut copies))
+      (signatures/free-table! (mut sigs))
+      (types/free-table! (mut model))
+      (loader/free-session! (mut source))
+      (target/close! (mut machine)))))

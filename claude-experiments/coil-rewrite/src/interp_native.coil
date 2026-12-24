@@ -1,0 +1,1183 @@
+(module rewrite.interp_native)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :use [to-cstr free-cstr])
+(import "coil.io" :use [stderr])
+(import "coil.cc" :as cc)
+(import "rewrite.interp_memory" :as mem)
+
+;; Native C calls whose signature is known only at run time, for the bytecode
+;; interpreter, ported from the original compiler's native_call.coil.
+;;
+;; The interpreter holds every value in an i64 cell (an integer, a float's bit
+;; pattern, a pointer, or the ADDRESS of an aggregate's bytes). To call a real C
+;; function it needs the host C ABI:
+;;   - `plan` classifies a signature under the host ABI (Apple AAPCS64 or SysV
+;;     x86-64) into pieces: which bytes of which argument go to which integer
+;;     register, vector register or stack offset, and where the result returns.
+;;   - `invoke!` fills a NativeFrame (a register file plus a stack image) from the
+;;     plan and runs a small trampoline, emitted once into executable memory, that
+;;     loads the registers and the stack, calls the target, and stores the return
+;;     registers back into the frame.
+;;   - Callbacks go the other way: an interpreted function's pointer is a native
+;;     thunk (`make-thunks`) that loads the address of the interpreter's record
+;;     for it and enters a shared stub (`callback-stub`), which saves the argument
+;;     registers into a NativeFrame and calls the interpreter's dispatcher; the
+;;     dispatcher reads the arguments with the same plan (`receive-arg`) and
+;;     leaves the result in the frame (`return!`).
+;; Hosts: AArch64 macOS and x86-64 Linux. Anywhere else `available?` is false.
+
+;; ============================ host ===========================================
+;; 1 = AArch64 macOS, 2 = x86-64 Linux, 0 = anything else (no native calls).
+(defn host-code [] (-> Code)
+  (match (target-arch)
+    (Aarch64 [] (match (target-os) (Darwin [] `1) (_ `0)))
+    (X86_64 [] (match (target-os) (Linux [] `2) (_ `0)))
+    (_ `0)))
+
+(defn host [] (-> i64)
+  (host-code))
+
+(defn available? [] (-> bool)
+  (!= (host) 0))
+
+(extern nc.abort :as "abort" :cc (cc/C) [] (-> never))
+
+(defn fail [(message (slice u8))] (-> i64)
+  (fmt (stderr) "interp: {}\n" message)
+  (nc.abort)
+  0)
+
+(extern nc.mmap
+        :as
+        "mmap"
+        :cc
+        (cc/C)
+        [(ptr i8) i64 i32 i32 i32 i64]
+        (-> (ptr i8)))
+
+(extern nc.mprotect :as "mprotect" :cc (cc/C) [(ptr i8) i64 i32] (-> i32))
+
+(extern nc.munmap :as "munmap" :cc (cc/C) [(ptr i8) i64] (-> i32))
+
+(extern nc.dlsym :as "dlsym" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;; dlsym's RTLD_DEFAULT: every image loaded in this process.
+(defn rtld-default [] (-> (ptr i8))
+  (p/cast (ptr i8) (if (= (host) 2) 0 -2)))
+
+;; The address of C symbol `name` in this process, or 0.
+(defn symbol [(a (dyn Allocator)) (name (slice u8))] (-> i64)
+  (let [text (to-cstr a name)
+        address (p/cast i64 (nc.dlsym (rtld-default) text))]
+    (free-cstr a text)
+    address))
+
+;; ============================ executable memory ==============================
+;; Copy `code` into fresh read+execute pages and return their address. Each
+;; block is written once and never again: no page is writable and executable at
+;; the same time.
+(defn install-code [(code (ArrayList u8))] (-> i64)
+  (let [n (len code)
+        size (* (/ (+ n 16383) 16384) 16384)
+        anon (if (= (host) 2) 34 4098)
+        base
+          (p/cast i64
+                  (nc.mmap (p/cast (ptr i8) 0)
+                           size
+                           (: 3 i32)
+                           (cast i32 anon)
+                           (: -1 i32)
+                           0))]
+    (when (or (= base 0) (= base -1))
+      (fail "native calls: mmap of code pages failed"))
+    (for i (range 0 n) (store! (p/cast (ptr u8) (+ base i)) (get code i)))
+    (when (!= (nc.mprotect (p/cast (ptr i8) base) size (: 5 i32)) (: 0 i32))
+      (fail "native calls: mprotect of code pages failed"))
+    (flush-icache base n)
+    base))
+
+;; AArch64 has no coherent instruction cache: flush code just written.
+(defn flush-icache [(base i64) (n i64)] (-> void)
+  (when (= (host) 1)
+    (let [f (nc.dlsym (rtld-default) c"sys_icache_invalidate")]
+      (when (= (p/cast i64 f) 0)
+        (fail "native calls: sys_icache_invalidate is missing"))
+      (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8) i64] void) f)
+                  (p/cast (ptr i8) base)
+                  n))))
+
+(defn release-code [(base i64) (size i64)] (-> void)
+  (when (!= base 0) (nc.munmap (p/cast (ptr i8) base) size)))
+
+;; ============================ the frame ======================================
+;; What the trampoline and the callback stub exchange with Coil code. The
+;; offsets are part of the machine code below; `check-frame-layout` keeps them
+;; honest.
+(defstruct NativeFrame
+  [(ints (array i64 9))  ;   0: x0-x8 | rdi rsi rdx rcx r8 r9
+   (pad0 i64)  ;  72
+   (vecs (array i64 16))  ;  80: q0-q7 | xmm0-xmm7, 16 bytes each
+   (nvec i64)  ; 208: x86-64 call: al; callback: the thunk's record
+   (stack i64)  ; 216: call: stack image; callback: incoming stack args
+   (stack-bytes i64)  ; 224: call: image size, a multiple of 16
+   (ret-ints (array i64 2))  ; 232: x0 x1 | rax rdx
+   (pad1 i64)  ; 248
+   (ret-vecs (array i64 8))])  ; 256: q0-q3 | xmm0-xmm1
+
+(defn check-frame-layout [] (-> void)
+  (when (not (and (= (offsetof NativeFrame vecs) 80)
+                  (= (offsetof NativeFrame nvec) 208)
+                  (= (offsetof NativeFrame stack) 216)
+                  (= (offsetof NativeFrame stack-bytes) 224)
+                  (= (offsetof NativeFrame ret-ints) 232)
+                  (= (offsetof NativeFrame ret-vecs) 256)
+                  (= (sizeof NativeFrame) 320)))
+    (fail "native calls: NativeFrame layout does not match the trampoline")))
+
+(defn frame-int [(frame (ptr NativeFrame)) (i i64)] (-> i64)
+  (load (p/cast (ptr i64) (+ (p/cast i64 frame) (* i 8)))))
+
+(defn set-frame-int! [(frame (ptr NativeFrame)) (i i64) (v i64)] (-> void)
+  (store! (p/cast (ptr i64) (+ (p/cast i64 frame) (* i 8))) v))
+
+;; ============================ AArch64 encoding ===============================
+(defstruct Fixup [(off i64) (label i64) (kind i64)])
+
+(defstruct Asm
+  [(buf (ArrayList u8)) (labels (ArrayList i64)) (fixups (ArrayList Fixup))])
+
+(defn asm-new [(a (dyn Allocator))] (-> Asm)
+  (Asm
+    :buf (ArrayList::new [u8] a)
+    :labels (ArrayList::new [i64] a)
+    :fixups (ArrayList::new [Fixup] a)))
+
+(defn asm-free! [(s (mut Asm))] (-> void)
+  (free! (mut (.buf s)))
+  (free! (mut (.labels s)))
+  (free! (mut (.fixups s))))
+
+(defn a64-off [(s (ref Asm))] (-> i64)
+  (len (.buf s)))
+
+(defn a64-w! [(s (mut Asm)) (word i64)] (-> void)
+  (for k (range 0 4)
+    (push! (mut (.buf s)) (p/cast u8 (p/iand (p/ishr word (* k 8)) 255)))))
+
+(defn a64-new-label [(s (mut Asm))] (-> i64)
+  (let [id (len (.labels s))] (push! (mut (.labels s)) -1) id))
+
+(defn a64-bind-label! [(s (mut Asm)) (id i64)] (-> void)
+  (set! (mut (.labels s)) id (len (.buf s))))
+
+(defn read-u32 [(buf (ArrayList u8)) (off i64)] (-> i64)
+  (let [(mut v) 0]
+    (for k (range 0 4)
+      (set! v (p/ior v (p/ishl (cast i64 (get buf (+ off k))) (* k 8)))))
+    v))
+
+(defn patch-u32! [(buf (mut (ArrayList u8))) (off i64) (v i64)] (-> void)
+  (for k (range 0 4)
+    (set! (mut buf) (+ off k) (p/cast u8 (p/iand (p/ishr v (* k 8)) 255)))))
+
+;; Patch every branch: kind 0 = b (imm26), 1 = cbz (imm19 at [23:5]).
+(defn a64-resolve-fixups! [(s (mut Asm))] (-> void)
+  (for f (.fixups s)
+    (let [target (get (.labels s) (.label f))]
+      (when (< target 0) (fail "native calls: unbound AArch64 label"))
+      (let [delta (/ (- target (.off f)) 4)
+            word (read-u32 (.buf s) (.off f))]
+        (patch-u32! (mut (.buf s))
+                    (.off f)
+                    (if (= (.kind f) 0)
+                        (p/ior word (p/iand delta 67108863))
+                        (p/ior word (p/ishl (p/iand delta 524287) 5))))))))
+
+(defn a64-addsub-imm [(op i64) (rd i64) (rn i64) (imm12 i64)] (-> i64)
+  (p/ior (p/ior (p/ior (p/ishl 1 31) (p/ishl op 30)) (p/ishl 34 23))
+         (p/ior (p/ishl (p/iand imm12 4095) 10) (p/ior (p/ishl rn 5) rd))))
+
+(defn a64-add-imm [(rd i64) (rn i64) (imm i64)] (-> i64)
+  (a64-addsub-imm 0 rd rn imm))
+
+(defn a64-sub-imm [(rd i64) (rn i64) (imm i64)] (-> i64)
+  (a64-addsub-imm 1 rd rn imm))
+
+(defn a64-mov-sp [(rd i64) (rn i64)] (-> i64)
+  (a64-add-imm rd rn 0))
+
+;; sub rd, rn, rm, uxtx (extended register: reaches sp)
+(defn a64-sub-ext [(rd i64) (rn i64) (rm i64)] (-> i64)
+  (p/ior (p/ior (p/ior (p/ishl 1 31) (p/ishl 1 30))
+                (p/ior (p/ishl 11 24) (p/ishl 1 21)))
+         (p/ior (p/ior (p/ishl rm 16) (p/ishl 3 13)) (p/ior (p/ishl rn 5) rd))))
+
+;; mov rd, rm: orr rd, xzr, rm
+(defn a64-mov-reg [(rd i64) (rm i64)] (-> i64)
+  (p/ior (p/ior (p/ishl 1 31) (p/ishl 1 29))
+         (p/ior (p/ishl 10 24) (p/ior (p/ishl rm 16) (p/ior (p/ishl 31 5) rd)))))
+
+(defn a64-ldst-uimm [(size i64) (v i64) (opc i64) (rt i64) (rn i64) (imm12 i64)]
+  (-> i64)
+  (p/ior (p/ior (p/ior (p/ishl size 30) (p/ishl 7 27))
+                (p/ior (p/ishl v 26) (p/ishl 1 24)))
+         (p/ior (p/ior (p/ishl opc 22) (p/ishl (p/iand imm12 4095) 10))
+                (p/ior (p/ishl rn 5) rt))))
+
+(defn a64-ldr-x [(rt i64) (rn i64) (off i64)] (-> i64)
+  (a64-ldst-uimm 3 0 1 rt rn (/ off 8)))
+
+(defn a64-str-x [(rt i64) (rn i64) (off i64)] (-> i64)
+  (a64-ldst-uimm 3 0 0 rt rn (/ off 8)))
+
+(defn a64-ldr-q [(rt i64) (rn i64) (off i64)] (-> i64)
+  (a64-ldst-uimm 0 1 3 rt rn (/ off 16)))
+
+(defn a64-str-q [(rt i64) (rn i64) (off i64)] (-> i64)
+  (a64-ldst-uimm 0 1 2 rt rn (/ off 16)))
+
+(defn a64-ldstp [(mode i64) (l i64) (rt i64) (rt2 i64) (rn i64) (imm7 i64)]
+  (-> i64)
+  (p/ior (p/ior (p/ior (p/ishl 2 30) (p/ishl 5 27))
+                (p/ior (p/ishl mode 23) (p/ishl l 22)))
+         (p/ior (p/ior (p/ishl (p/iand imm7 127) 15) (p/ishl rt2 10))
+                (p/ior (p/ishl rn 5) rt))))
+
+(defn a64-stp-pre [(rt i64) (rt2 i64) (rn i64) (imm i64)] (-> i64)
+  (a64-ldstp 3 0 rt rt2 rn (/ imm 8)))
+
+(defn a64-ldp-post [(rt i64) (rt2 i64) (rn i64) (imm i64)] (-> i64)
+  (a64-ldstp 1 1 rt rt2 rn (/ imm 8)))
+
+(defn a64-movz [(rd i64) (imm16 i64) (hw i64)] (-> i64)
+  (p/ior (p/ior (p/ior (p/ishl 1 31) (p/ishl 2 29))
+                (p/ior (p/ishl 37 23) (p/ishl hw 21)))
+         (p/ior (p/ishl (p/iand imm16 65535) 5) rd)))
+
+(defn a64-movk [(rd i64) (imm16 i64) (hw i64)] (-> i64)
+  (p/ior (p/ior (p/ior (p/ishl 1 31) (p/ishl 3 29))
+                (p/ior (p/ishl 37 23) (p/ishl hw 21)))
+         (p/ior (p/ishl (p/iand imm16 65535) 5) rd)))
+
+(defn a64-mov-imm! [(s (mut Asm)) (rd i64) (v i64)] (-> void)
+  (a64-w! (mut s) (a64-movz rd (p/iand v 65535) 0))
+  (for hw (range 1 4)
+    (let [chunk (p/iand (mem/lshr v (* hw 16)) 65535)]
+      (when (!= chunk 0) (a64-w! (mut s) (a64-movk rd chunk hw))))))
+
+(defn a64-br [(rn i64)] (-> i64)
+  (p/ior (p/ior (p/ishl 107 25) (p/ishl 31 16)) (p/ishl rn 5)))
+
+(defn a64-blr [(rn i64)] (-> i64)
+  (p/ior (p/ior (p/ishl 107 25) (p/ishl 1 21))
+         (p/ior (p/ishl 31 16) (p/ishl rn 5))))
+
+(defn a64-ret [] (-> i64)
+  (p/ior (p/ior (p/ishl 107 25) (p/ishl 2 21))
+         (p/ior (p/ishl 31 16) (p/ishl 30 5))))
+
+(defn a64-nop [] (-> i64)
+  (p/ior (p/ior (p/ishl 213 24) (p/ishl 3 16)) (p/ior (p/ishl 32 8) 31)))
+
+(defn a64-b-label! [(s (mut Asm)) (label i64)] (-> void)
+  (push! (mut (.fixups s))
+         (Fixup
+           :off (len (.buf s))
+           :label label
+           :kind 0))
+  (a64-w! (mut s) (p/ishl 5 26)))
+
+(defn a64-cbz-label! [(s (mut Asm)) (rt i64) (label i64)] (-> void)
+  (push! (mut (.fixups s))
+         (Fixup
+           :off (len (.buf s))
+           :label label
+           :kind 1))
+  (a64-w! (mut s) (p/ior (p/ior (p/ishl 1 31) (p/ishl 26 25)) rt)))
+
+;; ============================ x86-64 encoding ================================
+(defn x64-b! [(s (mut Asm)) (v i64)] (-> void)
+  (push! (mut (.buf s)) (p/cast u8 (p/iand v 255))))
+
+(defn x64-w32! [(s (mut Asm)) (v i64)] (-> void)
+  (for k (range 0 4) (x64-b! (mut s) (p/ishr v (* k 8)))))
+
+(defn x64-w64! [(s (mut Asm)) (v i64)] (-> void)
+  (for k (range 0 8) (x64-b! (mut s) (mem/lshr v (* k 8)))))
+
+(defn x64-rex! [(s (mut Asm)) (w i64) (r i64) (x i64) (b i64)] (-> void)
+  (let [v
+          (p/ior (p/ior (p/ishl (p/iand w 1) 3) (p/ishl (p/iand r 1) 2))
+                 (p/ior (p/ishl (p/iand x 1) 1) (p/iand b 1)))]
+    (when (!= v 0) (x64-b! (mut s) (p/ior 64 v)))))
+
+(defn x64-rexw! [(s (mut Asm)) (r i64) (x i64) (b i64)] (-> void)
+  (x64-b! (mut s)
+          (p/ior 72
+                 (p/ior (p/ior (p/ishl (p/iand (p/ishr r 3) 1) 2)
+                               (p/ishl (p/iand (p/ishr x 3) 1) 1))
+                        (p/iand (p/ishr b 3) 1)))))
+
+(defn x64-modrm! [(s (mut Asm)) (md i64) (reg i64) (rm i64)] (-> void)
+  (x64-b! (mut s)
+          (p/ior (p/ishl (p/iand md 3) 6)
+                 (p/ior (p/ishl (p/iand reg 7) 3) (p/iand rm 7)))))
+
+;; ModRM (+ SIB + displacement) for [base + disp] with `reg` in the reg field.
+(defn x64-mem! [(s (mut Asm)) (reg i64) (base i64) (disp i64)] (-> void)
+  (let [b3 (p/iand base 7)
+        md
+          (cond (and (= disp 0) (!= b3 5)) 0
+                (and (<= disp 127) (>= disp -128)) 1
+                :else 2)]
+    (x64-modrm! (mut s) md reg base)
+    (when (= b3 4) (x64-b! (mut s) (p/ior (p/ishl 4 3) (p/iand base 7))))
+    (cond (= md 1) (x64-b! (mut s) disp)
+          (= md 2) (x64-w32! (mut s) disp)
+          :else 0)))
+
+(defn x64-mov-rr! [(s (mut Asm)) (dst i64) (src i64)] (-> void)
+  (x64-rexw! (mut s) src 0 dst)
+  (x64-b! (mut s) 137)
+  (x64-modrm! (mut s) 3 src dst))
+
+(defn x64-mov-rm! [(s (mut Asm)) (dst i64) (base i64) (disp i64)] (-> void)
+  (x64-rexw! (mut s) dst 0 base)
+  (x64-b! (mut s) 139)
+  (x64-mem! (mut s) dst base disp))
+
+(defn x64-mov-mr! [(s (mut Asm)) (base i64) (disp i64) (src i64)] (-> void)
+  (x64-rexw! (mut s) src 0 base)
+  (x64-b! (mut s) 137)
+  (x64-mem! (mut s) src base disp))
+
+(defn x64-mov-imm64! [(s (mut Asm)) (dst i64) (v i64)] (-> void)
+  (x64-rexw! (mut s) 0 0 dst)
+  (x64-b! (mut s) (+ 184 (p/iand dst 7)))
+  (x64-w64! (mut s) v))
+
+(defn x64-lea! [(s (mut Asm)) (dst i64) (base i64) (disp i64)] (-> void)
+  (x64-rexw! (mut s) dst 0 base)
+  (x64-b! (mut s) 141)
+  (x64-mem! (mut s) dst base disp))
+
+(defn x64-alu-rr! [(s (mut Asm)) (op i64) (dst i64) (src i64)] (-> void)
+  (x64-rexw! (mut s) src 0 dst)
+  (x64-b! (mut s) op)
+  (x64-modrm! (mut s) 3 src dst))
+
+(defn x64-sub-rr! [(s (mut Asm)) (dst i64) (src i64)] (-> void)
+  (x64-alu-rr! (mut s) 41 dst src))
+
+(defn x64-test-rr! [(s (mut Asm)) (dst i64) (src i64)] (-> void)
+  (x64-rexw! (mut s) src 0 dst)
+  (x64-b! (mut s) 133)
+  (x64-modrm! (mut s) 3 src dst))
+
+;; ALU with an immediate (0 add, 5 sub), in the shortest form that fits.
+(defn x64-alu-ri! [(s (mut Asm)) (n i64) (dst i64) (imm i64)] (-> void)
+  (when (or (> imm 2147483647) (< imm -2147483648))
+    (fail "native calls: x86-64 immediate does not fit in imm32"))
+  (if (and (<= imm 127) (>= imm -128))
+      (do
+        (x64-rexw! (mut s) 0 0 dst)
+        (x64-b! (mut s) 131)
+        (x64-modrm! (mut s) 3 n dst)
+        (x64-b! (mut s) imm))
+      (do
+        (x64-rexw! (mut s) 0 0 dst)
+        (x64-b! (mut s) 129)
+        (x64-modrm! (mut s) 3 n dst)
+        (x64-w32! (mut s) imm))))
+
+(defn x64-add-ri! [(s (mut Asm)) (dst i64) (imm i64)] (-> void)
+  (x64-alu-ri! (mut s) 0 dst imm))
+
+(defn x64-sub-ri! [(s (mut Asm)) (dst i64) (imm i64)] (-> void)
+  (x64-alu-ri! (mut s) 5 dst imm))
+
+(defn x64-push! [(s (mut Asm)) (r i64)] (-> void)
+  (x64-rex! (mut s) 0 0 0 (p/ishr r 3))
+  (x64-b! (mut s) (+ 80 (p/iand r 7))))
+
+(defn x64-pop! [(s (mut Asm)) (r i64)] (-> void)
+  (x64-rex! (mut s) 0 0 0 (p/ishr r 3))
+  (x64-b! (mut s) (+ 88 (p/iand r 7))))
+
+(defn x64-ret! [(s (mut Asm))] (-> void)
+  (x64-b! (mut s) 195))
+
+(defn x64-leave! [(s (mut Asm))] (-> void)
+  (x64-b! (mut s) 201))
+
+(defn x64-nop! [(s (mut Asm))] (-> void)
+  (x64-b! (mut s) 144))
+
+(defn x64-jmp-r! [(s (mut Asm)) (r i64)] (-> void)
+  (x64-rex! (mut s) 0 0 0 (p/ishr r 3))
+  (x64-b! (mut s) 255)
+  (x64-modrm! (mut s) 3 4 r))
+
+(defn x64-call-r! [(s (mut Asm)) (r i64)] (-> void)
+  (x64-rex! (mut s) 0 0 0 (p/ishr r 3))
+  (x64-b! (mut s) 255)
+  (x64-modrm! (mut s) 3 2 r))
+
+;; rel32 branches record the displacement offset; kind 2 marks an x86-64 fixup,
+;; measured from the end of its instruction (the displacement's end).
+(defn x64-jmp-label! [(s (mut Asm)) (label i64)] (-> void)
+  (x64-b! (mut s) 233)
+  (push! (mut (.fixups s))
+         (Fixup
+           :off (len (.buf s))
+           :label label
+           :kind 2))
+  (x64-w32! (mut s) 0))
+
+(defn x64-je-label! [(s (mut Asm)) (label i64)] (-> void)
+  (x64-b! (mut s) 15)
+  (x64-b! (mut s) 132)
+  (push! (mut (.fixups s))
+         (Fixup
+           :off (len (.buf s))
+           :label label
+           :kind 2))
+  (x64-w32! (mut s) 0))
+
+(defn x64-resolve-fixups! [(s (mut Asm))] (-> void)
+  (for f (.fixups s)
+    (let [target (get (.labels s) (.label f))]
+      (when (< target 0) (fail "native calls: unbound x86-64 label"))
+      (patch-u32! (mut (.buf s)) (.off f) (- target (+ (.off f) 4))))))
+
+;; movdqu xmm`x`, [base + disp] (store = false) or movdqu [base + disp], xmm`x`.
+(defn x64-movdqu! [(s (mut Asm)) (store bool) (x i64) (base i64) (disp i64)]
+  (-> void)
+  (x64-b! (mut s) 243)
+  (when (>= base 8) (x64-b! (mut s) 65))
+  (x64-b! (mut s) 15)
+  (x64-b! (mut s) (if store 127 111))
+  (x64-mem! (mut s) x (p/iand base 7) disp))
+
+;; ============================ machine code ===================================
+;; AArch64 trampoline: x0 = function, x1 = frame.
+(defn a64-trampoline [(a (dyn Allocator))] (-> Asm)
+  (let [(mut s) (asm-new a)
+        copy (a64-new-label (mut s))
+        done (a64-new-label (mut s))]
+    (a64-w! (mut s) (a64-stp-pre 29 30 31 -16))
+    (a64-w! (mut s) (a64-mov-sp 29 31))
+    (a64-w! (mut s) (a64-stp-pre 19 20 31 -16))
+    (a64-w! (mut s) (a64-mov-reg 19 1))
+    (a64-w! (mut s) (a64-mov-reg 16 0))
+    ; the stack arguments: sp -= bytes; copy the image to [sp]
+    (a64-w! (mut s) (a64-ldr-x 9 19 224))
+    (a64-w! (mut s) (a64-sub-ext 31 31 9))
+    (a64-w! (mut s) (a64-ldr-x 10 19 216))
+    (a64-w! (mut s) (a64-mov-sp 11 31))
+    (a64-bind-label! (mut s) copy)
+    (a64-cbz-label! (mut s) 9 done)
+    (a64-w! (mut s) (a64-ldr-x 12 10 0))
+    (a64-w! (mut s) (a64-str-x 12 11 0))
+    (a64-w! (mut s) (a64-add-imm 10 10 8))
+    (a64-w! (mut s) (a64-add-imm 11 11 8))
+    (a64-w! (mut s) (a64-sub-imm 9 9 8))
+    (a64-b-label! (mut s) copy)
+    (a64-bind-label! (mut s) done)
+    (for r (range 0 8) (a64-w! (mut s) (a64-ldr-q r 19 (+ 80 (* r 16)))))
+    (for r (range 0 9) (a64-w! (mut s) (a64-ldr-x r 19 (* r 8))))
+    (a64-w! (mut s) (a64-blr 16))
+    (a64-w! (mut s) (a64-str-x 0 19 232))
+    (a64-w! (mut s) (a64-str-x 1 19 240))
+    (for r (range 0 4) (a64-w! (mut s) (a64-str-q r 19 (+ 256 (* r 16)))))
+    (a64-w! (mut s) (a64-sub-imm 31 29 16))
+    (a64-w! (mut s) (a64-ldp-post 19 20 31 16))
+    (a64-w! (mut s) (a64-ldp-post 29 30 31 16))
+    (a64-w! (mut s) (a64-ret))
+    (a64-resolve-fixups! (mut s))
+    s))
+
+;; AArch64 callback stub, entered from a thunk with x9 = the thunk's record.
+(defn a64-callback-stub [(a (dyn Allocator)) (dispatch i64)] (-> Asm)
+  (let [(mut s) (asm-new a)]
+    (a64-w! (mut s) (a64-stp-pre 29 30 31 -16))
+    (a64-w! (mut s) (a64-mov-sp 29 31))
+    (a64-w! (mut s) (a64-sub-imm 31 31 320))
+    (for r (range 0 9) (a64-w! (mut s) (a64-str-x r 31 (* r 8))))
+    (for r (range 0 8) (a64-w! (mut s) (a64-str-q r 31 (+ 80 (* r 16)))))
+    (a64-w! (mut s) (a64-str-x 9 31 208))
+    (a64-w! (mut s) (a64-add-imm 10 29 16))
+    (a64-w! (mut s) (a64-str-x 10 31 216))
+    (a64-w! (mut s) (a64-mov-sp 0 31))
+    (a64-mov-imm! (mut s) 16 dispatch)
+    (a64-w! (mut s) (a64-blr 16))
+    (a64-w! (mut s) (a64-ldr-x 0 31 232))
+    (a64-w! (mut s) (a64-ldr-x 1 31 240))
+    (for r (range 0 4) (a64-w! (mut s) (a64-ldr-q r 31 (+ 256 (* r 16)))))
+    (a64-w! (mut s) (a64-mov-sp 31 29))
+    (a64-w! (mut s) (a64-ldp-post 29 30 31 16))
+    (a64-w! (mut s) (a64-ret))
+    s))
+
+;; x86-64 trampoline: rdi = function, rsi = frame.
+(defn x64-trampoline [(a (dyn Allocator))] (-> Asm)
+  (let [(mut s) (asm-new a)
+        copy (a64-new-label (mut s))
+        done (a64-new-label (mut s))]
+    (x64-push! (mut s) 5)
+    (x64-mov-rr! (mut s) 5 4)
+    (x64-push! (mut s) 3)
+    (x64-push! (mut s) 12)
+    (x64-mov-rr! (mut s) 3 6)  ; rbx = frame
+    (x64-mov-rr! (mut s) 11 7)  ; r11 = function
+    (x64-mov-rm! (mut s) 1 3 224)  ; rcx = stack bytes
+    (x64-sub-rr! (mut s) 4 1)
+    (x64-mov-rm! (mut s) 6 3 216)  ; rsi = image
+    (x64-mov-rr! (mut s) 7 4)  ; rdi = rsp
+    (a64-bind-label! (mut s) copy)
+    (x64-test-rr! (mut s) 1 1)
+    (x64-je-label! (mut s) done)
+    (x64-mov-rm! (mut s) 0 6 0)
+    (x64-mov-mr! (mut s) 7 0 0)
+    (x64-add-ri! (mut s) 6 8)
+    (x64-add-ri! (mut s) 7 8)
+    (x64-sub-ri! (mut s) 1 8)
+    (x64-jmp-label! (mut s) copy)
+    (a64-bind-label! (mut s) done)
+    (for r (range 0 8) (x64-movdqu! (mut s) false r 3 (+ 80 (* r 16))))
+    (x64-mov-rm! (mut s) 7 3 0)
+    (x64-mov-rm! (mut s) 6 3 8)
+    (x64-mov-rm! (mut s) 2 3 16)
+    (x64-mov-rm! (mut s) 1 3 24)
+    (x64-mov-rm! (mut s) 8 3 32)
+    (x64-mov-rm! (mut s) 9 3 40)
+    (x64-mov-rm! (mut s) 0 3 208)  ; al = vector registers used (variadic callees)
+    (x64-call-r! (mut s) 11)
+    (x64-mov-mr! (mut s) 3 232 0)
+    (x64-mov-mr! (mut s) 3 240 2)
+    (x64-movdqu! (mut s) true 0 3 256)
+    (x64-movdqu! (mut s) true 1 3 272)
+    (x64-lea! (mut s) 4 5 -16)
+    (x64-pop! (mut s) 12)
+    (x64-pop! (mut s) 3)
+    (x64-pop! (mut s) 5)
+    (x64-ret! (mut s))
+    (x64-resolve-fixups! (mut s))
+    s))
+
+;; x86-64 callback stub, entered from a thunk with r10 = the thunk's record.
+(defn x64-callback-stub [(a (dyn Allocator)) (dispatch i64)] (-> Asm)
+  (let [(mut s) (asm-new a)]
+    (x64-push! (mut s) 5)
+    (x64-mov-rr! (mut s) 5 4)
+    (x64-sub-ri! (mut s) 4 320)
+    (x64-mov-mr! (mut s) 4 0 7)
+    (x64-mov-mr! (mut s) 4 8 6)
+    (x64-mov-mr! (mut s) 4 16 2)
+    (x64-mov-mr! (mut s) 4 24 1)
+    (x64-mov-mr! (mut s) 4 32 8)
+    (x64-mov-mr! (mut s) 4 40 9)
+    (for r (range 0 8) (x64-movdqu! (mut s) true r 4 (+ 80 (* r 16))))
+    (x64-mov-mr! (mut s) 4 208 10)
+    (x64-lea! (mut s) 0 5 16)
+    (x64-mov-mr! (mut s) 4 216 0)
+    (x64-mov-rr! (mut s) 7 4)
+    (x64-mov-imm64! (mut s) 0 dispatch)
+    (x64-call-r! (mut s) 0)
+    (x64-mov-rm! (mut s) 0 4 232)
+    (x64-mov-rm! (mut s) 2 4 240)
+    (x64-movdqu! (mut s) false 0 4 256)
+    (x64-movdqu! (mut s) false 1 4 272)
+    (x64-leave! (mut s))
+    (x64-ret! (mut s))
+    s))
+
+;; Bytes per callback thunk (see make-thunks).
+(defn thunk-bytes [] (-> i64)
+  (if (= (host) 1) 40 24))
+
+;; ============================ C type descriptions ============================
+;; One scalar leaf of an aggregate: its offset, size and whether it is a float.
+(defstruct Leaf [(off i64) (size i64) (float bool)])
+
+;; What the ABI classification needs of a type. kind: 0 integer scalar, 1 float
+;; scalar, 2 aggregate (with its scalar leaves), 3 void. A vector is an
+;; aggregate whose `vector` flag is set.
+(defstruct CType
+  [(kind i64)
+   (size i64)
+   (align i64)
+   (signed bool)
+   (bits i64)
+   (vector bool)
+   (leaves (ArrayList Leaf))])
+
+(defn free-ctype! [(t (mut CType))] (-> void)
+  (free! (mut (.leaves t))))
+
+;; ============================ the ABI plan ===================================
+;; Where one argument or the result travels. `dest`: 0 = integer register `idx`,
+;; 1 = vector register `idx`, 2 = stack image at offset `idx`. `val-off`/`bytes`
+;; select the bytes of the value (for a scalar, of its cell) that go there.
+(defstruct Piece [(val-off i64) (bytes i64) (dest i64) (idx i64)])
+
+;; kind: 0 integer scalar, 1 float scalar, 2 aggregate passed in place,
+;; 3 aggregate passed by reference (the pieces carry a pointer to a copy).
+(defstruct Arg
+  [(kind i64)
+   (size i64)
+   (align i64)
+   (signed bool)
+   (bits i64)
+   (pieces (ArrayList Piece))])
+
+(defstruct Plan
+  [(args (ArrayList Arg))
+   (ret Arg)
+   (ret-void bool)
+   (sret bool)
+   (stack-bytes i64)
+   (nvec i64)])
+
+;; Registers and stack consumed so far while classifying one signature.
+(defstruct Cursor [(gp i64) (vec i64) (stk i64)])
+
+(defn new-arg [(a (dyn Allocator)) (kind i64) (size i64) (align i64)] (-> Arg)
+  (Arg
+    :kind kind
+    :size size
+    :align align
+    :signed false
+    :bits 64
+    :pieces (ArrayList::new [Piece] a)))
+
+(defn piece! [(arg (mut Arg)) (val-off i64) (bytes i64) (dest i64) (idx i64)]
+  (-> void)
+  (push! (mut (.pieces arg))
+         (Piece
+           :val-off val-off
+           :bytes bytes
+           :dest dest
+           :idx idx)))
+
+(defn stack! [(cur (mut Cursor)) (size i64) (align i64)] (-> i64)
+  (let [off (mem/align-up (.stk cur) align)] (set! (.stk cur) (+ off size)) off))
+
+(defn scalar-arg [(a (dyn Allocator)) (t CType)] (-> Arg)
+  (let [(mut arg) (new-arg a (.kind t) (.size t) (.align t))]
+    (set! (.signed arg) (.signed t))
+    (set! (.bits arg) (.bits t))
+    arg))
+
+;; AAPCS64's homogeneous float aggregate: 1-4 floats of one size and nothing
+;; else. Returns the element size, or 0.
+(defn hfa-elem [(t CType)] (-> i64)
+  (let [n (len (.leaves t))]
+    (if (or (= n 0) (> n 4))
+        0
+        (let [e (.size (get (.leaves t) 0))
+              (mut ok) true]
+          (for i (range 0 n)
+            (let [l (get (.leaves t) i)]
+              (when (not (and (.float l) (= (.size l) e) (= (.off l) (* i e))))
+                (set! ok false))))
+          (if (and ok (= (* n e) (.size t))) e 0)))))
+
+;; ---- Apple AAPCS64 ----------------------------------------------------------
+(defn a64-arg [(a (dyn Allocator)) (t CType) (variadic bool) (cur (mut Cursor))]
+  (-> Arg)
+  (let [sz (.size t)
+        al (.align t)]
+    (if (!= (.kind t) 2)
+        (let [(mut arg) (scalar-arg a t)]
+          (cond variadic
+                  (piece! (mut arg) 0 8 2 (stack! (mut cur) 8 8))  ; Apple: an 8-byte slot each
+                (= (.kind arg) 1)
+                  (if (< (.vec cur) 8)
+                      (do
+                        (piece! (mut arg) 0 sz 1 (.vec cur))
+                        (set! (.vec cur) (+ (.vec cur) 1)))
+                      (piece! (mut arg) 0 sz 2 (stack! (mut cur) sz sz)))
+                :else
+                  (if (< (.gp cur) 8)
+                      (do
+                        (piece! (mut arg) 0 8 0 (.gp cur))
+                        (set! (.gp cur) (+ (.gp cur) 1)))
+                      (piece! (mut arg) 0 sz 2 (stack! (mut cur) sz sz))))
+          arg)
+        (let [hfa (if variadic 0 (hfa-elem t))
+              short-vec (and (.vector t) (or (= sz 8) (= sz 16)))]
+          (cond (and short-vec (not variadic))
+                  ; a short vector is one vector register
+                  (let [(mut arg) (new-arg a 2 sz al)]
+                    (if (< (.vec cur) 8)
+                        (do
+                          (piece! (mut arg) 0 sz 1 (.vec cur))
+                          (set! (.vec cur) (+ (.vec cur) 1)))
+                        (do
+                          (set! (.vec cur) 8)
+                          (piece! (mut arg) 0 sz 2 (stack! (mut cur) sz sz))))
+                    arg)
+                (> hfa 0)
+                  (let [(mut arg) (new-arg a 2 sz al)
+                        n (/ sz hfa)]
+                    (if (<= (+ (.vec cur) n) 8)
+                        (do
+                          (for k (range 0 n)
+                            (piece! (mut arg) (* k hfa) hfa 1 (+ (.vec cur) k)))
+                          (set! (.vec cur) (+ (.vec cur) n)))
+                        ; on the stack an HFA is its floats at their own alignment
+                        (do
+                          (set! (.vec cur) 8)
+                          (piece! (mut arg) 0 sz 2 (stack! (mut cur) sz hfa))))
+                    arg)
+                (> sz 16)
+                  ; by reference: a pointer to a copy, as an integer argument
+                  (let [(mut arg) (new-arg a 3 sz al)]
+                    (cond variadic
+                            (piece! (mut arg) 0 8 2 (stack! (mut cur) 8 8))
+                          (< (.gp cur) 8)
+                            (do
+                              (piece! (mut arg) 0 8 0 (.gp cur))
+                              (set! (.gp cur) (+ (.gp cur) 1)))
+                          :else (piece! (mut arg) 0 8 2 (stack! (mut cur) 8 8)))
+                    arg)
+                :else
+                  (let [(mut arg) (new-arg a 2 sz al)
+                        words (/ (+ sz 7) 8)
+                        salign (if (>= al 16) 16 8)
+                        gp0 (if (>= al 16) (mem/align-up (.gp cur) 2) (.gp cur))]
+                    (if (and (not variadic) (<= (+ gp0 words) 8))
+                        (do
+                          (for k (range 0 words)
+                            (piece! (mut arg)
+                                    (* k 8)
+                                    (if (< (- sz (* k 8)) 8) (- sz (* k 8)) 8)
+                                    0
+                                    (+ gp0 k)))
+                          (set! (.gp cur) (+ gp0 words)))
+                        (do
+                          (when (not variadic) (set! (.gp cur) 8))
+                          (piece! (mut arg)
+                                  0
+                                  sz
+                                  2
+                                  (stack! (mut cur) (* words 8) salign))))
+                    arg))))))
+
+(defn a64-result [(a (dyn Allocator)) (t CType)] (-> Arg)
+  (let [sz (.size t)
+        al (.align t)]
+    (if (!= (.kind t) 2)
+        (let [(mut arg) (scalar-arg a t)]
+          (piece! (mut arg) 0 (if (= (.kind arg) 1) sz 8) (.kind arg) 0)
+          arg)
+        (let [hfa (hfa-elem t)
+              short-vec (and (.vector t) (or (= sz 8) (= sz 16)))
+              (mut arg) (new-arg a 2 sz al)]
+          (cond short-vec (piece! (mut arg) 0 sz 1 0)
+                (> hfa 0)
+                  (for k (range 0 (/ sz hfa))
+                    (piece! (mut arg) (* k hfa) hfa 1 k))
+                (> sz 16) (set! (.kind arg) 3)
+                :else
+                  (for k (range 0 (/ (+ sz 7) 8))
+                    (piece! (mut arg)
+                            (* k 8)
+                            (if (< (- sz (* k 8)) 8) (- sz (* k 8)) 8)
+                            0
+                            k)))
+          arg))))
+
+;; ---- SysV x86-64 ------------------------------------------------------------
+;; The classes of an aggregate's eightbytes: 0 INTEGER, 1 SSE; or an empty list
+;; for MEMORY (over 16 bytes, or a misaligned field).
+(defn sysv-classes [(a (dyn Allocator)) (t CType)] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] a)
+        sz (.size t)]
+    (when (<= sz 16)
+      (let [(mut sse) (ArrayList::new [bool] a)
+            (mut used) (ArrayList::new [bool] a)
+            (mut memory) false
+            n (/ (+ sz 7) 8)]
+        (for _ (range 0 n) (push! (mut sse) true) (push! (mut used) false))
+        (for l (.leaves t)
+          (let [w (/ (.off l) 8)]
+            (if (or (!= (% (.off l) (if (> (.size l) 0) (.size l) 1)) 0)
+                    (>= w n))
+                (set! memory true)
+                (do
+                  (set! (mut used) w true)
+                  (when (not (.float l)) (set! (mut sse) w false))))))
+        (when (not memory)
+          ; an eightbyte holding only padding travels as integer data
+          (for k (range 0 n)
+            (push! (mut out) (if (and (get used k) (get sse k)) 1 0))))
+        (free! (mut sse))
+        (free! (mut used))))
+    out))
+
+(defn x64-arg [(a (dyn Allocator)) (t CType) (cur (mut Cursor))] (-> Arg)
+  (let [sz (.size t)
+        al (.align t)]
+    (if (!= (.kind t) 2)
+        (let [(mut arg) (scalar-arg a t)]
+          (if (= (.kind arg) 1)
+              (if (< (.vec cur) 8)
+                  (do
+                    (piece! (mut arg) 0 sz 1 (.vec cur))
+                    (set! (.vec cur) (+ (.vec cur) 1)))
+                  (piece! (mut arg) 0 8 2 (stack! (mut cur) 8 8)))
+              (if (< (.gp cur) 6)
+                  (do
+                    (piece! (mut arg) 0 8 0 (.gp cur))
+                    (set! (.gp cur) (+ (.gp cur) 1)))
+                  (piece! (mut arg) 0 8 2 (stack! (mut cur) 8 8))))
+          arg)
+        (let [(mut classes) (sysv-classes a t)
+              n (len classes)
+              (mut needg) 0
+              (mut needv) 0
+              (mut arg) (new-arg a 2 sz al)]
+          (for k (range 0 n)
+            (if (= (get classes k) 1)
+                (set! needv (+ needv 1))
+                (set! needg (+ needg 1))))
+          (cond (= sz 0) 0  ; an empty struct is not passed at all
+                (and (> n 0)
+                     (<= (+ (.gp cur) needg) 6)
+                     (<= (+ (.vec cur) needv) 8))
+                  (for k (range 0 n)
+                    (let [bytes (if (< (- sz (* k 8)) 8) (- sz (* k 8)) 8)]
+                      (if (= (get classes k) 1)
+                          (do
+                            (piece! (mut arg) (* k 8) bytes 1 (.vec cur))
+                            (set! (.vec cur) (+ (.vec cur) 1)))
+                          (do
+                            (piece! (mut arg) (* k 8) bytes 0 (.gp cur))
+                            (set! (.gp cur) (+ (.gp cur) 1))))))
+                ; MEMORY, or no room for every eightbyte: the bytes go on the stack
+                :else
+                  (piece! (mut arg)
+                          0
+                          sz
+                          2
+                          (stack! (mut cur)
+                                  (mem/align-up sz 8)
+                                  (if (>= al 16) 16 8))))
+          (free! (mut classes))
+          arg))))
+
+(defn x64-result [(a (dyn Allocator)) (t CType)] (-> Arg)
+  (let [sz (.size t)
+        al (.align t)]
+    (if (!= (.kind t) 2)
+        (let [(mut arg) (scalar-arg a t)]
+          (piece! (mut arg) 0 (if (= (.kind arg) 1) sz 8) (.kind arg) 0)
+          arg)
+        (let [(mut classes) (sysv-classes a t)
+              (mut arg) (new-arg a 2 sz al)
+              (mut gi) 0
+              (mut vi) 0]
+          (if (and (= (len classes) 0) (> sz 0))
+              (set! (.kind arg) 3)
+              (for k (range 0 (len classes))
+                (let [bytes (if (< (- sz (* k 8)) 8) (- sz (* k 8)) 8)]
+                  (if (= (get classes k) 1)
+                      (do
+                        (piece! (mut arg) (* k 8) bytes 1 vi)
+                        (set! vi (+ vi 1)))
+                      (do
+                        (piece! (mut arg) (* k 8) bytes 0 gi)
+                        (set! gi (+ gi 1)))))))
+          (free! (mut classes))
+          arg))))
+
+;; The host C ABI's plan for a call with argument types `types` (the first
+;; `nfixed` named, the rest variadic) returning `ret`.
+(defn plan [(a (dyn Allocator))
+            (types (slice CType))
+            (nfixed i64)
+            (ret (ref CType))] (-> Plan)
+  (let [ret-void (= (.kind ret) 3)
+        r
+          (cond ret-void (new-arg a 0 0 1)
+                (= (host) 1) (a64-result a ret)
+                :else (x64-result a ret))
+        sret (= (.kind r) 3)
+        ; x86-64 passes the result pointer as a hidden first argument
+        (mut cur)
+          (Cursor
+            :gp (if (and sret (= (host) 2)) 1 0)
+            :vec 0
+            :stk 0)
+        (mut args) (ArrayList::new [Arg] a)]
+    (for i (range 0 (len types))
+      (let [t (get types i)]
+        (push! (mut args)
+               (if (= (host) 1)
+                   (a64-arg a t (>= i nfixed) (mut cur))
+                   (x64-arg a t (mut cur))))))
+    (Plan
+      :args args
+      :ret r
+      :ret-void ret-void
+      :sret sret
+      :stack-bytes (mem/align-up (.stk cur) 16)
+      :nvec (.vec cur))))
+
+(defn free-plan! [(plan (mut Plan))] (-> void)
+  (for i (range 0 (len (.args plan)))
+    (free! (mut (.pieces (elem (mut (.args plan)) i)))))
+  (free! (mut (.args plan)))
+  (free! (mut (.pieces (.ret plan)))))
+
+;; ============================ calling out ====================================
+(defstruct State [(trampoline i64) (stub i64)])
+
+(defn state [] (-> (ptr State))
+  (p/alloc-static State))
+
+(defn trampoline [] (-> i64)
+  (let [st (state)]
+    (when (= (.trampoline st) 0)
+      (when (not (available?))
+        (fail "native calls need an AArch64 macOS or x86-64 Linux host"))
+      (check-frame-layout)
+      (let [(mut code)
+              (if (= (host) 1)
+                  (a64-trampoline (malloc-allocator))
+                  (x64-trampoline (malloc-allocator)))]
+        (set! (.trampoline st) (install-code (.buf code)))
+        (asm-free! (mut code))))
+    (.trampoline st)))
+
+;; `bytes` bytes starting at `src`, zero-extended into an i64.
+(defn read-bytes [(src i64) (bytes i64)] (-> i64)
+  (let [(mut v) 0]
+    (for k (range 0 bytes)
+      (set! v
+            (p/ior v
+                   (p/ishl (cast i64 (load (p/cast (ptr u8) (+ src k))))
+                           (* k 8)))))
+    v))
+
+;; Where a piece's bytes live in the frame (a register slot) or the stack image.
+(defn piece-home [(frame (ptr NativeFrame))
+                  (image i64)
+                  (piece Piece)
+                  (ret bool)] (-> i64)
+  (cond (= (.dest piece) 0)
+          (+ (p/cast i64 frame) (+ (if ret 232 0) (* (.idx piece) 8)))
+        (= (.dest piece) 1)
+          (+ (p/cast i64 frame) (+ (if ret 256 80) (* (.idx piece) 16)))
+        :else (+ image (.idx piece))))
+
+;; An integer cell received from C, extended from its width as the interpreter
+;; keeps every integer (the ABIs leave the upper bits unspecified).
+(defn canon [(arg Arg) (v i64)] (-> i64)
+  (let [bits (.bits arg)]
+    (cond (>= bits 64) v
+          (= bits 1) (p/iand v 1)
+          (.signed arg)
+            (let [shift (- 64 bits)] (p/ishr (p/ishl v shift) shift))
+          :else (p/iand v (- (p/ishl 1 bits) 1)))))
+
+;; Call the C function at `address` with the interpreter cells `cells` under
+;; `plan`. An aggregate result is written to `retbuf` and `retbuf` is returned;
+;; any other result is returned as its cell (0 for void).
+(defn invoke! [(plan Plan) (address i64) (cells (ptr i64)) (retbuf i64)]
+  (-> i64)
+  (let [tramp (trampoline)
+        (mut frame) (zeroed NativeFrame)
+        frame-at (p/cast (ptr NativeFrame) (mut frame))
+        nargs (len (.args plan))
+        image (if (> (.stack-bytes plan) 0) (mem/malloc! (.stack-bytes plan)) 0)
+        (mut copies) (ArrayList::new [i64] (malloc-allocator))]
+    (for i (range 0 nargs)
+      (let [arg (get (.args plan) i)
+            cell (load (p/index cells i))
+            ; the bytes a piece reads: a scalar's cell, an aggregate's storage, or
+            ; for a by-reference aggregate, the pointer to a fresh copy
+            src
+              (cond (< (.kind arg) 2) (p/cast i64 (p/index cells i))
+                    (= (.kind arg) 2) cell
+                    :else
+                      (let [copy (mem/malloc! (.size arg))
+                            box (mem/malloc! 8)]
+                        (mem/memcopy copy cell (.size arg))
+                        (store! (p/cast (ptr i64) box) copy)
+                        (push! (mut copies) copy)
+                        (push! (mut copies) box)
+                        box))]
+        (for piece (.pieces arg)
+          (let [home (piece-home frame-at image piece false)]
+            (if (and (< (.kind arg) 2) (!= (.dest piece) 2))
+                ; a scalar fills its whole register slot (its cell is already 64 bits)
+                (store! (p/cast (ptr i64) home) cell)
+                (mem/memcopy home (+ src (.val-off piece)) (.bytes piece)))))))
+    (when (.sret plan) (set-frame-int! frame-at (if (= (host) 1) 8 0) retbuf))
+    (set! (.nvec frame) (.nvec plan))
+    (set! (.stack frame) image)
+    (set! (.stack-bytes frame) (.stack-bytes plan))
+    (p/call-ptr (p/cast (fnptr (cc/C) [i64 (ptr NativeFrame)] void)
+                        (p/cast (ptr i8) tramp))
+                address
+                frame-at)
+    (mem/free! image)
+    (for block copies (mem/free! block))
+    (free! (mut copies))
+    (take-result frame-at plan retbuf)))
+
+;; The call's result as an interpreter cell (see invoke!).
+(defn take-result [(frame (ptr NativeFrame)) (plan Plan) (retbuf i64)] (-> i64)
+  (let [r (.ret plan)]
+    (cond (.ret-void plan) 0
+          (= (.kind r) 3) retbuf
+          (= (.kind r) 2)
+            (do
+              (for piece (.pieces r)
+                (mem/memcopy (+ retbuf (.val-off piece))
+                             (piece-home frame 0 piece true)
+                             (.bytes piece)))
+              retbuf)
+          :else
+            (let [piece (get (.pieces r) 0)
+                  raw
+                    (read-bytes (piece-home frame 0 piece true)
+                                (if (= (.kind r) 1) (.size r) 8))]
+              (if (= (.kind r) 1) raw (canon r raw))))))
+
+;; ============================ callbacks ======================================
+;; The shared callback entry: saves the argument registers into a NativeFrame
+;; (with the entering thunk's record in `nvec` and the caller's stack arguments
+;; in `stack`) and calls dispatch(frame), which leaves the result in the frame.
+;; Installed once per process.
+(defn callback-stub [(dispatch i64)] (-> i64)
+  (let [st (state)]
+    (when (= (.stub st) 0)
+      (when (not (available?))
+        (fail "native callbacks need an AArch64 macOS or x86-64 Linux host"))
+      (check-frame-layout)
+      (let [(mut code)
+              (if (= (host) 1)
+                  (a64-callback-stub (malloc-allocator) dispatch)
+                  (x64-callback-stub (malloc-allocator) dispatch))]
+        (set! (.stub st) (install-code (.buf code)))
+        (asm-free! (mut code))))
+    (.stub st)))
+
+;; Bytes of the mapping that holds `n` thunks.
+(defn thunks-size [(n i64)] (-> i64)
+  (mem/align-up (if (> n 0) (* n (thunk-bytes)) 1) 16384))
+
+;; `n` callback thunks: thunk i puts `records + i * record-bytes` in x9 (r10 on
+;; x86-64) and jumps to `stub` through x16 (r11), registers that carry no
+;; argument. Its address is a C function pointer to that record's function. The
+;; jump is absolute: the stub and the table are separate mappings, which the
+;; kernel may place further apart than a pc-relative branch reaches.
+(defn make-thunks [(n i64) (records i64) (record-bytes i64) (stub i64)] (-> i64)
+  (let [size (thunks-size n)
+        anon (if (= (host) 2) 34 4098)
+        base
+          (p/cast i64
+                  (nc.mmap (p/cast (ptr i8) 0)
+                           size
+                           (: 3 i32)
+                           (cast i32 anon)
+                           (: -1 i32)
+                           0))
+        tb (thunk-bytes)
+        (mut s) (asm-new (malloc-allocator))]
+    (when (or (= base 0) (= base -1))
+      (fail "native callbacks: mmap of thunk pages failed"))
+    (for i (range 0 n)
+      (let [at (len (.buf s))
+            record (+ records (* i record-bytes))]
+        (if (= (host) 1)
+            (do
+              (a64-w! (mut s) (a64-movz 9 (p/iand record 65535) 0))
+              (for hw (range 1 4)
+                (a64-w! (mut s)
+                        (a64-movk 9
+                                  (p/iand (mem/lshr record (* hw 16)) 65535)
+                                  hw)))
+              (a64-w! (mut s) (a64-movz 16 (p/iand stub 65535) 0))
+              (for hw (range 1 4)
+                (a64-w! (mut s)
+                        (a64-movk 16
+                                  (p/iand (mem/lshr stub (* hw 16)) 65535)
+                                  hw)))
+              (a64-w! (mut s) (a64-br 16))
+              (a64-w! (mut s) (a64-nop)))
+            (do
+              (x64-b! (mut s) 73)
+              (x64-b! (mut s) 186)
+              (x64-w64! (mut s) record)  ; mov r10, imm64
+              (x64-b! (mut s) 73)
+              (x64-b! (mut s) 187)
+              (x64-w64! (mut s) stub)  ; mov r11, imm64
+              (x64-jmp-r! (mut s) 11)
+              (x64-nop! (mut s))))
+        (when (!= (- (len (.buf s)) at) tb)
+          (fail "native callbacks: a thunk is not thunk-bytes long"))))
+    (for i (range 0 (len (.buf s)))
+      (store! (p/cast (ptr u8) (+ base i)) (get (.buf s) i)))
+    (when (!= (nc.mprotect (p/cast (ptr i8) base) size (: 5 i32)) (: 0 i32))
+      (fail "native callbacks: mprotect of thunk pages failed"))
+    (flush-icache base (len (.buf s)))
+    (asm-free! (mut s))
+    base))
+
+;; Read incoming argument `i` of a callback into `dst` (its storage for an
+;; aggregate) and return its cell.
+(defn receive-arg [(frame (ptr NativeFrame)) (plan Plan) (i i64) (dst i64)]
+  (-> i64)
+  (let [arg (get (.args plan) i)
+        stack (.stack frame)]
+    (cond (< (.kind arg) 2)
+            (let [piece (get (.pieces arg) 0)
+                  home (piece-home frame stack piece false)
+                  raw
+                    (read-bytes home
+                                (if (= (.dest piece) 2)
+                                    (.bytes piece)
+                                    (if (= (.kind arg) 1) (.size arg) 8)))]
+              (if (= (.kind arg) 1) raw (canon arg raw)))
+          (= (.kind arg) 2)
+            (do
+              (for piece (.pieces arg)
+                (mem/memcopy (+ dst (.val-off piece))
+                             (piece-home frame stack piece false)
+                             (.bytes piece)))
+              dst)
+          :else
+            ; by reference: copy the caller's aggregate in
+            (let [piece (get (.pieces arg) 0)
+                  pointer (read-bytes (piece-home frame stack piece false) 8)]
+              (mem/memcopy dst pointer (.size arg))
+              dst))))
+
+;; Where a callback must write an aggregate result the caller passed a pointer for.
+(defn sret-pointer [(frame (ptr NativeFrame))] (-> i64)
+  (frame-int frame (if (= (host) 1) 8 0)))
+
+;; Store a callback's result `cell` for the stub to return.
+(defn return! [(frame (ptr NativeFrame)) (plan Plan) (cell i64)] (-> void)
+  (let [r (.ret plan)]
+    (cond (.ret-void plan) 0
+          (= (.kind r) 3)
+            ; the caller's result buffer; x86-64 also returns its address in rax
+            (let [dst (sret-pointer frame)]
+              (mem/memcopy dst cell (.size r))
+              (store! (p/cast (ptr i64) (+ (p/cast i64 frame) 232)) dst))
+          (= (.kind r) 2)
+            (for piece (.pieces r)
+              (mem/memcopy (piece-home frame 0 piece true)
+                           (+ cell (.val-off piece))
+                           (.bytes piece)))
+          :else
+            (let [piece (get (.pieces r) 0)]
+              (store! (p/cast (ptr i64) (piece-home frame 0 piece true)) cell)))))

@@ -1,0 +1,238 @@
+(module rewrite.code_quote)
+(import "rewrite.code" :as code)
+(import "rewrite.sources" :as sources)
+(import "rewrite.code_storage" :as storage)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.try" :use [try try!])
+
+; Postorder traversal keeps native stack usage independent of syntax depth.
+; One shared output vector holds completed siblings at all active levels.
+(defstruct Frame [(node (ptr i8)) (start i64) (next u32) (count u32) (tag u32)])
+
+(defn stamp! [(context (mut code/Context))
+              (original (ptr i8))
+              (copy (ptr i8))
+              (scope u64)
+              (module (slice u8))] (-> void)
+  (let [previous (code/metadata context original)
+        definition
+          (match previous
+            (Some [id]
+                  (if (> (len (code/definition-module id)) 0)
+                      (code/definition-module id)
+                      module))
+            (_ module))]
+    (let [(mut metadata) (code/identity-record scope definition code/AUTHORED)]
+      (set! (.flags metadata) (match previous (Some [id] (.flags id)) (_ 0)))
+      (set! (mut (.identities context)) (p/cast u64 copy) metadata))))
+
+(defn leaf! [(context (mut code/Context))
+             (original (ptr i8))
+             (kind u32)
+             (scope u64)
+             (module (slice u8))]
+  (-> (Result (ptr i8) code/Error))
+  (try (if (code/symbol? kind)
+           (let [text (try! (code/text context original))
+                 copy
+                   (try! (code/publish! (mut context)
+                                        (try! (code/origin-of context original))
+                                        1
+                                        (p/cast u64 (data text))
+                                        (cast u32 (len text))))]
+             (stamp! (mut context) original copy scope module)
+             (Ok copy))
+           (code/marked! (mut context) original false))))
+
+(defn copy! [(context (mut code/Context))
+             (root (ptr i8))
+             (scope u64)
+             (module (slice u8))
+             (frames (mut (ArrayList Frame)))
+             (items (mut (ArrayList (ptr i8))))]
+  (-> (Result (ptr i8) code/Error))
+  (try (let [(mut current) root]
+         (loop (let [tag (try! (code/tag context current))]
+                 (if (code/list? tag)
+                     (do
+                       (push! (mut frames)
+                              (Frame
+                                :node current
+                                :next 0
+                                :start (len items)
+                                :count
+                                  (cast u32
+                                        (try! (code/count! (mut context)
+                                                           current)))
+                                :tag tag))
+                       (set! current (p/cast (ptr i8) 0)))
+                     (do
+                       (set! current
+                             (try! (leaf! (mut context)
+                                          current
+                                          tag
+                                          scope
+                                          module)))
+                       (push! (mut items) current))))
+           (loop (when (= (len frames) 0) (break :try (Ok (get items 0))))
+             (let [at (- (len frames) 1)
+                   frame (get frames at)]
+               (when (< (.next frame) (.count frame))
+                 (set! current
+                       (try! (code/nth! (mut context)
+                                        (.node frame)
+                                        (cast i64 (.next frame)))))
+                 (set! (.next (elem (mut frames) at)) (+ (.next frame) 1))
+                 (break))
+               (let [copy
+                       (try! (code/list! (mut context)
+                                         (.node frame)
+                                         (slice::new [(ptr i8)]
+                                                     (p/index (.data items)
+                                                              (.start frame))
+                                                     (cast i64 (.count frame)))
+                                         (= (.tag frame) 6)))]
+                 (stamp! (mut context) (.node frame) copy scope module)
+                 (loop (when (<= (len items) (.start frame)) (break))
+                   (pop! (mut items)))
+                 (pop! (mut frames))
+                 (push! (mut items) copy))))))))
+
+; This helper requires context-owned module bytes: stamp metadata retains them.
+(defn introduce! [(context (mut code/Context))
+                  (root (ptr i8))
+                  (module (slice u8))] (-> (Result (ptr i8) code/Error))
+  (try (let [scope (try! (code/fresh-scope! (mut context)))
+             kind (try! (code/tag context root))]
+         (when (not (code/list? kind))
+           (break :try (leaf! (mut context) root kind scope module)))
+         (let [(mut frames) (ArrayList::new [Frame] (.alc (.regions context)))
+               (mut items) (ArrayList::new [(ptr i8)] (.alc (.regions context)))
+               result
+                 (copy! (mut context)
+                        root
+                        scope
+                        module
+                        (mut frames)
+                        (mut items))]
+           (free! (mut frames))
+           (free! (mut items))
+           result))))
+
+; One context-wide ID space serves all attached images. The root-address hash
+; indexes short module chains; repeated generic instances reuse their template.
+(defn register! [(context (mut code/Context))
+                 (root (ptr i8))
+                 (module (slice u8))] (-> (Result u32 code/Error))
+  (try
+    (when (> (len module) 4294967295) (break :try (Err (code/Capacity))))
+    (let [_ (try! (code/origin-of context root))
+          key (p/cast u64 root)
+          head (match (get (.quote-index context) key) (Some [id] id) (_ 0))
+          (mut cursor) head]
+      (loop (when (= cursor 0) (break))
+        (let [entry (get (.quotes context) (- (cast i64 cursor) 1))]
+          (when (= (code/template-module entry) module)
+            (break :try (Ok (- cursor 1))))
+          (set! cursor (.next entry))))
+      (when (>= (len (.quotes context)) 4294967295)
+        (break :try (Err (code/Capacity))))
+      (let [bytes
+              (match (storage/text! (mut (.generated context)) module)
+                (Some [bytes] bytes)
+                (_ (break :try (Err (code/Capacity)))))
+            id (cast u32 (len (.quotes context)))]
+        (push! (mut (.quotes context))
+               (code/QuoteTemplate
+                 :root root
+                 :module bytes
+                 :scalar (p/cast (ptr i8) 0)
+                 :length (cast u32 (len module))
+                 :next head))
+        (set! (mut (.quote-index context)) key (+ id 1))
+        (Ok id)))))
+
+(defn capture! [(context (mut code/Context))
+                (source (mut sources/Store))
+                (site sources/Site)
+                (module (slice u8))]
+  (-> (Result u32 code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (match (sources/node (load source) site)
+      (Some [_] 0)
+      (_ (break :try (Err (code/MissingSource)))))
+    (let [root
+            (try! (code/import-source! (mut context) (mut source) (.file site)))
+          mapped (try! (code/source-site context root))]
+      (register! (mut context)
+                 (code/pointer context
+                               (sources/Site
+                                 :file (.file mapped)
+                                 :node (.node site)))
+                 module))))
+
+(defn evaluate-template! [(context (mut code/Context)) (id i64)]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (when (or (< id 0) (>= id (len (.quotes context))))
+      (break :try (Err (code/QuoteIndex id (cast u32 (len (.quotes context)))))))
+    (let [entry (get (.quotes context) id)]
+      (introduce! (mut context) (.root entry) (code/template-module entry)))))
+
+; Standalone host evaluation uses the same retained template path as native calls.
+(defn evaluate! [(context (mut code/Context))
+                 (root (ptr i8))
+                 (module (slice u8))] (-> (Result (ptr i8) code/Error))
+  (try (let [id (try! (register! (mut context) root module))]
+         (evaluate-template! (mut context) (cast i64 id)))))
+
+; Quasiquote owns one scope per evaluation, shared by its symbol literals.
+; Scalar literals carry the definition module but no lexical scope and are cached.
+(defn scoped-literal! [(context (mut code/Context)) (id i64) (scope u64)]
+  (-> (Result (ptr i8) code/Error))
+  (try
+    (when (= (p/cast u64 (.store context)) 0) (break :try (Err (code/Closed))))
+    (when (or (< id 0) (>= id (len (.quotes context))))
+      (break :try (Err (code/QuoteIndex id (cast u32 (len (.quotes context)))))))
+    (when (or (= scope 0) (> scope (.introduction context)))
+      (break :try (Err (code/InvalidScope scope))))
+    (let [entry (get (.quotes context) id)
+          root (.root entry)
+          kind (try! (code/tag context root))]
+      (when (code/list? kind)
+        (break :try (Err (code/Expected (try! (code/origin-of context root))))))
+      (when (and (not (code/symbol? kind)) (!= (p/cast u64 (.scalar entry)) 0))
+        (break :try (Ok (.scalar entry))))
+      (let [copy (try! (code/copy-outer! (mut context) root))
+            (mut metadata)
+              (code/identity-record (if (code/symbol? kind) scope 0)
+                                    (code/template-module entry)
+                                    code/AUTHORED)]
+        (set! (.flags metadata)
+              (match (code/metadata context root) (Some [id] (.flags id)) (_ 0)))
+        (set! (mut (.identities context)) (p/cast u64 copy) metadata)
+        (when (not (code/symbol? kind))
+          (set! (.scalar (elem (mut (.quotes context)) id)) copy))
+        (Ok copy)))))
+
+;; A registered template, where its root is written: what a provider artifact
+;; records so a later process registers the same templates under the same IDs.
+(defstruct Recorded [(site sources/Site) (module (slice u8))])
+
+(defn recorded! [(context (ref code/Context)) (out (mut (ArrayList Recorded)))]
+  (-> (Result bool code/Error))
+  (try
+    (for entry (.quotes context)
+      (push! (mut out)
+             (Recorded
+               :site (try! (code/source-site context (.root entry)))
+               :module (code/template-module entry))))
+    (Ok true)))
+
+;; Forget every registered template: the next registration is ID 0.
+(defn reset! [(context (mut code/Context))] (-> void)
+  (clear! (mut (.quotes context)))
+  (clear! (mut (.quote-index context))))

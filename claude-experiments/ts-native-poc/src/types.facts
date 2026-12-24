@@ -1,0 +1,40 @@
+facts
+
+# These are facts about execution, not TypeScript assertions.
+relation known-number(expr)
+relation numeric-coercion(expr)
+relation add(expr, left, right)
+relation group(expr, child)
+
+relation number(expr)
+number(E) :- known-number(E) ;
+number(E) :- numeric-coercion(E) ;
+number(E) :- add(E, L, R), number(L), number(R) ;
+number(E) :- group(E, Child), number(Child) ;
+
+relation unsafe-add(expr)
+unsafe-add(E) :- add(E, L, R), !number(E) ;
+
+# A private literal has an allocation-site layout. Assigning an immutable local
+# alias preserves it because neither route can reach a store or an unknown call.
+relation packed-literal(binding)
+relation alias(binding, target)
+relation packed(binding)
+packed(B) :- packed-literal(B) ;
+packed(B) :- alias(B, A), packed(A) ;
+
+# Hints select a candidate. They are deliberately absent from the packed proof.
+relation annotation-hint(function)
+relation numeric-use-hint(function)
+relation candidate(function)
+candidate(F) :- annotation-hint(F) ;
+candidate(F) :- numeric-use-hint(F) ;
+
+# These facts are solved for one function after a counted loop has matched.
+# Operands and the outcome still need to satisfy the numeric reduction proof.
+relation reduction-result(function, expr)
+relation nonnumeric-add(function)
+nonnumeric-add(F) :- reduction-result(F, Result), unsafe-add(E) ;
+
+relation packed-kernel(function)
+packed-kernel(F) :- candidate(F), reduction-result(F, Result), number(Result), !nonnumeric-add(F) ;
